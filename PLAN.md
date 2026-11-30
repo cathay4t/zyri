@@ -62,6 +62,33 @@ The following decisions are fixed for this design:
 - Runtime loading of interface implementations.
 - Capability-based sandboxing in the first milestone.
 
+## Implementation Priorities
+
+The plan ships core host connectivity before specialized topology and
+security features.
+
+### P0 - Core Host Connectivity
+
+P0 features are one release priority. Dependency order within this group
+is defined by the milestone index.
+
+- IP addresses: static IPv4 and IPv6, DHCPv4, SLAAC, and basic DHCPv6.
+- Routes: static routes, route rules, default gateways, and route repair
+  after address, DHCP, or router-advertisement changes.
+- DNS: resolver-file ownership and an internal cache that accepts and
+  forwards only UDP and TCP DNS.
+- Wi-Fi: scan, profile selection, WPA2-PSK and WPA3-PSK, reconnect,
+  suspend/resume, and rfkill through shuli.
+
+### P1 - Advanced Networking
+
+Bridge, bond, VLAN, IPVLAN, VRF, VXLAN, Open vSwitch, WireGuard,
+MACsec, IPsec, and other specialized interface or security types follow
+the first core release. They must not delay the P0 milestones.
+
+Each P1 milestone must preserve the feature-isolation and release
+hardening contracts established by the P0 milestones.
+
 ## Current Nipart Review
 
 Nipart currently has about 49k production Rust lines, 23k Rust test lines,
@@ -567,7 +594,8 @@ history. Before starting work, the worker must:
 6. Add tests for every new behavior and failure path.
 7. Run formatting, linting, unit tests, and applicable integration tests.
 8. Update this plan if an implementation fact invalidates a contract.
-9. Avoid implementing work assigned to later milestones.
+9. Avoid implementing work assigned to later milestones in the milestone
+   index.
 10. Avoid creating a git commit unless the user explicitly requests one.
 11. Mark the milestone in progress before implementation.
 12. Mark it complete only after recording handoff notes.
@@ -592,25 +620,28 @@ The following rules apply to every milestone:
 
 ### Milestone Index
 
-| ID | Outcome | Depends on | Status |
-| --- | --- | --- | --- |
-| M01 | Workspace and core contracts | - | Planned |
-| M02 | IPC, daemon, CLI, and jobs | M01 | Planned |
-| M03 | Kernel observed state | M02 | Planned |
-| M04 | Transactions and static networking | M03 | Planned |
-| M05 | Persistence and recovery | M04 | Planned |
-| M06 | Virtual L2 interfaces | M04, M05 | Planned |
-| M07 | Virtual L3, tunnels, and WireGuard | M06 | Planned |
-| M08 | DHCPv4 lifecycle | M04, M05 | Planned |
-| M09 | IPv6 lifecycle | M08 | Planned |
-| M10 | Wi-Fi through shuli | M03, M08, M09 | Planned |
-| M11 | Resolver-file ownership | M08, M09 | Planned |
-| M12 | UDP/TCP DNS cache | M11 | Planned |
-| M13 | Open vSwitch | M06, M07 | Planned |
-| M14 | MACsec and MKA | M07 | Planned |
-| M15 | IPsec and XFRM | M04, M07 | Planned |
-| M16 | Feature isolation and embedded builds | M06-M15 | Planned |
-| M17 | Release hardening and privilege reduction | M01-M16 | Planned |
+Milestone IDs are stable labels. The table order is authoritative for
+execution priority; detailed sections below remain ordered by ID.
+
+| Priority | ID | Outcome | Depends on | Status |
+| --- | --- | --- | --- | --- |
+| P0 | M01 | Workspace and core contracts | - | Planned |
+| P0 | M02 | IPC, daemon, CLI, and jobs | M01 | Planned |
+| P0 | M03 | Kernel observed state | M02 | Planned |
+| P0 | M04 | Transactions and static networking | M03 | Planned |
+| P0 | M05 | Persistence and recovery | M04 | Planned |
+| P0 | M08 | DHCPv4 lifecycle | M04, M05 | Planned |
+| P0 | M09 | IPv6 lifecycle | M08 | Planned |
+| P0 | M10 | Wi-Fi through shuli | M03, M08, M09 | Planned |
+| P0 | M11 | Resolver-file ownership | M08, M09 | Planned |
+| P0 | M12 | UDP/TCP DNS cache | M11 | Planned |
+| P0 | M16 | Core feature isolation and embedded builds | M08-M12 | Planned |
+| P0 | M17 | Core release hardening and privilege reduction | M16 | Planned |
+| P1 | M06 | Virtual L2 interfaces | M04, M05 | Planned |
+| P1 | M07 | Virtual L3, tunnels, and WireGuard | M06 | Planned |
+| P1 | M13 | Open vSwitch | M06, M07 | Planned |
+| P1 | M14 | MACsec and MKA | M07 | Planned |
+| P1 | M15 | IPsec and XFRM | M04, M07 | Planned |
 
 ### M01 - Workspace and Core Contracts
 
@@ -1178,11 +1209,11 @@ Excluded:
 - Helper processes.
 - Features not exposed by the selected `shuli-ipsec` contract.
 
-### M16 - Feature Isolation and Embedded Builds
+### M16 - Core Feature Isolation and Embedded Builds
 
-Depends on: M06 through M15.
+Depends on: M08 through M12.
 
-Goal: Prove that the full-featured default and reduced embedded builds are
+Goal: Prove that the core-release default and reduced embedded builds are
 both correct.
 
 Deliverables:
@@ -1216,11 +1247,12 @@ Excluded:
 - Plugin or helper fallback.
 - Runtime feature installation.
 
-### M17 - Release Hardening and Privilege Reduction
+### M17 - Core Release Hardening and Privilege Reduction
 
-Depends on: M01 through M16.
+Depends on: M16.
 
-Goal: Prepare the daemon for supervised production deployment.
+Goal: Prepare the core host-connectivity release for supervised
+production deployment.
 
 Deliverables:
 
@@ -1274,21 +1306,30 @@ No entries exist yet.
 
 ## First Release Scope
 
-The default first release should support:
+The first release is the P0 core host-connectivity release and must not
+wait for P1 features. It should support:
 
 - Loopback and Ethernet.
-- Dummy, veth, bridge, bond, VLAN, IPVLAN, VRF, and VXLAN.
-- Open vSwitch bridge and interfaces.
-- WireGuard and MACsec.
-- Wi-Fi personal networks through shuli.
-- IPsec and XFRM.
+- Static IPv4 and IPv6 addresses.
+- Static routes, route rules, and default-gateway selection.
 - IPv4 DHCP.
 - IPv6 SLAAC and basic DHCPv6.
-- Static addresses and routes.
+- Wi-Fi personal networks through shuli.
 - `/etc/resolv.conf` ownership.
 - UDP/TCP DNS caching with group matching.
 - Durable state and leases.
 - Non-root redacted status queries.
 
-Embedded releases may disable any implemented interface feature at build
-time. A generic extension mechanism remains out of scope permanently.
+Advanced P1 scope for later releases includes:
+
+- Dummy, veth, bridge, bond, VLAN, IPVLAN, VRF, and VXLAN.
+- Open vSwitch bridge and interfaces.
+- WireGuard.
+- MACsec and MKA.
+- IPsec and XFRM.
+
+These features are not release blockers for the first core release. Once
+implemented, they must preserve the default-build and embedded-build
+contracts. Embedded releases may disable any implemented interface
+feature at build time. A generic extension mechanism remains out of
+scope permanently.
