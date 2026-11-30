@@ -1,0 +1,1294 @@
+# Zyri Implementation Plan
+
+Status: Draft
+
+## Purpose
+
+Zyri is a Linux networking daemon for three primary use cases:
+
+- Daily laptop Wi-Fi connectivity.
+- General Linux server networking.
+- Deterministic networking on robotic Linux systems.
+
+It should be fast, small, predictable, and easy to operate. It should own
+the network stack it manages rather than coordinate with another network
+manager.
+
+The daemon binary is `zyrid`. The command-line binary is `zyri`.
+
+Nipart provides useful behavioral references and regression tests, but its
+architecture should not be copied wholesale. Its kernel logic, DHCP and
+DNS edge-case handling, verification model, and integration tests should
+be preserved selectively.
+
+## Product constraints
+
+The following decisions are fixed for this design:
+
+- Zyri does not attempt to coexist with NetworkManager or
+  systemd-resolved.
+- When DNS management is configured, Zyri owns `/etc/resolv.conf`.
+- The DNS cache supports UDP and TCP DNS only.
+- DNS forwarding supports longest-suffix group matching.
+- Wi-Fi uses shuli only.
+- There is no wpa_supplicant or iwd backend.
+- Zyri does not coordinate with another Wi-Fi manager.
+- Non-root users may query non-secret state and configuration.
+- Only root may query secrets or modify state.
+- Capability reduction is deferred until after the initial implementation.
+- The default build supports and compiles every implemented interface type.
+- The default build targets laptop and server users.
+- Embedded users use Cargo features to disable unwanted capabilities.
+- Only `zyrid` and `zyri` are installed as executables.
+
+## Goals
+
+- Start quickly and remain idle with negligible CPU use.
+- Provide a complete default build for laptop and server users.
+- Provide a substantially smaller opt-in build for embedded systems.
+- Make status queries fast and available without loading the apply path.
+- Make configuration changes transactional and observable.
+- Keep Wi-Fi reconnect, DHCP, routing, and DNS updates event-driven.
+- Support operation inside a network namespace over time.
+- Create a stable machine-readable API for robotics automation.
+
+## Non-goals
+
+- Coexisting with another DNS or network manager.
+- Supporting multiple Wi-Fi supplicant implementations.
+- DNS-over-TLS or DNS-over-HTTPS in the cache.
+- A public third-party binary plugin ABI.
+- Separate helper executables for optional interface types.
+- Runtime loading of interface implementations.
+- Capability-based sandboxing in the first milestone.
+
+## Current Nipart Review
+
+Nipart currently has about 49k production Rust lines, 23k Rust test lines,
+222 lockfile packages, and roughly 65 MB of release binaries. The large
+binary size comes primarily from dependency and crate coupling rather than
+from the core network operations.
+
+Specific issues to correct:
+
+- The monolithic `nipart` library makes the CLI link netlink, DHCP, Wi-Fi,
+  and other engine code.
+- The daemon uses a fixed ten-thread Tokio runtime.
+- Core Wi-Fi runs as a generic out-of-process plugin.
+- Managers call each other and perform hidden transactions.
+- One global mutex serializes unrelated interface operations.
+- Desired settings and live observations share schema types.
+- Task channels are mostly unbounded.
+- The IPC path parses JSON into a generic value and deserializes again.
+- Runtime state files are not written as one atomic snapshot.
+- Corrupt saved state is deleted automatically.
+- IPC and manager messages use a string-only error model.
+
+## Proposed Architecture
+
+```text
+zyri CLI
+   |
+   | versioned Unix IPC
+   v
+zyrid
+   |
+   +-- API and authorization
+   +-- job manager
+   +-- event-driven reconciler
+   +-- desired graph and observed snapshot
+   +-- planner, executor, verifier, rollback
+   |
+   +-- rtnetlink and nl80211 adapters
+   +-- DHCP workers
+   +-- shuli Wi-Fi worker
+   +-- UDP/TCP DNS cache
+   +-- resolver-file writer
+   +-- compiled interface and security feature modules
+```
+
+The reconciler is the only component that turns observed events and
+desired configuration into network changes. Adapters report facts and
+execute plans. They do not call each other.
+
+Example facts:
+
+```text
+LinkChanged
+AddressChanged
+RouteChanged
+WifiAssociated
+DhcpLeaseAcquired
+RaAdvertisementReceived
+GatewayChanged
+SuspendResumed
+ResolverChanged
+```
+
+The planner is synchronous and free of kernel I/O. It produces an ordered
+action plan. The executor applies the plan, verifies the result, and either
+commits or rolls back.
+
+## Crate Boundaries
+
+Use a small number of internal crates:
+
+- `zyri-model`: profiles, desired state, observed state, events, and errors.
+- `zyri-proto`: versioned API commands, replies, and event subscriptions.
+- `zyri-client`: synchronous Unix socket client for the CLI.
+- `zyri-engine`: validation, dependency graph, planning, and transactions.
+- `zyri-linux`: rtnetlink, nl80211, DHCP, resolver, and host integration.
+- `zyri-wifi`: shuli integration and the Wi-Fi state machine.
+- `zyri-dns`: UDP/TCP cache and resolver-file ownership.
+- `zyri-ovs`: Open vSwitch integration.
+- `zyri-macsec`: MACsec, EAPOL, and MKA integration.
+- `zyri-ipsec`: IKEv2 and XFRM integration.
+- `zyri-testlib`: dev-only fixtures and integration-test helpers.
+- `zyrid`: daemon binary.
+- `zyri`: CLI binary.
+
+Feature crates are linked into `zyrid`. They do not produce additional
+executables and do not use helper sockets.
+
+The CLI must not link Tokio, netlink, shuli, DNS cache code, or platform
+adapters.
+
+`zyri-testlib` is never linked into production binaries or installed as
+an executable.
+
+## State Model
+
+Keep desired, runtime, and observed state separate.
+
+- Desired state is durable administrator intent.
+- Runtime state is selected profiles, jobs, leases, and state-machine
+  progress.
+- Observed state is what the kernel and external systems currently report.
+
+Wi-Fi must use separate types:
+
+- `WifiProfile`: SSID, security material, priority, and BSSID pin.
+- `WifiDesired`: selected profiles and link policy.
+- `WifiObserved`: association, authentication, BSS, signal, and rates.
+
+Do not mix query-only signal and bitrate fields into the configuration
+type.
+
+## Transaction Model
+
+Every change follows this sequence:
+
+1. Validate desired configuration.
+2. Obtain a short commit lock.
+3. Capture relevant preconditions and a runtime snapshot.
+4. Compile affected resources into an action plan.
+5. Execute only actions for affected resources.
+6. Verify the post-apply state.
+7. Commit durable state, or run the inverse plan.
+
+Use resource leases keyed by network namespace and stable interface
+identity. A long Wi-Fi operation on `wlan0` must not block unrelated work
+on `eth0`.
+
+Every operation has a deadline. There are no ten-minute RPC calls. An
+apply creates a job, and a client may explicitly wait for that job.
+
+## API and Jobs
+
+The public API should expose:
+
+- `status`
+- `show --config`
+- `jobs`
+- `job status`
+- `apply`
+- `cancel`
+- `events`
+- `wait-online`
+
+An apply returns a job ID immediately. `zyri apply --wait` is a convenience
+for scripts that need synchronous behavior.
+
+Version the protocol at connection setup. Use bounded message sizes,
+bounded channels, request IDs, and explicit deadlines. JSON is acceptable
+for the first implementation because message volume is low, but decode
+typed messages directly instead of decoding into a generic value and then
+deserializing a second time.
+
+## Event-Driven Runtime
+
+Use a current-thread Tokio runtime by default. Add worker threads only where
+measurements show a need.
+
+- Keep one long-lived rtnetlink monitor.
+- Reuse long-lived control handles where practical.
+- Maintain an event-updated observed snapshot.
+- Query only affected resources after an event.
+- Allow an explicit fresh query for diagnostics.
+- Use bounded channels with backpressure.
+- Coalesce bursts of link or address events.
+
+Daemon startup must not wait for plugin discovery. Supported capabilities
+are fixed at build time.
+
+## Wi-Fi
+
+Shuli is the only Wi-Fi implementation. There is no supplicant backend
+trait, no wpa_supplicant integration, and no iwd integration.
+
+Run shuli in the daemon or in a dedicated internal Wi-Fi worker without a
+generic plugin protocol. The worker should own long-lived per-PHY state and
+expose typed commands and events to the reconciler.
+
+Model Wi-Fi as an explicit state machine:
+
+```text
+Disabled -> Scanning -> Selected -> Associating -> Authenticating
+         -> AddressConfiguration -> Verifying -> Online
+         -> Degraded -> Reconnecting
+```
+
+Requirements:
+
+- Per-PHY serialization, with independent PHYs allowed to progress in
+  parallel.
+- Bounded association, authentication, and DHCP deadlines.
+- Immediate reaction to netlink carrier and association changes.
+- Reconnect after AP loss without stale backoff.
+- Resume handling after system suspend.
+- rfkill and radio control.
+- Hidden SSID, BSSID pin, roaming threshold, and profile priority support.
+- Secret values excluded from normal logs and non-root replies.
+
+Zyri assumes the operator has disabled any other Wi-Fi manager. The code
+does not inspect or coordinate with one.
+
+## DNS Resolver
+
+When DNS management is configured, Zyri is the sole owner of
+`/etc/resolv.conf`.
+
+- Replace the path atomically with the Zyri-generated file.
+- If the path is a symlink, replace the symlink itself.
+- Do not call or coordinate with systemd-resolved.
+- Do not merge entries owned by other network managers.
+- The generated file contains exactly the resolver state selected by
+  Zyri.
+- Report an error if the file cannot be replaced, but do not fall back to
+  another manager.
+
+The resolver state must include static servers, DHCP-learned servers,
+DHCPv6 or RA-learned servers where implemented, search domains, and
+options.
+
+## DNS Cache
+
+The internal cache supports UDP and TCP DNS only.
+
+It must support:
+
+- UDP client transport.
+- TCP client transport for truncated UDP responses.
+- UDP and TCP listeners.
+- Positive and negative caching.
+- TTL decrement on cache hits.
+- TTL zero handling.
+- OPT/EDNS parsing without caching OPT records.
+- Bounded memory and eviction.
+- `/etc/hosts` loading when configured.
+- Search and routing groups with longest-suffix matching.
+- Per-link or per-interface upstream binding where needed.
+- Explicit invalidation when the network path for a group changes.
+
+Do not implement DNS-over-TLS or DNS-over-HTTPS. The DNS cache module must
+not add TLS, HTTP, or certificate dependencies. Other enabled features may
+use TLS when their protocol requires it.
+
+Use one DNS codec. If `mudz` remains the implementation source, disable its
+default features and expose only UDP/TCP and caching. Pin a release or a
+specific revision.
+
+## Persistence and Recovery
+
+Use these locations:
+
+- `/etc/zyri`: administrator-owned configuration.
+- `/var/lib/zyri`: durable runtime state, secrets, and leases.
+- `/run/zyri`: sockets and other ephemeral runtime state.
+
+Persist runtime state as one versioned snapshot:
+
+1. Write a temporary file.
+2. Flush and `fsync` the file.
+3. Rename it over the previous snapshot.
+4. `fsync` the containing directory.
+
+Keep the last known-good snapshot. Quarantine corrupt state instead of
+deleting it. In laptop mode, start from the last good state and report
+degraded status. In robotics mode, use a configurable fail-closed policy.
+
+Persist DHCP leases so a daemon restart does not force an immediate
+full DHCP discovery when an existing lease is still valid.
+
+## Privilege Model
+
+The initial daemon runs as root.
+
+- A peer with UID 0 may query secrets and submit changes.
+- A non-root peer may query non-secret runtime state and configuration.
+- Secrets are excluded at serialization time, not removed by the client.
+- Mutating operations are rejected for non-root peers.
+- Peer identity is obtained with `SO_PEERCRED`.
+
+No group-based roles or Polkit integration are required initially.
+
+Later capability work should move from full root toward the minimum Linux
+capabilities needed for rtnetlink, nl80211, DHCP, resolver-file updates,
+and enabled feature modules.
+
+## Error Model
+
+Replace string-only errors with:
+
+- A stable machine-readable error code.
+- A human-readable message.
+- Operation context such as interface, profile, and resource ID.
+- Retryability.
+- An optional underlying cause.
+- A transaction or job ID.
+
+Do not classify every I/O error as a programming bug.
+
+## Compile-Time Feature Strategy
+
+### Decision
+
+Remove the generic plugin system completely.
+
+- There is no public plugin API.
+- There is no plugin discovery.
+- There are no helper executables.
+- There is no runtime loading of interface implementations.
+- There are no plugin sockets or companion daemons.
+
+All interface and security implementations are native Zyri libraries
+linked into `zyrid` according to compile-time features.
+
+### Default Build
+
+The default Cargo feature set is intended for laptop and server users. It
+supports and compiles every implemented interface type, including:
+
+- Ethernet and veth.
+- Loopback and dummy.
+- Linux bridge and bond.
+- Open vSwitch bridge and interfaces.
+- VLAN, IPVLAN, VRF, and VXLAN.
+- WireGuard and MACsec.
+- Wi-Fi physical and configuration interfaces.
+- IPsec and XFRM.
+- Static addresses, routes, route rules, DHCP, and DNS.
+
+The supported type list follows the final support matrix. An interface
+type is included in the default build once its implementation is part of
+a release.
+
+An illustrative feature layout:
+
+```toml
+[features]
+default = ["full"]
+
+full = [
+  "core-network",
+  "wifi",
+  "dns-cache",
+  "ovs",
+  "macsec",
+  "ipsec",
+]
+
+core-network = []
+wifi = ["dep:shuli-wifi"]
+dns-cache = ["dep:mudz"]
+ovs = []
+macsec = ["dep:shuli-wired"]
+ipsec = ["dep:shuli-ipsec"]
+```
+
+The actual feature layout will separate kernel virtual interface types if
+that produces a useful embedded build without fragmenting the common
+source.
+
+### Embedded Builds
+
+Embedded users may remove unwanted capabilities at compile time. For a
+Wi-Fi-only appliance:
+
+```console
+cargo build --release --no-default-features \
+  --features core-network,wifi,dns-cache
+```
+
+The binary is still named `zyrid`. The CLI is still named `zyri`.
+
+Requirements for feature isolation:
+
+- Optional schema types must be behind the same features as their
+  implementations.
+- Optional protocol messages and configuration parsers must be feature
+  gated.
+- Shared crates must not unconditionally reference disabled features.
+- `zyri capabilities` reports the capabilities compiled into `zyrid`.
+- Configuration containing a disabled interface type fails with a clear
+  unsupported-capability error.
+- The CLI does not require network engine, crypto, or netlink features.
+
+### Cost Model
+
+The default full build accepts a larger binary in exchange for supporting
+laptop and server users without separate packages or processes.
+
+Current measurements indicate that MACsec and IPsec are not a large
+dependency explosion once shuli Wi-Fi is present. A minimal linked probe
+with `shuli-wifi`, rtnetlink, and JSON IPC produced:
+
+- Wi-Fi base: 2.37 MB stripped.
+- MACsec and IPsec together: 4.39 MB stripped.
+- Combined increment: about 2.02 MB.
+
+The resolved package graph grew from 93 packages for Wi-Fi to 106 packages
+with MACsec and IPsec. OVS is expected to add roughly 0.4 to 0.6 MB and no
+new external dependency when Tokio and JSON are already present.
+
+These are probe measurements, not final release sizes. They show that the
+correct embedded strategy is feature removal, not process separation.
+
+### Failure Domain
+
+All enabled features share the `zyrid` process and failure domain.
+
+- Feature modules must not panic on malformed external input.
+- Protocol parsers must be fuzzed.
+- Feature failures must return typed errors.
+- One failed feature must not corrupt core state or terminate `zyrid`.
+- Disabled features must start no tasks and allocate no runtime state.
+
+There is no supported third-party binary interface. Vendors may contribute
+a native feature upstream or maintain a downstream build.
+
+## Dependency Rules
+
+- The default CLI depends only on the model, protocol, and synchronous
+  client.
+- The default daemon includes every released interface capability.
+- Embedded builds include only explicitly selected capabilities.
+- Tokio features are declared per crate.
+- YAML parsing and emission uses `rmsd_yaml`.
+- Netlink encoding, transport, route access, generic-netlink, and
+  nl80211 access use the rust-netlink crates.
+- One netlink protocol stack generation is used at a time.
+- Duplicate major versions in the production dependency graph are treated
+  as defects unless documented.
+- Git dependencies are pinned or replaced by releases.
+- Optional features must not silently activate heavy default features.
+- Dependency growth requires a documented reason.
+
+Track these budgets in CI:
+
+- Binary size for `zyri`, the default `zyrid`, and embedded `zyrid`
+  profiles.
+- Production dependency count for the default feature set.
+- Production dependency count for a minimal embedded feature set.
+- Cold startup time.
+- Idle CPU and wakeups.
+- Status query latency.
+- Apply planning latency.
+- DNS cache hit latency.
+- Peak memory use.
+
+## Testing Strategy
+
+Use three test layers:
+
+1. Pure unit tests for models, validation, planning, verification, and
+   error mapping.
+2. Integration tests in network namespaces for links, addresses, routes,
+   DHCP, and resolver-file replacement.
+3. Wi-Fi tests using `mac80211_hwsim` and `shuli-ap` directly.
+
+Rust integration tests use `rstest` as a dev-dependency for named,
+composable fixtures and parameterized cases. Test orchestration lives in
+the dev-only `zyri-testlib` crate. It provides scoped guards for
+temporary state, `zyri` and `zyrid` processes, network namespaces,
+`mac80211_hwsim`, and `shuli-ap`.
+
+Use function-scoped fixtures by default and RAII for teardown. Serialize
+access to global kernel resources across test processes. Run `shuli-ap`
+in a dedicated current-thread Tokio runtime inside the test network
+namespace. Do not depend on the `shuli-apd` or `shuli-apctl` binaries.
+Pytest is not part of the test framework.
+
+Port relevant nipart tests as behavioral tests rather than preserving its
+internal module structure.
+
+Required fault tests:
+
+- Wi-Fi association loss and reconnect.
+- Wrong Wi-Fi password.
+- Suspend and resume.
+- DHCP lease renewal and daemon restart with a saved lease.
+- Route removal caused by address expiry.
+- Default gateway replacement and DNS group invalidation.
+- Corrupt state snapshot.
+- Interrupted atomic state write.
+- Client disconnect during a long operation.
+- DNS upstream failure and recovery.
+- Truncated UDP response over TCP.
+- OVS daemon unavailable.
+- MACsec state and key lifecycle failure.
+- IPsec state and key lifecycle failure.
+- Disabled feature configuration.
+
+Fuzz the DNS packet parser and configuration decoders.
+
+## Milestones
+
+### Milestone Execution Contract
+
+Every milestone must be executable by a fresh worker with no prior chat
+history. Before starting work, the worker must:
+
+1. Read `AGENTS.md` and the relevant sections of this plan.
+2. Inspect the current source for crates and APIs named by the milestone.
+3. Check the working tree and preserve unrelated changes.
+4. Run the existing relevant tests before changing code.
+5. Implement only the current milestone.
+6. Add tests for every new behavior and failure path.
+7. Run formatting, linting, unit tests, and applicable integration tests.
+8. Update this plan if an implementation fact invalidates a contract.
+9. Avoid implementing work assigned to later milestones.
+10. Avoid creating a git commit unless the user explicitly requests one.
+11. Mark the milestone in progress before implementation.
+12. Mark it complete only after recording handoff notes.
+
+A milestone is complete only when all of its exit criteria are met. Passing
+local tests alone is not sufficient if documentation, feature isolation,
+or cleanup requirements remain.
+
+The following rules apply to every milestone:
+
+- `zyrid` is the only daemon executable.
+- `zyri` is the only CLI executable.
+- Optional interface implementations are Cargo features, not executables.
+- Runtime loading and plugin discovery are prohibited.
+- The default feature build includes every implemented capability.
+- Embedded feature builds must compile without disabled dependencies.
+- Non-root peers receive non-secret state only.
+- Root is required for secrets and mutations.
+- Errors use stable machine-readable codes and typed context.
+- Long-running operations expose jobs and deadlines.
+- Disabled features must not create tasks or allocate runtime state.
+
+### Milestone Index
+
+| ID | Outcome | Depends on | Status |
+| --- | --- | --- | --- |
+| M01 | Workspace and core contracts | - | Planned |
+| M02 | IPC, daemon, CLI, and jobs | M01 | Planned |
+| M03 | Kernel observed state | M02 | Planned |
+| M04 | Transactions and static networking | M03 | Planned |
+| M05 | Persistence and recovery | M04 | Planned |
+| M06 | Virtual L2 interfaces | M04, M05 | Planned |
+| M07 | Virtual L3, tunnels, and WireGuard | M06 | Planned |
+| M08 | DHCPv4 lifecycle | M04, M05 | Planned |
+| M09 | IPv6 lifecycle | M08 | Planned |
+| M10 | Wi-Fi through shuli | M03, M08, M09 | Planned |
+| M11 | Resolver-file ownership | M08, M09 | Planned |
+| M12 | UDP/TCP DNS cache | M11 | Planned |
+| M13 | Open vSwitch | M06, M07 | Planned |
+| M14 | MACsec and MKA | M07 | Planned |
+| M15 | IPsec and XFRM | M04, M07 | Planned |
+| M16 | Feature isolation and embedded builds | M06-M15 | Planned |
+| M17 | Release hardening and privilege reduction | M01-M16 | Planned |
+
+### M01 - Workspace and Core Contracts
+
+Depends on: none.
+
+Goal: Create a stable workspace and define the contracts used by all later
+milestones.
+
+Deliverables:
+
+- Define the workspace members described in Crate Boundaries.
+- Create the `zyrid` and `zyri` binary targets.
+- Define the error code, context, retryability, and cause model.
+- Define feature names and the default full feature set.
+- Add formatting, lint, test, and dependency checks.
+- Establish dependency budgets and duplicate-version checks.
+
+Exit criteria:
+
+- The default workspace builds without networking functionality.
+- An embedded feature selection builds.
+- Only `zyrid` and `zyri` are generated as installed binaries.
+- Public error types are serializable and machine-readable.
+- No kernel operation, plugin code, or helper executable exists.
+
+Tests:
+
+- Model and error serialization round trips.
+- Feature matrix smoke builds.
+- Binary name and installation-layout checks.
+
+Excluded:
+
+- Unix socket protocol.
+- Netlink.
+- Interface mutation.
+- DHCP, DNS, Wi-Fi, OVS, MACsec, or IPsec behavior.
+
+### M02 - IPC, Daemon, CLI, and Jobs
+
+Depends on: M01.
+
+Goal: Provide the control-plane skeleton used by every feature.
+
+Deliverables:
+
+- Versioned Unix socket handshake and bounded message framing.
+- Peer identity checks through `SO_PEERCRED`.
+- Root and non-root command policy.
+- Secret redaction at serialization time.
+- Synchronous `zyri` client without Tokio or netlink.
+- `zyrid` foreground lifecycle and signal handling.
+- `ping`, `status`, `capabilities`, `jobs`, `job status`, and `cancel`.
+- Bounded event and job channels with explicit deadlines.
+
+Exit criteria:
+
+- A non-root client can query redacted status and capabilities.
+- A non-root client cannot query secrets or mutate state.
+- Root can use all implemented commands.
+- Oversized, malformed, timed-out, and incompatible frames fail cleanly.
+- Client disconnects cancel or detach jobs according to policy.
+
+Tests:
+
+- Protocol version mismatch.
+- Frame size limits and truncated messages.
+- Peer credential policy.
+- Secret redaction.
+- Client disconnect during a job.
+- Bounded queue saturation.
+
+Excluded:
+
+- Reading kernel network state.
+- Applying any interface configuration.
+- Wi-Fi, DHCP, or DNS behavior.
+
+### M03 - Kernel Observed State
+
+Depends on: M02.
+
+Goal: Build the read-only observed-state foundation.
+
+Deliverables:
+
+- Long-lived rtnetlink monitor with reconnect handling.
+- Link, address, route, rule, and network namespace identifiers.
+- Stable interface identity using netns and ifindex.
+- Event coalescing and snapshot generations.
+- Cached status query and explicit fresh query.
+- Read-only representation of Wi-Fi PHY information.
+
+Exit criteria:
+
+- `zyri status` reports current links, addresses, and routes.
+- Status uses the observed snapshot by default.
+- A fresh query detects changes made outside `zyrid`.
+- Interface deletion and re-creation are handled without stale identity.
+- Unsupported or unreadable attributes are reported without aborting.
+
+Tests:
+
+- Network namespace link, address, and route changes.
+- Netlink disconnect and reconnect.
+- Burst event coalescing.
+- Interface index reuse.
+- Snapshot generation consistency.
+
+Excluded:
+
+- Any mutation.
+- DHCP or address lifecycle.
+- Wi-Fi connection control.
+- DNS resolution.
+
+### M04 - Transactions and Static Networking
+
+Depends on: M03.
+
+Goal: Implement the first end-to-end configuration transaction.
+
+Deliverables:
+
+- Pure desired-state validation and planning.
+- Resource leases keyed by netns and stable interface identity.
+- Apply, verify, commit, and rollback pipeline.
+- Loopback and Ethernet state, MTU, MAC, and static IP support.
+- Static IPv4 and IPv6 addresses.
+- Static routes and route rules.
+- Short commit lock with independent per-resource operations.
+
+Exit criteria:
+
+- Applying an unchanged state is a no-op.
+- A failed verification restores the prior network state.
+- A slow operation affects only its resource set.
+- A job reports stage, attempts, deadline, and final result.
+- A daemon restart does not leave an in-memory lock held.
+
+Tests:
+
+- Pure planner and inverse-plan tests.
+- Successful apply and idempotent re-apply.
+- Verification failure and rollback.
+- Interrupted operation.
+- Unrelated interface concurrency.
+- Partial route and address failures.
+
+Excluded:
+
+- Persisting desired state across daemon restart.
+- Virtual interfaces.
+- DHCP or IPv6 autoconfiguration.
+- Wi-Fi, DNS, OVS, MACsec, or IPsec.
+
+### M05 - Persistence and Recovery
+
+Depends on: M04.
+
+Goal: Make desired state durable and recovery deterministic.
+
+Deliverables:
+
+- Versioned configuration snapshot.
+- Atomic temporary-file, `fsync`, rename, and directory-`fsync` writes.
+- Separate non-secret and secret storage with restrictive modes.
+- Last-known-good fallback and corrupt-state quarantine.
+- Startup restore using the normal transaction path.
+- Configurable laptop/server degraded mode and robotics fail-closed mode.
+
+Exit criteria:
+
+- A power-loss simulation cannot produce a partially written snapshot.
+- Corrupt state is retained for diagnosis and never silently deleted.
+- The last known-good state can be restored.
+- Secrets are absent from non-secret logs and API output.
+- Startup behavior is explicit when no state exists.
+
+Tests:
+
+- Atomic write interruption at every stage.
+- Corrupt primary and last-known-good files.
+- Secret file permission checks.
+- Restore success and failed-restore policy.
+- Concurrent readers during snapshot replacement.
+
+Excluded:
+
+- DHCP lease persistence behavior.
+- Interface-specific feature implementations.
+- Capability-based sandboxing.
+
+### M06 - Virtual L2 Interfaces
+
+Depends on: M04 and M05.
+
+Goal: Support common server and robotics L2 topologies.
+
+Deliverables:
+
+- Dummy and veth interfaces.
+- Linux bridge and bridge ports.
+- Bond and bond ports.
+- Dependency ordering for controllers and ports.
+- Deletion and absent-state semantics.
+
+Exit criteria:
+
+- Interfaces and relationships are created, changed, and removed
+  idempotently.
+- Missing ports and cyclic dependencies fail before mutation.
+- Rollback restores the previous controller and port relationships.
+- Query output reports saved and observed state distinctly.
+
+Tests:
+
+- Create, modify, and delete for every supported type.
+- Controller dependency cycles.
+- Port move between controllers.
+- Absent parent and absent port.
+- Rollback after partial controller creation.
+
+Excluded:
+
+- VLAN, VXLAN, VRF, IPVLAN, OVS, and MACsec.
+- DHCP and Wi-Fi.
+
+### M07 - Virtual L3, Tunnels, and WireGuard
+
+Depends on: M06.
+
+Goal: Complete the non-security-specialized virtual network types.
+
+Deliverables:
+
+- VLAN and IPVLAN.
+- VRF and VRF membership.
+- VXLAN.
+- WireGuard link, peer, and key configuration.
+- Stable ordering across controllers, tunnels, addresses, and routes.
+
+Exit criteria:
+
+- Every supported type can be created, queried, changed, and removed.
+- Addresses and routes follow their parent link lifecycle.
+- WireGuard secrets are redacted and persisted separately.
+- Apply and rollback handle dependent interface graphs.
+
+Tests:
+
+- Per-type create, query, update, and delete.
+- VRF and tunnel route isolation.
+- WireGuard peer updates and secret redaction.
+- Parent deletion with dependents.
+- Multi-level dependency rollback.
+
+Excluded:
+
+- OVS, MACsec, and IPsec.
+- Wi-Fi and DHCP.
+
+### M08 - DHCPv4 Lifecycle
+
+Depends on: M04 and M05.
+
+Goal: Add reliable DHCPv4-managed addressing and routing.
+
+Deliverables:
+
+- DHCPv4 start, renew, expiry, release, and shutdown.
+- Link readiness and PHY authorization gating.
+- Address, route, MTU, and DNS-information facts.
+- Persisted lease reuse after daemon restart.
+- Central reconciler ownership of all resulting kernel changes.
+- DHCP state exposed through status and jobs.
+
+Exit criteria:
+
+- No DHCP worker directly mutates unrelated network state.
+- Lease renewal repairs routes removed with an expired address.
+- Restart with a valid saved lease avoids unnecessary full discovery.
+- DHCP DNS facts are available to the resolver milestone.
+- Failure and retry state is visible.
+
+Tests:
+
+- Acquire, renew, expire, and release.
+- Saved lease restore.
+- Server unavailable and delayed server.
+- Default-route replacement.
+- DNS option and domain-search parsing.
+- Shutdown with an active lease.
+
+Excluded:
+
+- IPv6 DHCP or RA.
+- DNS cache behavior.
+- Wi-Fi implementation.
+
+### M09 - IPv6 Lifecycle
+
+Depends on: M08.
+
+Goal: Add production IPv6 host behavior.
+
+Deliverables:
+
+- Router discovery and SLAAC.
+- DHCPv6 address and prefix information where supported.
+- RA route, MTU, RDNSS, and DNSSL facts.
+- Duplicate address handling.
+- IPv6 default-route selection and DNS facts.
+
+Exit criteria:
+
+- IPv4 and IPv6 DHCP can run together without blocking.
+- Address and route lifetimes are reflected in observed state.
+- RA DNS information reaches the common resolver model.
+- Expiry and route changes are reconciled.
+
+Tests:
+
+- RA with and without RDNSS and DNSSL.
+- SLAAC address lifecycle.
+- DHCPv6 address and prefix updates.
+- Duplicate address detection.
+- Simultaneous DHCPv4 and IPv6.
+- Router disappearance and reappearance.
+
+Excluded:
+
+- DNS cache serving.
+- Wi-Fi connection control.
+- IPsec.
+
+### M10 - Wi-Fi Through Shuli
+
+Depends on: M03, M08, and M09.
+
+Goal: Provide the laptop Wi-Fi state machine using only shuli.
+
+Deliverables:
+
+- Wi-Fi scan and profile selection.
+- Open, WPA2-PSK, and WPA3-PSK connections.
+- Hidden SSID, BSSID pin, priority, and roaming policy.
+- Per-PHY serialization with parallel independent PHYs.
+- Association, authentication, address, verify, and online states.
+- Carrier loss, reconnect, suspend, resume, and rfkill handling.
+- Secret-safe status and logs.
+
+Exit criteria:
+
+- Connect, disconnect, reconnect, and scan have bounded deadlines.
+- A disconnect triggers immediate recovery without stale backoff.
+- Suspend and resume re-check kernel association.
+- No wpa_supplicant, iwd, plugin, or helper path exists.
+- Wi-Fi profile changes preserve unrelated interfaces.
+
+Tests:
+
+- `mac80211_hwsim` open, WPA2, WPA3, and hidden networks.
+- Wrong password and unsupported security.
+- AP loss and reappearance.
+- Suspend and resume.
+- Multiple PHY operations.
+- Secret redaction and missing PHY behavior.
+
+Excluded:
+
+- Enterprise Wi-Fi unless added by a separate milestone.
+- Non-shuli supplicant integration.
+- DNS cache implementation.
+
+### M11 - Resolver-File Ownership
+
+Depends on: M08 and M09.
+
+Goal: Make Zyri the sole owner of `/etc/resolv.conf` when configured.
+
+Deliverables:
+
+- Atomic resolver-file replacement.
+- Symlink replacement instead of target modification.
+- Static, DHCPv4, RA, DHCPv6, and cache-bind entries.
+- Search-domain and resolver-option generation.
+- No preservation or coordination of entries owned by other managers.
+- Explicit failure when ownership cannot be established.
+
+Exit criteria:
+
+- The generated file exactly matches desired resolver state.
+- A symlinked `resolv.conf` is replaced by a Zyri file.
+- Interrupted writes cannot leave a partial resolver file.
+- DNS facts changing through DHCP or RA update the file.
+- Disabling resolver management restores a defined policy.
+
+Tests:
+
+- Static and dynamic source merge.
+- Search-list ordering and truncation.
+- Symlink and permission cases.
+- Interrupted replacement.
+- DHCP and RA updates.
+- No systemd-resolved or NetworkManager integration path.
+
+Excluded:
+
+- DNS cache server.
+- DNS-over-TLS or DNS-over-HTTPS.
+- External resolver-manager integration.
+
+### M12 - UDP/TCP DNS Cache
+
+Depends on: M11.
+
+Goal: Implement the embedded caching resolver.
+
+Deliverables:
+
+- UDP and TCP listeners.
+- UDP forwarding and TCP retry for truncation.
+- Positive and negative caching.
+- TTL decrement, TTL zero, and OPT handling.
+- Bounded cache and deterministic eviction.
+- Longest-suffix domain groups.
+- Interface or link scoped upstreams.
+- Network-path invalidation.
+
+Exit criteria:
+
+- The cache has no TLS, HTTP, or certificate dependency.
+- Group matching selects only the most specific matching domain.
+- Cached responses decrement TTLs correctly.
+- Malformed packets cannot terminate `zyrid`.
+- Bind conflicts produce actionable errors.
+- Disabling the cache leaves the configured resolver behavior.
+
+Tests:
+
+- Cache hit, expiry, eviction, and disabled cache.
+- NXDOMAIN and other negative responses.
+- TTL zero and EDNS OPT handling.
+- Truncated UDP response over TCP.
+- Longest-suffix and overlapping groups.
+- Network change and upstream failure recovery.
+- Parser fuzz targets.
+
+Excluded:
+
+- DNS-over-TLS.
+- DNS-over-HTTPS.
+- DNSSEC validation unless separately scoped.
+
+### M13 - Open vSwitch
+
+Depends on: M06 and M07.
+
+Goal: Support OVS natively through the common reconciler.
+
+Deliverables:
+
+- OVSDB JSON-RPC client.
+- OVS bridge, port, interface, bond, VLAN, and external-ID support.
+- OVSDB query and single-transaction apply.
+- Relationship mapping between kernel and OVS interfaces.
+- Explicit handling when ovsdb-server is unavailable.
+
+Exit criteria:
+
+- No OVS helper process or plugin socket exists.
+- OVS changes use one OVSDB transaction.
+- OVS and kernel interface state merge into one query result.
+- Failed transactions do not leave partial logical changes.
+- Disabling the `ovs` feature removes OVS dependencies and code.
+
+Tests:
+
+- OVSDB JSON-RPC framing and transaction errors.
+- Bridge, port, bond, and VLAN operations.
+- System and internal interface mapping.
+- Missing ovsdb-server.
+- Partial transaction failure.
+- Cross-feature dependency and rollback.
+
+Excluded:
+
+- Third-party OVS plugins.
+- Helper executables.
+
+### M14 - MACsec and MKA
+
+Depends on: M07.
+
+Goal: Integrate `shuli-wired` natively.
+
+Deliverables:
+
+- MACsec netdev configuration.
+- EAPOL and MKA session lifecycle.
+- CAK, CKN, key-server, replay-window, and encryption settings.
+- Secure-associated state reporting.
+- Secret-safe persistence and diagnostics.
+
+Exit criteria:
+
+- MKA state is owned by a bounded `zyrid` worker.
+- Key rotation and shutdown release kernel state correctly.
+- Invalid keys fail before interface mutation.
+- No MACsec helper process exists.
+- Disabling the `macsec` feature removes its code and dependencies.
+
+Tests:
+
+- MKA key agreement with a test peer.
+- Key rotation and replay-window behavior.
+- Invalid key lengths and missing parent.
+- Peer loss and recovery.
+- Netdev deletion and shutdown cleanup.
+- Secret redaction.
+
+Excluded:
+
+- Wi-Fi EAP.
+- IPsec.
+- Helper processes.
+
+### M15 - IPsec and XFRM
+
+Depends on: M04 and M07.
+
+Goal: Integrate `shuli-ipsec` natively.
+
+Deliverables:
+
+- IKEv2 connection lifecycle.
+- XFRM interface, state, and policy management.
+- Point-to-point and site-to-site topology.
+- Pre-shared-key and certificate authentication as scoped.
+- Rekey, DPD, child-SA removal, and shutdown handling.
+- Secret-safe status and persistence.
+
+Exit criteria:
+
+- IPsec state is owned by bounded `zyrid` tasks.
+- XFRM state is reconciled after daemon restart.
+- Authentication and timeout failures are surfaced as typed job errors.
+- No IPsec helper process exists.
+- Disabling the `ipsec` feature removes IKE, XFRM, and crypto code.
+
+Tests:
+
+- IKEv2 negotiation and child-SA creation.
+- PSK and certificate failure cases.
+- Rekey and DPD.
+- XFRM policy and route interaction.
+- Daemon restart reconciliation.
+- Shutdown and child-SA cleanup.
+- Parser and state-machine fuzzing.
+
+Excluded:
+
+- StrongSwan integration.
+- Helper processes.
+- Features not exposed by the selected `shuli-ipsec` contract.
+
+### M16 - Feature Isolation and Embedded Builds
+
+Depends on: M06 through M15.
+
+Goal: Prove that the full-featured default and reduced embedded builds are
+both correct.
+
+Deliverables:
+
+- Audit every optional schema, protocol, task, and dependency.
+- Feature-gate disabled interface types and protocol messages.
+- Add `zyri capabilities`.
+- Add unsupported-feature errors to configuration validation.
+- Define supported minimal build profiles.
+- Publish binary-size and dependency reports.
+
+Exit criteria:
+
+- The default build contains every implemented interface capability.
+- Embedded builds contain no disabled feature symbols or dependencies.
+- Disabled features start no tasks and allocate no runtime state.
+- The same CLI and daemon names work for every feature combination.
+- Configuration for a disabled feature fails before any mutation.
+
+Tests:
+
+- Compile selected feature combinations.
+- Symbol and dependency inspection for disabled features.
+- Capability mismatch between `zyri` and `zyrid`.
+- Minimal Wi-Fi profile.
+- Server full profile.
+- Empty-core status and error behavior.
+
+Excluded:
+
+- Plugin or helper fallback.
+- Runtime feature installation.
+
+### M17 - Release Hardening and Privilege Reduction
+
+Depends on: M01 through M16.
+
+Goal: Prepare the daemon for supervised production deployment.
+
+Deliverables:
+
+- Resource usage and latency benchmarks.
+- Long-running soak and crash-recovery tests.
+- systemd unit with restart and filesystem hardening.
+- Minimum Linux capability analysis and deployment.
+- Structured logs and transaction correlation.
+- Packaging that installs only `zyrid` and `zyri`.
+- Release notes and operator documentation.
+
+Exit criteria:
+
+- Default and embedded builds meet their agreed budgets.
+- Idle operation has no unnecessary polling or thread churn.
+- No known crash, data-loss, or rollback defect remains.
+- Missing capabilities and permissions produce actionable errors.
+- The service recovers from daemon and feature-worker failures.
+- Only the two intended executables are installed.
+
+Tests:
+
+- Cold start, idle, status, apply, and reconnect benchmarks.
+- Multi-hour soak with link and DHCP churn.
+- Daemon termination during apply.
+- Permission and capability denial.
+- systemd restart and journald integration.
+- Package-content inspection.
+
+Excluded:
+
+- New interface types not already in the support matrix.
+- Runtime plugin support.
+
+### Milestone Handoff Log
+
+Each completed milestone adds an entry in this section. A clean-context
+worker should use these entries to learn the implemented state without
+reconstructing prior conversations.
+
+Required fields per entry:
+
+- Milestone ID and completion date.
+- Implemented outcomes.
+- Important deviations from this plan.
+- Known limitations and deferred work.
+- Relevant tests and how to rerun them.
+- Recommended next milestone.
+
+No entries exist yet.
+
+## First Release Scope
+
+The default first release should support:
+
+- Loopback and Ethernet.
+- Dummy, veth, bridge, bond, VLAN, IPVLAN, VRF, and VXLAN.
+- Open vSwitch bridge and interfaces.
+- WireGuard and MACsec.
+- Wi-Fi personal networks through shuli.
+- IPsec and XFRM.
+- IPv4 DHCP.
+- IPv6 SLAAC and basic DHCPv6.
+- Static addresses and routes.
+- `/etc/resolv.conf` ownership.
+- UDP/TCP DNS caching with group matching.
+- Durable state and leases.
+- Non-root redacted status queries.
+
+Embedded releases may disable any implemented interface feature at build
+time. A generic extension mechanism remains out of scope permanently.
