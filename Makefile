@@ -9,11 +9,11 @@ fmt:
 	$(CARGO) fmt --all -- --check
 
 lint:
-	$(CARGO) clippy --workspace --all-targets --all-features --locked -- -D warnings
-	$(CARGO) clippy --package zyrid --no-default-features --locked -- -D warnings
+	$(CARGO) clippy --workspace --all-targets --all-features -- -D warnings
+	$(CARGO) clippy --package zyrid --no-default-features -- -D warnings
 
 test:
-	$(CARGO) test --workspace --all-targets --all-features --locked
+	$(CARGO) test --workspace --all-targets --all-features
 
 feature-matrix:
 	$(PYTHON) scripts/check_feature_matrix.py

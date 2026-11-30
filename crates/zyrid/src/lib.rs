@@ -2,13 +2,13 @@
 
 mod access;
 mod jobs;
+mod observation;
 mod server;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use jobs::{JobManager, JobManagerConfig, RuntimeEvent};
 pub use server::{Daemon, DaemonConfig};
-
 #[cfg(feature = "dns-cache")]
 use zyri_dns as _;
 #[cfg(feature = "ipsec")]
@@ -80,7 +80,10 @@ fn install_signal(signal: libc::c_int) -> std::io::Result<()> {
     // SAFETY: the handler only performs a lock-free atomic store, which is
     // valid in an asynchronous signal context.
     let previous = unsafe {
-        libc::signal(signal, handle_shutdown_signal as libc::sighandler_t)
+        libc::signal(
+            signal,
+            handle_shutdown_signal as *const () as libc::sighandler_t,
+        )
     };
     if previous == libc::SIG_ERR {
         Err(std::io::Error::last_os_error())

@@ -1,8 +1,8 @@
 {
   "production_packages": {
     "zyri": 18,
-    "zyrid-default": 28,
-    "zyrid-embedded": 24
+    "zyrid-default": 58,
+    "zyrid-embedded": 54
   },
   "release_binary_bytes": {
     "zyri": 2097152,

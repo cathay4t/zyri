@@ -9,16 +9,19 @@ use std::{
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned,
 };
-use zyri_model::{ContractVersion, Error, ErrorCode, Retryability};
+use zyri_model::{
+    ContractVersion, Error, ErrorCode, ObservationHealth, ObservedSnapshot,
+    Retryability,
+};
 
 /// Version of the wire protocol. It is independent of the model version.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// Default control socket used by both binaries.
 pub const DEFAULT_SOCKET_PATH: &str = "/run/zyri/zyri.sock";
 
 /// Largest accepted or emitted frame body in bytes.
-pub const MAX_FRAME_BYTES: usize = 64 * 1024;
+pub const MAX_FRAME_BYTES: usize = 256 * 1024;
 
 /// Time allowed for the version handshake.
 pub const HANDSHAKE_TIMEOUT_MS: u64 = 2_000;
@@ -198,7 +201,7 @@ impl Request {
     }
 }
 
-/// Commands implemented by the M02 control plane.
+/// Commands implemented by the daemon control plane.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Command {
@@ -206,6 +209,8 @@ pub enum Command {
     Status {
         #[serde(default)]
         include_secrets: bool,
+        #[serde(default)]
+        fresh: bool,
     },
     Capabilities,
     Jobs,
@@ -233,7 +238,8 @@ impl Command {
         matches!(
             self,
             Self::Status {
-                include_secrets: true
+                include_secrets: true,
+                ..
             } | Self::Cancel { .. }
                 | Self::StartControlJob { .. }
         )
@@ -265,10 +271,12 @@ pub struct Reply {
 impl Reply {
     /// Creates a successful typed reply.
     #[must_use]
-    pub const fn success(request_id: RequestId, payload: ReplyPayload) -> Self {
+    pub fn success(request_id: RequestId, payload: ReplyPayload) -> Self {
         Self {
             request_id,
-            result: ReplyResult::Success { payload },
+            result: ReplyResult::Success {
+                payload: Box::new(payload),
+            },
         }
     }
 
@@ -286,7 +294,7 @@ impl Reply {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ReplyResult {
-    Success { payload: ReplyPayload },
+    Success { payload: Box<ReplyPayload> },
     Error { error: Error },
 }
 
@@ -300,7 +308,7 @@ pub enum ReplyPayload {
         model_version: ContractVersion,
     },
     Status {
-        status: Status,
+        status: Box<Status>,
     },
     Capabilities {
         capabilities: Capabilities,
@@ -413,6 +421,8 @@ pub struct Status {
     pub job_count: usize,
     pub running_job_count: usize,
     pub secret_material: SecretValue,
+    pub observed: Option<ObservedSnapshot>,
+    pub observation: Option<ObservationHealth>,
 }
 
 /// Commands and compiled build features reported by the daemon.

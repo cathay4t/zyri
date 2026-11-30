@@ -78,8 +78,8 @@ impl Client {
                     || model_version != ContractVersion::CURRENT
                 {
                     return Err(protocol_error(format!(
-                        "daemon accepted with incompatible versions: \
-                         protocol {protocol_version}, model {model_version}"
+                        "daemon accepted with incompatible versions: protocol \
+                         {protocol_version}, model {model_version}"
                     )));
                 }
             }
@@ -92,8 +92,8 @@ impl Client {
                     ErrorContext::default()
                         .with_operation("protocol_handshake")
                         .with_resource_id(format!(
-                            "daemon protocol {protocol_version}, \
-                             model {model_version}"
+                            "daemon protocol {protocol_version}, model \
+                             {model_version}"
                         )),
                 ));
             }
@@ -170,7 +170,7 @@ impl Client {
         }
 
         match reply.result {
-            ReplyResult::Success { payload } => Ok(payload),
+            ReplyResult::Success { payload } => Ok(*payload),
             ReplyResult::Error { error } => Err(error),
         }
     }

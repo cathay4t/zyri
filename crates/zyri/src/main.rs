@@ -89,9 +89,11 @@ fn parse_args(
         "ping" => Command::Ping,
         "status" => {
             let mut include_secrets = false;
+            let mut fresh = false;
             for argument in args {
                 match argument.to_str() {
                     Some("--secrets") => include_secrets = true,
+                    Some("--fresh") => fresh = true,
                     _ => {
                         return Err(invalid_argument(format!(
                             "unknown status argument {argument:?}"
@@ -99,7 +101,10 @@ fn parse_args(
                     }
                 }
             }
-            Command::Status { include_secrets }
+            Command::Status {
+                include_secrets,
+                fresh,
+            }
         }
         "capabilities" => {
             require_no_arguments(args)?;
@@ -205,7 +210,8 @@ fn print_help() {
         "Usage: zyri [--socket PATH] [--timeout-ms N] COMMAND\n\n\
          Commands:\n\
            ping                       Check daemon connectivity\n\
-           status [--secrets]         Show daemon status (root for secrets)\n\
+           status [--secrets] [--fresh]\n\
+                                      Show cached or freshly queried state\n\
            capabilities               Show compiled and API capabilities\n\
            jobs                       List jobs\n\
            job status [--wait] ID     Show job status or wait for completion\n\

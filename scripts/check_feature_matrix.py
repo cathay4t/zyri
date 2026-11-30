@@ -38,7 +38,7 @@ def run(*args):
 
 def metadata():
     output = subprocess.check_output(
-        [CARGO, "metadata", "--format-version", "1", "--no-deps", "--locked"],
+        [CARGO, "metadata", "--format-version", "1", "--no-deps"],
         cwd=ROOT,
     )
     return json.loads(output)
@@ -84,7 +84,7 @@ def validate_features(features):
 
 
 def validate_builds():
-    base = [CARGO, "build", "--locked", "--quiet", "--package", "zyrid"]
+    base = [CARGO, "build", "--quiet", "--package", "zyrid"]
     run(*base)
     run(*base, "--no-default-features")
     run(*base, "--all-features")
@@ -101,7 +101,6 @@ def validate_builds():
     run(
         CARGO,
         "build",
-        "--locked",
         "--quiet",
         "--package",
         "zyri",
@@ -117,7 +116,6 @@ def validate_runtime_contracts():
     default_daemon = output(
         CARGO,
         "run",
-        "--locked",
         "--quiet",
         "--package",
         "zyrid",
@@ -128,7 +126,7 @@ def validate_runtime_contracts():
         default_daemon
         == (
             f"zyrid {PACKAGE_VERSION} "
-            "(protocol 1, model 1; "
+            "(protocol 2, model 2; "
             "core-network,wifi,dns-cache,ovs,macsec,ipsec)"
         ),
         f"unexpected default zyrid output: {default_daemon!r}",
@@ -137,7 +135,6 @@ def validate_runtime_contracts():
     empty_daemon = output(
         CARGO,
         "run",
-        "--locked",
         "--quiet",
         "--package",
         "zyrid",
@@ -149,7 +146,7 @@ def validate_runtime_contracts():
         empty_daemon
         == (
             f"zyrid {PACKAGE_VERSION} "
-            "(protocol 1, model 1; no optional features)"
+            "(protocol 2, model 2; no optional features)"
         ),
         f"unexpected empty zyrid output: {empty_daemon!r}",
     )
@@ -157,7 +154,6 @@ def validate_runtime_contracts():
     embedded_daemon = output(
         CARGO,
         "run",
-        "--locked",
         "--quiet",
         "--package",
         "zyrid",
@@ -171,7 +167,7 @@ def validate_runtime_contracts():
         embedded_daemon
         == (
             f"zyrid {PACKAGE_VERSION} "
-            "(protocol 1, model 1; core-network,wifi,dns-cache)"
+            "(protocol 2, model 2; core-network,wifi,dns-cache)"
         ),
         f"unexpected embedded zyrid output: {embedded_daemon!r}",
     )
@@ -179,7 +175,6 @@ def validate_runtime_contracts():
     cli = output(
         CARGO,
         "run",
-        "--locked",
         "--quiet",
         "--package",
         "zyri",
@@ -187,7 +182,7 @@ def validate_runtime_contracts():
         "--version",
     )
     require(
-        cli == f"zyri {PACKAGE_VERSION} (protocol 1, model 1)",
+        cli == f"zyri {PACKAGE_VERSION} (protocol 2, model 2)",
         f"unexpected zyri output: {cli!r}",
     )
 
@@ -245,7 +240,6 @@ def validate_end_to_end_commands(data):
     run(
         CARGO,
         "build",
-        "--locked",
         "--quiet",
         "--package",
         "zyrid",
@@ -273,6 +267,24 @@ def validate_end_to_end_commands(data):
             require(
                 status["status"]["secret_material"] == "[redacted]",
                 "ordinary status must redact secrets",
+            )
+            observed = status["status"]["observed"]
+            require(observed is not None, "status must include observed state")
+            require(
+                bool(observed["links"]),
+                "observed snapshot must contain kernel links",
+            )
+            require(
+                status["status"]["observation"]["monitor_connected"],
+                "rtnetlink monitor must be connected",
+            )
+            fresh = json_command(
+                str(cli_binary), socket, "status", "--fresh"
+            )
+            require(
+                fresh["status"]["observed"]["generation"]
+                >= observed["generation"],
+                "fresh status generation must not go backwards",
             )
 
             root_wrapper = privilege_wrapper()

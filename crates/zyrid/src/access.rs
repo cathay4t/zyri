@@ -1,6 +1,9 @@
 //! Linux peer-credential extraction and command authorization.
 
-use std::{io, os::fd::AsRawFd, os::unix::net::UnixStream};
+use std::{
+    io,
+    os::{fd::AsRawFd, unix::net::UnixStream},
+};
 
 use zyri_model::{Error, ErrorCode, ErrorContext, Retryability};
 use zyri_proto::{AccessInfo, Command};
@@ -26,7 +29,7 @@ impl PeerIdentity {
         self.uid
     }
 
-    /// Only effective UID 0 is privileged in M02.
+    /// Only effective UID 0 is privileged.
     #[must_use]
     pub const fn is_root(self) -> bool {
         self.uid == 0
@@ -127,9 +130,10 @@ pub fn authorize(peer: PeerIdentity, command: &Command) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PeerIdentity, authorize};
     use zyri_model::ErrorCode;
     use zyri_proto::{Command, JobId};
+
+    use super::{PeerIdentity, authorize};
 
     #[test]
     fn non_root_can_query_redacted_state() {
@@ -138,6 +142,7 @@ mod tests {
             Command::Ping,
             Command::Status {
                 include_secrets: false,
+                fresh: false,
             },
             Command::Capabilities,
             Command::Jobs,
@@ -158,6 +163,7 @@ mod tests {
         for command in [
             Command::Status {
                 include_secrets: true,
+                fresh: false,
             },
             Command::Cancel {
                 job_id: JobId::new(1),
@@ -180,6 +186,7 @@ mod tests {
             Command::Ping,
             Command::Status {
                 include_secrets: true,
+                fresh: false,
             },
             Command::Capabilities,
             Command::Jobs,

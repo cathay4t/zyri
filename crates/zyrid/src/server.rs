@@ -27,6 +27,7 @@ use zyri_proto::{
 use crate::{
     access::{PeerIdentity, authorize, peer_identity},
     jobs::{JobManager, JobManagerConfig},
+    observation::ObservationService,
 };
 
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -83,6 +84,7 @@ pub struct Daemon {
     config: DaemonConfig,
     listener: UnixListener,
     manager: Arc<JobManager>,
+    observation: Arc<ObservationService>,
     features: Vec<String>,
     stop: Arc<AtomicBool>,
     epoch: Instant,
@@ -110,6 +112,7 @@ impl Daemon {
             queue_capacity: config.job_queue_capacity,
             event_capacity: config.event_capacity,
         })?);
+        let observation = Arc::new(ObservationService::start()?);
         prepare_parent(&config.socket_path)?;
         remove_stale_socket(&config.socket_path)?;
 
@@ -169,6 +172,7 @@ impl Daemon {
             config,
             listener,
             manager,
+            observation,
             features,
             stop: Arc::new(AtomicBool::new(false)),
             epoch: Instant::now(),
@@ -214,6 +218,7 @@ impl Daemon {
                     }
                     clients.retain(|thread| !thread.is_finished());
                     let manager = Arc::clone(&self.manager);
+                    let observation = Arc::clone(&self.observation);
                     let features = self.features.clone();
                     let epoch = self.epoch;
                     let stop = Arc::clone(&self.stop);
@@ -227,7 +232,12 @@ impl Daemon {
                             };
                             if !stop.load(Ordering::Acquire) {
                                 let _ = handle_connection(
-                                    stream, &manager, &features, epoch, &stop,
+                                    stream,
+                                    &manager,
+                                    &observation,
+                                    &features,
+                                    epoch,
+                                    &stop,
                                 );
                             }
                         })
@@ -265,6 +275,7 @@ impl Drop for Daemon {
 fn handle_connection(
     mut stream: UnixStream,
     manager: &JobManager,
+    observation: &ObservationService,
     features: &[String],
     epoch: Instant,
     stop: &AtomicBool,
@@ -304,8 +315,8 @@ fn handle_connection(
         || hello.model_version != zyri_proto::model_contract_version()
     {
         let response = ServerHello::rejected(format!(
-            "incompatible handshake: client protocol {}, model {}; \
-             daemon protocol {}, model {}",
+            "incompatible handshake: client protocol {}, model {}; daemon \
+             protocol {}, model {}",
             hello.protocol_version,
             hello.model_version,
             zyri_proto::PROTOCOL_VERSION,
@@ -367,12 +378,15 @@ fn handle_connection(
             request.deadline_ms.min(MAX_REQUEST_DEADLINE_MS),
         );
         let reply = process_request(
-            &peer,
-            manager,
-            features,
-            epoch,
-            received_at,
-            stop,
+            RequestContext {
+                peer: &peer,
+                manager,
+                observation,
+                features,
+                epoch,
+                received_at,
+                stop,
+            },
             request,
         );
         if stream
@@ -400,15 +414,26 @@ fn handle_connection(
     }
 }
 
-fn process_request(
-    peer: &PeerIdentity,
-    manager: &JobManager,
-    features: &[String],
+struct RequestContext<'a> {
+    peer: &'a PeerIdentity,
+    manager: &'a JobManager,
+    observation: &'a ObservationService,
+    features: &'a [String],
     epoch: Instant,
     received_at: Instant,
-    stop: &AtomicBool,
-    request: Request,
-) -> Reply {
+    stop: &'a AtomicBool,
+}
+
+fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
+    let RequestContext {
+        peer,
+        manager,
+        observation,
+        features,
+        epoch,
+        received_at,
+        stop,
+    } = context;
     let request_id = request.request_id;
     if request_id.get() == 0 {
         return Reply::error(
@@ -439,7 +464,10 @@ fn process_request(
             protocol_version: zyri_proto::PROTOCOL_VERSION,
             model_version: zyri_proto::model_contract_version(),
         }),
-        Command::Status { include_secrets } => {
+        Command::Status {
+            include_secrets,
+            fresh,
+        } => {
             let (job_count, running_job_count, dropped_events) =
                 manager.counters();
             let config = manager.config();
@@ -448,23 +476,40 @@ fn process_request(
             } else {
                 zyri_proto::SecretValue::redacted(SECRET_MATERIAL)
             };
+            let observation = if fresh {
+                let remaining =
+                    request_deadline.saturating_duration_since(Instant::now());
+                observation
+                    .fresh(remaining)
+                    .map(|(snapshot, health)| (Some(snapshot), Some(health)))
+            } else {
+                Ok(observation
+                    .cached()
+                    .map_or((None, None), |(snapshot, health)| {
+                        (Some(snapshot), Some(health))
+                    }))
+            };
+            let (observed, observation_health) = match observation {
+                Ok(observation) => observation,
+                Err(error) => return Reply::error(request_id, error),
+            };
             Ok(ReplyPayload::Status {
-                status: Status {
+                status: Box::new(Status {
                     daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
                     protocol_version: zyri_proto::PROTOCOL_VERSION,
                     model_version: zyri_proto::model_contract_version(),
                     uptime_ms: duration_ms(received_at - epoch),
                     access: peer.access_info(),
-                    configuration:
-                        "M02 control plane only; no configuration loaded"
-                            .to_owned(),
+                    configuration: "no desired configuration loaded".to_owned(),
                     queue_capacity: config.queue_capacity,
                     event_capacity: config.event_capacity,
                     dropped_events,
                     job_count,
                     running_job_count,
                     secret_material,
-                },
+                    observed,
+                    observation: observation_health,
+                }),
             })
         }
         Command::Capabilities => Ok(ReplyPayload::Capabilities {
@@ -481,6 +526,7 @@ fn process_request(
                     "wait_for_job".to_owned(),
                     "cancel".to_owned(),
                     "start_control_job".to_owned(),
+                    "status_fresh".to_owned(),
                 ],
             },
         }),
@@ -573,6 +619,8 @@ fn reject_overloaded(mut stream: UnixStream, stop: &AtomicBool) {
     );
 }
 
+// The non-deprecated `try_update` spelling is newer than the project MSRV.
+#[allow(deprecated)]
 fn try_acquire_client(active: &AtomicUsize, maximum: usize) -> bool {
     active
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
@@ -766,11 +814,12 @@ mod tests {
         sync::atomic::{AtomicU64, Ordering},
     };
 
+    use zyri_model::ErrorCode;
+
     use super::{
         Daemon, DaemonConfig, SocketIdentity, UnixListener,
         cleanup_owned_socket, validate_control_directory,
     };
-    use zyri_model::ErrorCode;
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 

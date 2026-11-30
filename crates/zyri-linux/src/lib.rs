@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 //! Linux host integration boundary.
-//!
-//! This crate intentionally contains no netlink, DHCP, or mutation code yet.
 
+mod observer;
+
+pub use observer::{ObserverConfig, ObserverHandle};
 use zyri_model::ContractVersion;
 
 /// Model contract consumed by the Linux adapter.

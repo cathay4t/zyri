@@ -40,6 +40,14 @@ class DuplicateMajorTests(unittest.TestCase):
 
         check_duplicate_majors(packages)
 
+    def test_documented_syn_transition_is_allowed(self):
+        packages = {
+            ("syn", "2.0.119"),
+            ("syn", "3.0.10"),
+        }
+
+        check_duplicate_majors(packages)
+
 
 class ArchitecturePolicyTests(unittest.TestCase):
     @staticmethod

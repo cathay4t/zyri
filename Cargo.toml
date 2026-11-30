@@ -24,9 +24,15 @@ rust-version = "1.89"
 license = "Apache-2.0"
 
 [workspace.dependencies]
+futures-channel = "0.3"
+futures-util = "0.3"
 libc = "0.2"
+nix = { version = "0.31", features = ["poll"] }
+rtnetlink = "0.24"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+udev = { version = "0.9.3", features = ["send"] }
 
 zyri-model = { version = "0.1.0", path = "crates/zyri-model" }
 zyri-proto = { version = "0.1.0", path = "crates/zyri-proto" }

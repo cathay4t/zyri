@@ -135,6 +135,7 @@ fn client_commands_and_non_root_redaction_work() {
         .execute(
             Command::Status {
                 include_secrets: false,
+                fresh: false,
             },
             1_000,
         )
@@ -144,11 +145,38 @@ fn client_commands_and_non_root_redaction_work() {
     };
     assert!(!status.access.privileged);
     assert_eq!(status.secret_material.serialized(), "[redacted]");
+    let observed = status.observed.expect("cached observed snapshot");
+    assert!(!observed.links.is_empty());
+    assert_ne!(observed.network_namespace.inode, 0);
+    assert!(
+        status
+            .observation
+            .expect("observation health")
+            .monitor_connected
+    );
+
+    let fresh = client
+        .execute(
+            Command::Status {
+                include_secrets: false,
+                fresh: true,
+            },
+            2_000,
+        )
+        .expect("fresh status");
+    let ReplyPayload::Status { status: fresh } = fresh else {
+        panic!("unexpected fresh status payload");
+    };
+    assert!(
+        fresh.observed.expect("fresh observed snapshot").generation
+            >= observed.generation
+    );
 
     let secret_error = client
         .execute(
             Command::Status {
                 include_secrets: true,
+                fresh: false,
             },
             1_000,
         )
@@ -359,6 +387,7 @@ fn root_peer_probe_child() {
         .execute(
             Command::Status {
                 include_secrets: true,
+                fresh: false,
             },
             1_000,
         )

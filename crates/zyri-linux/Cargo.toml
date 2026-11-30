@@ -8,4 +8,15 @@ license.workspace = true
 publish = false
 
 [dependencies]
+futures-channel.workspace = true
+futures-util.workspace = true
+nix.workspace = true
+rtnetlink.workspace = true
+tokio.workspace = true
+udev.workspace = true
 zyri-model.workspace = true
+
+[dev-dependencies]
+libc.workspace = true
+rstest = "0.27"
+serde_json.workspace = true

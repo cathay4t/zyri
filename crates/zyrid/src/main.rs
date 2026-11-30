@@ -26,8 +26,8 @@ fn run() -> Result<(), zyri_model::Error> {
             }
             Some("--help") | Some("-h") => {
                 println!(
-                    "Usage: zyrid [--socket PATH]\n\n\
-                     Run the Zyri control daemon in the foreground."
+                    "Usage: zyrid [--socket PATH]\n\nRun the Zyri control \
+                     daemon in the foreground."
                 );
                 return Ok(());
             }

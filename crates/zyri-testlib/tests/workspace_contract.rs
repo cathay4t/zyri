@@ -42,7 +42,7 @@ const FEATURE_KEYS: [&str; 8] = [
 fn metadata() -> Value {
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let output = Command::new(cargo)
-        .args(["metadata", "--format-version", "1", "--no-deps", "--locked"])
+        .args(["metadata", "--format-version", "1", "--no-deps"])
         .current_dir(workspace_root())
         .output()
         .expect("run cargo metadata");

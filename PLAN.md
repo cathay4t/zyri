@@ -788,7 +788,7 @@ execution priority; detailed sections below remain ordered by ID.
 | --- | --- | --- | --- | --- |
 | P0 | M01 | Workspace and core contracts | - | Complete |
 | P0 | M02 | IPC, daemon, CLI, and jobs | M01 | Complete |
-| P0 | M03 | Kernel observed state | M02 | Planned |
+| P0 | M03 | Kernel observed state | M02 | Complete |
 | P0 | M04 | Transactions and static networking | M03 | Planned |
 | P0 | M05 | Persistence and recovery | M04 | Planned |
 | P0 | M08 | DHCPv4 lifecycle | M04, M05 | Planned |
@@ -1579,7 +1579,7 @@ Targeted checks are `make test`, `make feature-matrix`,
 matrix includes the documented embedded command:
 
 ```console
-cargo build --locked --package zyrid --no-default-features \
+cargo build --package zyrid --no-default-features \
   --features core-network,wifi,dns-cache
 ```
 
@@ -1677,13 +1677,87 @@ disconnect, and SIGTERM lifecycle tests.
 Targeted commands:
 
 ```console
-RUSTUP_TOOLCHAIN=1.89.0 cargo test --package zyrid --all-features --locked
-RUSTUP_TOOLCHAIN=1.89.0 cargo test --package zyri-proto --locked
+RUSTUP_TOOLCHAIN=1.89.0 cargo test --package zyrid --all-features
+RUSTUP_TOOLCHAIN=1.89.0 cargo test --package zyri-proto
 RUSTUP_TOOLCHAIN=1.89.0 python3 scripts/check_feature_matrix.py
 RUSTUP_TOOLCHAIN=1.89.0 python3 scripts/check_dependency_budgets.py
 ```
 
-Recommended next milestone: M03 - Kernel Observed State.
+Recommended next milestone: M04 - Transactions and Static Networking.
+
+### M03 - Kernel Observed State (2026-11-30)
+
+Implemented outcomes:
+
+- Added model and protocol version 2 observed-state contracts: network
+  namespace and link-incarnation identities, durable link selectors,
+  normalized link/address/route/rule records, Wi-Fi PHY facts, observation
+  warnings, counts, generations, and source health.
+- Added a current-thread Tokio observer in `zyri-linux`. It establishes a
+  long-lived rtnetlink multicast subscription and udev monitor before the
+  initial link, address, route, and rule dump, then publishes one consistent
+  initial snapshot.
+- Monitor disconnects are reconciled immediately and reconnected with bounded
+  exponential backoff. Periodic full reconciliation repairs missed
+  notifications. Dirty facet bursts coalesce into one refresh, while events
+  that arrive during a dump force another generation before reconciliation
+  settles.
+- Link changes query only the affected link, address, route, rule, or Wi-Fi
+  PHY facets and merge them into the cached snapshot. Explicit fresh queries
+  and periodic fallback reconciliation dump the complete state.
+- Link identities remain stable while a link exists and are retired on kernel
+  deletion, so immediate ifindex reuse receives a new incarnation. Durable
+  selectors can match permanent MAC, sysfs path, current name, or an
+  alternative name.
+- Added a libudev network-device adapter. Each link is explicitly `Pending`,
+  `Ready`, or `Unavailable`; only current initialized udev data can make a
+  link ready. udev events and periodic reconciliation release links when
+  udev processing finishes after the kernel link event.
+- `zyri status` reports the cached observed snapshot by default.
+  `zyri status --fresh` performs a direct kernel query. The wired status frame
+  limit increased to 256 KiB and snapshots truncate oversized facets with
+  explicit warnings instead of failing status.
+- Unsupported link, address, route, and rule attributes are retained as
+  warnings without aborting the snapshot.
+- Removed `Cargo.lock` from version control, added it to `.gitignore`, and
+  removed `--locked` from build, test, CI-policy, and handoff commands.
+
+Important deviations:
+
+- The observer monitors the daemon's current network namespace. Starting
+  additional monitors for other mounted namespaces remains a future extension
+  for when the daemon manages more than one namespace simultaneously.
+- If udev is absent or inaccessible, links remain explicitly unavailable for
+  configuration. Read-only status still succeeds.
+- The current `syn` 2 and 3 build-dependency majors are documented and
+  allowlisted because current serde/tokio/futures macros require `syn` 3
+  while `zerocopy-derive` still requires `syn` 2. Neither enters an installed
+  binary.
+
+Relevant tests and how to rerun them:
+
+From the `c10s` host, run the complete Rust 1.89 gate:
+
+```console
+cd /home/fge/Source/zyri_codex_work
+RUSTUP_TOOLCHAIN=1.89.0 make check
+```
+
+The M03 suite includes a real root network-namespace child covering cached
+link/address/route changes, explicit fresh queries, link deletion and
+re-creation, incarnation replacement, snapshot consistency, udev readiness
+ordering, coalesced source events, and forced monitor disconnect/reconnect.
+IPC tests additionally assert that cached and fresh status both include
+kernel-observed state.
+
+Targeted commands:
+
+```console
+RUSTUP_TOOLCHAIN=1.89.0 cargo test --package zyri-linux --all-targets
+RUSTUP_TOOLCHAIN=1.89.0 cargo test --package zyrid --test ipc --all-features
+RUSTUP_TOOLCHAIN=1.89.0 python3 scripts/check_feature_matrix.py
+RUSTUP_TOOLCHAIN=1.89.0 python3 scripts/check_dependency_budgets.py
+```
 
 ## First Release Scope
 

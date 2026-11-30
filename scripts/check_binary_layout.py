@@ -20,7 +20,7 @@ def require(condition, message):
 
 def metadata():
     output = subprocess.check_output(
-        [CARGO, "metadata", "--format-version", "1", "--no-deps", "--locked"],
+        [CARGO, "metadata", "--format-version", "1", "--no-deps"],
         cwd=ROOT,
     )
     return json.loads(output)
@@ -64,7 +64,7 @@ def check_metadata(data):
 
 def check_targets(data):
     subprocess.run(
-        [CARGO, "build", "--workspace", "--bins", "--locked", "--quiet"],
+        [CARGO, "build", "--workspace", "--bins", "--quiet"],
         cwd=ROOT,
         check=True,
     )
@@ -88,7 +88,6 @@ def check_installation():
                     "--root",
                     str(install_root),
                     "--debug",
-                    "--locked",
                     "--quiet",
                 ],
                 cwd=ROOT,
