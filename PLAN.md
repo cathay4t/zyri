@@ -247,7 +247,7 @@ deserializing a second time.
 Use a current-thread Tokio runtime by default. Add worker threads only where
 measurements show a need.
 
-- Keep one long-lived rtnetlink monitor.
+- Keep one long-lived rtnetlink monitor per monitored network namespace.
 - Reuse long-lived control handles where practical.
 - Maintain an event-updated observed snapshot.
 - Query only affected resources after an event.
@@ -257,6 +257,162 @@ measurements show a need.
 
 Daemon startup must not wait for plugin discovery. Supported capabilities
 are fixed at build time.
+
+### Event Ownership
+
+Raw kernel, udev, shuli, DHCP, and resolver notifications are observations,
+not commands. An adapter may update the observed snapshot and mark affected
+resources dirty. Only the reconciler turns those observations into planned
+and executed changes.
+
+Every normalized event carries:
+
+- The network namespace and a namespace-local resource key.
+- A source sequence or observation generation.
+- An optional cause, including the job and plan step for changes initiated by
+  Zyri itself.
+- The observed facts and the resource facets they invalidate.
+
+Resource keys must not rely on kernel interface names alone:
+
+- `LinkId` is the netns, ifindex, and a link incarnation unique for that
+  presence of the interface. A name or ifindex can be reused after deletion.
+- A `LinkSelector` from configuration may match a persistent identity such as
+  permanent MAC or sysfs device path, or an explicitly configured current
+  name or alternate name. Selector resolution is retried when a matching link
+  appears.
+- A DHCP session ID includes the link incarnation, Wi-Fi network key when
+  applicable, address family, and profile generation.
+- A DNS cache group has a stable configured group ID and a path generation.
+
+Raw events from independent sources may arrive out of order. The reconciler
+must decide from the resulting facts and generations, not from arrival order.
+An event that is stale for its resource is ignored without regressing the
+snapshot.
+
+### Startup and Device Readiness
+
+The boot path uses one kernel monitor for all links instead of opening a
+socket per configured NIC. Per-NIC logical watches are registered against
+`LinkSelector`s because the final interface name and ifindex may not exist
+when `zyrid` starts.
+
+The startup sequence is:
+
+1. Load and validate desired configuration without mutating the network.
+2. Create the rtnetlink multicast subscription before collecting the initial
+   link, address, route, and rule dump.
+3. Start the udev network-device observation before enumerating already
+   present network devices.
+4. Build an observed snapshot with an explicit snapshot generation.
+5. Resolve every configured physical-link selector into one of `Absent`,
+   `KernelSeen`, `UdevPending`, or `Ready`.
+6. Apply only resources whose dependencies are ready. A configured NIC that
+   is absent or still being processed remains pending without blocking the
+   control socket, DNS cache, or unrelated interfaces.
+
+The historical `systemd-udev-settle.service` is deliberately not a startup
+dependency. It waits for unrelated devices and still cannot guarantee that a
+future hotplug has completed. Instead, the link is gated until its udev
+processing is complete and a later `add` or `change` event can release the
+same logical watch. If no later event is emitted when udev finishes, the
+pending link is rechecked until it becomes ready. The readiness check must
+validate the current sysfs/udev identity, not just treat an ifindex-keyed
+udev-database file as forever valid after index reuse.
+
+The systemd unit should be ordered after `systemd-udevd.service` and
+`network-pre.target`, before `network.target`, and use readiness notification.
+`READY=1` means configuration is loaded, the control API is available, and
+the monitors plus initial snapshot are installed. It does not mean every
+physical NIC has appeared or every auto-connect profile is online; those are
+reported by boot activation status and `wait-online`.
+
+### Reconciliation Rules
+
+- A link becomes applicable only after the kernel has exposed it and its
+  udev processing is complete.
+- For an auto-connect physical profile whose desired state is up, first bring
+  the link administratively up, then gate layer-3 configuration on carrier.
+  Wi-Fi layer-3 configuration is gated on association instead.
+- Do not trust only `operstate` for carrier. For non-Wi-Fi links, use the
+  `IFF_LOWER_UP` or carrier attribute as the prompt carrier signal and
+  reconcile any later operational-state change.
+- A burst may coalesce dirty resources, but it must not discard the latest
+  generation. If a new observation arrives while an apply is running, the
+  resource remains dirty and is reconciled again.
+- Apply actions under a resource lease. Independent links, PHYs, DHCP
+  sessions, and DNS groups may progress concurrently.
+- Do not pause the kernel monitor while applying. Prefix events caused by
+  Zyri's own operation with its job and plan-step cause, then still reconcile
+  the observed result after the operation.
+- Ignore wireless-only `RTM_NEWLINK` telemetry that has no association
+  information and cannot change link state. Shuli is authoritative for Wi-Fi
+  association facts.
+- Bound missed-notification damage with a periodic full reconciliation. Use
+  a short interval while resources are pending and a longer idle interval;
+  this is recovery, not the primary activation mechanism.
+
+### Required Event Policies
+
+| Trigger | Required policy |
+| --- | --- |
+| Configured NIC appears, initially or by hotplug | Resolve its selector and incarnation. Wait for udev completion, bind the logical watch, and bring the desired administrative state up. Selector binding and activation are idempotent; carrier or association controls the later layer-3 step. |
+| Wi-Fi transitions from an established link to offline | Immediately clear stale retry/scan backoff for that PHY and request an active scan. If a scan is already in flight, queue exactly one fresh rescan after it. Cancel the queued scan if association returns first. Only the connected-to-offline transition starts this recovery; duplicate offline events do not. |
+| Wi-Fi association changes to a different SSID | Retire the old address-configuration epoch, cancel its DHCP workers, reject late results from the old epoch, withdraw old DHCP-learned state, and start the selected profile plus a fresh DHCP exchange for the new network. Do not send a release to the old lease through the new SSID. A BSSID change or roam within the same SSID does not restart DHCP. |
+| Non-Wi-Fi carrier transitions up | If the matching profile has `auto-connect: true`, activate its saved configuration. This is an internal saved-config reconciliation, not a rewrite of desired state. Record the link incarnation, profile generation, and activation outcome so duplicate carrier events do not repeatedly start DHCP. `auto-connect: false` is only activated by an explicit request. |
+| Route or policy rule change can alter the path to a DNS group's upstreams | Mark candidate groups dirty before further cache use, resolve the current route for each upstream, and compare path fingerprints. Increment only the changed group's path generation, flush its positive and negative entries, and clear its upstream failure cooldown. An unrelated route change that leaves every fingerprint unchanged causes no flush. |
+
+Carrier loss on a wired link stops the active address-configuration session
+and marks its dynamic state stale, but does not erase the saved profile. On
+the next carrier-up event the profile is reconciled again. A valid saved DHCP
+lease may be renewed or rebound after a same-network reconnect; a changed
+Wi-Fi SSID always starts a new DHCP session.
+
+### Wi-Fi Event Contract
+
+Shuli remains authoritative for association, authentication, scan, and
+disconnect state. The Wi-Fi worker attaches a monotonically increasing
+association generation to every emitted association fact.
+
+- `WifiOffline` includes the PHY link identity, reason, previous SSID and
+  BSSID, and association generation.
+- `WifiAssociated` includes the PHY link identity, SSID bytes, BSSID, security
+  mode, selected profile, and association generation.
+- Every scan request has a scan generation tied to the association
+  generation that caused it. Scan results from an obsolete generation are
+  discarded.
+- The transition from offline to scan is immediate. Bounded backoff applies
+  only after failed scan or connection attempts; it must never carry across
+  a transition from an established connection.
+
+`WifiNetworkKey` is based on the associated SSID and the profile that owns the
+connection. A different key invalidates the IP configuration epoch as
+described above. A same-SSID BSSID change is treated as roaming, not as a new
+network.
+
+### DNS Group Invalidation
+
+For each DNS group and upstream nameserver, maintain a route-path fingerprint
+derived from the kernel's actual route lookup, including:
+
+- Address family, route table, VRF or rules that select the table.
+- Output interface incarnation, source address, gateway or next hop, metric,
+  and route type.
+- The group's required upstream binding, when configured.
+
+Any link, address, route, or route-rule observation can change this path.
+The reconciler marks candidate groups dirty first, then performs targeted
+route lookups and compares fingerprints. While a group is dirty, its old
+cache entries must not be served. A group whose fingerprint changed gets a
+new path generation; only its entries and failure state are invalidated.
+Responses started under an older generation may be returned to their
+existing waiter but must not populate the new generation's cache.
+
+Cache entries therefore need to record the group ID and path generation.
+The current reference `mudz` cache is globally keyed and its network-change
+notification only resets upstream failure state, so Zyri must add or wrap a
+group-scoped invalidation capability rather than assume that notification
+refreshes cached answers.
 
 ## Wi-Fi
 
@@ -561,12 +717,17 @@ internal module structure.
 
 Required fault tests:
 
+- Service boot with physical NICs absent or still udev-pending.
+- Link and udev notification races and ifindex reuse.
 - Wi-Fi association loss and reconnect.
+- Wi-Fi offline during an existing scan.
+- Wi-Fi SSID change during an active DHCP session.
 - Wrong Wi-Fi password.
 - Suspend and resume.
 - DHCP lease renewal and daemon restart with a saved lease.
 - Route removal caused by address expiry.
 - Default gateway replacement and DNS group invalidation.
+- Unrelated route change without false DNS group invalidation.
 - Corrupt state snapshot.
 - Interrupted atomic state write.
 - Client disconnect during a long operation.
@@ -728,9 +889,11 @@ Goal: Build the read-only observed-state foundation.
 
 Deliverables:
 
-- Long-lived rtnetlink monitor with reconnect handling.
+- Long-lived rtnetlink monitor per network namespace with reconnect handling.
+- Udev network-device adapter with an explicit settled/ready state.
+- Monitor-before-dump startup barrier and fallback reconciliation.
 - Link, address, route, rule, and network namespace identifiers.
-- Stable interface identity using netns and ifindex.
+- Stable link-incarnation identity plus durable selector matching.
 - Event coalescing and snapshot generations.
 - Cached status query and explicit fresh query.
 - Read-only representation of Wi-Fi PHY information.
@@ -741,11 +904,16 @@ Exit criteria:
 - Status uses the observed snapshot by default.
 - A fresh query detects changes made outside `zyrid`.
 - Interface deletion and re-creation are handled without stale identity.
+- A link is not reported as ready before its udev processing is complete.
+- Events arriving between subscription and the initial dump are not lost.
 - Unsupported or unreadable attributes are reported without aborting.
 
 Tests:
 
 - Network namespace link, address, and route changes.
+- Link addition before udev completion followed by the ready event.
+- Link and udev events delivered in either order.
+- Service start with configured links absent and later hotplugged.
 - Netlink disconnect and reconnect.
 - Burst event coalescing.
 - Interface index reuse.
@@ -770,6 +938,8 @@ Deliverables:
 - Resource leases keyed by netns and stable interface identity.
 - Apply, verify, commit, and rollback pipeline.
 - Loopback and Ethernet state, MTU, MAC, and static IP support.
+- Internal activation of an auto-connect profile on non-Wi-Fi carrier up when
+  `auto-connect: true`.
 - Static IPv4 and IPv6 addresses.
 - Static routes and route rules.
 - Short commit lock with independent per-resource operations.
@@ -781,6 +951,9 @@ Exit criteria:
 - A slow operation affects only its resource set.
 - A job reports stage, attempts, deadline, and final result.
 - A daemon restart does not leave an in-memory lock held.
+- A carrier-up event activates an auto-connect profile once per link
+  incarnation and does not mutate the saved configuration.
+- Duplicate carrier events and reconciliation events are idempotent.
 
 Tests:
 
@@ -810,7 +983,10 @@ Deliverables:
 - Atomic temporary-file, `fsync`, rename, and directory-`fsync` writes.
 - Separate non-secret and secret storage with restrictive modes.
 - Last-known-good fallback and corrupt-state quarantine.
-- Startup restore using the normal transaction path.
+- Startup restore using the normal planner, executor, and verifier, split
+  into per-resource boot activation work rather than one global transaction.
+- Boot activation states for absent, kernel-seen, udev-pending, and ready
+  links.
 - Configurable laptop/server degraded mode and robotics fail-closed mode.
 
 Exit criteria:
@@ -820,6 +996,9 @@ Exit criteria:
 - The last known-good state can be restored.
 - Secrets are absent from non-secret logs and API output.
 - Startup behavior is explicit when no state exists.
+- Service readiness is independent from waiting for physical NICs.
+- Missing NICs and unfinished udev processing stay visible and do not block
+  unrelated resources or client operations.
 
 Tests:
 
@@ -827,6 +1006,9 @@ Tests:
 - Corrupt primary and last-known-good files.
 - Secret file permission checks.
 - Restore success and failed-restore policy.
+- Boot with absent NICs followed by hotplug.
+- Boot with a NIC visible before udev has finished.
+- Boot with unrelated slow udev devices.
 - Concurrent readers during snapshot replacement.
 
 Excluded:
@@ -914,6 +1096,9 @@ Deliverables:
 
 - DHCPv4 start, renew, expiry, release, and shutdown.
 - Link readiness and PHY authorization gating.
+- Per-session generation IDs used to reject late worker results.
+- DHCP restart on a changed Wi-Fi network key, without releasing the old
+  lease through the new network.
 - Address, route, MTU, and DNS-information facts.
 - Persisted lease reuse after daemon restart.
 - Central reconciler ownership of all resulting kernel changes.
@@ -924,6 +1109,9 @@ Exit criteria:
 - No DHCP worker directly mutates unrelated network state.
 - Lease renewal repairs routes removed with an expired address.
 - Restart with a valid saved lease avoids unnecessary full discovery.
+- A changed address-network key starts a fresh DHCP session and a delayed
+  result from the previous session cannot alter the new interface state.
+- A same-SSID BSSID roam does not restart DHCP.
 - DHCP DNS facts are available to the resolver milestone.
 - Failure and retry state is visible.
 
@@ -931,6 +1119,9 @@ Tests:
 
 - Acquire, renew, expire, and release.
 - Saved lease restore.
+- Session network-key change during an active lease.
+- Late DHCP reply from an obsolete session.
+- Same-SSID roam.
 - Server unavailable and delayed server.
 - Default-route replacement.
 - DNS option and domain-search parsing.
@@ -990,6 +1181,10 @@ Deliverables:
 - Open, WPA2-PSK, and WPA3-PSK connections.
 - Hidden SSID, BSSID pin, priority, and roaming policy.
 - Per-PHY serialization with parallel independent PHYs.
+- Association generations and single-flight scan generations.
+- Immediate offline-to-scan transition with coalescing of duplicate offline
+  events.
+- Wi-Fi network-key change detection that restarts address configuration.
 - Association, authentication, address, verify, and online states.
 - Carrier loss, reconnect, suspend, resume, and rfkill handling.
 - Secret-safe status and logs.
@@ -998,6 +1193,10 @@ Exit criteria:
 
 - Connect, disconnect, reconnect, and scan have bounded deadlines.
 - A disconnect triggers immediate recovery without stale backoff.
+- An offline event while a scan is already running queues one fresh scan and
+  never starts a concurrent scan on the same PHY.
+- An SSID change retires the previous DHCP/address epoch while a BSSID-only
+  roam keeps it.
 - Suspend and resume re-check kernel association.
 - No wpa_supplicant, iwd, plugin, or helper path exists.
 - Wi-Fi profile changes preserve unrelated interfaces.
@@ -1007,6 +1206,10 @@ Tests:
 - `mac80211_hwsim` open, WPA2, WPA3, and hidden networks.
 - Wrong password and unsupported security.
 - AP loss and reappearance.
+- Duplicate and out-of-order offline/association events.
+- Offline during an existing scan.
+- SSID change during a connection and BSSID-only roam.
+- SSID change during an active DHCP lease.
 - Suspend and resume.
 - Multiple PHY operations.
 - Secret redaction and missing PHY behavior.
@@ -1066,11 +1269,13 @@ Deliverables:
 - UDP and TCP listeners.
 - UDP forwarding and TCP retry for truncation.
 - Positive and negative caching.
+- Cache entries tagged by DNS group and path generation.
 - TTL decrement, TTL zero, and OPT handling.
 - Bounded cache and deterministic eviction.
 - Longest-suffix domain groups.
 - Interface or link scoped upstreams.
-- Network-path invalidation.
+- Route-path fingerprints for each group upstream.
+- Group-scoped cache and upstream-failure invalidation when a path changes.
 
 Exit criteria:
 
@@ -1079,6 +1284,9 @@ Exit criteria:
 - Cached responses decrement TTLs correctly.
 - Malformed packets cannot terminate `zyrid`.
 - Bind conflicts produce actionable errors.
+- A changed route to one group's upstream flushes that group only.
+- A route change which leaves the selected upstream paths unchanged does not
+  flush the cache.
 - Disabling the cache leaves the configured resolver behavior.
 
 Tests:
@@ -1088,6 +1296,10 @@ Tests:
 - TTL zero and EDNS OPT handling.
 - Truncated UDP response over TCP.
 - Longest-suffix and overlapping groups.
+- Default-route replacement, more-specific upstream route replacement,
+  policy-rule change, interface down, and source-address change.
+- Multiple groups whose upstreams use different interfaces and route tables.
+- In-flight responses spanning a path-generation change.
 - Network change and upstream failure recovery.
 - Parser fuzz targets.
 
@@ -1259,6 +1471,11 @@ Deliverables:
 - Resource usage and latency benchmarks.
 - Long-running soak and crash-recovery tests.
 - systemd unit with restart and filesystem hardening.
+- systemd ordering after `systemd-udevd.service` and
+  `network-pre.target`, before `network.target`, without
+  `systemd-udev-settle.service`.
+- Readiness notification after monitor and initial-snapshot installation,
+  independent of physical NIC arrival.
 - Minimum Linux capability analysis and deployment.
 - Structured logs and transaction correlation.
 - Packaging that installs only `zyrid` and `zyri`.
