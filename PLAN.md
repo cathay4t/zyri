@@ -787,7 +787,7 @@ execution priority; detailed sections below remain ordered by ID.
 | Priority | ID | Outcome | Depends on | Status |
 | --- | --- | --- | --- | --- |
 | P0 | M01 | Workspace and core contracts | - | Complete |
-| P0 | M02 | IPC, daemon, CLI, and jobs | M01 | Planned |
+| P0 | M02 | IPC, daemon, CLI, and jobs | M01 | Complete |
 | P0 | M03 | Kernel observed state | M02 | Planned |
 | P0 | M04 | Transactions and static networking | M03 | Planned |
 | P0 | M05 | Persistence and recovery | M04 | Planned |
@@ -1584,6 +1584,106 @@ cargo build --locked --package zyrid --no-default-features \
 ```
 
 Recommended next milestone: M02 - IPC, Daemon, CLI, and Jobs.
+
+### M02 - IPC, Daemon, CLI, and Jobs (2026-11-30)
+
+Implemented outcomes:
+
+- Added protocol version 1 with a typed client/server handshake, 4-byte
+  big-endian length framing, a 64 KiB frame limit, request IDs, request
+  deadlines, and direct serde decoding into protocol types without an
+  intermediate generic JSON value.
+- Added a synchronous `zyri` client using `std::os::unix::net::UnixStream`
+  with no Tokio, netlink, engine, platform-adapter, or feature-crate
+  dependency.
+- Added `SO_PEERCRED` peer capture in `zyrid`. Effective UID 0 may request
+  secrets, start control jobs, and cancel jobs. Non-root peers may ping,
+  query redacted status, read capabilities, list jobs, inspect job status,
+  and wait for a job.
+- Made secret redaction part of serialization. Unauthorized values serialize
+  as `[redacted]`, and secret debug output is also redacted.
+- Added a foreground `zyrid` lifecycle with SIGINT/SIGTERM shutdown, stale
+  socket handling, trusted parent-directory validation, inode-checked
+  socket cleanup, a 64-client limit, and typed startup errors.
+- Added `zyri ping`, `status`, `status --secrets`, `capabilities`, `jobs`,
+  `job status`, `job status --wait`, and `cancel` commands with JSON output
+  and stable typed errors.
+- Added a two-worker, 32-entry bounded job channel and a 256-entry bounded
+  event channel. Job history retains at most 256 entries. Queue saturation
+  returns a retryable error; event overflow increments a status counter.
+- Added five-stage control-plane jobs with bounded deadlines and explicit
+  cancellation. Jobs are detached from client connections: disconnect does
+  not cancel work, while `cancel` does. Waiting is bounded by the request
+  deadline and does not alter the job.
+- Added clean handling for incompatible handshakes, zero or oversized
+  frames, invalid JSON, truncated/disconnected frames, expired requests,
+  missing jobs, and saturated queues.
+- Added `libc` as an intentional daemon runtime dependency and `serde_json`
+  as an intentional protocol runtime dependency. The CLI allowlist now
+  explicitly includes the `serde_json` transitive stack. Tightened
+  production package ceilings to 18 for `zyri`, 28 for default `zyrid`, and
+  24 for embedded `zyrid`.
+
+Important deviations:
+
+- The protocol includes a root-only `StartControlJob` operation that performs
+  only staged sleeps. It exists to exercise the job substrate before M04 has
+  a real apply operation and is not exposed by the `zyri` CLI.
+- Status includes one in-memory control-plane secret sentinel so the redaction
+  and root secret-query path are executable. Real persisted secret storage is
+  deferred to M05.
+- The large M01 error context and cause payloads are boxed internally to keep
+  Rust result values small. Their serialized error contract is unchanged.
+- M02 uses bounded blocking standard-library I/O and native worker threads
+  for the control plane. The current-thread Tokio event runtime is deferred
+  to M03, where kernel monitors and normalized events are introduced.
+
+Known limitations and deferred work:
+
+- There is no event subscription command yet. M02 provides the bounded,
+  overflow-counted internal event channel needed by later milestones.
+- Jobs are in-memory, control-plane-only, not durable across restart, and
+  have a fixed five-stage shape. Apply jobs, network work, rollback, and
+  durable job recovery belong to M04 and M05.
+- The daemon performs no kernel inspection and no interface, DHCP, DNS,
+  Wi-Fi, or mutation behavior. `status` reports no loaded configuration.
+- `SO_PEERCRED` is Linux-specific. Production service deployment must launch
+  `zyrid` as root; M02 does not yet include the systemd unit or a hard
+  unprivileged-startup refusal because it has no privileged operations.
+- Active frame reads have an absolute five-second deadline. A signal-driven
+  shutdown can wait for a partially received frame to reach that deadline.
+- The complete integration gate requires a non-root UID with passwordless
+  sudo available so both real non-root and real root `SO_PEERCRED` paths are
+  mandatory.
+
+Relevant tests and how to rerun them:
+
+From the `dev` host, run the complete Rust 1.89 gate:
+
+```console
+cd /home/fge/Source/zyri_codex_work
+RUSTUP_TOOLCHAIN=1.89.0 make check
+```
+
+The complete gate covers formatting, all-feature and empty-feature Clippy,
+47 Rust tests, 19 Python policy tests, the full feature/build/runtime matrix,
+daemon/CLI end-to-end commands, exact binary installation layout, dependency
+counts and binary sizes, duplicate-major checks, and `cargo deny`. The IPC
+integration suite includes real root/non-root peer credentials, version
+mismatch, oversized, malformed and truncated frames, serialization
+redaction, absolute frame read/write deadlines, request timeout, client
+disconnect, and SIGTERM lifecycle tests.
+
+Targeted commands:
+
+```console
+RUSTUP_TOOLCHAIN=1.89.0 cargo test --package zyrid --all-features --locked
+RUSTUP_TOOLCHAIN=1.89.0 cargo test --package zyri-proto --locked
+RUSTUP_TOOLCHAIN=1.89.0 python3 scripts/check_feature_matrix.py
+RUSTUP_TOOLCHAIN=1.89.0 python3 scripts/check_dependency_budgets.py
+```
+
+Recommended next milestone: M03 - Kernel Observed State.
 
 ## First Release Scope
 

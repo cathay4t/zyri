@@ -28,7 +28,13 @@ ovs = ["dep:zyri-ovs"]
 macsec = ["dep:zyri-macsec"]
 ipsec = ["dep:zyri-ipsec"]
 
+[dev-dependencies]
+zyri-client.workspace = true
+
 [dependencies]
+libc.workspace = true
+zyri-model.workspace = true
+zyri-proto.workspace = true
 zyri-engine = { workspace = true, optional = true }
 zyri-linux = { workspace = true, optional = true }
 zyri-wifi = { workspace = true, optional = true }

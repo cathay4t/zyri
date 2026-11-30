@@ -244,10 +244,10 @@ pub struct Error {
     code: ErrorCode,
     message: String,
     #[serde(default, skip_serializing_if = "ErrorContext::is_empty")]
-    context: ErrorContext,
+    context: Box<ErrorContext>,
     retryability: Retryability,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    cause: Option<ErrorCause>,
+    cause: Option<Box<ErrorCause>>,
 }
 
 impl Error {
@@ -261,7 +261,7 @@ impl Error {
         Self {
             code,
             message: message.into(),
-            context: ErrorContext::default(),
+            context: Box::default(),
             retryability,
             cause: None,
         }
@@ -270,14 +270,14 @@ impl Error {
     /// Attaches typed operation context.
     #[must_use]
     pub fn with_context(mut self, context: ErrorContext) -> Self {
-        self.context = context;
+        self.context = Box::new(context);
         self
     }
 
     /// Attaches an underlying cause.
     #[must_use]
     pub fn with_cause(mut self, cause: ErrorCause) -> Self {
-        self.cause = Some(cause);
+        self.cause = Some(Box::new(cause));
         self
     }
 
@@ -313,7 +313,7 @@ impl Error {
     /// Returns typed operation context.
     #[must_use]
     pub fn context(&self) -> &ErrorContext {
-        &self.context
+        self.context.as_ref()
     }
 
     /// Returns retry advice.
@@ -325,7 +325,7 @@ impl Error {
     /// Returns the underlying cause, if present.
     #[must_use]
     pub fn cause(&self) -> Option<&ErrorCause> {
-        self.cause.as_ref()
+        self.cause.as_deref()
     }
 }
 

@@ -112,6 +112,26 @@ class ArchitecturePolicyTests(unittest.TestCase):
                 self.embedded_packages(),
             )
 
+    def test_m02_json_runtime_stack_is_allowlisted(self):
+        packages = self.packages(
+            {
+                "itoa",
+                "memchr",
+                "serde_json",
+                "zmij",
+                "zyri-client",
+                "zyri-model",
+                "zyri-proto",
+            }
+        )
+
+        self.assertEqual(unexpected_cli_packages(packages), [])
+        check_architecture(
+            packages,
+            self.daemon_packages(),
+            self.embedded_packages(),
+        )
+
     def test_binary_size_budget_overrun_is_rejected(self):
         enforce_binary_size_budget("synthetic", 10, 10)
 

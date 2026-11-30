@@ -35,13 +35,17 @@ CLI_FORBIDDEN_PACKAGES = {
 }
 CLI_FORBIDDEN_PREFIXES = ("ethtool", "genetlink", "netlink-", "shuli-")
 CLI_ALLOWED_PACKAGES = {
+    "itoa",
+    "memchr",
     "proc-macro2",
     "quote",
     "serde",
     "serde_core",
     "serde_derive",
+    "serde_json",
     "syn",
     "unicode-ident",
+    "zmij",
     "zyri-client",
     "zyri-model",
     "zyri-proto",

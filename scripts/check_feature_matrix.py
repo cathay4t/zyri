@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Validate the declared feature contract and compile its smoke matrix."""
+"""Validate the declared feature contract and runtime control-plane matrix."""
 
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
+import time
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -119,12 +121,15 @@ def validate_runtime_contracts():
         "--quiet",
         "--package",
         "zyrid",
+        "--",
+        "--version",
     )
     require(
         default_daemon
         == (
             f"zyrid {PACKAGE_VERSION} "
-            "(core-network,wifi,dns-cache,ovs,macsec,ipsec)"
+            "(protocol 1, model 1; "
+            "core-network,wifi,dns-cache,ovs,macsec,ipsec)"
         ),
         f"unexpected default zyrid output: {default_daemon!r}",
     )
@@ -137,9 +142,15 @@ def validate_runtime_contracts():
         "--package",
         "zyrid",
         "--no-default-features",
+        "--",
+        "--version",
     )
     require(
-        empty_daemon == f"zyrid {PACKAGE_VERSION} (no optional features)",
+        empty_daemon
+        == (
+            f"zyrid {PACKAGE_VERSION} "
+            "(protocol 1, model 1; no optional features)"
+        ),
         f"unexpected empty zyrid output: {empty_daemon!r}",
     )
 
@@ -153,10 +164,15 @@ def validate_runtime_contracts():
         "--no-default-features",
         "--features",
         "core-network,wifi,dns-cache",
+        "--",
+        "--version",
     )
     require(
         embedded_daemon
-        == f"zyrid {PACKAGE_VERSION} (core-network,wifi,dns-cache)",
+        == (
+            f"zyrid {PACKAGE_VERSION} "
+            "(protocol 1, model 1; core-network,wifi,dns-cache)"
+        ),
         f"unexpected embedded zyrid output: {embedded_daemon!r}",
     )
 
@@ -167,6 +183,8 @@ def validate_runtime_contracts():
         "--quiet",
         "--package",
         "zyri",
+        "--",
+        "--version",
     )
     require(
         cli == f"zyri {PACKAGE_VERSION} (protocol 1, model 1)",
@@ -174,12 +192,238 @@ def validate_runtime_contracts():
     )
 
 
+def json_command(binary, socket, *arguments):
+    result = subprocess.run(
+        [binary, "--socket", socket, *arguments],
+        cwd=ROOT,
+        check=True,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=5,
+    )
+    return json.loads(result.stdout)
+
+
+def privilege_wrapper():
+    if os.geteuid() == 0:
+        return []
+    try:
+        available = subprocess.run(
+            ["sudo", "-n", "true"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode == 0
+    except FileNotFoundError:
+        return None
+    return ["sudo", "-n"] if available else None
+
+
+def wait_for_control(binary, socket, daemon):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if daemon.poll() is not None:
+            stderr = daemon.stderr.read()
+            raise SystemExit(
+                f"zyrid exited before becoming ready: {stderr}"
+            )
+        try:
+            reply = json_command(binary, socket, "ping")
+            if reply["kind"] == "pong":
+                return
+        except (
+            FileNotFoundError,
+            subprocess.SubprocessError,
+            json.JSONDecodeError,
+        ):
+            time.sleep(0.02)
+    raise SystemExit("timed out waiting for zyrid control socket")
+
+
+def validate_end_to_end_commands(data):
+    run(
+        CARGO,
+        "build",
+        "--locked",
+        "--quiet",
+        "--package",
+        "zyrid",
+    )
+    target = Path(data["target_directory"]) / "debug"
+    daemon_binary = target / "zyrid"
+    cli_binary = target / "zyri"
+    require(daemon_binary.is_file(), f"missing {daemon_binary}")
+    require(cli_binary.is_file(), f"missing {cli_binary}")
+
+    with tempfile.TemporaryDirectory(prefix="zyri-m02-e2e-") as temporary:
+        socket = str(Path(temporary) / "control.sock")
+        daemon = subprocess.Popen(
+            [str(daemon_binary), "--socket", socket],
+            cwd=ROOT,
+            text=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            wait_for_control(str(cli_binary), socket, daemon)
+
+            status = json_command(str(cli_binary), socket, "status")
+            require(status["kind"] == "status", "status response kind")
+            require(
+                status["status"]["secret_material"] == "[redacted]",
+                "ordinary status must redact secrets",
+            )
+
+            root_wrapper = privilege_wrapper()
+            require(
+                root_wrapper is not None,
+                "root peer coverage requires UID 0 or passwordless sudo",
+            )
+            root_status = subprocess.run(
+                [
+                    *root_wrapper,
+                    str(cli_binary),
+                    "--socket",
+                    socket,
+                    "status",
+                    "--secrets",
+                ],
+                cwd=ROOT,
+                check=True,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=5,
+            )
+            root_status = json.loads(root_status.stdout)
+            require(
+                root_status["status"]["secret_material"]
+                == "m02-control-plane-secret",
+                "root status did not reveal the authorized secret",
+            )
+            root_cancel = subprocess.run(
+                [
+                    *root_wrapper,
+                    str(cli_binary),
+                    "--socket",
+                    socket,
+                    "cancel",
+                    "999",
+                ],
+                cwd=ROOT,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=5,
+            )
+            require(
+                root_cancel.returncode != 0,
+                "root cancel of a missing job must fail",
+            )
+            require(
+                "not_found" in root_cancel.stderr,
+                "root cancel did not return a typed not-found error",
+            )
+
+            capabilities = json_command(
+                str(cli_binary), socket, "capabilities"
+            )
+            require(
+                capabilities["kind"] == "capabilities",
+                "capabilities response kind",
+            )
+            require(
+                capabilities["capabilities"]["features"]
+                == [
+                    "core-network",
+                    "wifi",
+                    "dns-cache",
+                    "ovs",
+                    "macsec",
+                    "ipsec",
+                ],
+                "daemon did not report compiled features",
+            )
+
+            jobs = json_command(str(cli_binary), socket, "jobs")
+            require(
+                jobs == {"kind": "jobs", "jobs": []},
+                "jobs response",
+            )
+            job_status = subprocess.run(
+                [
+                    str(cli_binary),
+                    "--socket",
+                    socket,
+                    "job",
+                    "status",
+                    "999",
+                ],
+                cwd=ROOT,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=5,
+            )
+            require(
+                job_status.returncode != 0,
+                "job status of a missing job must fail",
+            )
+            require(
+                "not_found" in job_status.stderr,
+                "job status did not return a typed not-found error",
+            )
+
+            result = subprocess.run(
+                [str(cli_binary), "--socket", socket, "cancel", "1"],
+                cwd=ROOT,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=5,
+            )
+            if os.geteuid() == 0:
+                require(
+                    result.returncode != 0,
+                    "root cancel of a missing job",
+                )
+                require(
+                    "not_found" in result.stderr,
+                    "typed not-found cancel",
+                )
+            else:
+                require(
+                    result.returncode != 0,
+                    "non-root cancel must fail",
+                )
+                require(
+                    "permission_denied" in result.stderr,
+                    "typed permission-denied cancel",
+                )
+        finally:
+            if daemon.poll() is None:
+                daemon.terminate()
+            try:
+                daemon.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                daemon.kill()
+                daemon.wait(timeout=5)
+        require(daemon.returncode == 0, "zyrid SIGTERM exit status")
+        require(
+            not Path(socket).exists(),
+            "zyrid did not remove its socket",
+        )
+
+
 def main():
+    data = metadata()
     validate_contract()
     validate_builds()
     validate_runtime_contracts()
+    validate_end_to_end_commands(data)
     print(
-        "feature matrix: builds and binary runtime contracts passed"
+        "feature matrix: builds, runtime contracts, and control CLI passed"
     )
 
 
@@ -187,5 +431,8 @@ if __name__ == "__main__":
     try:
         main()
     except subprocess.CalledProcessError as error:
-        print(f"feature matrix build failed with exit code {error.returncode}", file=sys.stderr)
+        print(
+            f"feature matrix build failed with exit code {error.returncode}",
+            file=sys.stderr,
+        )
         raise
