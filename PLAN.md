@@ -609,7 +609,7 @@ Embedded users may remove unwanted capabilities at compile time. For a
 Wi-Fi-only appliance:
 
 ```console
-cargo build --release --no-default-features \
+cargo build --release --package zyrid --no-default-features \
   --features core-network,wifi,dns-cache
 ```
 
@@ -786,7 +786,7 @@ execution priority; detailed sections below remain ordered by ID.
 
 | Priority | ID | Outcome | Depends on | Status |
 | --- | --- | --- | --- | --- |
-| P0 | M01 | Workspace and core contracts | - | Planned |
+| P0 | M01 | Workspace and core contracts | - | Complete |
 | P0 | M02 | IPC, daemon, CLI, and jobs | M01 | Planned |
 | P0 | M03 | Kernel observed state | M02 | Planned |
 | P0 | M04 | Transactions and static networking | M03 | Planned |
@@ -1519,7 +1519,71 @@ Required fields per entry:
 - Relevant tests and how to rerun them.
 - Recommended next milestone.
 
-No entries exist yet.
+### M01 - Workspace and Core Contracts (2026-11-30)
+
+Implemented outcomes:
+
+- Created a virtual Cargo workspace with model, protocol, client, engine,
+  Linux, Wi-Fi, DNS, OVS, MACsec, IPsec, testlib, CLI, and daemon packages.
+- Added exactly two binary targets: `zyri` and `zyrid`. Installation checks
+  reject helper executables and production use of `zyri-testlib`.
+- Added serializable error codes, typed operation context, retryability,
+  deterministic I/O classification, optional underlying causes, and
+  transaction/job identifiers in `zyri-model`.
+- Added the `default = ["full"]` feature set. `full` enables
+  `core-network`, `wifi`, `dns-cache`, `ovs`, `macsec`, and `ipsec`.
+- Added formatting, Clippy, test, feature-matrix, binary-layout,
+  dependency-budget, production duplicate-major, license, and source checks
+  through `make check` and CI.
+- Set Rust 1.89 as the workspace MSRV and on the CI toolchain.
+- Enforced an explicit runtime/build package allowlist for the CLI so
+  netlink, shuli, crypto, engine, and platform code cannot enter
+  transitively.
+- Locked the initial dependency graph and established production package
+  count and release binary size budgets.
+
+Important deviations:
+
+- The `core-network` feature gates both `zyri-engine` and `zyri-linux` so an
+  empty embedded daemon does not link the engine.
+- Workspace path dependencies declare the internal crate version explicitly
+  so the wildcard-dependency policy can remain strict.
+- Current budgets are M01 placeholder baselines and should be tightened
+  with measured feature implementations rather than silently broadened.
+
+Known limitations and deferred work:
+
+- All feature crates are boundaries only. They contain no IPC, kernel,
+  DHCP, DNS, Wi-Fi, OVS, MACsec, IPsec, or mutation behavior.
+- The binaries only validate and print version and enabled-feature
+  contracts. Runtime capability reporting belongs to M16.
+- Dependency advisories and runtime startup, CPU, latency, and memory
+  budgets remain release-hardening work.
+
+Relevant tests and how to rerun them:
+
+From the `dev` host, run the complete gate:
+
+```console
+cd /home/fge/Source/zyri_codex_work
+RUSTUP_TOOLCHAIN=1.89.0 make check
+```
+
+The gate includes 12 Rust tests and 18 Python policy regression tests,
+including rejection tests for forbidden dependencies and invalid layouts.
+It executes `zyri` and `zyrid` runtime contracts, including `zyrid` under
+default, empty, and embedded features, and checks their version and
+capability output.
+Targeted checks are `make test`, `make feature-matrix`,
+`make binary-layout`, `make dependencies`, and `make deny`. The feature
+matrix includes the documented embedded command:
+
+```console
+cargo build --locked --package zyrid --no-default-features \
+  --features core-network,wifi,dns-cache
+```
+
+Recommended next milestone: M02 - IPC, Daemon, CLI, and Jobs.
 
 ## First Release Scope
 

@@ -1,7 +1,5 @@
 max_width = 80
-wrap_comments = true
 reorder_imports = true
-format_strings = true
-group_imports = "StdExternalCrate"
-imports_granularity = "Crate"
+newline_style = "Unix"
+use_field_init_shorthand = true
 edition = "2024"
