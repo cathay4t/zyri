@@ -26,6 +26,7 @@ use zyri_proto::{
 
 use crate::{
     access::{PeerIdentity, authorize, peer_identity},
+    configuration::ConfigurationService,
     jobs::{JobManager, JobManagerConfig},
     observation::ObservationService,
 };
@@ -85,7 +86,9 @@ pub struct Daemon {
     listener: UnixListener,
     manager: Arc<JobManager>,
     observation: Arc<ObservationService>,
+    configuration: Arc<ConfigurationService>,
     features: Vec<String>,
+    privileged: bool,
     stop: Arc<AtomicBool>,
     epoch: Instant,
     socket_identity: SocketIdentity,
@@ -113,6 +116,8 @@ impl Daemon {
             event_capacity: config.event_capacity,
         })?);
         let observation = Arc::new(ObservationService::start()?);
+        let configuration =
+            Arc::new(ConfigurationService::new(Arc::clone(&observation)));
         prepare_parent(&config.socket_path)?;
         remove_stale_socket(&config.socket_path)?;
 
@@ -173,7 +178,9 @@ impl Daemon {
             listener,
             manager,
             observation,
+            configuration,
             features,
+            privileged: effective_uid() == 0,
             stop: Arc::new(AtomicBool::new(false)),
             epoch: Instant::now(),
             socket_identity,
@@ -200,6 +207,11 @@ impl Daemon {
 
     /// Runs the blocking foreground lifecycle until the stop flag is set.
     pub fn run(self) -> Result<(), Error> {
+        #[cfg(feature = "core-network")]
+        let reconciler = self.configuration.start_reconciler(
+            Arc::clone(&self.manager),
+            Arc::clone(&self.stop),
+        )?;
         let active_clients = Arc::new(AtomicUsize::new(0));
         let mut clients: Vec<JoinHandle<()>> = Vec::new();
         while !self.stop.load(Ordering::Acquire) {
@@ -219,7 +231,9 @@ impl Daemon {
                     clients.retain(|thread| !thread.is_finished());
                     let manager = Arc::clone(&self.manager);
                     let observation = Arc::clone(&self.observation);
+                    let configuration = Arc::clone(&self.configuration);
                     let features = self.features.clone();
+                    let privileged = self.privileged;
                     let epoch = self.epoch;
                     let stop = Arc::clone(&self.stop);
                     let active_clients = Arc::clone(&active_clients);
@@ -235,7 +249,11 @@ impl Daemon {
                                     stream,
                                     &manager,
                                     &observation,
-                                    &features,
+                                    &configuration,
+                                    DaemonPolicy {
+                                        features: &features,
+                                        privileged,
+                                    },
                                     epoch,
                                     &stop,
                                 );
@@ -262,6 +280,8 @@ impl Daemon {
         for client in clients {
             let _ = client.join();
         }
+        #[cfg(feature = "core-network")]
+        let _ = reconciler.join();
         Ok(())
     }
 }
@@ -274,9 +294,10 @@ impl Drop for Daemon {
 
 fn handle_connection(
     mut stream: UnixStream,
-    manager: &JobManager,
+    manager: &Arc<JobManager>,
     observation: &ObservationService,
-    features: &[String],
+    configuration: &Arc<ConfigurationService>,
+    policy: DaemonPolicy<'_>,
     epoch: Instant,
     stop: &AtomicBool,
 ) -> Result<(), Error> {
@@ -382,7 +403,8 @@ fn handle_connection(
                 peer: &peer,
                 manager,
                 observation,
-                features,
+                configuration,
+                policy,
                 epoch,
                 received_at,
                 stop,
@@ -416,12 +438,19 @@ fn handle_connection(
 
 struct RequestContext<'a> {
     peer: &'a PeerIdentity,
-    manager: &'a JobManager,
+    manager: &'a Arc<JobManager>,
     observation: &'a ObservationService,
-    features: &'a [String],
+    configuration: &'a Arc<ConfigurationService>,
+    policy: DaemonPolicy<'a>,
     epoch: Instant,
     received_at: Instant,
     stop: &'a AtomicBool,
+}
+
+#[derive(Clone, Copy)]
+struct DaemonPolicy<'a> {
+    features: &'a [String],
+    privileged: bool,
 }
 
 fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
@@ -429,7 +458,8 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
         peer,
         manager,
         observation,
-        features,
+        configuration,
+        policy,
         epoch,
         received_at,
         stop,
@@ -500,7 +530,8 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
                     model_version: zyri_proto::model_contract_version(),
                     uptime_ms: duration_ms(received_at - epoch),
                     access: peer.access_info(),
-                    configuration: "no desired configuration loaded".to_owned(),
+                    configuration: configuration.summary(),
+                    configuration_revision: configuration.show().0,
                     queue_capacity: config.queue_capacity,
                     event_capacity: config.event_capacity,
                     dropped_events,
@@ -512,24 +543,36 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
                 }),
             })
         }
-        Command::Capabilities => Ok(ReplyPayload::Capabilities {
-            capabilities: zyri_proto::Capabilities {
-                protocol_version: zyri_proto::PROTOCOL_VERSION,
-                model_version: zyri_proto::model_contract_version(),
-                features: features.to_vec(),
-                commands: vec![
-                    "ping".to_owned(),
-                    "status".to_owned(),
-                    "capabilities".to_owned(),
-                    "jobs".to_owned(),
-                    "job_status".to_owned(),
-                    "wait_for_job".to_owned(),
-                    "cancel".to_owned(),
-                    "start_control_job".to_owned(),
-                    "status_fresh".to_owned(),
-                ],
-            },
-        }),
+        Command::Capabilities => {
+            let mut commands = vec![
+                "ping".to_owned(),
+                "status".to_owned(),
+                "capabilities".to_owned(),
+                "jobs".to_owned(),
+                "job_status".to_owned(),
+                "wait_for_job".to_owned(),
+                "cancel".to_owned(),
+                "start_control_job".to_owned(),
+                "show_config".to_owned(),
+                "status_fresh".to_owned(),
+            ];
+            if policy.privileged
+                && policy
+                    .features
+                    .iter()
+                    .any(|feature| feature == "core-network")
+            {
+                commands.push("apply".to_owned());
+            }
+            Ok(ReplyPayload::Capabilities {
+                capabilities: zyri_proto::Capabilities {
+                    protocol_version: zyri_proto::PROTOCOL_VERSION,
+                    model_version: zyri_proto::model_contract_version(),
+                    features: policy.features.to_vec(),
+                    commands,
+                },
+            })
+        }
         Command::Jobs => Ok(ReplyPayload::Jobs {
             jobs: manager.list(),
         }),
@@ -567,6 +610,31 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
         } => manager
             .start_control_job(stage_delay_ms, job_deadline_ms)
             .map(|job| ReplyPayload::Job { job }),
+        Command::Apply {
+            configuration: desired,
+            job_deadline_ms,
+        } => {
+            if !policy.privileged {
+                Err(Error::new(
+                    ErrorCode::PermissionDenied,
+                    "zyrid must run with effective UID 0 to apply network \
+                     configuration",
+                    Retryability::Never,
+                )
+                .with_context(ErrorContext::default().with_operation("apply")))
+            } else {
+                configuration
+                    .start_apply(manager, desired, job_deadline_ms)
+                    .map(|job| ReplyPayload::Job { job })
+            }
+        }
+        Command::ShowConfig => {
+            let (revision, configuration) = configuration.show();
+            Ok(ReplyPayload::DesiredConfiguration {
+                revision,
+                configuration,
+            })
+        }
     };
 
     if Instant::now() >= request_deadline
@@ -587,6 +655,11 @@ fn request_timeout(operation: &str) -> Error {
         Retryability::AfterDelay,
     )
     .with_context(ErrorContext::default().with_operation(operation))
+}
+
+fn effective_uid() -> u32 {
+    // SAFETY: `geteuid` has no preconditions and does not mutate process state.
+    unsafe { libc::geteuid() }
 }
 
 fn send_connection_failure(
@@ -694,17 +767,16 @@ fn validate_control_directory(parent: &Path) -> Result<(), Error> {
         )
     })?;
     let mode = metadata.permissions().mode();
-    // SAFETY: `geteuid` has no preconditions and does not mutate process state.
-    let effective_uid = unsafe { libc::geteuid() };
+    let owner_uid = effective_uid();
     if !metadata.file_type().is_dir()
-        || metadata.uid() != effective_uid
+        || metadata.uid() != owner_uid
         || mode & 0o022 != 0
     {
         return Err(Error::new(
             ErrorCode::PermissionDenied,
             format!(
                 "control socket directory {} must be a non-symlink directory \
-                 owned by effective UID {effective_uid} without group or \
+                 owned by effective UID {owner_uid} without group or \
                  other write permission",
                 parent.display()
             ),

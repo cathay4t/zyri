@@ -52,6 +52,10 @@ fn network_observer_tracks_cached_and_fresh_state() {
 
     run_ip(&["address", "add", "192.0.2.10/24", "dev", "dummy0"]);
     run_ip(&["route", "add", "198.51.100.0/24", "dev", "dummy0"]);
+    let changed = observer
+        .wait_for_change(initial.generation, Duration::from_secs(3))
+        .expect("wait for published generation");
+    assert!(changed.generation > initial.generation);
     let cached =
         wait_for_snapshot(&observer, Duration::from_secs(3), |snapshot| {
             has_address(snapshot, "192.0.2.10", 24)

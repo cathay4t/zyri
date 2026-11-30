@@ -126,7 +126,7 @@ def validate_runtime_contracts():
         default_daemon
         == (
             f"zyrid {PACKAGE_VERSION} "
-            "(protocol 2, model 2; "
+            "(protocol 3, model 3; "
             "core-network,wifi,dns-cache,ovs,macsec,ipsec)"
         ),
         f"unexpected default zyrid output: {default_daemon!r}",
@@ -146,7 +146,7 @@ def validate_runtime_contracts():
         empty_daemon
         == (
             f"zyrid {PACKAGE_VERSION} "
-            "(protocol 2, model 2; no optional features)"
+            "(protocol 3, model 3; no optional features)"
         ),
         f"unexpected empty zyrid output: {empty_daemon!r}",
     )
@@ -167,7 +167,7 @@ def validate_runtime_contracts():
         embedded_daemon
         == (
             f"zyrid {PACKAGE_VERSION} "
-            "(protocol 2, model 2; core-network,wifi,dns-cache)"
+            "(protocol 3, model 3; core-network,wifi,dns-cache)"
         ),
         f"unexpected embedded zyrid output: {embedded_daemon!r}",
     )
@@ -182,7 +182,7 @@ def validate_runtime_contracts():
         "--version",
     )
     require(
-        cli == f"zyri {PACKAGE_VERSION} (protocol 2, model 2)",
+        cli == f"zyri {PACKAGE_VERSION} (protocol 3, model 3)",
         f"unexpected zyri output: {cli!r}",
     )
 
@@ -250,7 +250,7 @@ def validate_end_to_end_commands(data):
     require(daemon_binary.is_file(), f"missing {daemon_binary}")
     require(cli_binary.is_file(), f"missing {cli_binary}")
 
-    with tempfile.TemporaryDirectory(prefix="zyri-m02-e2e-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="zyri-m04-e2e-") as temporary:
         socket = str(Path(temporary) / "control.sock")
         daemon = subprocess.Popen(
             [str(daemon_binary), "--socket", socket],
@@ -357,12 +357,103 @@ def validate_end_to_end_commands(data):
                 ],
                 "daemon did not report compiled features",
             )
+            apply_supported = (
+                "apply" in capabilities["capabilities"]["commands"]
+            )
 
             jobs = json_command(str(cli_binary), socket, "jobs")
             require(
                 jobs == {"kind": "jobs", "jobs": []},
                 "jobs response",
             )
+
+            config_path = Path(temporary) / "empty-config.json"
+            config_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "profiles": [],
+                        "routes": [],
+                        "rules": [],
+                    }
+                )
+            )
+            apply_arguments = [
+                str(cli_binary),
+                "--socket",
+                socket,
+                "apply",
+                "--file",
+                str(config_path),
+                "--wait",
+            ]
+            if os.geteuid() != 0:
+                denied = subprocess.run(
+                    apply_arguments,
+                    cwd=ROOT,
+                    text=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=5,
+                )
+                require(
+                    denied.returncode != 0,
+                    "non-root apply must fail",
+                )
+                require(
+                    "permission_denied" in denied.stderr,
+                    "non-root apply did not return permission_denied",
+                )
+
+            if apply_supported:
+                applied = subprocess.run(
+                    [*root_wrapper, *apply_arguments],
+                    cwd=ROOT,
+                    check=True,
+                    text=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=10,
+                )
+                applied = json.loads(applied.stdout)
+                require(
+                    applied["kind"] == "job",
+                    "apply response kind",
+                )
+                require(
+                    applied["job"]["state"] == "succeeded",
+                    "empty apply must succeed",
+                )
+                shown = json_command(
+                    str(cli_binary), socket, "show", "--config"
+                )
+                require(
+                    shown["kind"] == "desired_configuration",
+                    "show configuration response kind",
+                )
+                require(
+                    shown["revision"] == 1
+                    and shown["configuration"]["profiles"] == [],
+                    "show configuration did not report committed state",
+                )
+            else:
+                denied = subprocess.run(
+                    [*root_wrapper, *apply_arguments],
+                    cwd=ROOT,
+                    text=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=10,
+                )
+                require(
+                    denied.returncode != 0,
+                    "unprivileged daemon advertised/executed apply",
+                )
+                require(
+                    "permission_denied" in denied.stderr,
+                    "unprivileged daemon did not reject apply",
+                )
+
             job_status = subprocess.run(
                 [
                     str(cli_binary),

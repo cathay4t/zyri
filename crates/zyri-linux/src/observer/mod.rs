@@ -8,7 +8,7 @@ use std::{
     fs,
     os::unix::fs::MetadataExt,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Condvar, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
         mpsc::{self, SyncSender},
     },
@@ -225,6 +225,43 @@ impl ObserverHandle {
             })?
     }
 
+    /// Waits until a snapshot newer than `generation` is published or the
+    /// timeout expires.
+    pub fn wait_for_change(
+        &self,
+        generation: u64,
+        timeout: Duration,
+    ) -> Result<ObservedSnapshot, Error> {
+        let deadline = Instant::now() + timeout;
+        let mut published = self
+            .shared
+            .published_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(snapshot) = self.shared.cached_snapshot()
+                && snapshot.generation > generation
+            {
+                return Ok(snapshot);
+            }
+            let now = Instant::now();
+            if now >= deadline || self.shared.stop_requested() {
+                return Err(Error::new(
+                    ErrorCode::Timeout,
+                    "no newer observed snapshot was published",
+                    Retryability::AfterDelay,
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (next, _) = self
+                .shared
+                .published
+                .wait_timeout(published, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            published = next;
+        }
+    }
+
     #[cfg(test)]
     fn force_monitor_disconnect(&self) {
         self.shared.force_disconnect.notify_one();
@@ -255,6 +292,8 @@ struct Shared {
     retired_ifindices: Mutex<VecDeque<u32>>,
     pending_facets: AtomicU8,
     dirty: Notify,
+    published: Condvar,
+    published_lock: Mutex<()>,
     shutdown: Notify,
     force_disconnect: Notify,
 }
@@ -275,6 +314,8 @@ impl Shared {
             retired_ifindices: Mutex::new(VecDeque::new()),
             pending_facets: AtomicU8::new(0),
             dirty: Notify::new(),
+            published: Condvar::new(),
+            published_lock: Mutex::new(()),
             shutdown: Notify::new(),
             force_disconnect: Notify::new(),
         }
@@ -351,6 +392,11 @@ impl Shared {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(snapshot);
         self.refresh_count.fetch_add(1, Ordering::AcqRel);
         self.refresh_health();
+        let _published = self
+            .published_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.published.notify_all();
     }
 
     fn cached_snapshot(&self) -> Option<ObservedSnapshot> {

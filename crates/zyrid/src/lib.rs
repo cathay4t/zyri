@@ -1,6 +1,7 @@
 //! Foreground `zyrid` control plane and lifecycle support.
 
 mod access;
+mod configuration;
 mod jobs;
 mod observation;
 mod server;

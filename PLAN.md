@@ -789,7 +789,7 @@ execution priority; detailed sections below remain ordered by ID.
 | P0 | M01 | Workspace and core contracts | - | Complete |
 | P0 | M02 | IPC, daemon, CLI, and jobs | M01 | Complete |
 | P0 | M03 | Kernel observed state | M02 | Complete |
-| P0 | M04 | Transactions and static networking | M03 | Planned |
+| P0 | M04 | Transactions and static networking | M03 | Complete |
 | P0 | M05 | Persistence and recovery | M04 | Planned |
 | P0 | M08 | DHCPv4 lifecycle | M04, M05 | Planned |
 | P0 | M09 | IPv6 lifecycle | M08 | Planned |
@@ -1757,6 +1757,108 @@ RUSTUP_TOOLCHAIN=1.89.0 cargo test --package zyri-linux --all-targets
 RUSTUP_TOOLCHAIN=1.89.0 cargo test --package zyrid --test ipc --all-features
 RUSTUP_TOOLCHAIN=1.89.0 python3 scripts/check_feature_matrix.py
 RUSTUP_TOOLCHAIN=1.89.0 python3 scripts/check_dependency_budgets.py
+```
+
+### M04 - Transactions and Static Networking (2026-11-30)
+
+Implemented outcomes:
+
+- Added model and protocol version 3 desired-state contracts for loopback and
+  Ethernet profiles, static IPv4/IPv6 addresses, routes, and policy rules.
+  Configuration decoding rejects unknown fields, duplicate resources, invalid
+  address families, unsafe unicast values, ambiguous MAC addresses, invalid
+  tables, route prefixes with host bits, and unbounded documents before any
+  kernel operation. Rules can be global or associated with a profile for
+  carrier gating.
+- Added a pure `zyri-engine` planner that resolves durable link selectors,
+  compares committed and observed state, emits reversible operation groups,
+  and verifies explicit expectations. Unchanged state compiles to no kernel
+  operations, while removing a profile or changing its selector cleans up
+  resources previously managed on the old link. Carrier-down auto-connect
+  profiles remove stale L3 resources immediately and defer only additions.
+- Added per-link and namespace-rule leases. Independent links can execute
+  concurrently; overlapping operations conflict before mutation, and all
+  leases are in-memory so a daemon restart cannot preserve a stale lock.
+- Added transaction execution stages for apply, verify, commit, and rollback.
+  Verification failure, cancellation, deadline expiry, operation failure, or
+  commit conflict executes inverse operations in reverse order. Failed
+  operations are probed before rollback so a lost acknowledgement cannot hide
+  an applied mutation. A rollback failure is surfaced as `state_corrupt` with
+  the original transaction failure retained as its cause.
+- Added an rtnetlink executor for administrative state, MTU, MAC address,
+  IPv4/IPv6 addresses, static routes, and route rules. Operations verify the
+  active network namespace and live link incarnation before mutation. Route
+  adds never replace conflicting kernel state, and conflicts fail during pure
+  planning. Missing resources are idempotent for removals, and IPv6 `via`
+  gateways are now normalized by the observer.
+- Generalized daemon jobs from control-only sleeps to detached network
+  operations. Apply jobs report declared stages, attempts, absolute job
+  deadlines, cancellation, and typed terminal errors while continuing after a
+  client disconnect.
+- Added root-only `apply` and non-root-readable `show --config` protocol and
+  CLI commands. `zyri apply --file` accepts bounded JSON and `--wait` follows
+  the detached job across multiple bounded requests through the job deadline.
+  A daemon that is not running with effective UID 0 neither advertises nor
+  accepts apply. The wire frame limit increased to 1 MiB for bounded
+  configuration documents.
+- Added a short configuration commit lock. Kernel execution never holds this
+  lock; it covers only revision comparison and the in-memory desired state
+  update. A conflicting commit rolls network state back.
+- Added generation-based observer notifications and an event-driven
+  auto-connect reconciler. A non-Wi-Fi Ethernet profile is activated once per
+  link incarnation and configuration revision after carrier-up, without
+  rewriting the committed configuration. A stale carrier observation releases
+  an unused activation attempt so a later event can reconcile it.
+- Status now reports the committed configuration revision and a non-secret
+  summary. Full desired configuration remains available through
+  `show --config`.
+
+Important deviations:
+
+- Desired state is intentionally in-memory until M05. The M04 commit updates
+  only daemon memory.
+- Configuration input is JSON. YAML decoding and administrator-owned config
+  files remain outside the M04 API.
+- Apply replaces the complete desired configuration. Concurrent applies may
+  execute unrelated resource operations, but only one can commit a new global
+  revision; the other rolls back with a conflict.
+- Auto-connect activation is attempted once per link incarnation and
+  configuration revision. A failed activation remains visible as a job but is
+  retried only after a new revision or link incarnation.
+- Only the daemon's current network namespace and loopback or Ethernet links
+  are supported. DHCP, IPv6 autoconfiguration, persistence, and virtual links
+  remain deferred.
+- Network apply requires both an effective root peer and a root-running
+  `zyrid`; hard non-root startup refusal remains part of later service
+  hardening.
+- The root-only `StartControlJob` diagnostic operation remains for job
+  substrate regression coverage and is not exposed by the CLI.
+
+Relevant tests and how to rerun them:
+
+From the `c10s` host, run the complete Rust 1.89 gate:
+
+```console
+cd /home/fge/Source/zyri_codex_work
+RUSTUP_TOOLCHAIN=1.89.0 make check
+```
+
+The M04 suite covers pure validation and inverse planning, unchanged-state
+no-op behavior, address/route/profile cleanup, selector changes, verification
+failure rollback, partial address and route failures, interruption rollback,
+unrelated-link concurrency, lease release, carrier activation identity and
+duplication, detached apply jobs, failed-plan non-commit, and idempotent
+re-apply. Real namespace tests cover link state, MTU, MAC, IPv4/IPv6 addresses,
+static routes, route rules, daemon apply/verify/commit, and managed-state
+cleanup.
+
+Targeted commands:
+
+```console
+RUSTUP_TOOLCHAIN=1.89.0 cargo test --package zyri-engine --all-targets
+RUSTUP_TOOLCHAIN=1.89.0 cargo test --package zyri-linux --all-targets
+RUSTUP_TOOLCHAIN=1.89.0 cargo test --package zyrid --test apply --all-features
+RUSTUP_TOOLCHAIN=1.89.0 python3 scripts/check_feature_matrix.py
 ```
 
 ## First Release Scope

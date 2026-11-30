@@ -1,0 +1,305 @@
+use std::{
+    env, fs,
+    net::{IpAddr, Ipv4Addr},
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Command as ProcessCommand,
+    sync::atomic::Ordering,
+    thread,
+    time::{Duration, Instant},
+};
+
+use zyri_client::Client;
+use zyri_model::{
+    DESIRED_STATE_VERSION, DesiredState, InterfaceKind, InterfaceProfile,
+    IpFamily, IpPrefix, LinkSelector, StaticRoute, StaticRule,
+};
+use zyri_proto::{Command, JobId, JobState, ReplyPayload};
+use zyrid::{Daemon, DaemonConfig};
+
+const CHILD_ENV: &str = "ZYRI_M04_APPLY_CHILD";
+const TEST_NAME: &str = "apply_is_transactional_and_idempotent";
+
+#[test]
+fn apply_is_transactional_and_idempotent() {
+    if env::var_os(CHILD_ENV).is_none() {
+        run_in_network_namespace();
+        return;
+    }
+
+    let directory =
+        PathBuf::from(format!("/tmp/zyri-m04-{}", std::process::id()));
+    fs::create_dir(&directory).expect("create control directory");
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
+        .expect("set control directory permissions");
+    let socket = directory.join("control.sock");
+    let daemon = Daemon::bind(
+        DaemonConfig {
+            socket_path: socket.clone(),
+            ..DaemonConfig::default()
+        },
+        zyrid::enabled_features(),
+    )
+    .expect("bind daemon");
+    let stop = daemon.stop_handle();
+    let daemon_thread = thread::spawn(move || daemon.run());
+    wait_for_socket(&socket);
+
+    let desired = configuration();
+    let mut client = Client::connect(&socket).expect("connect client");
+    let missing = start_apply(&mut client, missing_configuration());
+    let missing = wait_for_job(&mut client, missing);
+    assert_eq!(missing.state, JobState::Failed);
+    assert_eq!(
+        missing.error.expect("missing-link error").code(),
+        zyri_model::ErrorCode::DependencyUnavailable
+    );
+    assert_eq!(
+        execute(&mut client, Command::ShowConfig),
+        ReplyPayload::DesiredConfiguration {
+            revision: 0,
+            configuration: None,
+        }
+    );
+
+    let job = start_apply(&mut client, desired.clone());
+    let job = wait_for_job(&mut client, job);
+    assert_eq!(
+        job.state,
+        JobState::Succeeded,
+        "apply failed: {:?}",
+        job.error
+    );
+    assert_eq!(
+        job.stages,
+        [
+            "queued", "prepare", "execute", "verify", "rollback", "finalize",
+            "complete"
+        ]
+    );
+
+    let shown = execute(&mut client, Command::ShowConfig);
+    let ReplyPayload::DesiredConfiguration {
+        revision,
+        configuration: Some(shown),
+    } = shown
+    else {
+        panic!("unexpected configuration reply");
+    };
+    assert_eq!(revision, 1);
+    assert_eq!(shown, desired);
+
+    let repeated = start_apply(&mut client, desired.clone());
+    let repeated = wait_for_job(&mut client, repeated);
+    assert_eq!(
+        repeated.state,
+        JobState::Succeeded,
+        "idempotent apply failed: {:?}",
+        repeated.error
+    );
+    let (revision, _) = match execute(&mut client, Command::ShowConfig) {
+        ReplyPayload::DesiredConfiguration {
+            revision,
+            configuration,
+        } => (revision, configuration),
+        _ => panic!("unexpected configuration reply"),
+    };
+    assert_eq!(revision, 1, "unchanged apply must not change revision");
+
+    let status = match execute(
+        &mut client,
+        Command::Status {
+            include_secrets: false,
+            fresh: true,
+        },
+    ) {
+        ReplyPayload::Status { status } => status,
+        _ => panic!("unexpected status reply"),
+    };
+    let observed = status.observed.expect("fresh observation");
+    assert!(observed.addresses.iter().any(|address| {
+        address.address == IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))
+            && address.prefix_len == 32
+    }));
+    assert!(observed.routes.iter().any(|route| {
+        route.id.table == 100
+            && route.id.family == IpFamily::Ipv4
+            && route.destination.is_some_and(|destination| {
+                destination.address == IpAddr::V4(Ipv4Addr::new(203, 0, 113, 0))
+                    && destination.prefix_len == 24
+            })
+    }));
+    assert!(observed.rules.iter().any(|rule| {
+        rule.id.priority == Some(4242)
+            && rule.id.table == 100
+            && rule.action == "to_table"
+    }));
+
+    let empty = DesiredState::empty();
+    let cleanup = start_apply(&mut client, empty.clone());
+    let cleanup = wait_for_job(&mut client, cleanup);
+    assert_eq!(
+        cleanup.state,
+        JobState::Succeeded,
+        "cleanup apply failed: {:?}",
+        cleanup.error
+    );
+
+    let status = match execute(
+        &mut client,
+        Command::Status {
+            include_secrets: false,
+            fresh: true,
+        },
+    ) {
+        ReplyPayload::Status { status } => status,
+        _ => panic!("unexpected status reply"),
+    };
+    let observed = status.observed.expect("fresh observation");
+    assert!(!observed.addresses.iter().any(|address| {
+        address.address == IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))
+            && address.prefix_len == 32
+    }));
+    assert!(!observed.routes.iter().any(|route| {
+        route.id.table == 100
+            && route.destination.is_some_and(|destination| {
+                destination.address == IpAddr::V4(Ipv4Addr::new(203, 0, 113, 0))
+                    && destination.prefix_len == 24
+            })
+    }));
+    assert!(!observed.rules.iter().any(|rule| {
+        rule.id.priority == Some(4242) && rule.id.table == 100
+    }));
+
+    stop.store(true, Ordering::Release);
+    daemon_thread
+        .join()
+        .expect("daemon thread")
+        .expect("daemon lifecycle");
+    let _ = fs::remove_dir_all(directory);
+}
+
+fn missing_configuration() -> DesiredState {
+    let mut desired = configuration();
+    desired.profiles[0].selector = LinkSelector::Name("m04missing".to_owned());
+    desired
+}
+
+fn configuration() -> DesiredState {
+    let address =
+        IpPrefix::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)), 32)
+            .expect("address");
+    let destination =
+        IpPrefix::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 0)), 24)
+            .expect("destination");
+    DesiredState {
+        version: DESIRED_STATE_VERSION,
+        profiles: vec![InterfaceProfile {
+            id: "loopback".to_owned(),
+            selector: LinkSelector::Name("lo".to_owned()),
+            kind: InterfaceKind::Loopback,
+            up: true,
+            auto_connect: false,
+            mtu: None,
+            mac_address: None,
+            addresses: vec![address],
+        }],
+        routes: vec![StaticRoute {
+            profile: "loopback".to_owned(),
+            destination: Some(destination),
+            gateway: None,
+            preferred_source: None,
+            table: 100,
+            metric: Some(42),
+        }],
+        rules: vec![StaticRule {
+            profile: Some("loopback".to_owned()),
+            family: IpFamily::Ipv4,
+            priority: Some(4242),
+            table: 100,
+            source: Some(destination),
+            destination: None,
+            iifname: None,
+            oifname: None,
+            fwmark: None,
+            fwmask: None,
+        }],
+    }
+}
+
+fn start_apply(client: &mut Client, configuration: DesiredState) -> JobId {
+    match execute(
+        client,
+        Command::Apply {
+            configuration,
+            job_deadline_ms: 30_000,
+        },
+    ) {
+        ReplyPayload::Job { job } => job.id,
+        _ => panic!("apply did not return a job"),
+    }
+}
+
+fn wait_for_job(client: &mut Client, job_id: JobId) -> zyri_proto::JobDetails {
+    match execute(client, Command::WaitForJob { job_id }) {
+        ReplyPayload::Job { job } => job,
+        _ => panic!("wait did not return a job"),
+    }
+}
+
+fn execute(client: &mut Client, command: Command) -> ReplyPayload {
+    client.execute(command, 30_000).expect("client command")
+}
+
+fn wait_for_socket(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if path.exists() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    panic!("control socket {} did not appear", path.display());
+}
+
+fn run_in_network_namespace() {
+    let executable = env::current_exe().expect("current test executable");
+    let mut command = if effective_uid() == 0 {
+        let mut command = ProcessCommand::new("unshare");
+        command.env(CHILD_ENV, "1");
+        command.args([
+            "--net",
+            "--fork",
+            executable.to_str().expect("UTF-8 test executable"),
+            "--exact",
+            TEST_NAME,
+            "--nocapture",
+        ]);
+        command
+    } else {
+        let mut command = ProcessCommand::new("sudo");
+        command.args([
+            "-n",
+            "env",
+            "ZYRI_M04_APPLY_CHILD=1",
+            "unshare",
+            "--net",
+            "--fork",
+            executable.to_str().expect("UTF-8 test executable"),
+            "--exact",
+            TEST_NAME,
+            "--nocapture",
+        ]);
+        command
+    };
+    let status = command.status().expect("launch network-namespace test");
+    assert!(
+        status.success(),
+        "network-namespace child failed with {status}"
+    );
+}
+
+fn effective_uid() -> u32 {
+    // SAFETY: `geteuid` has no preconditions and does not mutate process state.
+    unsafe { libc::geteuid() }
+}

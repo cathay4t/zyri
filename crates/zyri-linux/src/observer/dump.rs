@@ -15,6 +15,7 @@ use rtnetlink::{
         link::{LinkAttribute, LinkFlags, LinkMessage, Prop, State},
         route::{
             RouteAddress, RouteAttribute, RouteMessage, RouteScope, RouteType,
+            RouteVia,
         },
         rule::{RuleAction, RuleAttribute, RuleMessage},
     },
@@ -439,6 +440,12 @@ fn normalize_route(
             }
             RouteAttribute::Gateway(address) => {
                 gateway = route_address_value(address);
+            }
+            RouteAttribute::Via(RouteVia::Inet(address)) => {
+                gateway = Some(IpAddr::V4(*address));
+            }
+            RouteAttribute::Via(RouteVia::Inet6(address)) => {
+                gateway = Some(IpAddr::V6(*address));
             }
             RouteAttribute::PrefSource(address) => {
                 source = route_address_value(address);

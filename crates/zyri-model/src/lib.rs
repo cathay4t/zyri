@@ -1,9 +1,15 @@
 #![forbid(unsafe_code)]
 //! Shared state and error contracts for Zyri.
 
+mod desired;
 mod error;
 mod observed;
 
+pub use desired::{
+    DESIRED_STATE_VERSION, DesiredState, InterfaceKind, InterfaceProfile,
+    MAIN_ROUTE_TABLE, StaticRoute, StaticRule, format_mac_address,
+    parse_mac_address,
+};
 pub use error::{Error, ErrorCause, ErrorCode, ErrorContext, Retryability};
 pub use observed::{
     AddressId, IpFamily, IpPrefix, LinkId, LinkIncarnation, LinkSelector,
@@ -33,7 +39,7 @@ pub struct ContractVersion(u16);
 
 impl ContractVersion {
     /// The model contract implemented by this crate.
-    pub const CURRENT: Self = Self(2);
+    pub const CURRENT: Self = Self(3);
 
     /// Constructs a contract version from its wire value.
     #[must_use]
@@ -65,7 +71,7 @@ mod tests {
         let decoded: ContractVersion =
             serde_json::from_str(&json).expect("deserialize version");
 
-        assert_eq!(json, "2");
+        assert_eq!(json, "3");
         assert_eq!(decoded, ContractVersion::CURRENT);
     }
 }

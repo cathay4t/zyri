@@ -1,9 +1,10 @@
-//! Bounded control-plane job execution.
+//! Bounded detached job execution for control and network operations.
 
 use std::{
     collections::BTreeMap,
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Condvar, Mutex, MutexGuard,
+        Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
     },
@@ -17,11 +18,22 @@ use zyri_proto::{
     JobSummary,
 };
 
-const JOB_STAGES: [&str; 5] =
-    ["queued", "prepare", "execute", "verify", "finalize"];
+/// Stages reported by the control-plane-only diagnostic job.
+pub const CONTROL_JOB_STAGES: &[&str] = &[
+    "queued", "prepare", "execute", "verify", "finalize", "complete",
+];
+
+/// Stages reported by a network apply transaction.
+#[cfg(feature = "core-network")]
+pub const APPLY_JOB_STAGES: &[&str] = &[
+    "queued", "prepare", "execute", "verify", "rollback", "finalize",
+    "complete",
+];
+
 const DEADLINE_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const MAX_CONTROL_JOB_DEADLINE_MS: u64 = 120_000;
 const MAX_CONTROL_JOB_STAGE_DELAY_MS: u64 = 5_000;
+const MAX_JOB_DEADLINE_MS: u64 = 120_000;
 const MAX_RETAINED_JOBS: usize = 256;
 
 /// Capacity and worker-count policy for the job manager.
@@ -42,16 +54,10 @@ impl Default for JobManagerConfig {
     }
 }
 
-/// Control-plane-only job specification. No kernel work is performed.
-#[derive(Debug, Clone)]
-struct ControlJobSpec {
-    stage_delay: Duration,
-    deadline: Duration,
-}
-
 #[derive(Debug)]
 struct Job {
-    spec: ControlJobSpec,
+    deadline: Duration,
+    stages: Vec<String>,
     state: JobState,
     stage: String,
     attempts: u8,
@@ -59,7 +65,7 @@ struct Job {
     updated_at: Instant,
     expires_at: Instant,
     error: Option<Error>,
-    cancel: std::sync::Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
 }
 
 impl Job {
@@ -68,11 +74,11 @@ impl Job {
             id,
             state: self.state,
             stage: self.stage.clone(),
-            stages: JOB_STAGES.iter().map(ToString::to_string).collect(),
+            stages: self.stages.clone(),
             attempts: self.attempts,
             created_at_ms: elapsed_ms(epoch, self.created_at),
             updated_at_ms: elapsed_ms(epoch, self.updated_at),
-            deadline_ms: duration_ms(self.spec.deadline),
+            deadline_ms: duration_ms(self.deadline),
             error: self.error.clone(),
         }
     }
@@ -88,11 +94,12 @@ impl Job {
     }
 }
 
-#[derive(Debug, Clone)]
+type JobTask =
+    Box<dyn FnOnce(&JobContext) -> Result<(), Error> + Send + 'static>;
+
 struct Assignment {
     id: JobId,
-    spec: ControlJobSpec,
-    cancel: std::sync::Arc<AtomicBool>,
+    task: JobTask,
 }
 
 /// Small event emitted when a job changes state or stage.
@@ -133,10 +140,9 @@ impl Shared {
     }
 }
 
-/// Bounded staged job manager. Jobs are detached from client connections and
-/// continue after a client disconnect unless explicitly cancelled.
+/// Bounded detached job manager.
 pub struct JobManager {
-    shared: std::sync::Arc<Shared>,
+    shared: Arc<Shared>,
     sender: Option<SyncSender<Assignment>>,
     workers: Vec<JoinHandle<()>>,
     config: JobManagerConfig,
@@ -163,14 +169,14 @@ impl JobManager {
         }
         if config.event_capacity == 0 {
             return Err(invalid_request(
-                "event capacity must be greater than zero",
+                "job event capacity must be greater than zero",
             ));
         }
         let (job_sender, job_receiver) =
             mpsc::sync_channel(config.queue_capacity);
         let (event_sender, event_receiver) =
             mpsc::sync_channel(config.event_capacity);
-        let shared = std::sync::Arc::new(Shared {
+        let shared = Arc::new(Shared {
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
             event_sender,
@@ -179,11 +185,11 @@ impl JobManager {
             shutting_down: AtomicBool::new(false),
             epoch: Instant::now(),
         });
-        let receiver = std::sync::Arc::new(Mutex::new(job_receiver));
+        let receiver = Arc::new(Mutex::new(job_receiver));
         let mut workers = Vec::with_capacity(config.worker_count);
         for index in 0..config.worker_count {
-            let worker_shared = std::sync::Arc::clone(&shared);
-            let receiver = std::sync::Arc::clone(&receiver);
+            let worker_shared = Arc::clone(&shared);
+            let receiver = Arc::clone(&receiver);
             let worker = thread::Builder::new()
                 .name(format!("zyrid-job-{index}"))
                 .spawn(move || worker_loop(&worker_shared, &receiver));
@@ -202,7 +208,6 @@ impl JobManager {
                 }
             }
         }
-
         Ok(Self {
             shared,
             sender: Some(job_sender),
@@ -217,8 +222,7 @@ impl JobManager {
         self.config
     }
 
-    /// Enqueues a staged control job. Queue saturation is returned as a typed
-    /// retryable error.
+    /// Enqueues a staged control-plane-only diagnostic job.
     pub fn start_control_job(
         &self,
         stage_delay_ms: u64,
@@ -237,13 +241,54 @@ impl JobManager {
                  {MAX_CONTROL_JOB_DEADLINE_MS} ms"
             )));
         }
+        let stage_delay = Duration::from_millis(stage_delay_ms);
+        self.start_job(job_deadline_ms, CONTROL_JOB_STAGES, move |context| {
+            for stage in CONTROL_JOB_STAGES
+                .iter()
+                .skip(1)
+                .take(CONTROL_JOB_STAGES.len() - 2)
+            {
+                context.stage(stage)?;
+                wait_stage(context, stage_delay)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Enqueues any detached operation with an explicit stage contract.
+    pub(crate) fn start_job<F>(
+        &self,
+        job_deadline_ms: u64,
+        stages: &[&str],
+        task: F,
+    ) -> Result<JobDetails, Error>
+    where
+        F: FnOnce(&JobContext) -> Result<(), Error> + Send + 'static,
+    {
+        if job_deadline_ms == 0 || job_deadline_ms > MAX_JOB_DEADLINE_MS {
+            return Err(invalid_request(format!(
+                "job deadline must be between 1 and {MAX_JOB_DEADLINE_MS} ms"
+            )));
+        }
+        if stages.is_empty() || stages[0] != "queued" {
+            return Err(invalid_request("job stages must begin with queued"));
+        }
+        let mut unique = BTreeMap::new();
+        for stage in stages {
+            if stage.is_empty() || stage.chars().any(char::is_control) {
+                return Err(invalid_request(
+                    "job stage names must be non-empty printable text",
+                ));
+            }
+            unique.insert(*stage, ());
+        }
+        if unique.len() != stages.len() {
+            return Err(invalid_request("job stage names must be unique"));
+        }
 
         let now = Instant::now();
-        let spec = ControlJobSpec {
-            stage_delay: Duration::from_millis(stage_delay_ms),
-            deadline: Duration::from_millis(job_deadline_ms),
-        };
-        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let deadline = Duration::from_millis(job_deadline_ms);
+        let cancel = Arc::new(AtomicBool::new(false));
         let (id, assignment, details) = {
             let mut state = self.shared.lock_state();
             if state.jobs.len() >= MAX_RETAINED_JOBS {
@@ -269,19 +314,27 @@ impl JobManager {
             }
             let id = JobId::new(state.next_job_id);
             let job = Job {
-                spec: spec.clone(),
+                deadline,
+                stages: stages.iter().map(ToString::to_string).collect(),
                 state: JobState::Queued,
-                stage: JOB_STAGES[0].to_owned(),
+                stage: "queued".to_owned(),
                 attempts: 0,
                 created_at: now,
                 updated_at: now,
-                expires_at: now + spec.deadline,
+                expires_at: now + deadline,
                 error: None,
-                cancel: std::sync::Arc::clone(&cancel),
+                cancel: Arc::clone(&cancel),
             };
             let details = job.details(id, self.shared.epoch);
             state.jobs.insert(id, job);
-            (id, Assignment { id, spec, cancel }, details)
+            (
+                id,
+                Assignment {
+                    id,
+                    task: Box::new(task),
+                },
+                details,
+            )
         };
 
         let sender = self
@@ -350,7 +403,6 @@ impl JobManager {
     }
 
     /// Waits until a job is terminal or the caller's wait deadline expires.
-    /// The job remains detached and continues when the wait times out.
     pub fn wait(
         &self,
         id: JobId,
@@ -431,18 +483,7 @@ impl JobManager {
                 job.state = JobState::Cancelled;
                 job.stage = "cancelled".to_owned();
                 job.updated_at = Instant::now();
-                job.error = Some(
-                    Error::new(
-                        ErrorCode::Cancelled,
-                        format!("job {id} was cancelled"),
-                        Retryability::Never,
-                    )
-                    .with_context(
-                        ErrorContext::default()
-                            .with_operation("cancel")
-                            .with_job_id(id.to_string()),
-                    ),
-                );
+                job.error = Some(cancelled_error(id, "cancel"));
                 let details = job.details(id, self.shared.epoch);
                 self.shared.changed.notify_all();
                 self.shared.publish(RuntimeEvent {
@@ -489,6 +530,91 @@ impl JobManager {
     }
 }
 
+/// Runtime context passed to one detached job task.
+pub struct JobContext {
+    shared: Arc<Shared>,
+    id: JobId,
+    deadline: Instant,
+    cancel: Arc<AtomicBool>,
+}
+
+impl JobContext {
+    /// Returns the job identifier.
+    #[must_use]
+    #[cfg_attr(not(feature = "core-network"), allow(dead_code))]
+    pub const fn id(&self) -> JobId {
+        self.id
+    }
+
+    /// Returns the absolute job deadline.
+    #[must_use]
+    #[cfg_attr(not(feature = "core-network"), allow(dead_code))]
+    pub const fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    /// Changes the current stage.
+    pub fn stage(&self, stage: &str) -> Result<(), Error> {
+        self.check_active("stage")?;
+        let mut state = self.shared.lock_state();
+        let Some(job) = state.jobs.get_mut(&self.id) else {
+            return Err(cancelled_error(self.id, "stage"));
+        };
+        if job.state != JobState::Running || self.cancel.load(Ordering::Acquire)
+        {
+            return Err(cancelled_error(self.id, "stage"));
+        }
+        if !job.stages.iter().any(|declared| declared == stage) {
+            return Err(invalid_request(format!(
+                "job {} does not declare stage {stage:?}",
+                self.id
+            )));
+        }
+        job.stage = stage.to_owned();
+        job.updated_at = Instant::now();
+        let event = RuntimeEvent {
+            job_id: self.id,
+            state: job.state,
+            stage: stage.to_owned(),
+        };
+        self.shared.changed.notify_all();
+        drop(state);
+        self.shared.publish(event);
+        Ok(())
+    }
+
+    /// Returns whether cancellation was requested.
+    #[must_use]
+    #[cfg_attr(not(feature = "core-network"), allow(dead_code))]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+            || self.shared.shutting_down.load(Ordering::Acquire)
+    }
+
+    /// Returns a typed error if cancellation or the deadline stopped the job.
+    pub fn check_active(&self, operation: &str) -> Result<(), Error> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(cancelled_error(self.id, operation));
+        }
+        if self.shared.shutting_down.load(Ordering::Acquire) {
+            return Err(Error::new(
+                ErrorCode::Cancelled,
+                "daemon shutdown interrupted the job",
+                Retryability::AfterExternalChange,
+            )
+            .with_context(
+                ErrorContext::default()
+                    .with_operation(operation)
+                    .with_job_id(self.id.to_string()),
+            ));
+        }
+        if Instant::now() >= self.deadline {
+            return Err(timeout_error(self.id));
+        }
+        Ok(())
+    }
+}
+
 impl Drop for JobManager {
     fn drop(&mut self) {
         self.shared.shutting_down.store(true, Ordering::Release);
@@ -500,7 +626,7 @@ impl Drop for JobManager {
     }
 }
 
-fn worker_loop(shared: &Shared, receiver: &Mutex<Receiver<Assignment>>) {
+fn worker_loop(shared: &Arc<Shared>, receiver: &Mutex<Receiver<Assignment>>) {
     loop {
         let assignment = {
             let receiver = receiver
@@ -518,11 +644,9 @@ fn worker_loop(shared: &Shared, receiver: &Mutex<Receiver<Assignment>>) {
     }
 }
 
-fn run_job(shared: &Shared, assignment: Assignment) {
-    if assignment.cancel.load(Ordering::Acquire) {
-        return;
-    }
-    if !begin_job(shared, assignment.id) {
+fn run_job(shared: &Arc<Shared>, assignment: Assignment) {
+    let cancel = begin_job(shared, assignment.id);
+    let Some(cancel) = cancel else {
         let expired = {
             let state = shared.lock_state();
             state.jobs.get(&assignment.id).is_some_and(|job| {
@@ -539,41 +663,44 @@ fn run_job(shared: &Shared, assignment: Assignment) {
             );
         }
         return;
-    }
-
-    for stage in JOB_STAGES.iter().skip(1) {
-        if !set_stage(shared, assignment.id, stage) {
-            return;
-        }
-        match wait_stage(shared, &assignment) {
-            WaitResult::Elapsed => {}
-            WaitResult::Cancelled => return,
-            WaitResult::TimedOut => {
-                finish_job(
-                    shared,
-                    assignment.id,
-                    JobState::TimedOut,
-                    Some(timeout_error(assignment.id)),
-                );
-                return;
-            }
-            WaitResult::Shutdown => return,
-        }
-    }
-
-    finish_job(shared, assignment.id, JobState::Succeeded, None);
+    };
+    let deadline = {
+        let state = shared.lock_state();
+        state
+            .jobs
+            .get(&assignment.id)
+            .map_or(Instant::now(), |job| job.expires_at)
+    };
+    let context = JobContext {
+        shared: Arc::clone(shared),
+        id: assignment.id,
+        deadline,
+        cancel,
+    };
+    let result = catch_unwind(AssertUnwindSafe(|| (assignment.task)(&context)));
+    let (state, error) = match result {
+        Ok(Ok(())) => (JobState::Succeeded, None),
+        Ok(Err(error)) => (terminal_state_for_error(error.code()), Some(error)),
+        Err(_) => (
+            JobState::Failed,
+            Some(Error::new(
+                ErrorCode::Internal,
+                "job task panicked",
+                Retryability::Never,
+            )),
+        ),
+    };
+    finish_job(shared, assignment.id, state, error);
 }
 
-fn begin_job(shared: &Shared, id: JobId) -> bool {
+fn begin_job(shared: &Shared, id: JobId) -> Option<Arc<AtomicBool>> {
     let mut state = shared.lock_state();
-    let Some(job) = state.jobs.get_mut(&id) else {
-        return false;
-    };
+    let job = state.jobs.get_mut(&id)?;
     if job.state != JobState::Queued
         || job.cancel.load(Ordering::Acquire)
         || Instant::now() >= job.expires_at
     {
-        return false;
+        return None;
     }
     job.state = JobState::Running;
     job.attempts = 1;
@@ -583,60 +710,19 @@ fn begin_job(shared: &Shared, id: JobId) -> bool {
         state: job.state,
         stage: job.stage.clone(),
     };
+    let cancel = Arc::clone(&job.cancel);
     shared.publish(event);
     shared.changed.notify_all();
-    true
+    Some(cancel)
 }
 
-fn set_stage(shared: &Shared, id: JobId, stage: &str) -> bool {
-    let mut state = shared.lock_state();
-    let Some(job) = state.jobs.get_mut(&id) else {
-        return false;
-    };
-    if job.state != JobState::Running || job.cancel.load(Ordering::Acquire) {
-        return false;
-    }
-    job.stage = stage.to_owned();
-    job.updated_at = Instant::now();
-    let event = RuntimeEvent {
-        job_id: id,
-        state: job.state,
-        stage: job.stage.clone(),
-    };
-    shared.publish(event);
-    shared.changed.notify_all();
-    true
-}
-
-enum WaitResult {
-    Elapsed,
-    Cancelled,
-    TimedOut,
-    Shutdown,
-}
-
-fn wait_stage(shared: &Shared, assignment: &Assignment) -> WaitResult {
+fn wait_stage(context: &JobContext, duration: Duration) -> Result<(), Error> {
     let started = Instant::now();
-    while started.elapsed() < assignment.spec.stage_delay {
-        if shared.shutting_down.load(Ordering::Acquire) {
-            return WaitResult::Shutdown;
-        }
-        if assignment.cancel.load(Ordering::Acquire) {
-            return WaitResult::Cancelled;
-        }
-        let now = Instant::now();
-        {
-            let state = shared.lock_state();
-            let Some(job) = state.jobs.get(&assignment.id) else {
-                return WaitResult::Cancelled;
-            };
-            if now >= job.expires_at {
-                return WaitResult::TimedOut;
-            }
-        }
+    while started.elapsed() < duration {
+        context.check_active("execute")?;
         thread::sleep(DEADLINE_POLL_INTERVAL);
     }
-    WaitResult::Elapsed
+    Ok(())
 }
 
 fn finish_job(
@@ -657,13 +743,34 @@ fn finish_job(
         return;
     }
     if job.state.is_terminal() {
+        if terminal == JobState::Failed
+            && error
+                .as_ref()
+                .is_some_and(|error| error.code() == ErrorCode::StateCorrupt)
+            && job.state != JobState::Failed
+        {
+            job.state = JobState::Failed;
+            job.stage = "rollback_failed".to_owned();
+            job.updated_at = Instant::now();
+            job.error = error;
+            let event = RuntimeEvent {
+                job_id: id,
+                state: job.state,
+                stage: job.stage.clone(),
+            };
+            shared.changed.notify_all();
+            drop(state);
+            shared.publish(event);
+        }
         return;
     }
     job.state = terminal;
     job.stage = match terminal {
         JobState::Succeeded => "complete",
         JobState::TimedOut => "timed_out",
-        _ => "failed",
+        JobState::Cancelled => "cancelled",
+        JobState::Failed => "failed",
+        JobState::Queued | JobState::Running => "failed",
     }
     .to_owned();
     job.updated_at = Instant::now();
@@ -676,6 +783,14 @@ fn finish_job(
     shared.changed.notify_all();
     drop(state);
     shared.publish(event);
+}
+
+fn terminal_state_for_error(code: ErrorCode) -> JobState {
+    match code {
+        ErrorCode::Cancelled => JobState::Cancelled,
+        ErrorCode::Timeout => JobState::TimedOut,
+        _ => JobState::Failed,
+    }
 }
 
 fn expire_jobs(state: &mut State) -> Vec<RuntimeEvent> {
@@ -691,6 +806,7 @@ fn expire_job(job: &mut Job, id: JobId, now: Instant) -> Option<RuntimeEvent> {
     if job.state.is_terminal() || now < job.expires_at {
         return None;
     }
+    job.cancel.store(true, Ordering::Release);
     job.state = JobState::TimedOut;
     job.stage = "timed_out".to_owned();
     job.updated_at = now;
@@ -711,6 +827,19 @@ fn timeout_error(id: JobId) -> Error {
     .with_context(
         ErrorContext::default()
             .with_operation("execute_job")
+            .with_job_id(id.to_string()),
+    )
+}
+
+fn cancelled_error(id: JobId, operation: &str) -> Error {
+    Error::new(
+        ErrorCode::Cancelled,
+        format!("job {id} was cancelled"),
+        Retryability::Never,
+    )
+    .with_context(
+        ErrorContext::default()
+            .with_operation(operation)
             .with_job_id(id.to_string()),
     )
 }
@@ -743,13 +872,16 @@ fn duration_ms(duration: Duration) -> u64 {
 #[cfg(test)]
 mod tests {
     use std::{
+        sync::mpsc,
         thread,
         time::{Duration, Instant},
     };
 
-    use zyri_model::ErrorCode;
+    use zyri_model::{Error, ErrorCode, Retryability};
     use zyri_proto::JobState;
 
+    #[cfg(feature = "core-network")]
+    use super::APPLY_JOB_STAGES;
     use super::{JobManager, JobManagerConfig};
 
     fn manager(workers: usize, queue: usize) -> JobManager {
@@ -790,10 +922,40 @@ mod tests {
         assert_eq!(completed.stage, "complete");
         assert_eq!(
             completed.stages,
-            ["queued", "prepare", "execute", "verify", "finalize"]
+            [
+                "queued", "prepare", "execute", "verify", "finalize",
+                "complete"
+            ]
         );
         assert_eq!(completed.attempts, 1);
         assert!(completed.error.is_none());
+    }
+
+    #[test]
+    #[cfg(feature = "core-network")]
+    fn custom_apply_job_reports_declared_stages_and_error() {
+        let manager = manager(1, 4);
+        let job = manager
+            .start_job(2_000, APPLY_JOB_STAGES, |context| {
+                context.stage("prepare")?;
+                context.stage("execute")?;
+                Err(zyri_model::Error::new(
+                    ErrorCode::Conflict,
+                    "injected apply failure",
+                    zyri_model::Retryability::Never,
+                ))
+            })
+            .expect("start apply job");
+        let completed = manager
+            .wait(job.id, Duration::from_secs(2))
+            .expect("terminal");
+        assert_eq!(completed.state, JobState::Failed);
+        assert_eq!(completed.stage, "failed");
+        assert_eq!(
+            completed.error.expect("apply error").code(),
+            ErrorCode::Conflict
+        );
+        assert!(completed.stages.contains(&"rollback".to_owned()));
     }
 
     #[test]
@@ -821,6 +983,29 @@ mod tests {
             };
             assert_eq!(error.code(), ErrorCode::InvalidRequest);
         }
+    }
+
+    #[test]
+    fn duplicate_or_undeclared_stages_are_rejected() {
+        let manager = manager(1, 4);
+        let error = manager
+            .start_job(2_000, &["queued", "queued"], |_| Ok(()))
+            .expect_err("duplicate stages");
+        assert_eq!(error.code(), ErrorCode::InvalidRequest);
+
+        let job = manager
+            .start_job(2_000, &["queued", "complete"], |context| {
+                context.stage("missing")
+            })
+            .expect("job");
+        let completed = manager
+            .wait(job.id, Duration::from_secs(2))
+            .expect("terminal");
+        assert_eq!(completed.state, JobState::Failed);
+        assert_eq!(
+            completed.error.expect("stage error").code(),
+            ErrorCode::InvalidRequest
+        );
     }
 
     #[test]
@@ -919,6 +1104,49 @@ mod tests {
                 .iter()
                 .all(|event| event.state != JobState::Running)
         );
+    }
+
+    #[test]
+    fn rollback_failure_upgrades_a_cancelled_job_to_failed() {
+        let manager = manager(1, 4);
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let job = manager
+            .start_job(
+                2_000,
+                &["queued", "execute", "complete"],
+                move |_context| {
+                    started_tx.send(()).expect("signal started");
+                    release_rx.recv().expect("wait for cancellation");
+                    Err(Error::new(
+                        ErrorCode::StateCorrupt,
+                        "rollback failed",
+                        Retryability::AfterExternalChange,
+                    ))
+                },
+            )
+            .expect("start job");
+        started_rx.recv().expect("job started");
+        manager.cancel(job.id).expect("cancel job");
+        release_tx.send(()).expect("release job");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let job = manager.status(job.id).expect("job status");
+            if job.state == JobState::Failed {
+                assert_eq!(job.stage, "rollback_failed");
+                assert_eq!(
+                    job.error.expect("rollback error").code(),
+                    ErrorCode::StateCorrupt
+                );
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "rollback failure did not upgrade job state"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]

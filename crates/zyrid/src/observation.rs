@@ -1,3 +1,5 @@
+#[cfg(feature = "core-network")]
+use std::sync::Arc;
 use std::time::Duration;
 
 use zyri_model::{Error, ObservationHealth, ObservedSnapshot};
@@ -7,7 +9,7 @@ use zyri_model::{ErrorCode, Retryability};
 /// Feature-gated bridge between the control plane and Linux observation.
 pub(crate) struct ObservationService {
     #[cfg(feature = "core-network")]
-    inner: zyri_linux::ObserverHandle,
+    inner: Arc<zyri_linux::ObserverHandle>,
 }
 
 impl ObservationService {
@@ -15,9 +17,9 @@ impl ObservationService {
         #[cfg(feature = "core-network")]
         {
             Ok(Self {
-                inner: zyri_linux::ObserverHandle::start(
+                inner: Arc::new(zyri_linux::ObserverHandle::start(
                     zyri_linux::ObserverConfig::default(),
-                )?,
+                )?),
             })
         }
         #[cfg(not(feature = "core-network"))]
@@ -60,5 +62,14 @@ impl ObservationService {
                 Retryability::Never,
             ))
         }
+    }
+
+    #[cfg(feature = "core-network")]
+    pub(crate) fn wait_for_change(
+        &self,
+        generation: u64,
+        timeout: Duration,
+    ) -> Result<ObservedSnapshot, Error> {
+        self.inner.wait_for_change(generation, timeout)
     }
 }

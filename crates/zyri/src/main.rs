@@ -1,10 +1,20 @@
 #![forbid(unsafe_code)]
 
-use std::{path::PathBuf, process::ExitCode};
+use std::{
+    fs,
+    path::PathBuf,
+    process::ExitCode,
+    time::{Duration, Instant},
+};
 
 use zyri_client::Client;
-use zyri_model::{Error, ErrorCode, Retryability};
-use zyri_proto::{Command, DEFAULT_REQUEST_DEADLINE_MS, JobId};
+use zyri_model::{DesiredState, Error, ErrorCode, Retryability};
+use zyri_proto::{
+    Command, DEFAULT_REQUEST_DEADLINE_MS, JobId, MAX_FRAME_BYTES,
+    MAX_REQUEST_DEADLINE_MS, ReplyPayload,
+};
+
+const DEFAULT_JOB_DEADLINE_MS: u64 = 30_000;
 
 fn main() -> ExitCode {
     match run() {
@@ -20,8 +30,33 @@ fn run() -> Result<(), Error> {
     let Some(options) = parse_args(std::env::args_os().skip(1))? else {
         return Ok(());
     };
+    if matches!(&options.command, Command::WaitForJob { .. })
+        && (options.deadline_ms == 0
+            || options.deadline_ms > MAX_REQUEST_DEADLINE_MS)
+    {
+        return Err(invalid_argument(format!(
+            "wait deadline must be between 1 and \
+             {MAX_REQUEST_DEADLINE_MS} ms"
+        )));
+    }
     let mut client = Client::connect(&options.socket)?;
-    let payload = client.execute(options.command, options.deadline_ms)?;
+    let mut payload = match options.command {
+        Command::WaitForJob { job_id } => {
+            wait_for_job(&mut client, job_id, options.deadline_ms)?
+        }
+        command => client.execute(command, options.deadline_ms)?,
+    };
+    if let Some(wait_deadline_ms) = options.wait_after_start {
+        let job_id = match &payload {
+            ReplyPayload::Job { job } if !job.state.is_terminal() => job.id,
+            _ => {
+                return Err(invalid_argument(
+                    "apply did not create a running job",
+                ));
+            }
+        };
+        payload = wait_for_job(&mut client, job_id, wait_deadline_ms)?;
+    }
     let json = zyri_proto::to_json_pretty(&payload).map_err(|error| {
         invalid_argument(format!("serialize reply: {error}"))
     })?;
@@ -34,6 +69,7 @@ struct Options {
     socket: PathBuf,
     deadline_ms: u64,
     command: Command,
+    wait_after_start: Option<u64>,
 }
 
 fn parse_args(
@@ -41,6 +77,7 @@ fn parse_args(
 ) -> Result<Option<Options>, Error> {
     let mut socket = Client::default_socket_path();
     let mut deadline_ms = DEFAULT_REQUEST_DEADLINE_MS;
+    let mut wait_after_start = None;
 
     let command = loop {
         let Some(argument) = args.next() else {
@@ -115,6 +152,12 @@ fn parse_args(
             Command::Jobs
         }
         "job" => parse_job_command(args)?,
+        "apply" => {
+            let (command, wait) = parse_apply_command(args)?;
+            wait_after_start = wait;
+            command
+        }
+        "show" => parse_show_command(args)?,
         "cancel" => {
             let id = parse_job_id(&mut args, "cancel")?;
             require_no_arguments(args)?;
@@ -130,7 +173,136 @@ fn parse_args(
         socket,
         deadline_ms,
         command,
+        wait_after_start,
     }))
+}
+
+fn parse_apply_command(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<(Command, Option<u64>), Error> {
+    let mut file = None;
+    let mut wait = false;
+    let mut job_deadline_ms = DEFAULT_JOB_DEADLINE_MS;
+    while let Some(argument) = args.next() {
+        match argument.to_str() {
+            Some("--file") => {
+                if file.is_some() {
+                    return Err(invalid_argument(
+                        "apply accepts one configuration file",
+                    ));
+                }
+                file = Some(PathBuf::from(args.next().ok_or_else(|| {
+                    invalid_argument("--file requires a path")
+                })?));
+            }
+            Some("--wait") => wait = true,
+            Some("--job-timeout-ms") => {
+                let value = args.next().ok_or_else(|| {
+                    invalid_argument("--job-timeout-ms requires a value")
+                })?;
+                job_deadline_ms = value
+                    .to_str()
+                    .ok_or_else(|| {
+                        invalid_argument("job timeout must be UTF-8")
+                    })?
+                    .parse()
+                    .map_err(|_| {
+                        invalid_argument("job timeout must be an integer")
+                    })?;
+            }
+            Some(value) => {
+                return Err(invalid_argument(format!(
+                    "unknown apply argument {value:?}"
+                )));
+            }
+            None => return Err(invalid_argument("arguments must be UTF-8")),
+        }
+    }
+    let file =
+        file.ok_or_else(|| invalid_argument("apply requires --file PATH"))?;
+    let metadata = fs::metadata(&file).map_err(|error| {
+        Error::from_io(
+            format!("inspect configuration {}", file.display()),
+            &error,
+        )
+    })?;
+    if metadata.len() > MAX_FRAME_BYTES as u64 {
+        return Err(invalid_argument(format!(
+            "configuration {} exceeds the {MAX_FRAME_BYTES}-byte limit",
+            file.display()
+        )));
+    }
+    let bytes = fs::read(&file).map_err(|error| {
+        Error::from_io(format!("read configuration {}", file.display()), &error)
+    })?;
+    let configuration: DesiredState =
+        zyri_proto::from_json(&bytes).map_err(|error| {
+            invalid_argument(format!(
+                "invalid configuration {}: {error}",
+                file.display()
+            ))
+        })?;
+    Ok((
+        Command::Apply {
+            configuration,
+            job_deadline_ms,
+        },
+        wait.then_some(job_deadline_ms),
+    ))
+}
+
+fn wait_for_job(
+    client: &mut Client,
+    job_id: JobId,
+    wait_deadline_ms: u64,
+) -> Result<ReplyPayload, Error> {
+    let deadline =
+        Instant::now() + Duration::from_millis(wait_deadline_ms.max(1));
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Error::new(
+                ErrorCode::Timeout,
+                format!("waiting for job {job_id} exceeded its deadline"),
+                Retryability::AfterDelay,
+            ));
+        }
+        let request_ms = u64::try_from(remaining.as_millis())
+            .unwrap_or(u64::MAX)
+            .clamp(1, MAX_REQUEST_DEADLINE_MS);
+        match client.execute(Command::WaitForJob { job_id }, request_ms) {
+            Ok(payload) => {
+                if matches!(
+                    &payload,
+                    ReplyPayload::Job { job } if job.state.is_terminal()
+                ) {
+                    return Ok(payload);
+                }
+            }
+            Err(error)
+                if error.code() == ErrorCode::Timeout
+                    && remaining > Duration::from_millis(request_ms) => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn parse_show_command(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<Command, Error> {
+    match args
+        .next()
+        .and_then(|value| value.to_str().map(str::to_owned))
+    {
+        Some(value) if value == "--config" => {
+            require_no_arguments(args)?;
+            Ok(Command::ShowConfig)
+        }
+        Some(value) => {
+            Err(invalid_argument(format!("unknown show argument {value:?}")))
+        }
+        None => Err(invalid_argument("show requires --config")),
+    }
 }
 
 fn parse_job_command(
@@ -207,15 +379,16 @@ fn require_no_arguments(
 
 fn print_help() {
     println!(
-        "Usage: zyri [--socket PATH] [--timeout-ms N] COMMAND\n\n\
-         Commands:\n\
-           ping                       Check daemon connectivity\n\
-           status [--secrets] [--fresh]\n\
-                                      Show cached or freshly queried state\n\
-           capabilities               Show compiled and API capabilities\n\
-           jobs                       List jobs\n\
-           job status [--wait] ID     Show job status or wait for completion\n\
-           cancel ID                  Cancel a queued or running job (root)"
+        "Usage: zyri [--socket PATH] [--timeout-ms N] \
+         COMMAND\n\nCommands:\nping                       Check daemon \
+         connectivity\nstatus [--secrets] [--fresh]\nShow cached or freshly \
+         queried state\ncapabilities               Show compiled and API \
+         capabilities\njobs                       List jobs\njob status \
+         [--wait] ID     Show job status or wait for completion\napply --file \
+         PATH [--wait] [--job-timeout-ms N]\nApply a JSON desired \
+         configuration (root)\nshow --config              Show the current \
+         in-memory configuration\ncancel ID                  Cancel a queued \
+         or running job (root)"
     );
 }
 

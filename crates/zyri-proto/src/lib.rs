@@ -10,18 +10,18 @@ use serde::{
     Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned,
 };
 use zyri_model::{
-    ContractVersion, Error, ErrorCode, ObservationHealth, ObservedSnapshot,
-    Retryability,
+    ContractVersion, DesiredState, Error, ErrorCode, ObservationHealth,
+    ObservedSnapshot, Retryability,
 };
 
 /// Version of the wire protocol. It is independent of the model version.
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// Default control socket used by both binaries.
 pub const DEFAULT_SOCKET_PATH: &str = "/run/zyri/zyri.sock";
 
 /// Largest accepted or emitted frame body in bytes.
-pub const MAX_FRAME_BYTES: usize = 256 * 1024;
+pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
 /// Time allowed for the version handshake.
 pub const HANDSHAKE_TIMEOUT_MS: u64 = 2_000;
@@ -223,6 +223,13 @@ pub enum Command {
     Cancel {
         job_id: JobId,
     },
+    /// Validates and applies a complete desired configuration asynchronously.
+    Apply {
+        configuration: DesiredState,
+        job_deadline_ms: u64,
+    },
+    /// Returns the current in-memory desired configuration.
+    ShowConfig,
     /// Starts a control-plane-only staged job used to exercise the job
     /// substrate. It performs no kernel or interface work.
     StartControlJob {
@@ -241,6 +248,7 @@ impl Command {
                 include_secrets: true,
                 ..
             } | Self::Cancel { .. }
+                | Self::Apply { .. }
                 | Self::StartControlJob { .. }
         )
     }
@@ -256,6 +264,8 @@ impl Command {
             Self::JobStatus { .. } => "job_status",
             Self::WaitForJob { .. } => "wait_for_job",
             Self::Cancel { .. } => "cancel",
+            Self::Apply { .. } => "apply",
+            Self::ShowConfig => "show_config",
             Self::StartControlJob { .. } => "start_control_job",
         }
     }
@@ -318,6 +328,10 @@ pub enum ReplyPayload {
     },
     Job {
         job: JobDetails,
+    },
+    DesiredConfiguration {
+        revision: u64,
+        configuration: Option<DesiredState>,
     },
 }
 
@@ -415,6 +429,7 @@ pub struct Status {
     pub uptime_ms: u64,
     pub access: AccessInfo,
     pub configuration: String,
+    pub configuration_revision: u64,
     pub queue_capacity: usize,
     pub event_capacity: usize,
     pub dropped_events: u64,
@@ -807,6 +822,13 @@ pub fn to_json_pretty<T: Serialize + ?Sized>(
     serde_json::to_string_pretty(value)
 }
 
+/// Decodes a JSON configuration supplied by a command-line client.
+pub fn from_json<T: DeserializeOwned>(
+    value: &[u8],
+) -> Result<T, serde_json::Error> {
+    serde_json::from_slice(value)
+}
+
 /// Creates a stable protocol error.
 #[must_use]
 pub fn protocol_error(message: impl Into<String>) -> Error {
@@ -866,6 +888,23 @@ mod tests {
             request_id: RequestId::new(7),
             deadline_ms: 500,
             command: super::Command::Ping,
+        };
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, &request).expect("encode");
+        let decoded: Request =
+            read_frame(&mut Cursor::new(bytes)).expect("decode");
+        assert_eq!(decoded, request);
+    }
+
+    #[test]
+    fn apply_configuration_round_trips_without_generic_json() {
+        let request = Request {
+            request_id: RequestId::new(8),
+            deadline_ms: 500,
+            command: super::Command::Apply {
+                configuration: zyri_model::DesiredState::empty(),
+                job_deadline_ms: 30_000,
+            },
         };
         let mut bytes = Vec::new();
         write_frame(&mut bytes, &request).expect("encode");

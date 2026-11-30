@@ -152,6 +152,7 @@ mod tests {
             Command::WaitForJob {
                 job_id: JobId::new(1),
             },
+            Command::ShowConfig,
         ] {
             authorize(peer, &command).expect("read-only command");
         }
@@ -170,6 +171,10 @@ mod tests {
             },
             Command::StartControlJob {
                 stage_delay_ms: 1,
+                job_deadline_ms: 100,
+            },
+            Command::Apply {
+                configuration: zyri_model::DesiredState::empty(),
                 job_deadline_ms: 100,
             },
         ] {
@@ -203,6 +208,11 @@ mod tests {
                 stage_delay_ms: 1,
                 job_deadline_ms: 100,
             },
+            Command::Apply {
+                configuration: zyri_model::DesiredState::empty(),
+                job_deadline_ms: 100,
+            },
+            Command::ShowConfig,
         ] {
             authorize(peer, &command).expect("root command");
         }
