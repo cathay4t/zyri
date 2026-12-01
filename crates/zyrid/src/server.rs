@@ -20,7 +20,7 @@ use zyri_model::{Error, ErrorCode, ErrorContext, Retryability};
 use zyri_proto::{
     ClientHello, Command, ConnectionFailure, DEFAULT_SOCKET_PATH,
     FRAME_READ_POLL_INTERVAL_MS, HANDSHAKE_TIMEOUT_MS, MAX_REQUEST_DEADLINE_MS,
-    Reply, ReplyPayload, Request, ServerHello, Status,
+    Reply, ReplyPayload, Request, RestorePolicy, ServerHello, Status,
     read_frame_with_deadline_and_cancel, write_frame_with_deadline_and_cancel,
 };
 
@@ -29,6 +29,7 @@ use crate::{
     configuration::ConfigurationService,
     jobs::{JobManager, JobManagerConfig},
     observation::ObservationService,
+    persistence::PersistenceStore,
 };
 
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -36,7 +37,6 @@ const IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 const FRAME_READ_POLL_INTERVAL: Duration =
     Duration::from_millis(FRAME_READ_POLL_INTERVAL_MS);
 const MAX_CLIENTS: usize = 64;
-const SECRET_MATERIAL: &str = "m02-control-plane-secret";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SocketIdentity {
@@ -62,6 +62,8 @@ impl SocketIdentity {
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
     pub socket_path: PathBuf,
+    pub state_directory: PathBuf,
+    pub restore_policy: RestorePolicy,
     pub job_workers: usize,
     pub job_queue_capacity: usize,
     pub event_capacity: usize,
@@ -72,6 +74,8 @@ impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
             socket_path: PathBuf::from(DEFAULT_SOCKET_PATH),
+            state_directory: PathBuf::from("/var/lib/zyri"),
+            restore_policy: RestorePolicy::Degraded,
             job_workers: JobManagerConfig::default().worker_count,
             job_queue_capacity: JobManagerConfig::default().queue_capacity,
             event_capacity: JobManagerConfig::default().event_capacity,
@@ -115,9 +119,18 @@ impl Daemon {
             queue_capacity: config.job_queue_capacity,
             event_capacity: config.event_capacity,
         })?);
+        let (persistence, loaded) = PersistenceStore::open(
+            config.state_directory.clone(),
+            config.restore_policy,
+        )?;
         let observation = Arc::new(ObservationService::start()?);
-        let configuration =
-            Arc::new(ConfigurationService::new(Arc::clone(&observation)));
+        let configuration = Arc::new(ConfigurationService::new(
+            Arc::clone(&observation),
+            persistence,
+            loaded,
+        ));
+        #[cfg(feature = "core-network")]
+        configuration.recover_pending_transactions()?;
         prepare_parent(&config.socket_path)?;
         remove_stale_socket(&config.socket_path)?;
 
@@ -207,6 +220,12 @@ impl Daemon {
 
     /// Runs the blocking foreground lifecycle until the stop flag is set.
     pub fn run(self) -> Result<(), Error> {
+        #[cfg(feature = "core-network")]
+        if let Some((snapshot, _)) = self.observation.cached() {
+            let _ = self
+                .configuration
+                .reconcile_boot_activation(&self.manager, &snapshot);
+        }
         #[cfg(feature = "core-network")]
         let reconciler = self.configuration.start_reconciler(
             Arc::clone(&self.manager),
@@ -501,11 +520,16 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
             let (job_count, running_job_count, dropped_events) =
                 manager.counters();
             let config = manager.config();
-            let secret_material = if include_secrets && peer.is_root() {
-                zyri_proto::SecretValue::revealed(SECRET_MATERIAL)
-            } else {
-                zyri_proto::SecretValue::redacted(SECRET_MATERIAL)
+            let secret = match configuration.secret_material() {
+                Ok(secret) => secret,
+                Err(error) => return Reply::error(request_id, error),
             };
+            let secret_material = if include_secrets && peer.is_root() {
+                zyri_proto::SecretValue::revealed(secret)
+            } else {
+                zyri_proto::SecretValue::redacted(secret)
+            };
+            let persistence = configuration.persistence_status();
             let observation = if fresh {
                 let remaining =
                     request_deadline.saturating_duration_since(Instant::now());
@@ -538,6 +562,7 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
                     job_count,
                     running_job_count,
                     secret_material,
+                    persistence,
                     observed,
                     observation: observation_health,
                 }),

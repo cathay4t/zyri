@@ -68,9 +68,12 @@ impl RunningDaemon {
         directory: TestDirectory,
         max_clients: usize,
     ) -> Self {
+        let state_directory = directory.path.join("state");
         let daemon = Daemon::bind(
             DaemonConfig {
                 socket_path: socket.clone(),
+                state_directory,
+                restore_policy: zyri_proto::RestorePolicy::Degraded,
                 job_workers: 2,
                 job_queue_capacity: 8,
                 event_capacity: 16,
@@ -353,9 +356,15 @@ fn raw_request_ids_are_echoed_and_zero_is_rejected() {
 fn sigterm_stops_foreground_daemon_and_removes_socket() {
     let directory = TestDirectory::new();
     let socket = directory.socket();
+    let state_directory = directory.path.join("state");
     let binary = env!("CARGO_BIN_EXE_zyrid");
     let mut child = ProcessCommand::new(binary)
-        .args(["--socket", socket.to_str().expect("UTF-8 socket")])
+        .args([
+            "--socket",
+            socket.to_str().expect("UTF-8 socket"),
+            "--state-dir",
+            state_directory.to_str().expect("UTF-8 state directory"),
+        ])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -397,10 +406,8 @@ fn root_peer_probe_child() {
     };
     assert!(status.access.privileged);
     assert!(status.secret_material.is_revealed());
-    assert_eq!(
-        status.secret_material.serialized(),
-        "m02-control-plane-secret"
-    );
+    assert_ne!(status.secret_material.serialized(), "[redacted]");
+    assert_eq!(status.secret_material.serialized().len(), 64);
 
     let started = client
         .execute(

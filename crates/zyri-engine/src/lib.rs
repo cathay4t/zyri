@@ -12,8 +12,10 @@ pub use activation::{ActivationCandidate, ActivationTracker};
 pub use leases::{ResourceLease, ResourceLeaseKey, ResourceLeaseManager};
 pub use planner::{
     ManagedRoute, ManagedRule, NetworkExpectation, NetworkOperation, Plan,
-    PlannedOperation, ResourcePlan, operation_is_satisfied, plan_apply,
-    plan_carrier_activation, resolve_profile, verify_plan,
+    PlannedOperation, ProfileBootObservation, ProfileBootState, ResourcePlan,
+    classify_profile, operation_is_satisfied, plan_apply, plan_boot_rules,
+    plan_carrier_activation, plan_global_rules, plan_profile_restore,
+    resolve_profile, verify_plan,
 };
 pub use transaction::{
     SimpleHooks, TransactionAdapter, TransactionHooks, TransactionOutcome,

@@ -1,6 +1,6 @@
 use std::{path::PathBuf, process::ExitCode};
 
-use zyri_proto::DEFAULT_SOCKET_PATH;
+use zyri_proto::{DEFAULT_SOCKET_PATH, RestorePolicy};
 use zyrid::{Daemon, DaemonConfig};
 
 fn main() -> ExitCode {
@@ -17,6 +17,9 @@ fn run() -> Result<(), zyri_model::Error> {
     let mut socket_path = std::env::var_os("ZYRI_SOCKET")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET_PATH));
+    let defaults = DaemonConfig::default();
+    let mut state_directory = defaults.state_directory.clone();
+    let mut restore_policy = defaults.restore_policy;
     let mut args = std::env::args_os().skip(1);
     while let Some(argument) = args.next() {
         match argument.to_str() {
@@ -26,8 +29,9 @@ fn run() -> Result<(), zyri_model::Error> {
             }
             Some("--help") | Some("-h") => {
                 println!(
-                    "Usage: zyrid [--socket PATH]\n\nRun the Zyri control \
-                     daemon in the foreground."
+                    "Usage: zyrid [--socket PATH] [--state-dir PATH] \
+                     [--restore-policy degraded|fail-closed]\n\nRun the Zyri \
+                     control daemon in the foreground."
                 );
                 return Ok(());
             }
@@ -36,6 +40,30 @@ fn run() -> Result<(), zyri_model::Error> {
                     return Err(invalid_argument("--socket requires a path"));
                 };
                 socket_path = PathBuf::from(path);
+            }
+            Some("--state-dir") => {
+                let Some(path) = args.next() else {
+                    return Err(invalid_argument(
+                        "--state-dir requires a path",
+                    ));
+                };
+                state_directory = PathBuf::from(path);
+            }
+            Some("--restore-policy") => {
+                let Some(value) = args.next() else {
+                    return Err(invalid_argument(
+                        "--restore-policy requires degraded or fail-closed",
+                    ));
+                };
+                restore_policy = match value.to_str() {
+                    Some("degraded") => RestorePolicy::Degraded,
+                    Some("fail-closed") => RestorePolicy::FailClosed,
+                    _ => {
+                        return Err(invalid_argument(format!(
+                            "invalid restore policy {value:?}"
+                        )));
+                    }
+                };
             }
             _ => {
                 return Err(invalid_argument(format!(
@@ -51,6 +79,8 @@ fn run() -> Result<(), zyri_model::Error> {
     let daemon = Daemon::bind(
         DaemonConfig {
             socket_path: socket_path.clone(),
+            state_directory,
+            restore_policy,
             ..DaemonConfig::default()
         },
         zyrid::enabled_features(),

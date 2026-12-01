@@ -790,7 +790,7 @@ execution priority; detailed sections below remain ordered by ID.
 | P0 | M02 | IPC, daemon, CLI, and jobs | M01 | Complete |
 | P0 | M03 | Kernel observed state | M02 | Complete |
 | P0 | M04 | Transactions and static networking | M03 | Complete |
-| P0 | M05 | Persistence and recovery | M04 | Planned |
+| P0 | M05 | Persistence and recovery | M04 | Complete |
 | P0 | M08 | DHCPv4 lifecycle | M04, M05 | Planned |
 | P0 | M09 | IPv6 lifecycle | M08 | Planned |
 | P0 | M10 | Wi-Fi through shuli | M03, M08, M09 | Planned |
@@ -1859,6 +1859,100 @@ RUSTUP_TOOLCHAIN=1.89.0 cargo test --package zyri-engine --all-targets
 RUSTUP_TOOLCHAIN=1.89.0 cargo test --package zyri-linux --all-targets
 RUSTUP_TOOLCHAIN=1.89.0 cargo test --package zyrid --test apply --all-features
 RUSTUP_TOOLCHAIN=1.89.0 python3 scripts/check_feature_matrix.py
+```
+
+### M05 - Persistence and Recovery (2026-12-01)
+
+Implemented outcomes:
+
+- Added a versioned durable configuration snapshot containing the committed
+  revision and complete desired state. The default state directory is
+  `/var/lib/zyri`; `zyrid --state-dir` and `ZYRI_SOCKET` support isolated
+  daemon instances.
+- Added content-addressed secret sidecars for the current and last-known-good
+  snapshots. Configuration files contain only sidecar paths, never secret
+  values. The state directory and secret directory are `0700`;
+  snapshots and secret files are `0600`, regular files, owned by the effective
+  UID, and bounded in size.
+- Added atomic snapshot writes using an exclusive temporary file, restrictive
+  mode before writing, flush and file `fsync`, same-directory rename, and
+  directory `fsync`. Interruption checkpoints cover every operation in the
+  sequence.
+- Added validate-before-use loading. Current configuration is tried first,
+  then the last-known-good configuration. Invalid files are renamed into a
+  private quarantine directory with their original bytes retained.
+- Added `degraded` and `fail-closed` restore policies. Degraded mode uses the
+  last-known-good snapshot or starts with no configuration while reporting the
+  reason. Fail-closed mode rejects missing, invalid, or unsafe state.
+- Persistence now completes inside the existing transaction commit callback.
+  A write, `fsync`, rename, or validation failure fails the job and triggers
+  the normal inverse network plan. In-memory state changes only after durable
+  state succeeds.
+- Added an atomic per-job pending-transaction journal before kernel mutation.
+  Startup compensates any valid pending target back to the committed snapshot,
+  then removes the journal. This repairs resources left behind when power is
+  lost after a partial apply but before the durable commit.
+- Moved configuration loading ahead of rtnetlink and udev observation startup.
+  An empty state directory has an explicit `no_state` result rather than an
+  implied empty configuration.
+- Added per-profile boot classification for `absent`, `kernel_seen`,
+  `udev_pending`, `udev_unavailable`, `ambiguous`, and `ready` selectors.
+  Missing or pending links do not prevent the control socket or unrelated
+  profiles from operating.
+- Added independent startup activation jobs per link resource and one
+  namespace-rules resource. Each job uses the existing planner, resource lease,
+  executor, verifier, rollback, and revision checks rather than one global
+  startup transaction.
+- Boot activation status reports link identity, latest job, terminal error,
+  and states including `applying`, `active`, `waiting_carrier`, and `failed`.
+  Later observation generations reclassify absent or pending selectors and
+  enqueue newly ready resources for hotplug and udev-completion recovery.
+- Added persistence and boot status to the protocol status response. Secret
+  values remain redacted from normal status and are persisted separately for
+  root-only retrieval.
+- Bumped the protocol and model contracts to version 4 for the new persistence
+  and boot-status fields.
+
+Important deviations:
+
+- M05 persists desired static configuration and the control-plane secret
+  sentinel. DHCP leases and interface-specific secrets remain excluded until
+  their owning milestones.
+- Startup still targets the daemon's current network namespace and the
+  loopback or Ethernet profiles implemented by M04.
+- The current readiness surface is the Unix control socket. A systemd unit and
+  readiness notification are part of later service hardening.
+- Secret sidecars are content-addressed and reused across unchanged secret
+  material. Explicit secret rotation and old-sidecar garbage collection are
+  deferred until a feature introduces rotatable secrets.
+
+Relevant tests and how to rerun them:
+
+From the `dev` host, run the complete Rust 1.89 gate:
+
+```console
+cd /home/fge/Source/zyri
+rustup run 1.89 make check
+```
+
+The M05 suite covers write interruption at every atomic stage, concurrent
+readers during repeated snapshot replacement, corrupt current and
+last-known-good fallback, independent secret-sidecar recovery, secret and
+directory permissions, degraded and fail-closed missing-state behavior,
+quarantine byte preservation, absent and udev-pending boot visibility, and a
+real network-namespace daemon restart. That test verifies absent and pending
+selectors become ready, removes the previous address, route, and rule, and
+checks startup restoration through the normal planner, executor, and verifier.
+It also injects a pending transaction and stale address to verify compensating
+recovery.
+
+Targeted commands:
+
+```console
+rustup run 1.89 cargo test --package zyri-engine --all-targets
+rustup run 1.89 cargo test --package zyrid --all-features
+rustup run 1.89 cargo test --package zyrid --test apply --all-features
+rustup run 1.89 python3 scripts/check_feature_matrix.py
 ```
 
 ## First Release Scope

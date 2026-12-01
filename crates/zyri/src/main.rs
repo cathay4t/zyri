@@ -387,7 +387,7 @@ fn print_help() {
          [--wait] ID     Show job status or wait for completion\napply --file \
          PATH [--wait] [--job-timeout-ms N]\nApply a JSON desired \
          configuration (root)\nshow --config              Show the current \
-         in-memory configuration\ncancel ID                  Cancel a queued \
+         durable configuration\ncancel ID                  Cancel a queued \
          or running job (root)"
     );
 }

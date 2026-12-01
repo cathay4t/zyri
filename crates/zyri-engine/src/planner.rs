@@ -4,7 +4,7 @@ use zyri_model::{
     AddressId, DesiredState, Error, ErrorCode, ErrorContext, InterfaceKind,
     InterfaceProfile, IpFamily, IpPrefix, LinkId, NetworkNamespaceId,
     ObservedLink, ObservedRoute, ObservedRule, ObservedSnapshot, Retryability,
-    StaticRoute, StaticRule,
+    StaticRoute, StaticRule, UdevState,
 };
 
 use crate::leases::ResourceLeaseKey;
@@ -424,6 +424,144 @@ pub fn plan_carrier_activation(
     }))
 }
 
+/// Plans startup restoration for one profile's link-scoped resources.
+///
+/// Each profile is resolved independently so a missing or not-yet-ready link
+/// cannot prevent unrelated profiles from being restored.
+pub fn plan_profile_restore(
+    desired: &DesiredState,
+    observed: &ObservedSnapshot,
+    profile_id: &str,
+) -> Result<Plan, Error> {
+    desired.validate()?;
+    let profile = desired.profile(profile_id).ok_or_else(|| {
+        invalid(format!("desired profile {profile_id:?} does not exist"))
+    })?;
+    let link = resolve_profile(profile, observed)?;
+    let include_l3 = !profile.auto_connect || link.carrier;
+    let mut groups = BTreeMap::new();
+    plan_profile(
+        desired,
+        None,
+        observed,
+        profile,
+        link,
+        true,
+        include_l3,
+        &mut groups,
+    )?;
+    Ok(Plan {
+        resources: groups
+            .into_values()
+            .filter(|resource| {
+                !resource.operations.is_empty()
+                    || !resource.expectations.is_empty()
+            })
+            .collect(),
+    })
+}
+
+/// Plans global and currently active profile-gated rules as one namespace
+/// resource.
+pub fn plan_boot_rules(
+    desired: &DesiredState,
+    observed: &ObservedSnapshot,
+    active_profiles: &BTreeSet<String>,
+) -> Result<Plan, Error> {
+    desired.validate()?;
+    let mut groups = BTreeMap::new();
+    let active_profiles = active_profiles.iter().map(String::as_str).collect();
+    plan_rule_changes(
+        desired,
+        None,
+        observed,
+        &active_profiles,
+        true,
+        &mut groups,
+    )?;
+    Ok(Plan {
+        resources: groups.into_values().collect(),
+    })
+}
+
+/// Plans global routing rules that are independent of any link readiness.
+pub fn plan_global_rules(
+    desired: &DesiredState,
+    observed: &ObservedSnapshot,
+) -> Result<Plan, Error> {
+    desired.validate()?;
+    let mut groups = BTreeMap::new();
+    plan_rule_changes(
+        desired,
+        None,
+        observed,
+        &BTreeSet::new(),
+        true,
+        &mut groups,
+    )?;
+    Ok(Plan {
+        resources: groups.into_values().collect(),
+    })
+}
+
+/// Startup readiness classification for one configured profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileBootState {
+    Absent,
+    KernelSeen,
+    UdevPending,
+    UdevUnavailable,
+    Ambiguous,
+    Ready,
+}
+
+/// One profile's readiness and matching link, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileBootObservation {
+    pub state: ProfileBootState,
+    pub link: Option<LinkId>,
+    pub link_name: Option<String>,
+}
+
+/// Classifies one profile without failing unrelated profiles.
+#[must_use]
+pub fn classify_profile(
+    profile: &InterfaceProfile,
+    observed: &ObservedSnapshot,
+) -> ProfileBootObservation {
+    let matches = observed
+        .links
+        .iter()
+        .filter(|link| profile.selector.matches(link))
+        .collect::<Vec<_>>();
+    let [link] = matches.as_slice() else {
+        return ProfileBootObservation {
+            state: if matches.is_empty() {
+                ProfileBootState::Absent
+            } else {
+                ProfileBootState::Ambiguous
+            },
+            link: None,
+            link_name: None,
+        };
+    };
+    let state = if !profile_kind_matches(profile, link) {
+        ProfileBootState::Ambiguous
+    } else {
+        match link.udev.state {
+            UdevState::KernelSeen => ProfileBootState::KernelSeen,
+            UdevState::Pending => ProfileBootState::UdevPending,
+            UdevState::Unavailable => ProfileBootState::UdevUnavailable,
+            UdevState::Ready => ProfileBootState::Ready,
+        }
+    };
+    ProfileBootObservation {
+        state,
+        link: Some(link.id),
+        link_name: Some(link.name.clone()),
+    }
+}
+
 /// Resolves one profile to exactly one applicable observed link.
 pub fn resolve_profile<'a>(
     profile: &InterfaceProfile,
@@ -479,17 +617,7 @@ pub fn resolve_profile<'a>(
                 .with_resource_id(link.id.to_string()),
         ));
     }
-    let kind_matches = match profile.kind {
-        InterfaceKind::Loopback => {
-            link.name == "lo" || link.kind.as_deref() == Some("loopback")
-        }
-        InterfaceKind::Ethernet => {
-            link.name != "lo"
-                && link.wifi_phy.is_none()
-                && matches!(link.kind.as_deref(), None | Some("ethernet"))
-        }
-    };
-    if !kind_matches {
+    if !profile_kind_matches(profile, link) {
         return Err(conflict(
             format!(
                 "profile {:?} expects {:?}, but link {:?} is {:?}",
@@ -499,6 +627,22 @@ pub fn resolve_profile<'a>(
         ));
     }
     Ok(link)
+}
+
+fn profile_kind_matches(
+    profile: &InterfaceProfile,
+    link: &ObservedLink,
+) -> bool {
+    match profile.kind {
+        InterfaceKind::Loopback => {
+            link.name == "lo" || link.kind.as_deref() == Some("loopback")
+        }
+        InterfaceKind::Ethernet => {
+            link.name != "lo"
+                && link.wifi_phy.is_none()
+                && matches!(link.kind.as_deref(), None | Some("ethernet"))
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1096,7 +1240,9 @@ mod tests {
     };
 
     use super::{
-        NetworkOperation, plan_apply, plan_carrier_activation, verify_plan,
+        NetworkOperation, ProfileBootState, classify_profile, plan_apply,
+        plan_boot_rules, plan_carrier_activation, plan_profile_restore,
+        verify_plan,
     };
 
     fn namespace() -> NetworkNamespaceId {
@@ -1174,6 +1320,53 @@ mod tests {
             }],
             rules: Vec::new(),
         }
+    }
+
+    #[test]
+    fn boot_classification_distinguishes_absent_and_udev_states() {
+        let desired = desired();
+        let profile = &desired.profiles[0];
+        let mut observed = snapshot(true);
+        let expected = [
+            (UdevState::KernelSeen, ProfileBootState::KernelSeen),
+            (UdevState::Pending, ProfileBootState::UdevPending),
+            (UdevState::Unavailable, ProfileBootState::UdevUnavailable),
+            (UdevState::Ready, ProfileBootState::Ready),
+        ];
+        for (udev, state) in expected {
+            observed.links[0].udev.state = udev;
+            assert_eq!(classify_profile(profile, &observed).state, state);
+        }
+        observed.links.clear();
+        assert_eq!(
+            classify_profile(profile, &observed).state,
+            ProfileBootState::Absent
+        );
+    }
+
+    #[test]
+    fn boot_classification_reports_ambiguous_selector_matches() {
+        let desired = desired();
+        let mut observed = snapshot(true);
+        let mut duplicate = observed.links[0].clone();
+        duplicate.id = LinkId::new(namespace(), 8, LinkIncarnation::new(43));
+        observed.links.push(duplicate);
+        assert_eq!(
+            classify_profile(&desired.profiles[0], &observed).state,
+            ProfileBootState::Ambiguous
+        );
+    }
+
+    #[test]
+    fn ready_profile_restore_does_not_require_missing_profiles() {
+        let mut desired = desired();
+        let mut missing = desired.profiles[0].clone();
+        missing.id = "missing".to_owned();
+        missing.selector = LinkSelector::Name("missing0".to_owned());
+        desired.profiles.push(missing);
+        let plan = plan_profile_restore(&desired, &snapshot(true), "lan")
+            .expect("ready profile plan");
+        assert!(!plan.is_empty());
     }
 
     #[test]
@@ -1365,6 +1558,13 @@ mod tests {
                 matches!(operation.operation, NetworkOperation::AddRule(_))
             })
         }));
+        let boot_rules = plan_boot_rules(
+            &desired,
+            &snapshot(false),
+            &std::collections::BTreeSet::new(),
+        )
+        .expect("carrier-down boot rules");
+        assert!(boot_rules.resources.is_empty());
 
         let activation = plan_carrier_activation(
             &desired,

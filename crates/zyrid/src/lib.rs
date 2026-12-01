@@ -4,6 +4,7 @@ mod access;
 mod configuration;
 mod jobs;
 mod observation;
+mod persistence;
 mod server;
 
 use std::sync::atomic::{AtomicBool, Ordering};

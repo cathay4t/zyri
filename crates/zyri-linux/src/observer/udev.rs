@@ -97,7 +97,7 @@ pub(crate) fn probe(name: &str, available: bool) -> UdevProbe {
             Err(error) => {
                 return UdevProbe {
                     state: LinkUdevState {
-                        state: UdevState::Pending,
+                        state: UdevState::KernelSeen,
                         identity: None,
                         initialized_usec: None,
                     },
@@ -142,7 +142,7 @@ fn readiness_state(initialized: bool, name_matches: bool) -> UdevState {
 
 #[cfg(test)]
 mod tests {
-    use zyri_model::UdevState;
+    use zyri_model::{LinkUdevState, UdevState};
 
     use super::{probe, readiness_state};
 
@@ -155,6 +155,14 @@ mod tests {
 
     #[test]
     fn link_remains_pending_until_current_udev_processing_finishes() {
+        assert!(
+            !LinkUdevState {
+                state: UdevState::KernelSeen,
+                identity: None,
+                initialized_usec: None,
+            }
+            .is_ready()
+        );
         assert_eq!(readiness_state(false, true), UdevState::Pending);
         assert_eq!(readiness_state(true, false), UdevState::Pending);
         assert_eq!(readiness_state(true, true), UdevState::Ready);

@@ -126,7 +126,7 @@ def validate_runtime_contracts():
         default_daemon
         == (
             f"zyrid {PACKAGE_VERSION} "
-            "(protocol 3, model 3; "
+            "(protocol 4, model 4; "
             "core-network,wifi,dns-cache,ovs,macsec,ipsec)"
         ),
         f"unexpected default zyrid output: {default_daemon!r}",
@@ -146,7 +146,7 @@ def validate_runtime_contracts():
         empty_daemon
         == (
             f"zyrid {PACKAGE_VERSION} "
-            "(protocol 3, model 3; no optional features)"
+            "(protocol 4, model 4; no optional features)"
         ),
         f"unexpected empty zyrid output: {empty_daemon!r}",
     )
@@ -167,7 +167,7 @@ def validate_runtime_contracts():
         embedded_daemon
         == (
             f"zyrid {PACKAGE_VERSION} "
-            "(protocol 3, model 3; core-network,wifi,dns-cache)"
+            "(protocol 4, model 4; core-network,wifi,dns-cache)"
         ),
         f"unexpected embedded zyrid output: {embedded_daemon!r}",
     )
@@ -182,7 +182,7 @@ def validate_runtime_contracts():
         "--version",
     )
     require(
-        cli == f"zyri {PACKAGE_VERSION} (protocol 3, model 3)",
+        cli == f"zyri {PACKAGE_VERSION} (protocol 4, model 4)",
         f"unexpected zyri output: {cli!r}",
     )
 
@@ -252,8 +252,15 @@ def validate_end_to_end_commands(data):
 
     with tempfile.TemporaryDirectory(prefix="zyri-m04-e2e-") as temporary:
         socket = str(Path(temporary) / "control.sock")
+        state_directory = str(Path(temporary) / "state")
         daemon = subprocess.Popen(
-            [str(daemon_binary), "--socket", socket],
+            [
+                str(daemon_binary),
+                "--socket",
+                socket,
+                "--state-dir",
+                state_directory,
+            ],
             cwd=ROOT,
             text=True,
             stdout=subprocess.DEVNULL,
@@ -277,6 +284,10 @@ def validate_end_to_end_commands(data):
             require(
                 status["status"]["observation"]["monitor_connected"],
                 "rtnetlink monitor must be connected",
+            )
+            require(
+                status["status"]["persistence"]["source"] == "none",
+                "fresh state directory must report no persisted state",
             )
             fresh = json_command(
                 str(cli_binary), socket, "status", "--fresh"
@@ -310,9 +321,9 @@ def validate_end_to_end_commands(data):
             )
             root_status = json.loads(root_status.stdout)
             require(
-                root_status["status"]["secret_material"]
-                == "m02-control-plane-secret",
-                "root status did not reveal the authorized secret",
+                root_status["status"]["secret_material"] != "[redacted]"
+                and len(root_status["status"]["secret_material"]) == 64,
+                "root status did not reveal persisted secret material",
             )
             root_cancel = subprocess.run(
                 [

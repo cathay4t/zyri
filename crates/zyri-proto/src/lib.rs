@@ -10,12 +10,12 @@ use serde::{
     Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned,
 };
 use zyri_model::{
-    ContractVersion, DesiredState, Error, ErrorCode, ObservationHealth,
+    ContractVersion, DesiredState, Error, ErrorCode, LinkId, ObservationHealth,
     ObservedSnapshot, Retryability,
 };
 
 /// Version of the wire protocol. It is independent of the model version.
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 
 /// Default control socket used by both binaries.
 pub const DEFAULT_SOCKET_PATH: &str = "/run/zyri/zyri.sock";
@@ -228,7 +228,7 @@ pub enum Command {
         configuration: DesiredState,
         job_deadline_ms: u64,
     },
-    /// Returns the current in-memory desired configuration.
+    /// Returns the current durable desired configuration.
     ShowConfig,
     /// Starts a control-plane-only staged job used to exercise the job
     /// substrate. It performs no kernel or interface work.
@@ -420,6 +420,94 @@ pub struct AccessInfo {
     pub privileged: bool,
 }
 
+/// Restore behavior after durable state cannot be read.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RestorePolicy {
+    /// Keep the control plane available with no committed configuration.
+    #[default]
+    Degraded,
+    /// Refuse daemon startup when durable state cannot be restored.
+    FailClosed,
+}
+
+impl RestorePolicy {
+    /// Returns the stable command-line representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Degraded => "degraded",
+            Self::FailClosed => "fail-closed",
+        }
+    }
+}
+
+/// Source selected for the committed desired state.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PersistenceSource {
+    #[default]
+    None,
+    Primary,
+    LastKnownGood,
+}
+
+/// Recovery outcome for durable desired state.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PersistenceState {
+    #[default]
+    NoState,
+    Loaded,
+    Recovered,
+    Degraded,
+}
+
+/// Per-profile boot activation status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BootActivationState {
+    Absent,
+    KernelSeen,
+    UdevPending,
+    UdevUnavailable,
+    Ambiguous,
+    Ready,
+    WaitingCarrier,
+    Applying,
+    Active,
+    Failed,
+}
+
+/// One configured profile's startup restore state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootActivationStatus {
+    pub profile: String,
+    pub state: BootActivationState,
+    pub link: Option<LinkId>,
+    pub link_name: Option<String>,
+    pub job_id: Option<JobId>,
+    pub error: Option<Error>,
+}
+
+/// Durable-state and startup-restore health.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistenceStatus {
+    pub state_directory: String,
+    pub policy: RestorePolicy,
+    pub source: PersistenceSource,
+    pub state: PersistenceState,
+    pub quarantined_files: Vec<String>,
+    pub error: Option<Error>,
+    pub boot_activations: Vec<BootActivationStatus>,
+}
+
 /// Non-secret control-plane status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
@@ -436,6 +524,7 @@ pub struct Status {
     pub job_count: usize,
     pub running_job_count: usize,
     pub secret_material: SecretValue,
+    pub persistence: PersistenceStatus,
     pub observed: Option<ObservedSnapshot>,
     pub observation: Option<ObservationHealth>,
 }

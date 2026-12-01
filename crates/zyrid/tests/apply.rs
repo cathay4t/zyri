@@ -14,7 +14,9 @@ use zyri_model::{
     DESIRED_STATE_VERSION, DesiredState, InterfaceKind, InterfaceProfile,
     IpFamily, IpPrefix, LinkSelector, StaticRoute, StaticRule,
 };
-use zyri_proto::{Command, JobId, JobState, ReplyPayload};
+use zyri_proto::{
+    Command, JobId, JobState, PersistenceSource, ReplyPayload, RestorePolicy,
+};
 use zyrid::{Daemon, DaemonConfig};
 
 const CHILD_ENV: &str = "ZYRI_M04_APPLY_CHILD";
@@ -33,16 +35,8 @@ fn apply_is_transactional_and_idempotent() {
     fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
         .expect("set control directory permissions");
     let socket = directory.join("control.sock");
-    let daemon = Daemon::bind(
-        DaemonConfig {
-            socket_path: socket.clone(),
-            ..DaemonConfig::default()
-        },
-        zyrid::enabled_features(),
-    )
-    .expect("bind daemon");
-    let stop = daemon.stop_handle();
-    let daemon_thread = thread::spawn(move || daemon.run());
+    let state_directory = directory.join("state");
+    let (stop, daemon_thread) = start_daemon(&socket, &state_directory);
     wait_for_socket(&socket);
 
     let desired = configuration();
@@ -134,6 +128,39 @@ fn apply_is_transactional_and_idempotent() {
             && rule.id.table == 100
             && rule.action == "to_table"
     }));
+    assert_eq!(status.persistence.source, PersistenceSource::Primary);
+    assert!(status.persistence.quarantined_files.is_empty());
+    assert_eq!(status.secret_material.serialized(), "[redacted]");
+
+    drop(client);
+    stop.store(true, Ordering::Release);
+    daemon_thread.join().expect("daemon lifecycle");
+
+    let mut interrupted = desired.clone();
+    interrupted.profiles[0].addresses.push(
+        IpPrefix::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 11)), 32)
+            .expect("stale address"),
+    );
+    write_pending_transaction(&state_directory, &interrupted);
+    remove_managed_kernel_state();
+    add_stale_transaction_state();
+    let (stop, daemon_thread) = start_daemon(&socket, &state_directory);
+    wait_for_socket(&socket);
+    let mut client = Client::connect(&socket).expect("reconnect client");
+    let ReplyPayload::DesiredConfiguration {
+        revision,
+        configuration: Some(restored),
+    } = execute(&mut client, Command::ShowConfig)
+    else {
+        panic!("restarted daemon did not load configured state");
+    };
+    assert_eq!(revision, 1);
+    assert_eq!(restored, desired);
+    wait_for_restored_state(&mut client);
+    assert!(
+        !state_directory.join("pending/transaction-99.json").exists(),
+        "completed recovery journal was not removed"
+    );
 
     let empty = DesiredState::empty();
     let cleanup = start_apply(&mut client, empty.clone());
@@ -172,11 +199,119 @@ fn apply_is_transactional_and_idempotent() {
     }));
 
     stop.store(true, Ordering::Release);
-    daemon_thread
-        .join()
-        .expect("daemon thread")
-        .expect("daemon lifecycle");
+    daemon_thread.join().expect("daemon lifecycle");
     let _ = fs::remove_dir_all(directory);
+}
+
+fn start_daemon(
+    socket: &Path,
+    state_directory: &Path,
+) -> (
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread::JoinHandle<()>,
+) {
+    let daemon = Daemon::bind(
+        DaemonConfig {
+            socket_path: socket.to_path_buf(),
+            state_directory: state_directory.to_path_buf(),
+            restore_policy: RestorePolicy::Degraded,
+            ..DaemonConfig::default()
+        },
+        zyrid::enabled_features(),
+    )
+    .expect("bind daemon");
+    let stop = daemon.stop_handle();
+    let daemon_thread = thread::spawn(move || daemon.run().expect("daemon"));
+    (stop, daemon_thread)
+}
+
+fn remove_managed_kernel_state() {
+    for arguments in [
+        vec!["address", "del", "198.51.100.10/32", "dev", "lo"],
+        vec![
+            "route",
+            "del",
+            "203.0.113.0/24",
+            "table",
+            "100",
+            "dev",
+            "lo",
+        ],
+        vec!["rule", "del", "priority", "4242", "table", "100"],
+    ] {
+        let status = ProcessCommand::new("ip")
+            .args(arguments)
+            .status()
+            .expect("run ip");
+        assert!(status.success(), "failed to remove managed kernel state");
+    }
+}
+
+fn add_stale_transaction_state() {
+    let status = ProcessCommand::new("ip")
+        .args(["address", "add", "198.51.100.11/32", "dev", "lo"])
+        .status()
+        .expect("run ip");
+    assert!(
+        status.success(),
+        "failed to add simulated interrupted state"
+    );
+}
+
+fn write_pending_transaction(state_directory: &Path, target: &DesiredState) {
+    let path = state_directory.join("pending/transaction-99.json");
+    let pending = serde_json::json!({
+        "format_version": 1,
+        "transaction_id": 99,
+        "base_revision": 1,
+        "target": target,
+    });
+    fs::write(&path, serde_json::to_vec(&pending).expect("pending JSON"))
+        .expect("write pending transaction");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .expect("set pending transaction permissions");
+}
+
+fn wait_for_restored_state(client: &mut Client) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let ReplyPayload::Status { status } = execute(
+            client,
+            Command::Status {
+                include_secrets: false,
+                fresh: true,
+            },
+        ) else {
+            panic!("unexpected status reply");
+        };
+        let observed = status.observed.expect("fresh observation");
+        if observed.addresses.iter().any(|address| {
+            address.address == IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))
+                && address.prefix_len == 32
+        }) && observed.routes.iter().any(|route| {
+            route.id.table == 100
+                && route.destination.is_some_and(|destination| {
+                    destination.address
+                        == IpAddr::V4(Ipv4Addr::new(203, 0, 113, 0))
+                        && destination.prefix_len == 24
+                })
+        }) && observed
+            .rules
+            .iter()
+            .any(|rule| rule.id.priority == Some(4242) && rule.id.table == 100)
+            && !observed.addresses.iter().any(|address| {
+                address.address == IpAddr::V4(Ipv4Addr::new(198, 51, 100, 11))
+                    && address.prefix_len == 32
+            })
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for persisted state restore"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn missing_configuration() -> DesiredState {

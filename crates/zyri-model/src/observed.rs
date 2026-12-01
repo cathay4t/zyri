@@ -276,8 +276,10 @@ fn normalize_path(value: &str) -> &str {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum UdevState {
-    /// The kernel exposed the link, but its current incarnation is not yet
-    /// represented in the udev database.
+    /// The kernel exposed the link, but udev has not created an entry yet.
+    KernelSeen,
+    /// Udev has an entry for the link, but processing is not complete for the
+    /// current incarnation.
     Pending,
     /// The current udev database entry has been validated for this
     /// incarnation.
