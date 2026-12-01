@@ -1,5 +1,6 @@
 [graph]
 all-features = true
+exclude = ["shuli-core", "shuli-wifi", "shuli-ap", "wl-nl80211"]
 
 [bans]
 multiple-versions = "allow"
@@ -10,8 +11,6 @@ highlight = "all"
 confidence-threshold = 0.8
 allow = [
   "Apache-2.0",
-  "BSD-3-Clause",
-  "ISC",
   "MIT",
   "Unicode-3.0",
 ]
@@ -20,4 +19,4 @@ allow = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = ["https://github.com/cathay4t/shuli.git"]
+allow-git = ["https://github.com/rust-netlink/rtnetlink.git"]

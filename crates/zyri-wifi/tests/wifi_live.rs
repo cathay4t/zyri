@@ -1,4 +1,4 @@
-//! Live Wi-Fi coverage using `mac80211_hwsim` and hostapd as a reference AP.
+//! Live Wi-Fi coverage using `mac80211_hwsim` and the `shuli-ap` library.
 //!
 //! Run explicitly as root:
 //! `sudo cargo test -p zyri-wifi --test wifi_live -- --ignored`.
@@ -6,12 +6,15 @@
 use std::{
     collections::BTreeSet,
     fs,
-    path::PathBuf,
-    process::{Child, Command, Stdio},
-    thread,
+    io::{BufRead, BufReader, Write},
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
+    process::Command,
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
+use shuli_ap::{ApConfig, ApDaemon, BssConfig, RadioConfig, SecurityConfig};
 use zyri_model::{ErrorCode, WifiProfile, WifiSecurity};
 use zyri_wifi::{WifiInterfaceConfig, WifiRuntimeLink, WifiService};
 
@@ -21,9 +24,8 @@ const CLIENT_WAIT: Duration = Duration::from_secs(60);
 struct WifiTestEnv {
     client: String,
     ap: String,
-    config_path: PathBuf,
-    hostapd_log: PathBuf,
-    hostapd: Option<Child>,
+    ap_phy: String,
+    ap_daemon: Option<ApTestDaemon>,
     loaded_module: bool,
 }
 
@@ -52,57 +54,53 @@ impl WifiTestEnv {
                 .expect("bring hwsim interface up");
             assert!(status.success(), "failed to bring {interface} up");
         }
-        let nonce = monotonic_nonce();
-        let config_path = std::env::temp_dir().join(format!(
-            "zyri-wifi-live-{}-{nonce}.conf",
-            std::process::id()
-        ));
-        let hostapd_log = std::env::temp_dir()
-            .join(format!("zyri-wifi-live-{}-{nonce}.log", std::process::id()));
+        let ap_phy = phy_name(&ap).expect("AP PHY name");
         Self {
             client,
             ap,
-            config_path,
-            hostapd_log,
-            hostapd: None,
+            ap_phy,
+            ap_daemon: None,
             loaded_module,
         }
     }
 
     fn start_ap(&mut self, network: &WifiProfile, require_visible: bool) {
         self.stop_ap();
-        let config = hostapd_config(&self.ap, network);
-        fs::write(&self.config_path, config).expect("write hostapd config");
-        let log =
-            fs::File::create(&self.hostapd_log).expect("create hostapd log");
-        let log_err = log.try_clone().expect("clone hostapd log");
-        let child = Command::new("hostapd")
-            .arg(&self.config_path)
-            .stdout(Stdio::from(log))
-            .stderr(Stdio::from(log_err))
-            .spawn()
-            .expect("start hostapd");
-        self.hostapd = Some(child);
+        let mut bss = BssConfig::new(&network.ssid);
+        bss.hidden = network.hidden;
+        bss.security = match network.security {
+            WifiSecurity::Open => SecurityConfig::default(),
+            WifiSecurity::Wpa2Psk => SecurityConfig::wpa2_psk(
+                network.password.as_deref().expect("WPA2 password"),
+            ),
+            WifiSecurity::Wpa3Psk => SecurityConfig::sae(
+                network.password.as_deref().expect("WPA3 password"),
+            ),
+        };
+        let config = ApConfig {
+            control_socket: None,
+            radios: vec![RadioConfig {
+                phy: Some(self.ap_phy.clone()),
+                interface: Some(self.ap.clone()),
+                channel: 1,
+                hw_mode: "g".to_owned(),
+                bss: vec![bss],
+                ..Default::default()
+            }],
+        };
+        let nonce = monotonic_nonce();
+        let socket = std::env::temp_dir()
+            .join(format!("zyri-wifi-ap-{}-{nonce}.sock", std::process::id()));
+        self.ap_daemon = Some(ApTestDaemon::start(config, socket));
         self.wait_ap_up();
         if require_visible {
             wait_for_scan_ssid(&self.client, &network.ssid);
         }
     }
 
-    fn wait_ap_up(&mut self) {
+    fn wait_ap_up(&self) {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            if let Some(child) = self.hostapd.as_mut()
-                && let Some(status) = child.try_wait().expect("poll hostapd")
-            {
-                let log =
-                    fs::read_to_string(&self.hostapd_log).unwrap_or_default();
-                let config =
-                    fs::read_to_string(&self.config_path).unwrap_or_default();
-                panic!(
-                    "hostapd exited with {status}: {log}\nconfig:\n{config}"
-                );
-            }
             let state = fs::read_to_string(format!(
                 "/sys/class/net/{}/operstate",
                 self.ap
@@ -122,9 +120,8 @@ impl WifiTestEnv {
     }
 
     fn stop_ap(&mut self) {
-        if let Some(mut child) = self.hostapd.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Some(mut daemon) = self.ap_daemon.take() {
+            daemon.stop();
             thread::sleep(Duration::from_millis(500));
         }
     }
@@ -142,8 +139,6 @@ impl WifiTestEnv {
 impl Drop for WifiTestEnv {
     fn drop(&mut self) {
         self.stop_ap();
-        let _ = fs::remove_file(&self.config_path);
-        let _ = fs::remove_file(&self.hostapd_log);
         if self.loaded_module {
             let _ = Command::new("modprobe")
                 .args(["-r", "mac80211_hwsim"])
@@ -152,8 +147,95 @@ impl Drop for WifiTestEnv {
     }
 }
 
+struct ApTestDaemon {
+    socket: PathBuf,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl ApTestDaemon {
+    fn start(mut config: ApConfig, socket: PathBuf) -> Self {
+        config.control_socket = Some(socket.clone());
+        let worker_socket = socket.clone();
+        let worker = thread::Builder::new()
+            .name("zyri-wifi-test-ap".to_owned())
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("create shuli-ap runtime");
+                runtime.block_on(async move {
+                    let mut daemon =
+                        ApDaemon::start(config).await.expect("start shuli-ap");
+                    daemon.run().await.expect("run shuli-ap");
+                });
+            })
+            .expect("spawn shuli-ap worker");
+        let daemon = Self {
+            socket,
+            worker: Some(worker),
+        };
+        daemon.wait_ready(&worker_socket);
+        daemon
+    }
+
+    fn wait_ready(&self, socket: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if self.worker.as_ref().is_some_and(JoinHandle::is_finished) {
+                panic!("shuli-ap worker exited during startup");
+            }
+            if control_request(socket, "status").is_ok() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for shuli-ap control socket"
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn stop(&mut self) {
+        let _ = control_request(&self.socket, "stop");
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        let _ = fs::remove_file(&self.socket);
+    }
+}
+
+impl Drop for ApTestDaemon {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn control_request(path: &Path, request: &str) -> std::io::Result<String> {
+    let mut stream = UnixStream::connect(path)?;
+    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(1)))?;
+    stream.write_all(request.as_bytes())?;
+    stream.write_all(b"\n")?;
+    let mut response = String::new();
+    BufReader::new(stream).read_line(&mut response)?;
+    if response.trim_start().starts_with("OK") {
+        Ok(response)
+    } else {
+        Err(std::io::Error::other(response.trim().to_owned()))
+    }
+}
+
+fn phy_name(interface: &str) -> Option<String> {
+    fs::read_link(format!("/sys/class/net/{interface}/phy80211"))
+        .ok()
+        .and_then(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+}
+
 #[test]
-#[ignore = "requires root, mac80211_hwsim, and hostapd"]
+#[ignore = "requires root, mac80211_hwsim, and shuli-ap"]
 fn live_open_wpa2_wpa3_hidden_wrong_password_and_reconnect() {
     let mut env = WifiTestEnv::start();
 
@@ -235,33 +317,6 @@ fn network(
         roaming: true,
         roaming_threshold_dbm: -70,
     }
-}
-
-#[rustfmt::skip]
-fn hostapd_config(interface: &str, network: &WifiProfile) -> String {
-    let mut config = format!(
-        "interface={interface}\ndriver=nl80211\nhw_mode=g\nchannel=1\nssid={}\n",
-        network.ssid
-    );
-    if network.hidden {
-        config.push_str("ignore_broadcast_ssid=1\n");
-    }
-    match network.security {
-        WifiSecurity::Open => {}
-        WifiSecurity::Wpa2Psk => {
-            config.push_str(&format!(
-                "wpa=2\nwpa_key_mgmt=WPA-PSK\nrsn_pairwise=CCMP\nwpa_passphrase={}\n",
-                network.password.as_deref().expect("WPA2 password")
-            ));
-        }
-        WifiSecurity::Wpa3Psk => {
-            config.push_str(&format!(
-                "wpa=2\nwpa_key_mgmt=SAE\nrsn_pairwise=CCMP\nieee80211w=2\nsae_password={}\n",
-                network.password.as_deref().expect("WPA3 password")
-            ));
-        }
-    }
-    config
 }
 
 fn wait_for_association(service: &WifiService, ssid: &str) -> WifiRuntimeLink {

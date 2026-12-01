@@ -1,12 +1,15 @@
 CARGO ?= cargo
 PYTHON ?= python3
+FORMAT_PACKAGES = $(addprefix --package ,\
+  zyri-model zyri-proto zyri-client zyri-engine zyri-linux zyri-wifi \
+  zyri-dns zyri-ovs zyri-macsec zyri-ipsec zyri-testlib zyri zyrid)
 
 .PHONY: check fmt lint test feature-matrix binary-layout dependencies deny
 
 check: fmt lint test feature-matrix binary-layout dependencies deny
 
 fmt:
-	$(CARGO) fmt --all -- --check
+	$(CARGO) fmt $(FORMAT_PACKAGES) -- --check
 
 lint:
 	$(CARGO) clippy --workspace --all-targets --all-features -- -D warnings

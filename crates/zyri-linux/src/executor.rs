@@ -115,22 +115,18 @@ async fn execute_with_handle(
                 .await
                 .map_err(netlink_error)
         }
-        NetworkOperation::AddAddress(id) => handle
-            .address()
-            .add(id.link.ifindex, id.address, id.prefix_len)
-            .replace()
-            .execute()
-            .await
-            .map_err(netlink_error),
-        NetworkOperation::AddAddressWithLifetime(address) => {
-            let mut request = handle
+        NetworkOperation::AddAddress(id) => {
+            let message = address_message(id);
+            handle
                 .address()
-                .add(
-                    address.id.link.ifindex,
-                    address.id.address,
-                    address.id.prefix_len,
-                )
-                .replace();
+                .add(message)
+                .replace()
+                .execute()
+                .await
+                .map_err(netlink_error)
+        }
+        NetworkOperation::AddAddressWithLifetime(address) => {
+            let mut message = address_message(&address.id);
             if address.preferred_lifetime_seconds.is_some()
                 || address.valid_lifetime_seconds.is_some()
             {
@@ -139,12 +135,15 @@ async fn execute_with_handle(
                     address.preferred_lifetime_seconds.unwrap_or(u32::MAX);
                 info.ifa_valid =
                     address.valid_lifetime_seconds.unwrap_or(u32::MAX);
-                request
-                    .message_mut()
-                    .attributes
-                    .push(AddressAttribute::CacheInfo(info));
+                message.attributes.push(AddressAttribute::CacheInfo(info));
             }
-            request.execute().await.map_err(netlink_error)
+            handle
+                .address()
+                .add(message)
+                .replace()
+                .execute()
+                .await
+                .map_err(netlink_error)
         }
         NetworkOperation::RemoveAddress(id) => {
             let message = address_message(id);
@@ -177,18 +176,12 @@ async fn execute_with_handle(
         }
         NetworkOperation::AddRule(rule) => {
             let message = rule_message(rule);
-            match rule.family {
-                IpFamily::Ipv4 => {
-                    let mut request = handle.rule().add().v4();
-                    *request.message_mut() = message;
-                    request.execute().await.map_err(netlink_error)
-                }
-                IpFamily::Ipv6 => {
-                    let mut request = handle.rule().add().v6();
-                    *request.message_mut() = message;
-                    request.execute().await.map_err(netlink_error)
-                }
-            }
+            handle
+                .rule()
+                .add(message)
+                .execute()
+                .await
+                .map_err(netlink_error)
         }
         NetworkOperation::RemoveRule(rule) => {
             let message = rule_message(rule);

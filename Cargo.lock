@@ -260,7 +260,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -375,16 +375,17 @@ dependencies = [
 
 [[package]]
 name = "genetlink"
-version = "0.3.0"
+version = "1.0.0-rc2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0bc61df27194def0f714249ee8a5abb15f031daa8d1eff1c0bf661aee80203d"
+checksum = "b6b77e1282f36c4a7105a55e38c072b132fd4efb4441df8c7f1b5ee195525159"
 dependencies = [
- "futures",
+ "futures-channel",
+ "futures-util",
+ "libc",
  "log",
  "netlink-packet-core",
  "netlink-packet-generic",
- "netlink-proto 0.13.0",
- "thiserror 1.0.69",
+ "netlink-proto",
  "tokio",
 ]
 
@@ -565,25 +566,26 @@ dependencies = [
 
 [[package]]
 name = "netlink-packet-core"
-version = "0.9.0"
+version = "1.0.0-rc2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d6e2daf9a8c2e21302714706860a0e6be02e03d17294ecc66b354ea7d4059dd"
+checksum = "432ec5e5cf2f8b7e02317a496df4b97c02bcc55f245b06ef857d3c602b9b81d9"
 
 [[package]]
 name = "netlink-packet-generic"
-version = "0.5.0"
+version = "1.0.0-rc2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e609a7be61318181c110df304d54ed3f3e129b9569b8ca16e40a9d644f46930c"
+checksum = "ecf773bd983cd45b41f623788e6e5577b47934133f2b60c2d0f72bf3a3ed56c4"
 dependencies = [
+ "bitflags",
  "netlink-packet-core",
  "zerocopy",
 ]
 
 [[package]]
 name = "netlink-packet-route"
-version = "0.34.0"
+version = "1.0.0-rc2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3c407d8e95c0128ee5729728482a369f3ba9a0d9ba8335c20949a8d8989cf6b"
+checksum = "5d93d3800b9b6b2200acbcf05cc8df9c0e691d9125df8380a29e032aaffec083"
 dependencies = [
  "bitflags",
  "libc",
@@ -594,26 +596,10 @@ dependencies = [
 
 [[package]]
 name = "netlink-proto"
-version = "0.13.0"
+version = "1.0.0-rc2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97e03ae6247c6cdb499e8f14e98c72b83954d85822b687056e3a21150b438f2b"
+checksum = "fa47fe540b86d6a1a800dd95a08a0392adc3d0051b9f53efd1f4d7a1e7192cda"
 dependencies = [
- "bytes",
- "futures-channel",
- "futures-util",
- "log",
- "netlink-packet-core",
- "netlink-sys",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "netlink-proto"
-version = "0.14.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "deb648c817503ada468a15b8fb7a37d2061079dc0905f2c6552392850279dd85"
-dependencies = [
- "bytes",
  "futures-channel",
  "futures-util",
  "log",
@@ -623,12 +609,10 @@ dependencies = [
 
 [[package]]
 name = "netlink-sys"
-version = "0.9.0"
+version = "1.0.0-rc2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c99d38e00b420df49e940fe0826e667c3dad82ac68eb4c2bbf754c1c14a83a10"
+checksum = "aea3c99320bc3ff4f71486ef09afb33b92dde6cf24dd618796afbcb5349de35a"
 dependencies = [
- "bytes",
- "futures-util",
  "libc",
  "log",
  "tokio",
@@ -636,9 +620,9 @@ dependencies = [
 
 [[package]]
 name = "nix"
-version = "0.31.4"
+version = "0.32.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
 dependencies = [
  "bitflags",
  "cfg-if",
@@ -843,6 +827,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rmsd_yaml"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b7e751a2c09a598b0116bcc79dd3f86c4f980edc7eb551d774e5179c91169061"
+dependencies = [
+ "indexmap",
+ "log",
+ "serde",
+]
+
+[[package]]
 name = "rstest"
 version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -874,16 +869,14 @@ dependencies = [
 [[package]]
 name = "rtnetlink"
 version = "0.24.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ebb223efd6a02c17e119412e8a06640abead288a44256e642377e1c09d2134c"
+source = "git+https://github.com/rust-netlink/rtnetlink.git#9b992ed16650abcb2ba1a962b7df0c1f80217547"
 dependencies = [
  "futures-channel",
  "futures-util",
  "log",
  "netlink-packet-core",
  "netlink-packet-route",
- "netlink-proto 0.14.1",
- "netlink-sys",
+ "netlink-proto",
  "nix",
  "tokio",
 ]
@@ -1034,25 +1027,58 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
-name = "shuli-core"
+name = "shuli-ap"
 version = "0.3.0"
-source = "git+https://github.com/cathay4t/shuli.git?rev=2d40d742d8bddcbd6e11d78b5cc4ad54db3ca18a#2d40d742d8bddcbd6e11d78b5cc4ad54db3ca18a"
 dependencies = [
+ "futures-channel",
+ "futures-util",
+ "genetlink",
+ "getrandom 0.4.3",
+ "libc",
  "log",
  "netlink-packet-core",
+ "netlink-packet-generic",
+ "netlink-proto",
+ "netlink-sys",
+ "rmsd_yaml",
+ "rtnetlink",
+ "serde",
+ "shuli-core",
+ "subtle",
+ "tokio",
+ "wl-nl80211",
+]
+
+[[package]]
+name = "shuli-core"
+version = "0.3.0"
+dependencies = [
+ "aes",
+ "aes-kw",
+ "cmac",
+ "getrandom 0.4.3",
+ "hkdf",
+ "hmac",
+ "log",
+ "netlink-packet-core",
+ "p256",
+ "pbkdf2",
  "rustls",
+ "sha1",
+ "sha2",
+ "subtle",
  "wl-nl80211",
 ]
 
 [[package]]
 name = "shuli-wifi"
 version = "0.3.0"
-source = "git+https://github.com/cathay4t/shuli.git?rev=2d40d742d8bddcbd6e11d78b5cc4ad54db3ca18a#2d40d742d8bddcbd6e11d78b5cc4ad54db3ca18a"
 dependencies = [
  "aes",
  "aes-kw",
  "cmac",
- "futures",
+ "futures-channel",
+ "futures-util",
  "genetlink",
  "getrandom 0.4.3",
  "hkdf",
@@ -1061,7 +1087,7 @@ dependencies = [
  "log",
  "netlink-packet-core",
  "netlink-packet-generic",
- "netlink-proto 0.13.0",
+ "netlink-proto",
  "netlink-sys",
  "p256",
  "pbkdf2",
@@ -1149,51 +1175,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "thiserror"
-version = "1.0.69"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6aaf5339b578ea85b50e080feb250a3e8ae8cfcdff9a461c9ec2904bc923f52"
-dependencies = [
- "thiserror-impl 1.0.69",
-]
-
-[[package]]
-name = "thiserror"
-version = "2.0.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
-dependencies = [
- "thiserror-impl 2.0.21",
-]
-
-[[package]]
-name = "thiserror-impl"
-version = "1.0.69"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4fee6c4efc90059e10f81e6d42c60a18f76588c3d74cb83a0b242a2b6c7504c1"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "thiserror-impl"
-version = "2.0.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
 name = "tokio"
 version = "1.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
 dependencies = [
+ "bytes",
  "libc",
  "mio",
  "pin-project-lite",
@@ -1445,19 +1432,17 @@ dependencies = [
 
 [[package]]
 name = "wl-nl80211"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0516727b15a4178ed9dd371a7bba59f2b572cffc78ff166db87adf01645ff8e3"
+version = "0.9.0"
 dependencies = [
  "bitflags",
  "futures",
  "genetlink",
+ "libc",
  "log",
  "netlink-packet-core",
  "netlink-packet-generic",
- "netlink-proto 0.13.0",
+ "netlink-proto",
  "netlink-sys",
- "thiserror 2.0.21",
  "tokio",
  "zerocopy",
 ]
@@ -1605,6 +1590,7 @@ dependencies = [
 name = "zyri-wifi"
 version = "0.1.0"
 dependencies = [
+ "shuli-ap",
  "shuli-wifi",
  "tokio",
  "zyri-model",

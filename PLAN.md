@@ -632,17 +632,16 @@ Requirements for feature isolation:
 The default full build accepts a larger binary in exchange for supporting
 laptop and server users without separate packages or processes.
 
-The M10 implementation measured the pinned shuli stack directly. The
-default daemon resolves 123 production packages and produces an approximately
-12.74 MB release binary. The embedded `core-network,wifi,dns-cache` profile
-resolves 120 packages and produces an approximately 12.74 MB release binary.
+The M10 implementation measured the local shuli libraries directly. The
+default daemon resolves 108 production packages and produces an approximately
+11.11 MB release binary. The embedded `core-network,wifi,dns-cache` profile
+resolves 105 packages and produces an approximately 11.11 MB release binary.
 The CLI grows to about 2.27 MB because the shared Wi-Fi schema is available to
 configuration replies.
 
-The pinned shuli revision predates its enterprise-feature split. It therefore
-retains `rustls`, P-256, and the WiFi crypto stack even though M10 supports
-personal networks only. This accounts for most of the dependency growth and
-is recorded as a follow-up optimization rather than hidden in the budget.
+Production builds disable shuli-wifi's enterprise feature, so the daemon
+retains the personal-network crypto stack without rustls. `shuli-ap` and its
+enterprise/test dependencies are dev-only and do not enter installed binaries.
 
 These are measured release sizes, not final targets. They show that the
 correct embedded strategy remains feature removal, not process separation.
@@ -1536,7 +1535,7 @@ Implemented outcomes:
   dependency-budget, production duplicate-major, license, and source checks
   through `make check` and CI.
 - Set Rust 1.89 as the initial workspace MSRV and on the CI toolchain.
-  M10 raised the MSRV to 1.96 to match the pinned shuli dependency.
+  M10 raised the MSRV to 1.96 to match the shuli dependency.
 - Enforced an explicit runtime/build package allowlist for the CLI so
   netlink, shuli, crypto, engine, and platform code cannot enter
   transitively.
@@ -2077,9 +2076,12 @@ Implemented outcomes:
   with `[redacted]` in non-root `show_config` replies. Status exposes only
   SSID, BSSID, security, signal, frequency, association generations, network
   key, state, attempts, and typed errors.
-- Pinned `shuli-wifi` to the revision compatible with Zyri's netlink 0.9
-  packet-core stack. Raised the workspace MSRV and CI toolchain to Rust 1.96
-  and committed `Cargo.lock` so transitive resolution is reproducible.
+- Switched to the local unpinned `shuli-wifi` source and added `shuli-ap` as a
+  dev dependency. Raised the workspace MSRV and CI toolchain to Rust 1.96 and
+  committed `Cargo.lock` to pin registry and git transitive dependencies.
+- Migrated Zyri's rtnetlink adapter to the netlink 1.0 stack shared with
+  shuli, including message-based address and rule requests and the public
+  netlink message stream.
 - Added a dedicated `zyrid-wifi` worker with one Tokio current-thread runtime,
   one shuli client per network namespace, per-interface configuration diffing,
   and parallel independent PHY progress. Disabled or absent interfaces do not
@@ -2108,21 +2110,21 @@ Implemented outcomes:
 
 Important deviations:
 
-- The pinned shuli revision predates `shuli-ap`. The live hwsim test therefore
-  uses hostapd as a cross-validation reference AP. The production binary has
-  no hostapd, `wpa_supplicant`, iwd, plugin, or helper path.
-- The old pinned shuli API does not expose negotiated BSS rate information.
-  `WifiObserved.supported_rates_100kbps` remains present but empty until the
-  netlink-stack migration makes newer shuli metadata available.
+- The live hwsim test runs the `shuli-ap` library in-process. No hostapd,
+  `wpa_supplicant`, iwd, plugin, helper, or companion daemon is used.
+- The compatible local shuli revision does not yet expose negotiated BSS rate
+  information through `WifiClient`. `WifiObserved.supported_rates_100kbps`
+  remains present but empty until that API is available.
+- At the time of implementation, local shuli `main` imported wl-nl80211 types
+  not present in local wl-nl80211 `main`. The live suite was validated with
+  shuli at `2e1cfe5` and wl-nl80211 at `0edceb6`; the unpinned path dependency
+  will follow later local revisions once those repositories are compatible.
+  CI checks out that compatible pair before running `make check`.
 - Wi-Fi connection attempts are a long-lived state machine rather than one
   detached job per connect attempt. Status reports attempts, generations, and
   typed errors, but `jobs` does not list a Wi-Fi association job. Shuli's
   internal scan, authentication, and handshake timeouts still bound each
   attempt.
-- The pinned shuli stack uses `netlink-proto` 0.13 alongside Zyri's 0.14 and
-  `genetlink` 0.3.0's `thiserror` 1 derive alongside `thiserror` 2. Both
-  duplicates are documented in dependency policy; a common netlink 1.0 stack
-  remains a follow-up migration.
 - Suspend/resume detection, event coalescing, and duplicate offline behavior
   are covered by deterministic unit tests. The live test covers AP loss and
   reappearance but does not perform a real host suspend.
@@ -2142,7 +2144,8 @@ SSID key changes, scan single-flight and queued rescan behavior, verify and
 online transitions, rfkill, resume detection, overlay authorization, missing
 PHY behavior, non-root configuration redaction, and Wi-Fi-aware planning.
 
-The ignored live suite runs mac80211_hwsim plus hostapd as root:
+The ignored live suite runs mac80211_hwsim plus the `shuli-ap` library as
+root:
 
 ```console
 sudo cargo test --package zyri-wifi --test wifi_live \

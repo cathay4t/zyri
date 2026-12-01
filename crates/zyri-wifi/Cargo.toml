@@ -11,3 +11,6 @@ publish = false
 shuli-wifi.workspace = true
 tokio.workspace = true
 zyri-model.workspace = true
+
+[dev-dependencies]
+shuli-ap.workspace = true

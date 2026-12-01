@@ -696,9 +696,10 @@ fn link_mtu(message: &LinkMessage) -> Option<u32> {
 
 fn link_carrier(message: &LinkMessage) -> bool {
     message.header.flags.contains(LinkFlags::LowerUp)
-        || message.attributes.iter().any(|attribute| {
-            matches!(attribute, LinkAttribute::Carrier(value) if *value > 0)
-        })
+        || message
+            .attributes
+            .iter()
+            .any(|attribute| matches!(attribute, LinkAttribute::Carrier(true)))
 }
 
 fn link_oper_state(message: &LinkMessage) -> String {

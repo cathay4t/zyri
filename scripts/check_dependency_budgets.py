@@ -68,9 +68,7 @@ EMBEDDED_DAEMON_FEATURES = {
 # `syn` 3 is required by current serde/tokio/futures macros, while
 # `zerocopy-derive` still requires `syn` 2. Both are proc-macro build
 # dependencies and never enter either installed binary.
-# shuli's pinned netlink-0.9 stack uses genetlink 0.3.0, whose thiserror 1
-# derive remains in the daemon graph while existing crates use thiserror 2.
-DOCUMENTED_DUPLICATE_MAJORS = {"syn", "thiserror", "thiserror-impl"}
+DOCUMENTED_DUPLICATE_MAJORS = {"syn"}
 
 
 def run(*args, capture=False):

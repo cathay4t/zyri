@@ -3,14 +3,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use futures_channel::mpsc::UnboundedReceiver;
 use futures_util::StreamExt;
 use rtnetlink::{
-    MulticastGroup, new_multicast_connection,
-    packet_core::{NetlinkMessage, NetlinkPayload},
-    packet_route::RouteNetlinkMessage,
+    MulticastGroup, NetlinkMessageStream, new_multicast_connection,
+    packet_core::NetlinkPayload, packet_route::RouteNetlinkMessage,
     proto::Connection,
-    sys::SocketAddr,
 };
 use zyri_model::{
     Error, ErrorCause, ErrorCode, ObservationFacet, ObservationSource,
@@ -32,8 +29,7 @@ const MONITOR_GROUPS: &[MulticastGroup] = &[
 
 pub(crate) struct MonitorSession {
     connection: Connection<RouteNetlinkMessage>,
-    messages:
-        UnboundedReceiver<(NetlinkMessage<RouteNetlinkMessage>, SocketAddr)>,
+    messages: NetlinkMessageStream,
 }
 
 pub(crate) async fn connect_until(
