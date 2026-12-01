@@ -329,6 +329,7 @@ fn configuration() -> DesiredState {
             .expect("destination");
     DesiredState {
         version: DESIRED_STATE_VERSION,
+        wifi: Vec::new(),
         profiles: vec![InterfaceProfile {
             id: "loopback".to_owned(),
             selector: LinkSelector::Name("lo".to_owned()),

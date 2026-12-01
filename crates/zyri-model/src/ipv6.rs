@@ -602,7 +602,7 @@ impl DhcpLease6 {
         }
         if self.server_duid.is_empty()
             || self.server_duid.len() > MAX_DHCP6_DUID_BYTES * 2
-            || self.server_duid.len() % 2 != 0
+            || !self.server_duid.len().is_multiple_of(2)
             || !self
                 .server_duid
                 .bytes()

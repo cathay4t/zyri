@@ -7,6 +7,7 @@ mod error;
 mod ipv6;
 mod observed;
 mod resolver;
+mod wifi;
 
 pub use desired::{
     DESIRED_STATE_VERSION, DesiredState, InterfaceKind, InterfaceProfile,
@@ -37,6 +38,11 @@ pub use resolver::{
     ResolverSource, ipv6_resolver_address,
 };
 use serde::{Deserialize, Serialize};
+pub use wifi::{
+    REDACTED_WIFI_SECRET, WIFI_DEFAULT_ROAM_THRESHOLD_DBM, WifiDesired,
+    WifiLinkState, WifiObserved, WifiProfile, WifiRfkillState, WifiSecurity,
+    wifi_network_key,
+};
 
 /// Version of the shared model contract.
 #[derive(
@@ -56,7 +62,7 @@ pub struct ContractVersion(u16);
 
 impl ContractVersion {
     /// The model contract implemented by this crate.
-    pub const CURRENT: Self = Self(6);
+    pub const CURRENT: Self = Self(7);
 
     /// Constructs a contract version from its wire value.
     #[must_use]
@@ -88,7 +94,7 @@ mod tests {
         let decoded: ContractVersion =
             serde_json::from_str(&json).expect("deserialize version");
 
-        assert_eq!(json, "6");
+        assert_eq!(json, "7");
         assert_eq!(decoded, ContractVersion::CURRENT);
     }
 }

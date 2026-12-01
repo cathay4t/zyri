@@ -48,6 +48,16 @@ class DuplicateMajorTests(unittest.TestCase):
 
         check_duplicate_majors(packages)
 
+    def test_documented_shuli_thiserror_transition_is_allowed(self):
+        packages = {
+            ("thiserror", "1.0.69"),
+            ("thiserror", "2.0.21"),
+            ("thiserror-impl", "1.0.69"),
+            ("thiserror-impl", "2.0.21"),
+        }
+
+        check_duplicate_majors(packages)
+
 
 class ArchitecturePolicyTests(unittest.TestCase):
     @staticmethod

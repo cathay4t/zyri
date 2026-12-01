@@ -12,11 +12,11 @@ use serde::{
 use zyri_model::{
     ContractVersion, DesiredState, DhcpLease4, DhcpLease6, Error, ErrorCode,
     LinkId, ObservationHealth, ObservedSnapshot, ResolverFacts, Retryability,
-    RouterAdvertisementFacts,
+    RouterAdvertisementFacts, WifiLinkState, WifiObserved, WifiRfkillState,
 };
 
 /// Version of the wire protocol. It is independent of the model version.
-pub const PROTOCOL_VERSION: u16 = 6;
+pub const PROTOCOL_VERSION: u16 = 7;
 
 /// Default control socket used by both binaries.
 pub const DEFAULT_SOCKET_PATH: &str = "/run/zyri/zyri.sock";
@@ -619,6 +619,34 @@ pub struct Ipv6Status {
     pub dhcp6_sessions: Vec<Dhcp6SessionStatus>,
 }
 
+/// Non-secret association and state-machine facts for one Wi-Fi link.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WifiLinkStatus {
+    pub profile: String,
+    pub interface: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<LinkId>,
+    pub state: WifiLinkState,
+    pub association_generation: u64,
+    pub scan_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed: Option<WifiObserved>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_key: Option<String>,
+    pub rfkill: WifiRfkillState,
+    pub attempts: u32,
+    pub scan_in_flight: bool,
+    pub scan_queued: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<Error>,
+}
+
+/// Aggregate Wi-Fi runtime health.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WifiStatus {
+    pub links: Vec<WifiLinkStatus>,
+}
+
 /// Non-secret control-plane status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
@@ -638,6 +666,7 @@ pub struct Status {
     pub persistence: PersistenceStatus,
     pub dhcp: Dhcp4Status,
     pub ipv6: Ipv6Status,
+    pub wifi: WifiStatus,
     pub resolver: ResolverFacts,
     pub observed: Option<ObservedSnapshot>,
     pub observation: Option<ObservationHealth>,

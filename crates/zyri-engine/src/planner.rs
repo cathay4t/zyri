@@ -347,7 +347,8 @@ pub fn plan_apply(
             ));
         }
         resolved_links.insert(profile.id.as_str(), link.id);
-        let include_l3 = !profile.auto_connect || link.carrier;
+        let include_l3 = (!profile.auto_connect || link.carrier)
+            && link_l3_ready(profile, link);
         if include_l3 {
             active_profiles.insert(profile.id.as_str());
         }
@@ -440,13 +441,16 @@ pub fn plan_carrier_activation(
     let mut groups = BTreeMap::new();
     let mut active_profiles = BTreeSet::new();
     for profile in &desired.profiles {
-        if !profile.auto_connect {
+        if !profile.auto_connect && profile.kind != InterfaceKind::Wifi {
             continue;
         }
         let Ok(observed_link) = resolve_profile(profile, observed) else {
             continue;
         };
-        if observed_link.id != link || !observed_link.carrier {
+        if observed_link.id != link
+            || !observed_link.carrier
+            || !link_l3_ready(profile, observed_link)
+        {
             continue;
         }
         active_profiles.insert(profile.id.as_str());
@@ -497,7 +501,8 @@ pub fn plan_profile_restore(
         invalid(format!("desired profile {profile_id:?} does not exist"))
     })?;
     let link = resolve_profile(profile, observed)?;
-    let include_l3 = !profile.auto_connect || link.carrier;
+    let include_l3 =
+        (!profile.auto_connect || link.carrier) && link_l3_ready(profile, link);
     let mut groups = BTreeMap::new();
     plan_profile(
         desired,
@@ -957,7 +962,15 @@ fn profile_kind_matches(
                 && link.wifi_phy.is_none()
                 && matches!(link.kind.as_deref(), None | Some("ethernet"))
         }
+        InterfaceKind::Wifi => link.wifi_phy.is_some(),
     }
+}
+
+/// Wi-Fi layer-3 work is authorized by shuli association rather than the
+/// kernel carrier bit alone.
+fn link_l3_ready(profile: &InterfaceProfile, link: &ObservedLink) -> bool {
+    profile.kind != InterfaceKind::Wifi
+        || (link.phy_authorized && link.address_network_key.is_some())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1556,6 +1569,7 @@ mod tests {
         LinkIncarnation, LinkSelector, LinkUdevState, NetworkNamespaceId,
         ObservedAddress, ObservedLink, ObservedRoute, ObservedRule,
         ObservedSnapshot, RouteId, RuleId, StaticRoute, StaticRule, UdevState,
+        WifiDesired, WifiPhyObservation, WifiProfile, WifiSecurity,
     };
 
     use super::{
@@ -1621,6 +1635,7 @@ mod tests {
     fn desired() -> DesiredState {
         DesiredState {
             version: DESIRED_STATE_VERSION,
+            wifi: Vec::new(),
             profiles: vec![InterfaceProfile {
                 id: "lan".to_owned(),
                 selector: LinkSelector::Name("eth0".to_owned()),
@@ -1643,6 +1658,60 @@ mod tests {
             }],
             rules: Vec::new(),
         }
+    }
+
+    #[test]
+    fn wifi_static_layer3_waits_for_an_authorized_association() {
+        let mut desired = desired();
+        desired.profiles[0].selector = LinkSelector::Name("wlan0".to_owned());
+        desired.profiles[0].kind = InterfaceKind::Wifi;
+        desired.wifi = vec![WifiDesired {
+            profile: "lan".to_owned(),
+            enabled: true,
+            networks: vec![WifiProfile {
+                ssid: "Home".to_owned(),
+                security: WifiSecurity::Wpa2Psk,
+                password: Some("correct horse".to_owned()),
+                priority: 0,
+                bssid: None,
+                hidden: false,
+                roaming: true,
+                roaming_threshold_dbm: -70,
+            }],
+        }];
+        let mut unassociated = snapshot(false);
+        unassociated.links[0].name = "wlan0".to_owned();
+        unassociated.links[0].kind = Some("wlan".to_owned());
+        unassociated.links[0].wifi_phy = Some(WifiPhyObservation {
+            name: "phy0".to_owned(),
+            index: Some(0),
+            device_path: None,
+            mac_address: Some("02:00:00:00:00:01".to_owned()),
+        });
+        unassociated.links[0].phy_authorized = false;
+        let plan = plan_apply(&desired, None, &unassociated).expect("plan");
+        assert!(plan.resources.iter().all(|resource| {
+            !resource.operations.iter().any(|operation| {
+                matches!(
+                    operation.operation,
+                    NetworkOperation::AddAddress(_)
+                        | NetworkOperation::AddRoute(_)
+                )
+            })
+        }));
+
+        unassociated.links[0].carrier = true;
+        unassociated.links[0].running = true;
+        unassociated.links[0].oper_state = "UP".to_owned();
+        unassociated.links[0].phy_authorized = true;
+        unassociated.links[0].address_network_key =
+            Some("ssid:486f6d65".to_owned());
+        let plan = plan_apply(&desired, None, &unassociated).expect("plan");
+        assert!(plan.resources.iter().any(|resource| {
+            resource.operations.iter().any(|operation| {
+                matches!(operation.operation, NetworkOperation::AddAddress(_))
+            })
+        }));
     }
 
     #[test]

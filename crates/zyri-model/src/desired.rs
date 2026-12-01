@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Dhcp4Config, Error, ErrorCode, IpFamily, IpPrefix, Ipv6Config,
-    LinkSelector, Retryability,
+    LinkSelector, Retryability, WifiDesired,
 };
 
 /// Version of the desired-state document accepted from administrators.
@@ -19,6 +19,7 @@ pub const MAIN_ROUTE_TABLE: u32 = 254;
 const MAX_PROFILES: usize = 128;
 const MAX_ROUTES: usize = 2048;
 const MAX_RULES: usize = 512;
+const MAX_WIFI_PROFILES: usize = 64;
 const MAX_ADDRESSES_PER_PROFILE: usize = 256;
 const MINIMUM_MTU: u32 = 68;
 const MAXIMUM_MTU: u32 = 65_536;
@@ -37,6 +38,9 @@ pub struct DesiredState {
     pub version: u16,
     #[serde(default)]
     pub profiles: Vec<InterfaceProfile>,
+    /// Wi-Fi control policy attached to Wi-Fi interface profiles.
+    #[serde(default)]
+    pub wifi: Vec<WifiDesired>,
     #[serde(default)]
     pub routes: Vec<StaticRoute>,
     #[serde(default)]
@@ -50,6 +54,7 @@ impl DesiredState {
         Self {
             version: DESIRED_STATE_VERSION,
             profiles: Vec::new(),
+            wifi: Vec::new(),
             routes: Vec::new(),
             rules: Vec::new(),
         }
@@ -75,6 +80,13 @@ impl DesiredState {
                 self.profiles.len()
             )));
         }
+        if self.wifi.len() > MAX_WIFI_PROFILES {
+            return Err(invalid(format!(
+                "desired state contains {} Wi-Fi profiles; maximum is \
+                 {MAX_WIFI_PROFILES}",
+                self.wifi.len()
+            )));
+        }
         if self.routes.len() > MAX_ROUTES {
             return Err(invalid(format!(
                 "desired state contains {} routes; maximum is {MAX_ROUTES}",
@@ -94,6 +106,43 @@ impl DesiredState {
             if !profiles.insert(profile.id.as_str()) {
                 return Err(invalid(format!(
                     "duplicate interface profile {:?}",
+                    profile.id
+                )));
+            }
+        }
+
+        let mut wifi_profiles = HashSet::new();
+        for wifi in &self.wifi {
+            wifi.validate()?;
+            let Some(profile) = self
+                .profiles
+                .iter()
+                .find(|profile| profile.id == wifi.profile)
+            else {
+                return Err(invalid(format!(
+                    "Wi-Fi desired state references unknown profile {:?}",
+                    wifi.profile
+                )));
+            };
+            if profile.kind != InterfaceKind::Wifi {
+                return Err(invalid(format!(
+                    "Wi-Fi desired state references non-Wi-Fi profile {:?}",
+                    wifi.profile
+                )));
+            }
+            if !wifi_profiles.insert(wifi.profile.as_str()) {
+                return Err(invalid(format!(
+                    "duplicate Wi-Fi desired state for profile {:?}",
+                    wifi.profile
+                )));
+            }
+        }
+        for profile in &self.profiles {
+            if profile.kind == InterfaceKind::Wifi
+                && !wifi_profiles.contains(profile.id.as_str())
+            {
+                return Err(invalid(format!(
+                    "Wi-Fi interface profile {:?} has no Wi-Fi desired state",
                     profile.id
                 )));
             }
@@ -134,6 +183,18 @@ impl DesiredState {
         }
         Ok(())
     }
+
+    /// Returns a copy with all Wi-Fi passphrases replaced by a marker.
+    #[must_use]
+    pub fn redacted(&self) -> Self {
+        let mut desired = self.clone();
+        for wifi in &mut desired.wifi {
+            for network in &mut wifi.networks {
+                *network = network.redacted();
+            }
+        }
+        desired
+    }
 }
 
 impl Default for DesiredState {
@@ -165,6 +226,8 @@ pub enum InterfaceKind {
     Loopback,
     #[default]
     Ethernet,
+    /// Wi-Fi station link whose layer-3 work is gated on association.
+    Wifi,
 }
 
 /// One logical interface profile.
@@ -225,13 +288,17 @@ impl InterfaceProfile {
                 self.id
             )));
         }
-        if self.kind != InterfaceKind::Ethernet && self.dhcp4.is_some() {
+        if !matches!(self.kind, InterfaceKind::Ethernet | InterfaceKind::Wifi)
+            && self.dhcp4.is_some()
+        {
             return Err(invalid(format!(
                 "profile {:?} enables DHCPv4 on an unsupported link kind",
                 self.id
             )));
         }
-        if self.kind != InterfaceKind::Ethernet && self.ipv6.is_some() {
+        if !matches!(self.kind, InterfaceKind::Ethernet | InterfaceKind::Wifi)
+            && self.ipv6.is_some()
+        {
             return Err(invalid(format!(
                 "profile {:?} enables IPv6 autoconfiguration on an                  unsupported link kind",
                 self.id
@@ -629,7 +696,10 @@ mod tests {
         DesiredState, InterfaceKind, InterfaceProfile, StaticRoute, StaticRule,
         format_mac_address, parse_mac_address,
     };
-    use crate::{Dhcp4Config, IpFamily, IpPrefix, LinkSelector};
+    use crate::{
+        Dhcp4Config, IpFamily, IpPrefix, LinkSelector, REDACTED_WIFI_SECRET,
+        WifiDesired, WifiProfile, WifiSecurity,
+    };
 
     #[test]
     fn desired_state_defaults_to_current_version_and_main_table() {
@@ -687,6 +757,7 @@ mod tests {
         DesiredState {
             version: super::DESIRED_STATE_VERSION,
             profiles: vec![profile()],
+            wifi: Vec::new(),
             routes: vec![StaticRoute {
                 profile: "lan".to_owned(),
                 destination: None,
@@ -720,6 +791,51 @@ mod tests {
     fn full_desired_state_validation_accepts_complete_configuration() {
         let state = valid_state();
         state.validate().expect("valid desired state");
+    }
+
+    #[test]
+    fn wifi_desired_references_wifi_profiles_and_redacts_passphrases() {
+        let mut state = valid_state();
+        state.profiles[0].kind = InterfaceKind::Wifi;
+        state.profiles[0].dhcp4 = Some(Dhcp4Config::default());
+        state.wifi = vec![WifiDesired {
+            profile: "lan".to_owned(),
+            enabled: true,
+            networks: vec![WifiProfile {
+                ssid: "Home".to_owned(),
+                security: WifiSecurity::Wpa3Psk,
+                password: Some("correct horse".to_owned()),
+                priority: 10,
+                bssid: None,
+                hidden: true,
+                roaming: true,
+                roaming_threshold_dbm: -70,
+            }],
+        }];
+        state.validate().expect("Wi-Fi profile with DHCPv4");
+
+        let redacted = state.redacted();
+        assert_eq!(
+            redacted.wifi[0].networks[0].password.as_deref(),
+            Some(REDACTED_WIFI_SECRET)
+        );
+        assert!(
+            serde_json::to_string(&state)
+                .expect("serialize state")
+                .contains("correct horse")
+        );
+        assert!(
+            !serde_json::to_string(&redacted)
+                .expect("serialize redacted state")
+                .contains("correct horse")
+        );
+
+        state.wifi[0].profile = "missing".to_owned();
+        assert!(state.validate().is_err());
+
+        let mut missing = valid_state();
+        missing.profiles[0].kind = InterfaceKind::Wifi;
+        assert!(missing.validate().is_err());
     }
 
     #[test]

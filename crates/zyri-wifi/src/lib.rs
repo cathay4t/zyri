@@ -1,8 +1,19 @@
 #![forbid(unsafe_code)]
-//! Wi-Fi integration boundary.
-//!
-//! Shuli integration and the Wi-Fi state machine are introduced in M10.
+//! Shuli integration, Wi-Fi profile conversion, and the per-PHY state machine.
 
+mod config;
+mod service;
+mod state;
+
+pub use config::{highest_priority_network, shuli_config};
+pub use service::{
+    WifiRuntimeSnapshot, WifiService, map_shuli_error, resume_detected,
+    unix_time_ms,
+};
+pub use state::{
+    WIFI_VERIFY_DELAY_MS, WifiInterfaceConfig, WifiRuntimeLink,
+    apply_wifi_overlay,
+};
 use zyri_model::ContractVersion;
 
 /// Model contract consumed by the Wi-Fi feature.

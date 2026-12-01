@@ -22,12 +22,15 @@ use zyri_engine::{
     plan_ipv6_kernel_state, plan_profile_restore, ra_kernel_state,
     ra_session_identity, resolve_profile,
 };
-use zyri_model::{DesiredState, Error, ErrorCode, ResolverFacts, Retryability};
+use zyri_model::{
+    DesiredState, Error, ErrorCode, ObservedSnapshot, ResolverFacts,
+    Retryability,
+};
 #[cfg(feature = "core-network")]
 use zyri_model::{
     Dhcp6Mode, DhcpLease4, DhcpLease6, ErrorContext, InterfaceKind,
     InterfaceProfile, LinkId, LinkSelector, LinkUdevState, ObservedLink,
-    ObservedSnapshot, RouterAdvertisementFacts, UdevState,
+    RouterAdvertisementFacts, UdevState,
 };
 #[cfg(feature = "core-network")]
 use zyri_proto::{
@@ -49,6 +52,8 @@ use crate::ipv6::{
 use crate::jobs::{APPLY_JOB_STAGES, DHCP4_JOB_STAGES, JobContext};
 #[cfg(feature = "core-network")]
 use crate::persistence::PendingTransaction;
+#[cfg(all(feature = "wifi", feature = "core-network"))]
+use crate::wifi::WifiManager;
 use crate::{
     jobs::JobManager,
     observation::ObservationService,
@@ -124,6 +129,8 @@ pub(crate) struct ConfigurationService {
     dhcp: Mutex<Dhcp4Runtime>,
     #[cfg(feature = "core-network")]
     ipv6: Mutex<Ipv6Runtime>,
+    #[cfg(all(feature = "wifi", feature = "core-network"))]
+    wifi: Mutex<WifiManager>,
 }
 
 impl ConfigurationService {
@@ -160,6 +167,8 @@ impl ConfigurationService {
             dhcp: Mutex::new(Dhcp4Runtime::default()),
             #[cfg(feature = "core-network")]
             ipv6: Mutex::new(Ipv6Runtime::default()),
+            #[cfg(all(feature = "wifi", feature = "core-network"))]
+            wifi: Mutex::new(WifiManager::default()),
         }
     }
 
@@ -247,6 +256,14 @@ impl ConfigurationService {
         job_deadline_ms: u64,
     ) -> Result<JobDetails, Error> {
         configuration.validate()?;
+        #[cfg(not(feature = "wifi"))]
+        if !configuration.wifi.is_empty() {
+            return Err(Error::new(
+                ErrorCode::UnsupportedCapability,
+                "Wi-Fi configuration requires the wifi feature",
+                Retryability::Never,
+            ));
+        }
         #[cfg(not(feature = "core-network"))]
         {
             let _ = (manager, job_deadline_ms);
@@ -283,6 +300,9 @@ impl ConfigurationService {
                     if let Some((snapshot, _)) = service.observation.cached()
                         && snapshot.generation > processed_generation
                     {
+                        let mut snapshot = snapshot;
+                        let _ = service.reconcile_wifi(&snapshot);
+                        service.overlay_wifi(&mut snapshot);
                         let _ = service
                             .reconcile_boot_activation(&manager, &snapshot);
                         let _ =
@@ -296,6 +316,9 @@ impl ConfigurationService {
                         RECONCILE_INTERVAL,
                     ) {
                         Ok(snapshot) => {
+                            let mut snapshot = snapshot;
+                            let _ = service.reconcile_wifi(&snapshot);
+                            service.overlay_wifi(&mut snapshot);
                             let _ = service
                                 .reconcile_boot_activation(&manager, &snapshot);
                             let _ = service
@@ -308,6 +331,15 @@ impl ConfigurationService {
                             if let Some((snapshot, _)) =
                                 service.observation.cached()
                             {
+                                let mut snapshot = snapshot;
+                                let _ = service.reconcile_wifi(&snapshot);
+                                service.overlay_wifi(&mut snapshot);
+                                let _ = service.reconcile_boot_activation(
+                                    &manager, &snapshot,
+                                );
+                                let _ = service.reconcile_auto_connect(
+                                    &manager, &snapshot,
+                                );
                                 let _ =
                                     service.reconcile_dhcp(&manager, &snapshot);
                                 let _ =
@@ -361,6 +393,9 @@ impl ConfigurationService {
                 .is_err_and(|error| error.code() != ErrorCode::StateCorrupt)
         {
             let _ = self.persistence.finish_transaction(transaction_id);
+        }
+        if result.is_ok() {
+            let _ = self.reconcile_wifi_desired(desired, &observed);
         }
         result
     }
@@ -435,9 +470,154 @@ impl ConfigurationService {
                 Retryability::AfterDelay,
             ));
         }
-        self.observation
-            .fresh(remaining)
-            .map(|(snapshot, _)| snapshot)
+        let (mut snapshot, _) = self.observation.fresh(remaining)?;
+        self.overlay_wifi(&mut snapshot);
+        Ok(snapshot)
+    }
+
+    #[cfg(all(feature = "wifi", feature = "core-network"))]
+    pub(crate) fn reconcile_wifi(
+        &self,
+        snapshot: &ObservedSnapshot,
+    ) -> Result<(), Error> {
+        let (_, desired) = self.show();
+        let Some(desired) = desired else {
+            let mut wifi = self
+                .wifi
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            wifi.shutdown();
+            return Ok(());
+        };
+        self.wifi
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reconcile(&desired, snapshot)
+    }
+
+    #[cfg(all(feature = "wifi", feature = "core-network"))]
+    pub(crate) fn overlay_wifi(&self, snapshot: &mut ObservedSnapshot) {
+        self.wifi
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .overlay(snapshot);
+    }
+
+    #[cfg(all(feature = "wifi", feature = "core-network"))]
+    pub(crate) fn wifi_status(
+        &self,
+        snapshot: Option<&ObservedSnapshot>,
+    ) -> zyri_proto::WifiStatus {
+        let Some(snapshot) = snapshot else {
+            return zyri_proto::WifiStatus::default();
+        };
+        let (_, desired) = self.show();
+        let Some(desired) = desired else {
+            return zyri_proto::WifiStatus::default();
+        };
+        self.wifi
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .status(&desired, snapshot, |profile, link| {
+                self.wifi_l3_status(profile, link, snapshot)
+            })
+    }
+
+    #[cfg(all(feature = "wifi", feature = "core-network"))]
+    fn reconcile_wifi_desired(
+        &self,
+        desired: &DesiredState,
+        snapshot: &ObservedSnapshot,
+    ) -> Result<(), Error> {
+        self.wifi
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reconcile(desired, snapshot)
+    }
+
+    #[cfg(all(feature = "core-network", not(feature = "wifi")))]
+    fn reconcile_wifi_desired(
+        &self,
+        _desired: &DesiredState,
+        _snapshot: &ObservedSnapshot,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+
+    #[cfg(all(feature = "core-network", not(feature = "wifi")))]
+    pub(crate) fn reconcile_wifi(
+        &self,
+        _snapshot: &ObservedSnapshot,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+
+    #[cfg(not(all(feature = "wifi", feature = "core-network")))]
+    pub(crate) fn overlay_wifi(&self, _snapshot: &mut ObservedSnapshot) {}
+
+    #[cfg(not(all(feature = "wifi", feature = "core-network")))]
+    pub(crate) fn shutdown_wifi(&self) {}
+
+    #[cfg(not(all(feature = "wifi", feature = "core-network")))]
+    pub(crate) fn wifi_status(
+        &self,
+        _snapshot: Option<&ObservedSnapshot>,
+    ) -> zyri_proto::WifiStatus {
+        zyri_proto::WifiStatus::default()
+    }
+
+    #[cfg(all(feature = "wifi", feature = "core-network"))]
+    fn wifi_l3_status(
+        &self,
+        profile: &InterfaceProfile,
+        link: &ObservedLink,
+        snapshot: &ObservedSnapshot,
+    ) -> (bool, Option<Error>) {
+        let static_ready = profile.addresses.iter().all(|expected| {
+            snapshot.addresses.iter().any(|observed| {
+                observed.link == link.id
+                    && observed.address == expected.address
+                    && observed.prefix_len == expected.prefix_len
+            })
+        });
+        if !static_ready {
+            return (false, None);
+        }
+        if profile.dhcp4.is_none() {
+            return (true, None);
+        }
+        let runtime = self
+            .dhcp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(session) = runtime.sessions.get(&profile.id) else {
+            return (false, None);
+        };
+        if matches!(
+            session.state,
+            zyri_proto::Dhcp4SessionState::Failed
+                | zyri_proto::Dhcp4SessionState::RetryWait
+        ) && let Some(error) = session.error.clone()
+        {
+            return (false, Some(error));
+        }
+        let Some(lease) = session.lease.as_ref() else {
+            return (false, None);
+        };
+        let address_present = snapshot.addresses.iter().any(|observed| {
+            observed.link == link.id
+                && observed.address == lease.address.address
+                && observed.prefix_len == lease.address.prefix_len
+        });
+        (address_present, None)
+    }
+
+    #[cfg(all(feature = "wifi", feature = "core-network"))]
+    pub(crate) fn shutdown_wifi(&self) {
+        self.wifi
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .shutdown();
     }
 
     /// Reconciles kernel state left behind by an interrupted apply.
@@ -4154,9 +4334,8 @@ impl TransactionAdapter for HostAdapter<'_> {
                 Retryability::AfterDelay,
             ));
         }
-        self.observation
-            .fresh(remaining)
-            .map(|(snapshot, _)| snapshot)
+        let (snapshot, _) = self.observation.fresh(remaining)?;
+        Ok(snapshot)
     }
 }
 
@@ -4363,6 +4542,7 @@ mod tests {
         ));
         let desired = DesiredState {
             version: DESIRED_STATE_VERSION,
+            wifi: Vec::new(),
             profiles: vec![InterfaceProfile {
                 id: "lan".to_owned(),
                 selector: LinkSelector::Name("eth0".to_owned()),
@@ -4494,6 +4674,7 @@ mod tests {
         ));
         let desired = DesiredState {
             version: DESIRED_STATE_VERSION,
+            wifi: Vec::new(),
             profiles: vec![InterfaceProfile {
                 id: "lan".to_owned(),
                 selector: LinkSelector::Name("eth0".to_owned()),

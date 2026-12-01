@@ -10,6 +10,8 @@ mod jobs;
 mod observation;
 mod persistence;
 mod server;
+#[cfg(all(feature = "wifi", feature = "core-network"))]
+mod wifi;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 

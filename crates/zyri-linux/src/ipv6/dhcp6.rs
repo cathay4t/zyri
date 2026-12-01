@@ -1046,7 +1046,9 @@ fn client_duid(link: &ObservedLink) -> Result<Vec<u8>, Error> {
 }
 
 fn decode_duid(hex: &str) -> Result<Vec<u8>, Error> {
-    if hex.len() % 2 != 0 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if !hex.len().is_multiple_of(2)
+        || !hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
         return Err(protocol_error("invalid stored DHCPv6 server DUID"));
     }
     let mut bytes = Vec::with_capacity(hex.len() / 2);

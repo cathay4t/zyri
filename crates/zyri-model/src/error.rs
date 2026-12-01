@@ -24,6 +24,8 @@ pub enum ErrorCode {
     UnsupportedCapability,
     /// A required external service or dependency is unavailable.
     DependencyUnavailable,
+    /// Wi-Fi authentication or key negotiation failed.
+    AuthenticationFailed,
     /// An operation exceeded its deadline.
     Timeout,
     /// An operation was cancelled before completion.
@@ -50,6 +52,7 @@ impl ErrorCode {
             Self::PermissionDenied => "permission_denied",
             Self::UnsupportedCapability => "unsupported_capability",
             Self::DependencyUnavailable => "dependency_unavailable",
+            Self::AuthenticationFailed => "authentication_failed",
             Self::Timeout => "timeout",
             Self::Cancelled => "cancelled",
             Self::Io => "io",
@@ -534,6 +537,7 @@ mod tests {
             (ErrorCode::PermissionDenied, "permission_denied"),
             (ErrorCode::UnsupportedCapability, "unsupported_capability"),
             (ErrorCode::DependencyUnavailable, "dependency_unavailable"),
+            (ErrorCode::AuthenticationFailed, "authentication_failed"),
             (ErrorCode::Timeout, "timeout"),
             (ErrorCode::Cancelled, "cancelled"),
             (ErrorCode::Io, "io"),

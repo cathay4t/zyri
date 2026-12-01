@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use zyri_model::{DesiredState, LinkId, ObservedSnapshot};
+use zyri_model::{DesiredState, InterfaceKind, LinkId, ObservedSnapshot};
 
 use crate::planner::resolve_profile;
 
@@ -39,7 +39,7 @@ impl ActivationTracker {
     ) -> Vec<ActivationCandidate> {
         let mut pending = BTreeMap::new();
         for profile in &desired.profiles {
-            if !profile.auto_connect {
+            if !profile.auto_connect && profile.kind != InterfaceKind::Wifi {
                 continue;
             }
             let Ok(link) = resolve_profile(profile, observed) else {
@@ -95,6 +95,7 @@ mod tests {
         DESIRED_STATE_VERSION, DesiredState, InterfaceKind, InterfaceProfile,
         IpPrefix, LinkId, LinkIncarnation, LinkSelector, LinkUdevState,
         NetworkNamespaceId, ObservedLink, ObservedSnapshot, UdevState,
+        WifiDesired, WifiPhyObservation, WifiProfile, WifiSecurity,
     };
 
     use super::ActivationTracker;
@@ -131,6 +132,7 @@ mod tests {
     fn desired() -> DesiredState {
         DesiredState {
             version: DESIRED_STATE_VERSION,
+            wifi: Vec::new(),
             profiles: vec![InterfaceProfile {
                 id: "lan".to_owned(),
                 selector: LinkSelector::Name("eth0".to_owned()),
@@ -165,6 +167,39 @@ mod tests {
             truncated: Vec::new(),
             warnings: Vec::new(),
         }
+    }
+
+    #[test]
+    fn associated_wifi_profiles_activate_layer3_even_when_not_auto_connect() {
+        let mut link = link(1, true);
+        link.wifi_phy = Some(WifiPhyObservation {
+            name: "phy0".to_owned(),
+            index: Some(0),
+            device_path: None,
+            mac_address: Some("02:00:00:00:00:01".to_owned()),
+        });
+        link.address_network_key = Some("ssid:486f6d65".to_owned());
+        let mut desired = desired();
+        desired.profiles[0].kind = InterfaceKind::Wifi;
+        desired.profiles[0].auto_connect = false;
+        desired.wifi = vec![WifiDesired {
+            profile: "lan".to_owned(),
+            enabled: true,
+            networks: vec![WifiProfile {
+                ssid: "Home".to_owned(),
+                security: WifiSecurity::Wpa2Psk,
+                password: Some("correct horse".to_owned()),
+                priority: 0,
+                bssid: None,
+                hidden: false,
+                roaming: true,
+                roaming_threshold_dbm: -70,
+            }],
+        }];
+        let tracker = ActivationTracker::new();
+        let pending = tracker.pending(&desired, &snapshot(link), 4);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].profile, "lan");
     }
 
     #[test]

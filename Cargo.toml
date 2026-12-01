@@ -20,7 +20,7 @@ members = [
 version = "0.1.0"
 authors = ["Gris Ge <cnfourt@gmail.com>"]
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.96"
 license = "Apache-2.0"
 
 [workspace.dependencies]
@@ -34,6 +34,7 @@ serde_json = "1"
 socket2 = "0.6"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 udev = { version = "0.9.3", features = ["send"] }
+shuli-wifi = { version = "0.3.0", git = "https://github.com/cathay4t/shuli.git", rev = "2d40d742d8bddcbd6e11d78b5cc4ad54db3ca18a", package = "shuli-wifi", default-features = false }
 
 zyri-model = { version = "0.1.0", path = "crates/zyri-model" }
 zyri-proto = { version = "0.1.0", path = "crates/zyri-proto" }

@@ -223,7 +223,9 @@ impl Daemon {
     /// Runs the blocking foreground lifecycle until the stop flag is set.
     pub fn run(self) -> Result<(), Error> {
         #[cfg(feature = "core-network")]
-        if let Some((snapshot, _)) = self.observation.cached() {
+        if let Some((mut snapshot, _)) = self.observation.cached() {
+            let _ = self.configuration.reconcile_wifi(&snapshot);
+            self.configuration.overlay_wifi(&mut snapshot);
             let _ = self
                 .configuration
                 .reconcile_boot_activation(&self.manager, &snapshot);
@@ -307,6 +309,7 @@ impl Daemon {
         self.configuration.shutdown_dhcp4(&self.manager)?;
         #[cfg(feature = "core-network")]
         self.configuration.shutdown_ipv6(&self.manager)?;
+        self.configuration.shutdown_wifi();
         Ok(())
     }
 }
@@ -549,10 +552,14 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
                         (Some(snapshot), Some(health))
                     }))
             };
-            let (observed, observation_health) = match observation {
+            let (mut observed, observation_health) = match observation {
                 Ok(observation) => observation,
                 Err(error) => return Reply::error(request_id, error),
             };
+            if let Some(snapshot) = observed.as_mut() {
+                configuration.overlay_wifi(snapshot);
+            }
+            let wifi = configuration.wifi_status(observed.as_ref());
             Ok(ReplyPayload::Status {
                 status: Box::new(Status {
                     daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -571,6 +578,7 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
                     persistence,
                     dhcp: configuration.dhcp_status(),
                     ipv6: configuration.ipv6_status(),
+                    wifi,
                     resolver: configuration.resolver_facts(),
                     observed,
                     observation: observation_health,
@@ -666,7 +674,10 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
             let (revision, configuration) = configuration.show();
             Ok(ReplyPayload::DesiredConfiguration {
                 revision,
-                configuration,
+                configuration: visible_configuration(
+                    peer.is_root(),
+                    configuration,
+                ),
             })
         }
     };
@@ -679,6 +690,17 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
     match result {
         Ok(payload) => Reply::success(request_id, payload),
         Err(error) => Reply::error(request_id, error),
+    }
+}
+
+fn visible_configuration(
+    root: bool,
+    configuration: Option<zyri_model::DesiredState>,
+) -> Option<zyri_model::DesiredState> {
+    if root {
+        configuration
+    } else {
+        configuration.map(|configuration| configuration.redacted())
     }
 }
 
@@ -920,14 +942,65 @@ mod tests {
         sync::atomic::{AtomicU64, Ordering},
     };
 
-    use zyri_model::ErrorCode;
+    use zyri_model::{
+        DESIRED_STATE_VERSION, DesiredState, ErrorCode, InterfaceKind,
+        InterfaceProfile, LinkSelector, WifiDesired, WifiProfile, WifiSecurity,
+    };
 
     use super::{
         Daemon, DaemonConfig, SocketIdentity, UnixListener,
         cleanup_owned_socket, validate_control_directory,
+        visible_configuration,
     };
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn non_root_show_config_redacts_wifi_passphrases() {
+        let desired = DesiredState {
+            version: DESIRED_STATE_VERSION,
+            profiles: vec![InterfaceProfile {
+                id: "wlan".to_owned(),
+                selector: LinkSelector::Name("wlan0".to_owned()),
+                kind: InterfaceKind::Wifi,
+                up: true,
+                auto_connect: true,
+                mtu: None,
+                mac_address: None,
+                addresses: Vec::new(),
+                dhcp4: None,
+                ipv6: None,
+            }],
+            wifi: vec![WifiDesired {
+                profile: "wlan".to_owned(),
+                enabled: true,
+                networks: vec![WifiProfile {
+                    ssid: "Home".to_owned(),
+                    security: WifiSecurity::Wpa2Psk,
+                    password: Some("correct horse".to_owned()),
+                    priority: 0,
+                    bssid: None,
+                    hidden: false,
+                    roaming: true,
+                    roaming_threshold_dbm: -70,
+                }],
+            }],
+            routes: Vec::new(),
+            rules: Vec::new(),
+        };
+        let root = visible_configuration(true, Some(desired.clone()))
+            .expect("root configuration");
+        assert_eq!(
+            root.wifi[0].networks[0].password.as_deref(),
+            Some("correct horse")
+        );
+        let unprivileged = visible_configuration(false, Some(desired))
+            .expect("non-root configuration");
+        assert_eq!(
+            unprivileged.wifi[0].networks[0].password.as_deref(),
+            Some(zyri_model::REDACTED_WIFI_SECRET)
+        );
+    }
 
     #[test]
     fn cleanup_never_removes_a_replacement_socket() {

@@ -632,20 +632,20 @@ Requirements for feature isolation:
 The default full build accepts a larger binary in exchange for supporting
 laptop and server users without separate packages or processes.
 
-Current measurements indicate that MACsec and IPsec are not a large
-dependency explosion once shuli Wi-Fi is present. A minimal linked probe
-with `shuli-wifi`, rtnetlink, and JSON IPC produced:
+The M10 implementation measured the pinned shuli stack directly. The
+default daemon resolves 123 production packages and produces an approximately
+12.74 MB release binary. The embedded `core-network,wifi,dns-cache` profile
+resolves 120 packages and produces an approximately 12.74 MB release binary.
+The CLI grows to about 2.27 MB because the shared Wi-Fi schema is available to
+configuration replies.
 
-- Wi-Fi base: 2.37 MB stripped.
-- MACsec and IPsec together: 4.39 MB stripped.
-- Combined increment: about 2.02 MB.
+The pinned shuli revision predates its enterprise-feature split. It therefore
+retains `rustls`, P-256, and the WiFi crypto stack even though M10 supports
+personal networks only. This accounts for most of the dependency growth and
+is recorded as a follow-up optimization rather than hidden in the budget.
 
-The resolved package graph grew from 93 packages for Wi-Fi to 106 packages
-with MACsec and IPsec. OVS is expected to add roughly 0.4 to 0.6 MB and no
-new external dependency when Tokio and JSON are already present.
-
-These are probe measurements, not final release sizes. They show that the
-correct embedded strategy is feature removal, not process separation.
+These are measured release sizes, not final targets. They show that the
+correct embedded strategy remains feature removal, not process separation.
 
 ### Failure Domain
 
@@ -793,7 +793,7 @@ execution priority; detailed sections below remain ordered by ID.
 | P0 | M05 | Persistence and recovery | M04 | Complete |
 | P0 | M08 | DHCPv4 lifecycle | M04, M05 | Complete |
 | P0 | M09 | IPv6 lifecycle | M08 | Complete |
-| P0 | M10 | Wi-Fi through shuli | M03, M08, M09 | Planned |
+| P0 | M10 | Wi-Fi through shuli | M03, M08, M09 | Complete |
 | P0 | M11 | Resolver-file ownership | M08, M09 | Planned |
 | P0 | M12 | UDP/TCP DNS cache | M11 | Planned |
 | P0 | M16 | Core feature isolation and embedded builds | M08-M12 | Planned |
@@ -1535,7 +1535,8 @@ Implemented outcomes:
 - Added formatting, Clippy, test, feature-matrix, binary-layout,
   dependency-budget, production duplicate-major, license, and source checks
   through `make check` and CI.
-- Set Rust 1.89 as the workspace MSRV and on the CI toolchain.
+- Set Rust 1.89 as the initial workspace MSRV and on the CI toolchain.
+  M10 raised the MSRV to 1.96 to match the pinned shuli dependency.
 - Enforced an explicit runtime/build package allowlist for the CLI so
   netlink, shuli, crypto, engine, and platform code cannot enter
   transitively.
@@ -1566,7 +1567,7 @@ From the `dev` host, run the complete gate:
 
 ```console
 cd /home/fge/Source/zyri_codex_work
-RUSTUP_TOOLCHAIN=1.89.0 make check
+RUSTUP_TOOLCHAIN=1.96.0 make check
 ```
 
 The gate includes 12 Rust tests and 18 Python policy regression tests,
@@ -1658,11 +1659,11 @@ Known limitations and deferred work:
 
 Relevant tests and how to rerun them:
 
-From the `dev` host, run the complete Rust 1.89 gate:
+From the `dev` host, run the complete Rust 1.96 gate:
 
 ```console
 cd /home/fge/Source/zyri_codex_work
-RUSTUP_TOOLCHAIN=1.89.0 make check
+RUSTUP_TOOLCHAIN=1.96.0 make check
 ```
 
 The complete gate covers formatting, all-feature and empty-feature Clippy,
@@ -1677,10 +1678,10 @@ disconnect, and SIGTERM lifecycle tests.
 Targeted commands:
 
 ```console
-RUSTUP_TOOLCHAIN=1.89.0 cargo test --package zyrid --all-features
-RUSTUP_TOOLCHAIN=1.89.0 cargo test --package zyri-proto
-RUSTUP_TOOLCHAIN=1.89.0 python3 scripts/check_feature_matrix.py
-RUSTUP_TOOLCHAIN=1.89.0 python3 scripts/check_dependency_budgets.py
+RUSTUP_TOOLCHAIN=1.96.0 cargo test --package zyrid --all-features
+RUSTUP_TOOLCHAIN=1.96.0 cargo test --package zyri-proto
+RUSTUP_TOOLCHAIN=1.96.0 python3 scripts/check_feature_matrix.py
+RUSTUP_TOOLCHAIN=1.96.0 python3 scripts/check_dependency_budgets.py
 ```
 
 Recommended next milestone: M04 - Transactions and Static Networking.
@@ -1736,11 +1737,11 @@ Important deviations:
 
 Relevant tests and how to rerun them:
 
-From the `c10s` host, run the complete Rust 1.89 gate:
+From the `c10s` host, run the complete Rust 1.96 gate:
 
 ```console
 cd /home/fge/Source/zyri_codex_work
-RUSTUP_TOOLCHAIN=1.89.0 make check
+RUSTUP_TOOLCHAIN=1.96.0 make check
 ```
 
 The M03 suite includes a real root network-namespace child covering cached
@@ -1753,10 +1754,10 @@ kernel-observed state.
 Targeted commands:
 
 ```console
-RUSTUP_TOOLCHAIN=1.89.0 cargo test --package zyri-linux --all-targets
-RUSTUP_TOOLCHAIN=1.89.0 cargo test --package zyrid --test ipc --all-features
-RUSTUP_TOOLCHAIN=1.89.0 python3 scripts/check_feature_matrix.py
-RUSTUP_TOOLCHAIN=1.89.0 python3 scripts/check_dependency_budgets.py
+RUSTUP_TOOLCHAIN=1.96.0 cargo test --package zyri-linux --all-targets
+RUSTUP_TOOLCHAIN=1.96.0 cargo test --package zyrid --test ipc --all-features
+RUSTUP_TOOLCHAIN=1.96.0 python3 scripts/check_feature_matrix.py
+RUSTUP_TOOLCHAIN=1.96.0 python3 scripts/check_dependency_budgets.py
 ```
 
 ### M04 - Transactions and Static Networking (2026-11-30)
@@ -1836,11 +1837,11 @@ Important deviations:
 
 Relevant tests and how to rerun them:
 
-From the `c10s` host, run the complete Rust 1.89 gate:
+From the `c10s` host, run the complete Rust 1.96 gate:
 
 ```console
 cd /home/fge/Source/zyri_codex_work
-RUSTUP_TOOLCHAIN=1.89.0 make check
+RUSTUP_TOOLCHAIN=1.96.0 make check
 ```
 
 The M04 suite covers pure validation and inverse planning, unchanged-state
@@ -1855,10 +1856,10 @@ cleanup.
 Targeted commands:
 
 ```console
-RUSTUP_TOOLCHAIN=1.89.0 cargo test --package zyri-engine --all-targets
-RUSTUP_TOOLCHAIN=1.89.0 cargo test --package zyri-linux --all-targets
-RUSTUP_TOOLCHAIN=1.89.0 cargo test --package zyrid --test apply --all-features
-RUSTUP_TOOLCHAIN=1.89.0 python3 scripts/check_feature_matrix.py
+RUSTUP_TOOLCHAIN=1.96.0 cargo test --package zyri-engine --all-targets
+RUSTUP_TOOLCHAIN=1.96.0 cargo test --package zyri-linux --all-targets
+RUSTUP_TOOLCHAIN=1.96.0 cargo test --package zyrid --test apply --all-features
+RUSTUP_TOOLCHAIN=1.96.0 python3 scripts/check_feature_matrix.py
 ```
 
 ### M05 - Persistence and Recovery (2026-12-01)
@@ -1928,11 +1929,11 @@ Important deviations:
 
 Relevant tests and how to rerun them:
 
-From the `dev` host, run the complete Rust 1.89 gate:
+From the `dev` host, run the complete Rust 1.96 gate:
 
 ```console
 cd /home/fge/Source/zyri
-rustup run 1.89 make check
+rustup run 1.96 make check
 ```
 
 The M05 suite covers write interruption at every atomic stage, concurrent
@@ -1949,10 +1950,10 @@ recovery.
 Targeted commands:
 
 ```console
-rustup run 1.89 cargo test --package zyri-engine --all-targets
-rustup run 1.89 cargo test --package zyrid --all-features
-rustup run 1.89 cargo test --package zyrid --test apply --all-features
-rustup run 1.89 python3 scripts/check_feature_matrix.py
+rustup run 1.96 cargo test --package zyri-engine --all-targets
+rustup run 1.96 cargo test --package zyrid --all-features
+rustup run 1.96 cargo test --package zyrid --test apply --all-features
+rustup run 1.96 python3 scripts/check_feature_matrix.py
 ```
 
 ### M08 - DHCPv4 Lifecycle (2026-12-01)
@@ -2028,11 +2029,11 @@ Important deviations:
 
 Relevant tests and how to rerun them:
 
-From the `dev` host, run the complete Rust 1.89 gate:
+From the `dev` host, run the complete Rust 1.96 gate:
 
 ```console
 cd /home/fge/Source/zyri
-rustup run 1.89 make check
+rustup run 1.96 make check
 ```
 
 The M08 suite covers packet option and domain-search parsing, classless route
@@ -2043,7 +2044,7 @@ remapping, and shutdown with an active lease. The ignored live suite runs a
 real DHCP exchange against dnsmasq in isolated network namespaces:
 
 ```console
-rustup run 1.89 cargo test --package zyri-linux --test dhcp_live \
+rustup run 1.96 cargo test --package zyri-linux --test dhcp_live \
   -- --ignored --nocapture
 ```
 
@@ -2057,12 +2058,100 @@ active lease.
 Targeted commands:
 
 ```console
-rustup run 1.89 cargo test --package zyri-model --all-targets
-rustup run 1.89 cargo test --package zyri-engine --all-targets
-rustup run 1.89 cargo test --package zyri-linux --all-targets
-rustup run 1.89 cargo test --package zyrid --all-features
-rustup run 1.89 python3 scripts/check_feature_matrix.py
+rustup run 1.96 cargo test --package zyri-model --all-targets
+rustup run 1.96 cargo test --package zyri-engine --all-targets
+rustup run 1.96 cargo test --package zyri-linux --all-targets
+rustup run 1.96 cargo test --package zyrid --all-features
+rustup run 1.96 python3 scripts/check_feature_matrix.py
 ```
+
+### M10 - Wi-Fi Through Shuli (2026-12-01)
+
+Implemented outcomes:
+
+- Added `WifiProfile`, `WifiDesired`, `WifiObserved`, `WifiLinkState`, and
+  `WifiSecurity` contracts plus the `wifi` `InterfaceKind`. Profiles carry
+  open, WPA2-PSK, or WPA3-PSK policy, priority, hidden-SSID, BSSID pin,
+  roaming threshold, and optional passphrase data.
+- Wi-Fi passphrases use a redacted `Debug` implementation and are replaced
+  with `[redacted]` in non-root `show_config` replies. Status exposes only
+  SSID, BSSID, security, signal, frequency, association generations, network
+  key, state, attempts, and typed errors.
+- Pinned `shuli-wifi` to the revision compatible with Zyri's netlink 0.9
+  packet-core stack. Raised the workspace MSRV and CI toolchain to Rust 1.96
+  and committed `Cargo.lock` so transitive resolution is reproducible.
+- Added a dedicated `zyrid-wifi` worker with one Tokio current-thread runtime,
+  one shuli client per network namespace, per-interface configuration diffing,
+  and parallel independent PHY progress. Disabled or absent interfaces do not
+  start shuli.
+- Added explicit lifecycle tracking for disabled, scanning, associating,
+  authenticating, address configuration, verifying, online, reconnecting,
+  degraded, and blocked states. Association and scan generations are
+  monotonic; the first established-to-offline transition starts recovery and
+  a second offline notification queues at most one fresh scan.
+- Wi-Fi association is authoritative for link carrier and layer-3
+  authorization. The worker overlays `address_network_key`,
+  `phy_authorized`, carrier, and running facts into the observed snapshot.
+  Static and DHCP layer-3 work is gated until shuli reports an association.
+- The address-network key is derived from SSID bytes only. An SSID change
+  retires the DHCP/address epoch, while a BSSID-only roam advances the
+  association generation but preserves the DHCP session and lease.
+- Added rfkill polling through sysfs and resume detection by comparing wall
+  clock progress with the monotonic clock. Blocked radios remove only that
+  shuli interface; unblocking and resume call shuli's kernel association
+  re-check path without disturbing unrelated PHYs.
+- Added Wi-Fi status to the protocol response, including rfkill state, scan
+  in-flight and queued flags, association and scan generations, observed BSS
+  facts, and secret-safe errors. Layer-3 readiness upgrades an associated link
+  from address configuration to verifying and online.
+- Bumped the protocol and model contracts to version 7.
+
+Important deviations:
+
+- The pinned shuli revision predates `shuli-ap`. The live hwsim test therefore
+  uses hostapd as a cross-validation reference AP. The production binary has
+  no hostapd, `wpa_supplicant`, iwd, plugin, or helper path.
+- The old pinned shuli API does not expose negotiated BSS rate information.
+  `WifiObserved.supported_rates_100kbps` remains present but empty until the
+  netlink-stack migration makes newer shuli metadata available.
+- Wi-Fi connection attempts are a long-lived state machine rather than one
+  detached job per connect attempt. Status reports attempts, generations, and
+  typed errors, but `jobs` does not list a Wi-Fi association job. Shuli's
+  internal scan, authentication, and handshake timeouts still bound each
+  attempt.
+- The pinned shuli stack uses `netlink-proto` 0.13 alongside Zyri's 0.14 and
+  `genetlink` 0.3.0's `thiserror` 1 derive alongside `thiserror` 2. Both
+  duplicates are documented in dependency policy; a common netlink 1.0 stack
+  remains a follow-up migration.
+- Suspend/resume detection, event coalescing, and duplicate offline behavior
+  are covered by deterministic unit tests. The live test covers AP loss and
+  reappearance but does not perform a real host suspend.
+
+Relevant tests and how to rerun them:
+
+From the `dev` host, run the complete Rust 1.96-or-newer gate:
+
+```console
+cd /home/fge/Source/zyri
+rustup run stable make check
+```
+
+The unit suite covers priority ordering, hidden SSID, BSSID pin, security and
+passphrase validation, association generations, same-SSID roam key stability,
+SSID key changes, scan single-flight and queued rescan behavior, verify and
+online transitions, rfkill, resume detection, overlay authorization, missing
+PHY behavior, non-root configuration redaction, and Wi-Fi-aware planning.
+
+The ignored live suite runs mac80211_hwsim plus hostapd as root:
+
+```console
+sudo cargo test --package zyri-wifi --test wifi_live \
+  -- --ignored --nocapture
+```
+
+It covers wrong-password rejection, corrected WPA2 credentials, AP loss and
+reappearance, hidden WPA3, open networks, and configuration updates through
+the same long-lived worker.
 
 ## First Release Scope
 

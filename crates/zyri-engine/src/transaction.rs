@@ -440,6 +440,7 @@ mod tests {
             .collect();
         DesiredState {
             version: zyri_model::DESIRED_STATE_VERSION,
+            wifi: Vec::new(),
             profiles,
             routes,
             rules: Vec::new(),
