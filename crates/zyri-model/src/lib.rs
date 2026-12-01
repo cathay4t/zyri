@@ -2,6 +2,7 @@
 //! Shared state and error contracts for Zyri.
 
 mod desired;
+mod dhcp;
 mod error;
 mod observed;
 
@@ -9,6 +10,10 @@ pub use desired::{
     DESIRED_STATE_VERSION, DesiredState, InterfaceKind, InterfaceProfile,
     MAIN_ROUTE_TABLE, StaticRoute, StaticRule, format_mac_address,
     parse_mac_address,
+};
+pub use dhcp::{
+    DHCP4_DEFAULT_ROUTE_METRIC, Dhcp4Config, Dhcp4Route, DhcpLease4,
+    dhcp4_route_table,
 };
 pub use error::{Error, ErrorCause, ErrorCode, ErrorContext, Retryability};
 pub use observed::{
@@ -39,7 +44,7 @@ pub struct ContractVersion(u16);
 
 impl ContractVersion {
     /// The model contract implemented by this crate.
-    pub const CURRENT: Self = Self(4);
+    pub const CURRENT: Self = Self(5);
 
     /// Constructs a contract version from its wire value.
     #[must_use]
@@ -71,7 +76,7 @@ mod tests {
         let decoded: ContractVersion =
             serde_json::from_str(&json).expect("deserialize version");
 
-        assert_eq!(json, "4");
+        assert_eq!(json, "5");
         assert_eq!(decoded, ContractVersion::CURRENT);
     }
 }

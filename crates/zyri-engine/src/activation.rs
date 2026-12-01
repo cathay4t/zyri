@@ -123,6 +123,8 @@ mod tests {
                 initialized_usec: None,
             },
             wifi_phy: None,
+            address_network_key: None,
+            phy_authorized: true,
         }
     }
 
@@ -141,6 +143,7 @@ mod tests {
                     IpPrefix::new("192.0.2.1".parse().expect("address"), 24)
                         .expect("prefix"),
                 ],
+                dhcp4: None,
             }],
             routes: Vec::new(),
             rules: Vec::new(),

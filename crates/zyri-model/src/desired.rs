@@ -5,7 +5,10 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, ErrorCode, IpFamily, IpPrefix, LinkSelector, Retryability};
+use crate::{
+    Dhcp4Config, Error, ErrorCode, IpFamily, IpPrefix, LinkSelector,
+    Retryability,
+};
 
 /// Version of the desired-state document accepted from administrators.
 pub const DESIRED_STATE_VERSION: u16 = 1;
@@ -22,7 +25,7 @@ const MAXIMUM_MTU: u32 = 65_536;
 const MAX_PROFILE_ID_BYTES: usize = 128;
 const MAX_LINK_NAME_BYTES: usize = 15;
 
-/// Validated administrator intent for static host networking.
+/// Validated administrator intent for host networking.
 ///
 /// This type intentionally contains no observed kernel attributes. A profile
 /// selects live links by durable identity and describes only configuration
@@ -190,6 +193,9 @@ pub struct InterfaceProfile {
     /// Static addresses assigned to this logical interface.
     #[serde(default)]
     pub addresses: Vec<IpPrefix>,
+    /// DHCPv4-managed address configuration for this profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dhcp4: Option<Dhcp4Config>,
 }
 
 impl InterfaceProfile {
@@ -213,6 +219,12 @@ impl InterfaceProfile {
         if self.kind == InterfaceKind::Loopback && self.mac_address.is_some() {
             return Err(invalid(format!(
                 "loopback profile {:?} cannot set a MAC address",
+                self.id
+            )));
+        }
+        if self.kind != InterfaceKind::Ethernet && self.dhcp4.is_some() {
+            return Err(invalid(format!(
+                "profile {:?} enables DHCPv4 on an unsupported link kind",
                 self.id
             )));
         }
@@ -261,6 +273,9 @@ impl InterfaceProfile {
                     self.id
                 )));
             }
+        }
+        if let Some(dhcp4) = &self.dhcp4 {
+            dhcp4.validate()?;
         }
         Ok(())
     }
@@ -431,7 +446,8 @@ impl StaticRule {
                 IpPrefix::new(prefix.address, prefix.prefix_len).map_err(
                     |_| {
                         invalid(format!(
-                            "static rule {field} has an invalid prefix {prefix}"
+                            "static rule {field} has an invalid prefix \
+                             {prefix}"
                         ))
                     },
                 )?;
@@ -601,7 +617,7 @@ mod tests {
         DesiredState, InterfaceKind, InterfaceProfile, StaticRoute, StaticRule,
         format_mac_address, parse_mac_address,
     };
-    use crate::{IpFamily, IpPrefix, LinkSelector};
+    use crate::{Dhcp4Config, IpFamily, IpPrefix, LinkSelector};
 
     #[test]
     fn desired_state_defaults_to_current_version_and_main_table() {
@@ -650,6 +666,7 @@ mod tests {
                 IpPrefix::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 24)
                     .expect("valid address"),
             ],
+            dhcp4: None,
         }
     }
 
@@ -699,6 +716,32 @@ mod tests {
         value["profiles"][0]["dhcp"] = serde_json::Value::Bool(true);
         serde_json::from_value::<DesiredState>(value)
             .expect_err("unsupported DHCP field must be rejected");
+    }
+
+    #[test]
+    fn dhcp4_policy_defaults_and_validation_are_exposed_on_profiles() {
+        let mut state = valid_state();
+        state.profiles[0].dhcp4 = Some(Dhcp4Config::default());
+        state.validate().expect("DHCPv4 profile");
+
+        let encoded = serde_json::to_value(&state).expect("serialize");
+        assert_eq!(
+            encoded["profiles"][0]["dhcp4"]["route_metric"],
+            serde_json::json!(100)
+        );
+
+        state.profiles[0].dhcp4 = Some(Dhcp4Config {
+            hostname: Some("bad\nhost".to_owned()),
+            ..Dhcp4Config::default()
+        });
+        assert!(state.validate().is_err());
+
+        let mut state = valid_state();
+        state.profiles[0].kind = InterfaceKind::Loopback;
+        state.profiles[0].mtu = None;
+        state.profiles[0].mac_address = None;
+        state.profiles[0].dhcp4 = Some(Dhcp4Config::default());
+        assert!(state.validate().is_err());
     }
 
     #[test]

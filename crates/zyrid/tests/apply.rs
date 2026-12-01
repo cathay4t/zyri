@@ -338,6 +338,7 @@ fn configuration() -> DesiredState {
             mtu: None,
             mac_address: None,
             addresses: vec![address],
+            dhcp4: None,
         }],
         routes: vec![StaticRoute {
             profile: "loopback".to_owned(),

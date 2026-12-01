@@ -791,7 +791,7 @@ execution priority; detailed sections below remain ordered by ID.
 | P0 | M03 | Kernel observed state | M02 | Complete |
 | P0 | M04 | Transactions and static networking | M03 | Complete |
 | P0 | M05 | Persistence and recovery | M04 | Complete |
-| P0 | M08 | DHCPv4 lifecycle | M04, M05 | Planned |
+| P0 | M08 | DHCPv4 lifecycle | M04, M05 | Complete |
 | P0 | M09 | IPv6 lifecycle | M08 | Planned |
 | P0 | M10 | Wi-Fi through shuli | M03, M08, M09 | Planned |
 | P0 | M11 | Resolver-file ownership | M08, M09 | Planned |
@@ -1952,6 +1952,115 @@ Targeted commands:
 rustup run 1.89 cargo test --package zyri-engine --all-targets
 rustup run 1.89 cargo test --package zyrid --all-features
 rustup run 1.89 cargo test --package zyrid --test apply --all-features
+rustup run 1.89 python3 scripts/check_feature_matrix.py
+```
+
+### M08 - DHCPv4 Lifecycle (2026-12-01)
+
+Implemented outcomes:
+
+- Added an optional `dhcp4` policy to Ethernet profiles. It supports a
+  stable client identifier, hostname, and configurable route metric while
+  retaining the existing static address and route configuration model.
+- Added a bounded DHCPv4 codec and socket client. Discovery and selecting
+  requests use an `AF_PACKET` broadcast frame with source `0.0.0.0`, avoiding
+  dependence on another interface's source address or the host reverse-path
+  filter. Renewal and release use the current lease address.
+- Parse subnet mask, server identifier, lease, T1/T2 timers, router,
+  classless static route option 121, DNS option 6, MTU option 26, domain name,
+  and RFC 3397 domain-search compression.
+- Added session identities containing link incarnation, profile generation,
+  DHCP address family, and a durable network key. Wired keys use permanent MAC,
+  sysfs path, or name fallbacks; Wi-Fi keys exclude BSSID so same-SSID roaming
+  does not restart DHCP.
+- Added monotonic per-session generations. Every detached worker checks its
+  generation before mutation and again at commit, so delayed results from a
+  retired address network cannot alter current state.
+- Added job-backed acquire, renew, rebind, expire, release, and cleanup work.
+  Link readiness, carrier, udev readiness, and PHY authorization are checked
+  before starting or validating a session.
+- The DHCP worker reports facts only. All address, route, and MTU changes pass
+  through the existing planner, lease manager, executor, verifier, rollback,
+  and commit path.
+- DHCP-learned routes use Linux's DHCP route protocol and protocol-aware
+  matching, so an external static route with the same destination and metric
+  is never treated as owned DHCP state. DHCP option 26 is ignored when the
+  profile has an explicit MTU.
+- Renewal verifies existing DHCP expectations, so an address that remains
+  configured but lost its default or classless routes is repaired before the
+  renewal exchange. If the lease address itself disappeared, the reconciler
+  restores the owned address and routes first so renewal remains possible.
+- Added atomic `dhcp4-leases.json` persistence in the private runtime-state
+  directory. Saved leases are matched by durable network key and profile
+  generation, remapped to the current link incarnation after daemon restart,
+  and restored through the normal transaction path without discovery.
+- New lease targets are persisted before DHCP kernel mutation and restored to
+  the previous per-profile value if the transaction rolls back. This closes
+  the crash window between adding DHCP state and recording its ownership.
+  Expired or orphaned saved leases are withdrawn through the same transaction
+  path instead of being silently ignored.
+- Added DHCP session status with generation, lifecycle state, job, attempts,
+  retry time, errors, lease address, routes, MTU, DNS servers, and search
+  domains. `jobs` continues to expose each detached exchange and transaction.
+- Graceful shutdown cancels active exchange jobs, sends DHCPRELEASE only while
+  the original address network is still current, waits for each worker to
+  stop, withdraws managed routes, address, and MTU, and removes the saved
+  lease. Explicit DHCP disable or profile removal performs the same release
+  path. A changed network key never sends the old lease's release through the
+  new network.
+- Bumped the protocol and model contracts to version 5 for DHCP configuration,
+  session state, lease facts, and link address-network authorization fields.
+
+Important deviations:
+
+- M08 implements Ethernet DHCPv4. The Wi-Fi worker remains in M10; it will
+  populate the new authorized PHY and stable address-network-key observations
+  already consumed by the DHCP session model.
+- DHCP DNS servers and search domains are reported as lease facts but are not
+  yet written to the resolver file. Resolver ownership remains M11.
+- IPv6 DHCP, router advertisements, DHCPv6, and DHCP-learned NTP or SIP
+  options remain outside this milestone.
+- The initial DHCP broadcast sender needs one narrowly scoped Linux
+  `sendto(2)` safety boundary to construct `sockaddr_ll`. `zyri-linux` changed
+  from `forbid(unsafe_code)` to `deny(unsafe_code)` so this single reviewed
+  function can override the lint; every other production module remains
+  unsafe-free.
+
+Relevant tests and how to rerun them:
+
+From the `dev` host, run the complete Rust 1.89 gate:
+
+```console
+cd /home/fge/Source/zyri
+rustup run 1.89 make check
+```
+
+The M08 suite covers packet option and domain-search parsing, classless route
+replacement, default-route replacement, expiry cleanup, route repair during
+renewal, session network-key changes, obsolete reply rejection, same-SSID
+roaming, persistence corruption and round trips, PHY gating, saved lease
+remapping, and shutdown with an active lease. The ignored live suite runs a
+real DHCP exchange against dnsmasq in isolated network namespaces:
+
+```console
+rustup run 1.89 cargo test --package zyri-linux --test dhcp_live \
+  -- --ignored --nocapture
+```
+
+That test covers acquisition, renewal, unavailable and delayed servers, DNS
+and search-domain facts, release, and default reverse-path filtering. A manual
+daemon test additionally verified apply, status, route and MTU installation,
+crash-style restart without a new discovery, saved kernel-state restore, and
+explicit DHCP disable/release, re-enable, and graceful shutdown cleanup with an
+active lease.
+
+Targeted commands:
+
+```console
+rustup run 1.89 cargo test --package zyri-model --all-targets
+rustup run 1.89 cargo test --package zyri-engine --all-targets
+rustup run 1.89 cargo test --package zyri-linux --all-targets
+rustup run 1.89 cargo test --package zyrid --all-features
 rustup run 1.89 python3 scripts/check_feature_matrix.py
 ```
 

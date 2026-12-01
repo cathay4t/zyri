@@ -13,6 +13,8 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "core-network")]
+use zyri_model::DhcpLease4;
 use zyri_model::{
     DesiredState, Error, ErrorCause, ErrorCode, ErrorContext, Retryability,
 };
@@ -25,6 +27,8 @@ const MAX_STATE_FILE_BYTES: u64 = 1024 * 1024;
 const CURRENT_CONFIG_FILE: &str = "configuration.json";
 const LAST_GOOD_CONFIG_FILE: &str = "configuration.last-good.json";
 const SECRET_DIRECTORY: &str = "secrets";
+#[cfg(feature = "core-network")]
+const DHCP_LEASES_FILE: &str = "dhcp4-leases.json";
 #[cfg(feature = "core-network")]
 const PENDING_DIRECTORY: &str = "pending";
 const QUARANTINE_DIRECTORY: &str = "quarantine";
@@ -71,6 +75,14 @@ struct ConfigurationSnapshot {
 struct SecretSnapshot {
     format_version: u16,
     control_plane_secret: String,
+}
+
+#[cfg(feature = "core-network")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DhcpLeaseSnapshot {
+    format_version: u16,
+    leases: Vec<DhcpLease4>,
 }
 
 /// One network transaction that has not yet completed durable commit.
@@ -328,8 +340,7 @@ impl PersistenceStore {
                 .and_then(validate_pending_transaction)
                 .and_then(|mut transaction| {
                     transaction.path = path.clone();
-                    let expected =
-                        self.pending_path(transaction.id);
+                    let expected = self.pending_path(transaction.id);
                     let alternate = path.file_name().is_some_and(|name| {
                         name.to_string_lossy().starts_with(&format!(
                             "transaction-{}-",
@@ -340,7 +351,8 @@ impl PersistenceStore {
                         Ok(transaction)
                     } else {
                         Err(state_error(format!(
-                            "pending transaction {} does not match its file name",
+                            "pending transaction {} does not match its file \
+                             name",
                             transaction.id
                         )))
                     }
@@ -385,6 +397,58 @@ impl PersistenceStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Loads saved DHCPv4 leases, quarantining an invalid snapshot.
+    #[cfg(feature = "core-network")]
+    pub(crate) fn load_dhcp4_leases(&self) -> Result<Vec<DhcpLease4>, Error> {
+        let path = self.directory.join(DHCP_LEASES_FILE);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Vec::new());
+            }
+            Err(error) => {
+                return Err(Error::from_io(
+                    format!("inspect DHCPv4 lease snapshot {}", path.display()),
+                    &error,
+                ));
+            }
+        }
+        let result = read_json_file::<DhcpLeaseSnapshot>(&path)
+            .and_then(validate_dhcp_lease_snapshot);
+        match result {
+            Ok(leases) => Ok(leases),
+            Err(error) => {
+                let _ = quarantine_file(&self.directory, &path)?;
+                if self.policy == RestorePolicy::FailClosed {
+                    return Err(error);
+                }
+                self.mark_recovery_error(error);
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    /// Atomically replaces the persisted DHCPv4 lease set.
+    #[cfg(feature = "core-network")]
+    pub(crate) fn commit_dhcp4_leases(
+        &self,
+        leases: &[DhcpLease4],
+    ) -> Result<(), Error> {
+        validate_dhcp_leases(leases)?;
+        let snapshot = DhcpLeaseSnapshot {
+            format_version: STATE_FORMAT_VERSION,
+            leases: leases.to_vec(),
+        };
+        let bytes = serde_json::to_vec(&snapshot).map_err(|error| {
+            state_error(format!("serialize DHCPv4 leases: {error}"))
+        })?;
+        write_atomic(
+            &self.directory.join(DHCP_LEASES_FILE),
+            &bytes,
+            &mut |_| Ok(()),
+        )
     }
 
     /// Returns the secret sentinel used by the authorized status path.
@@ -520,8 +584,8 @@ impl PersistenceStore {
                     primary_error.retryability(),
                 )
                 .with_cause(ErrorCause::new(format!(
-                    "last-known-good recovery succeeded, but promotion failed: \
-                 {error}"
+                    "last-known-good recovery succeeded, but promotion \
+                     failed: {error}"
                 )))
             });
         self.set_loaded_status(
@@ -572,8 +636,8 @@ impl PersistenceStore {
                     return Err(Error::new(
                         ErrorCode::DependencyUnavailable,
                         format!(
-                            "fail-closed restore policy requires durable state \
-                             in {}",
+                            "fail-closed restore policy requires durable \
+                             state in {}",
                             self.directory.display()
                         ),
                         Retryability::Never,
@@ -798,8 +862,8 @@ fn validate_private_directory(path: &Path) -> Result<(), Error> {
         return Err(Error::new(
             ErrorCode::PermissionDenied,
             format!(
-                "state directory {} must be a non-symlink directory owned \
-                 by effective UID {} with no group or other permissions",
+                "state directory {} must be a non-symlink directory owned by \
+                 effective UID {} with no group or other permissions",
                 path.display(),
                 effective_uid()
             ),
@@ -866,6 +930,40 @@ fn validate_pending_transaction(
         target: pending.target,
         path: PathBuf::new(),
     })
+}
+
+#[cfg(feature = "core-network")]
+fn validate_dhcp_lease_snapshot(
+    snapshot: DhcpLeaseSnapshot,
+) -> Result<Vec<DhcpLease4>, Error> {
+    if snapshot.format_version != STATE_FORMAT_VERSION {
+        return Err(state_error(format!(
+            "DHCPv4 lease snapshot format {} is unsupported; expected {}",
+            snapshot.format_version, STATE_FORMAT_VERSION
+        )));
+    }
+    validate_dhcp_leases(&snapshot.leases)?;
+    Ok(snapshot.leases)
+}
+
+#[cfg(feature = "core-network")]
+fn validate_dhcp_leases(leases: &[DhcpLease4]) -> Result<(), Error> {
+    if leases.len() > 128 {
+        return Err(state_error(
+            "DHCPv4 lease snapshot contains more than 128 leases",
+        ));
+    }
+    let mut profiles = std::collections::HashSet::new();
+    for lease in leases {
+        lease.validate()?;
+        if !profiles.insert(lease.profile.as_str()) {
+            return Err(state_error(format!(
+                "DHCPv4 lease snapshot contains duplicate profile {:?}",
+                lease.profile
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn read_json_file<T>(path: &Path) -> Result<T, Error>
@@ -1238,6 +1336,8 @@ fn effective_uid() -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "core-network")]
+    use std::net::{IpAddr, Ipv4Addr};
     use std::{
         fs,
         os::unix::fs::PermissionsExt,
@@ -1250,8 +1350,15 @@ mod tests {
     };
 
     use zyri_model::{DesiredState, ErrorCode};
+    #[cfg(feature = "core-network")]
+    use zyri_model::{
+        Dhcp4Route, DhcpLease4, IpPrefix, LinkId, LinkIncarnation,
+        NetworkNamespaceId,
+    };
     use zyri_proto::{PersistenceSource, PersistenceState, RestorePolicy};
 
+    #[cfg(feature = "core-network")]
+    use super::DHCP_LEASES_FILE;
     use super::{
         AtomicWriteStage, CURRENT_CONFIG_FILE, LAST_GOOD_CONFIG_FILE,
         LoadedConfiguration, PersistenceStore, SECRET_DIRECTORY, write_atomic,
@@ -1648,6 +1755,101 @@ mod tests {
         store
             .finish_recovered_transaction(&pending[0])
             .expect("finish recovered transaction");
+        fs::remove_dir_all(directory).expect("remove test directory");
+    }
+
+    #[cfg(feature = "core-network")]
+    fn dhcp_lease() -> DhcpLease4 {
+        DhcpLease4 {
+            profile: "lan".to_owned(),
+            link: LinkId::new(
+                NetworkNamespaceId::new(1, 2),
+                7,
+                LinkIncarnation::new(9),
+            ),
+            network_key: "wired:mac:020000000001".to_owned(),
+            profile_generation: 11,
+            address: IpPrefix::new(
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+                24,
+            )
+            .expect("address"),
+            server: Ipv4Addr::new(192, 0, 2, 1),
+            routes: vec![Dhcp4Route {
+                destination: None,
+                gateway: Some(Ipv4Addr::new(192, 0, 2, 1)),
+            }],
+            dns_servers: vec![Ipv4Addr::new(192, 0, 2, 53)],
+            search_domains: vec!["example.test".to_owned()],
+            mtu: Some(1400),
+            original_mtu: Some(1500),
+            route_metric: 100,
+            lease_duration_seconds: 3600,
+            renewed_at_unix_ms: 1_000,
+            renew_at_unix_ms: 1_800_000,
+            rebind_at_unix_ms: 3_000_000,
+            expires_at_unix_ms: 3_600_000,
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "core-network")]
+    fn dhcp_leases_round_trip_atomically_and_are_removed() {
+        let directory = test_directory();
+        let (store, _) = open(&directory, RestorePolicy::Degraded);
+        let lease = dhcp_lease();
+        store
+            .commit_dhcp4_leases(std::slice::from_ref(&lease))
+            .expect("persist DHCP lease");
+        assert!(directory.join(DHCP_LEASES_FILE).is_file());
+        assert_eq!(store.load_dhcp4_leases().expect("load lease"), [lease]);
+
+        store
+            .commit_dhcp4_leases(&[])
+            .expect("remove persisted lease");
+        assert!(
+            store
+                .load_dhcp4_leases()
+                .expect("empty lease set")
+                .is_empty()
+        );
+        fs::remove_dir_all(directory).expect("remove test directory");
+    }
+
+    #[test]
+    #[cfg(feature = "core-network")]
+    fn corrupt_dhcp_lease_snapshot_is_quarantined() {
+        let directory = test_directory();
+        let (store, _) = open(&directory, RestorePolicy::Degraded);
+        fs::write(directory.join(DHCP_LEASES_FILE), b"{not-json")
+            .expect("write corrupt lease snapshot");
+        fs::set_permissions(
+            directory.join(DHCP_LEASES_FILE),
+            fs::Permissions::from_mode(0o600),
+        )
+        .expect("set lease permissions");
+        assert!(store.load_dhcp4_leases().expect("degraded load").is_empty());
+        assert_eq!(store.status().state, PersistenceState::Degraded);
+        assert!(!directory.join(DHCP_LEASES_FILE).exists());
+        fs::remove_dir_all(directory).expect("remove test directory");
+    }
+
+    #[test]
+    #[cfg(feature = "core-network")]
+    fn fail_closed_rejects_a_corrupt_dhcp_lease_snapshot() {
+        let directory = test_directory();
+        let (store, _) = open(&directory, RestorePolicy::Degraded);
+        store
+            .commit(None, &loaded(1))
+            .expect("commit configuration");
+        drop(store);
+        let lease_path = directory.join(DHCP_LEASES_FILE);
+        fs::write(&lease_path, b"{not-json").expect("write corrupt leases");
+        fs::set_permissions(&lease_path, fs::Permissions::from_mode(0o600))
+            .expect("set lease permissions");
+
+        let (store, _) = open(&directory, RestorePolicy::FailClosed);
+        assert!(store.load_dhcp4_leases().is_err());
         fs::remove_dir_all(directory).expect("remove test directory");
     }
 }

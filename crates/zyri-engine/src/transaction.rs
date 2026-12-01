@@ -381,6 +381,8 @@ mod tests {
                 initialized_usec: None,
             },
             wifi_phy: None,
+            address_network_key: None,
+            phy_authorized: true,
         }
     }
 
@@ -416,6 +418,7 @@ mod tests {
                 )
                 .expect("prefix"),
             ],
+            dhcp4: None,
         }
     }
 

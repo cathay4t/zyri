@@ -14,7 +14,9 @@ use rtnetlink::{
         rule::{RuleAction, RuleAttribute, RuleMessage},
     },
 };
-use zyri_engine::{ManagedRoute, ManagedRule, NetworkOperation};
+use zyri_engine::{
+    ManagedRoute, ManagedRouteProtocol, ManagedRule, NetworkOperation,
+};
 use zyri_model::{
     AddressId, Error, ErrorCause, ErrorCode, IpFamily, NetworkNamespaceId,
     Retryability, parse_mac_address,
@@ -186,6 +188,13 @@ fn address_message(id: &AddressId) -> AddressMessage {
     }
 }
 
+const fn route_protocol(protocol: ManagedRouteProtocol) -> RouteProtocol {
+    match protocol {
+        ManagedRouteProtocol::Static => RouteProtocol::Static,
+        ManagedRouteProtocol::Dhcp => RouteProtocol::Dhcp,
+    }
+}
+
 fn route_message(
     route: &ManagedRoute,
 ) -> Result<rtnetlink::packet_route::route::RouteMessage, Error> {
@@ -194,7 +203,7 @@ fn route_message(
             let mut builder = RouteMessageBuilder::<Ipv4Addr>::new()
                 .output_interface(route.link.ifindex)
                 .table_id(route.table)
-                .protocol(RouteProtocol::Static)
+                .protocol(route_protocol(route.protocol))
                 .scope(RouteScope::Universe)
                 .kind(RouteType::Unicast);
             if let Some(destination) = destination {
@@ -227,7 +236,7 @@ fn route_message(
             let mut builder = RouteMessageBuilder::<Ipv6Addr>::new()
                 .output_interface(route.link.ifindex)
                 .table_id(route.table)
-                .protocol(RouteProtocol::Static)
+                .protocol(route_protocol(route.protocol))
                 .scope(RouteScope::Universe)
                 .kind(RouteType::Unicast);
             if let Some(destination) = destination {
@@ -412,7 +421,8 @@ mod tests {
     };
 
     use super::{
-        NetworkExecutor, address_message, route_message, rule_message,
+        ManagedRouteProtocol, NetworkExecutor, address_message, route_message,
+        rule_message,
     };
 
     fn link() -> LinkId {
@@ -441,6 +451,7 @@ mod tests {
             preferred_source: None,
             table: 100,
             metric: Some(20),
+            protocol: ManagedRouteProtocol::Static,
         };
         let message = route_message(&route).expect("route message");
         assert_eq!(message.header.table, 100);
@@ -454,6 +465,25 @@ mod tests {
                 rtnetlink::packet_route::route::RouteAttribute::Oif(7)
             )
         }));
+    }
+
+    #[test]
+    fn dhcp_route_message_uses_the_dhcp_kernel_protocol() {
+        let route = zyri_engine::ManagedRoute {
+            link: link(),
+            family: IpFamily::Ipv4,
+            destination: None,
+            gateway: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+            preferred_source: None,
+            table: 254,
+            metric: Some(100),
+            protocol: ManagedRouteProtocol::Dhcp,
+        };
+        let message = route_message(&route).expect("DHCP route message");
+        assert_eq!(
+            message.header.protocol,
+            rtnetlink::packet_route::route::RouteProtocol::Dhcp
+        );
     }
 
     #[test]

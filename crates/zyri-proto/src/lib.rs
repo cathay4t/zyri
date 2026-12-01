@@ -10,12 +10,12 @@ use serde::{
     Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned,
 };
 use zyri_model::{
-    ContractVersion, DesiredState, Error, ErrorCode, LinkId, ObservationHealth,
-    ObservedSnapshot, Retryability,
+    ContractVersion, DesiredState, DhcpLease4, Error, ErrorCode, LinkId,
+    ObservationHealth, ObservedSnapshot, Retryability,
 };
 
 /// Version of the wire protocol. It is independent of the model version.
-pub const PROTOCOL_VERSION: u16 = 4;
+pub const PROTOCOL_VERSION: u16 = 5;
 
 /// Default control socket used by both binaries.
 pub const DEFAULT_SOCKET_PATH: &str = "/run/zyri/zyri.sock";
@@ -508,6 +508,46 @@ pub struct PersistenceStatus {
     pub boot_activations: Vec<BootActivationStatus>,
 }
 
+/// Lifecycle state of one DHCPv4 session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Dhcp4SessionState {
+    Restoring,
+    Discovering,
+    Requesting,
+    Bound,
+    Renewing,
+    Rebinding,
+    RetryWait,
+    Expiring,
+    Releasing,
+    Released,
+    Failed,
+    Stopped,
+}
+
+/// Non-secret status and latest lease facts for one DHCPv4 session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dhcp4SessionStatus {
+    pub profile: String,
+    pub link: LinkId,
+    pub network_key: String,
+    pub profile_generation: u64,
+    pub generation: u64,
+    pub state: Dhcp4SessionState,
+    pub lease: Option<DhcpLease4>,
+    pub job_id: Option<JobId>,
+    pub attempts: u32,
+    pub next_retry_at_unix_ms: Option<u64>,
+    pub error: Option<Error>,
+}
+
+/// Aggregate DHCPv4 runtime health.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dhcp4Status {
+    pub sessions: Vec<Dhcp4SessionStatus>,
+}
+
 /// Non-secret control-plane status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
@@ -525,6 +565,7 @@ pub struct Status {
     pub running_job_count: usize,
     pub secret_material: SecretValue,
     pub persistence: PersistenceStatus,
+    pub dhcp: Dhcp4Status,
     pub observed: Option<ObservedSnapshot>,
     pub observation: Option<ObservationHealth>,
 }

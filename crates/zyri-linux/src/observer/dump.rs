@@ -256,7 +256,9 @@ async fn read_links(
             running: message.header.flags.contains(LinkFlags::Running),
             oper_state: link_oper_state(&message),
             udev: udev_probe.state,
+            phy_authorized: wifi_phy.is_none(),
             wifi_phy,
+            address_network_key: None,
         });
         ids.insert(index, id);
         present.push(index);
@@ -480,7 +482,7 @@ fn normalize_route(
         gateway,
         source,
         output_link,
-        protocol: message.header.protocol.to_string(),
+        protocol: message.header.protocol.to_string().to_ascii_lowercase(),
         scope: route_scope_name(message.header.scope),
         kind: route_type_name(message.header.kind),
         flags: message.header.flags.bits(),

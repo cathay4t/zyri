@@ -131,6 +131,8 @@ impl Daemon {
         ));
         #[cfg(feature = "core-network")]
         configuration.recover_pending_transactions()?;
+        #[cfg(feature = "core-network")]
+        configuration.load_dhcp4_leases()?;
         prepare_parent(&config.socket_path)?;
         remove_stale_socket(&config.socket_path)?;
 
@@ -301,6 +303,8 @@ impl Daemon {
         }
         #[cfg(feature = "core-network")]
         let _ = reconciler.join();
+        #[cfg(feature = "core-network")]
+        self.configuration.shutdown_dhcp4(&self.manager)?;
         Ok(())
     }
 }
@@ -563,6 +567,7 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
                     running_job_count,
                     secret_material,
                     persistence,
+                    dhcp: configuration.dhcp_status(),
                     observed,
                     observation: observation_health,
                 }),
@@ -801,8 +806,8 @@ fn validate_control_directory(parent: &Path) -> Result<(), Error> {
             ErrorCode::PermissionDenied,
             format!(
                 "control socket directory {} must be a non-symlink directory \
-                 owned by effective UID {owner_uid} without group or \
-                 other write permission",
+                 owned by effective UID {owner_uid} without group or other \
+                 write permission",
                 parent.display()
             ),
             Retryability::Never,

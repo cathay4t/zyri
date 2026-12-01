@@ -1,9 +1,11 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 //! Linux host integration boundary.
 
+mod dhcp;
 mod executor;
 mod observer;
 
+pub use dhcp::{Dhcp4Client, Dhcp4ExchangeRequest};
 pub use executor::NetworkExecutor;
 pub use observer::{ObserverConfig, ObserverHandle};
 use zyri_model::ContractVersion;

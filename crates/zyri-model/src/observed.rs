@@ -330,6 +330,13 @@ pub struct ObservedLink {
     pub oper_state: String,
     pub udev: LinkUdevState,
     pub wifi_phy: Option<WifiPhyObservation>,
+    /// Durable L3 network identity supplied by a link owner such as the
+    /// Wi-Fi worker. BSSID changes within one SSID must not change this value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address_network_key: Option<String>,
+    /// Whether the owning PHY has authorized address configuration.
+    #[serde(default = "default_phy_authorized")]
+    pub phy_authorized: bool,
 }
 
 impl ObservedLink {
@@ -338,6 +345,16 @@ impl ObservedLink {
     pub const fn is_ready(&self) -> bool {
         self.udev.is_ready()
     }
+
+    /// Returns whether address-configuration work may start on this link.
+    #[must_use]
+    pub const fn is_l3_authorized(&self) -> bool {
+        self.phy_authorized
+    }
+}
+
+const fn default_phy_authorized() -> bool {
+    true
 }
 
 /// One observed IP address.
@@ -511,6 +528,8 @@ mod tests {
                 initialized_usec: Some(10),
             },
             wifi_phy: None,
+            address_network_key: None,
+            phy_authorized: true,
         }
     }
 

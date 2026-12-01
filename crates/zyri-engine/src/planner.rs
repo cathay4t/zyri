@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use zyri_model::{
-    AddressId, DesiredState, Error, ErrorCode, ErrorContext, InterfaceKind,
-    InterfaceProfile, IpFamily, IpPrefix, LinkId, NetworkNamespaceId,
-    ObservedLink, ObservedRoute, ObservedRule, ObservedSnapshot, Retryability,
-    StaticRoute, StaticRule, UdevState,
+    AddressId, DesiredState, Dhcp4Route, DhcpLease4, Error, ErrorCode,
+    ErrorContext, InterfaceKind, InterfaceProfile, IpFamily, IpPrefix, LinkId,
+    NetworkNamespaceId, ObservedLink, ObservedRoute, ObservedRule,
+    ObservedSnapshot, Retryability, StaticRoute, StaticRule, UdevState,
+    dhcp4_route_table,
 };
 
 use crate::leases::ResourceLeaseKey;
@@ -19,6 +20,23 @@ pub struct ManagedRoute {
     pub preferred_source: Option<std::net::IpAddr>,
     pub table: u32,
     pub metric: Option<u32>,
+    pub protocol: ManagedRouteProtocol,
+}
+
+/// Kernel ownership protocol for a managed route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedRouteProtocol {
+    Static,
+    Dhcp,
+}
+
+impl ManagedRouteProtocol {
+    const fn observation_name(self) -> &'static str {
+        match self {
+            Self::Static => "static",
+            Self::Dhcp => "dhcp",
+        }
+    }
 }
 
 impl ManagedRoute {
@@ -41,6 +59,7 @@ impl ManagedRoute {
             preferred_source: route.preferred_source,
             table: route.table,
             metric: route.metric,
+            protocol: ManagedRouteProtocol::Static,
         })
     }
 
@@ -58,6 +77,7 @@ impl ManagedRoute {
             preferred_source: route.preferred_source,
             table: route.table,
             metric: route.metric,
+            protocol: ManagedRouteProtocol::Static,
         }
         .with_observed_facts(observed)
     }
@@ -84,6 +104,7 @@ impl ManagedRoute {
             && observed.id.table == self.table
             && observed.id.priority == self.metric
             && observed.kind == "unicast"
+            && observed.protocol == self.protocol.observation_name()
     }
 }
 
@@ -502,6 +523,261 @@ pub fn plan_global_rules(
     Ok(Plan {
         resources: groups.into_values().collect(),
     })
+}
+
+/// Plans the complete kernel footprint of one DHCPv4 lease transition.
+///
+/// `next` is `None` for expiry, release, shutdown, or profile removal.
+/// Supplying the same lease for `previous` and `next` verifies and repairs
+/// routes that disappeared while the address remained configured.
+pub fn plan_dhcp4_lease(
+    profile: &InterfaceProfile,
+    previous: Option<&DhcpLease4>,
+    next: Option<&DhcpLease4>,
+    observed: &ObservedSnapshot,
+) -> Result<Plan, Error> {
+    if profile.dhcp4.is_none() && next.is_some() {
+        return Err(invalid(format!(
+            "profile {:?} does not enable DHCPv4",
+            profile.id
+        )));
+    }
+    if let Some(lease) = previous {
+        lease.validate()?;
+        if lease.profile != profile.id {
+            return Err(invalid(format!(
+                "previous DHCPv4 lease belongs to profile {:?}, not {:?}",
+                lease.profile, profile.id
+            )));
+        }
+    }
+    if let Some(lease) = next {
+        lease.validate()?;
+        if lease.profile != profile.id {
+            return Err(invalid(format!(
+                "new DHCPv4 lease belongs to profile {:?}, not {:?}",
+                lease.profile, profile.id
+            )));
+        }
+    }
+    let link = next
+        .map(|lease| lease.link)
+        .or_else(|| previous.map(|lease| lease.link));
+    let Some(link) = link else {
+        return Ok(Plan::default());
+    };
+    let lease_key = ResourceLeaseKey::Link(link);
+    let mut group = ResourcePlan::new(lease_key, Some(profile.id.clone()));
+    let old_address = previous.map(|lease| AddressId {
+        link,
+        address: lease.address.address,
+        prefix_len: lease.address.prefix_len,
+    });
+    let new_address = next.map(|lease| AddressId {
+        link,
+        address: lease.address.address,
+        prefix_len: lease.address.prefix_len,
+    });
+    let address_changes = old_address != new_address;
+
+    let old_routes = previous.map(dhcp4_managed_routes).unwrap_or_default();
+    let new_routes = next.map(dhcp4_managed_routes).unwrap_or_default();
+    for (old, managed) in &old_routes {
+        if next.zip(previous).is_some_and(|(next, previous)| {
+            next.address == previous.address
+                && new_routes.iter().any(|(route, _)| route == old)
+        }) {
+            continue;
+        }
+        let present =
+            observed.routes.iter().any(|route| managed.matches(route));
+        if present {
+            group.operations.push(PlannedOperation::new(
+                NetworkOperation::RemoveRoute(managed.clone()),
+                NetworkOperation::AddRoute(managed.clone()),
+            ));
+        }
+        group.expectations.push(NetworkExpectation::Route {
+            route: managed.clone(),
+            present: false,
+        });
+    }
+
+    if address_changes && let Some(address) = old_address.as_ref() {
+        let statically_owned = previous
+            .is_some_and(|lease| profile.addresses.contains(&lease.address));
+        if statically_owned {
+            group.expectations.push(NetworkExpectation::Address {
+                id: address.clone(),
+                present: true,
+            });
+        } else {
+            let present = address_present(observed, address);
+            if present {
+                group.operations.push(PlannedOperation::new(
+                    NetworkOperation::RemoveAddress(address.clone()),
+                    NetworkOperation::AddAddress(address.clone()),
+                ));
+            }
+            group.expectations.push(NetworkExpectation::Address {
+                id: address.clone(),
+                present: false,
+            });
+        }
+    }
+
+    let dhcp_mtu_enabled = profile.mtu.is_none();
+    let next_mtu = if dhcp_mtu_enabled {
+        next.and_then(|lease| lease.mtu)
+    } else {
+        None
+    };
+    let previous_mtu = if dhcp_mtu_enabled {
+        previous.and_then(|lease| lease.mtu)
+    } else {
+        None
+    };
+    let restore_mtu = if previous_mtu.is_some() && next_mtu != previous_mtu {
+        previous.and_then(|lease| lease.original_mtu)
+    } else {
+        None
+    };
+    let desired_mtu = next_mtu.or(restore_mtu);
+    if desired_mtu
+        != observed
+            .links
+            .iter()
+            .find(|item| item.id == link)
+            .and_then(|item| item.mtu)
+        && let Some(mtu) = desired_mtu
+    {
+        let Some(old_mtu) = observed
+            .links
+            .iter()
+            .find(|item| item.id == link)
+            .and_then(|item| item.mtu)
+        else {
+            return Err(Error::new(
+                ErrorCode::DependencyUnavailable,
+                format!(
+                    "cannot apply DHCPv4 MTU on link {link}: current MTU is \
+                     unreadable"
+                ),
+                Retryability::AfterDelay,
+            ));
+        };
+        group.operations.push(PlannedOperation::new(
+            NetworkOperation::SetMtu { link, mtu },
+            NetworkOperation::SetMtu { link, mtu: old_mtu },
+        ));
+    }
+    if let Some(mtu) = desired_mtu {
+        group
+            .expectations
+            .push(NetworkExpectation::LinkMtu { link, mtu });
+    }
+
+    if let Some(address) = new_address.as_ref() {
+        if !address_present(observed, address) {
+            group.operations.push(PlannedOperation::new(
+                NetworkOperation::AddAddress(address.clone()),
+                NetworkOperation::RemoveAddress(address.clone()),
+            ));
+        }
+        group.expectations.push(NetworkExpectation::Address {
+            id: address.clone(),
+            present: true,
+        });
+    }
+
+    for (_, managed) in &new_routes {
+        if observed.routes.iter().any(|route| managed.matches(route)) {
+            group.expectations.push(NetworkExpectation::Route {
+                route: managed.clone(),
+                present: true,
+            });
+            continue;
+        }
+        let replacing_previous = old_routes.iter().any(|(_, old)| {
+            old.family == managed.family
+                && old.destination == managed.destination
+                && old.table == managed.table
+                && old.metric == managed.metric
+                && observed.routes.iter().any(|route| old.matches(route))
+        });
+        let conflict = observed.routes.iter().any(|route| {
+            route.output_link == Some(link)
+                && route.id.family == managed.family
+                && route.destination == managed.destination
+                && route.id.table == managed.table
+                && route.id.priority == managed.metric
+                && !replacing_previous
+        });
+        if conflict {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                format!(
+                    "DHCPv4 route on profile {:?} conflicts with a \
+                     pre-existing route",
+                    profile.id
+                ),
+                Retryability::AfterExternalChange,
+            )
+            .with_context(
+                ErrorContext::default()
+                    .with_operation("plan_dhcp4_route")
+                    .with_profile(&profile.id)
+                    .with_interface(
+                        observed
+                            .links
+                            .iter()
+                            .find(|item| item.id == link)
+                            .map_or("unknown", |item| item.name.as_str()),
+                    ),
+            ));
+        }
+        group.operations.push(PlannedOperation::new(
+            NetworkOperation::AddRoute(managed.clone()),
+            NetworkOperation::RemoveRoute(managed.clone()),
+        ));
+        group.expectations.push(NetworkExpectation::Route {
+            route: managed.clone(),
+            present: true,
+        });
+    }
+
+    Ok(Plan {
+        resources: if group.operations.is_empty()
+            && group.expectations.is_empty()
+        {
+            Vec::new()
+        } else {
+            vec![group]
+        },
+    })
+}
+
+fn dhcp4_managed_routes(lease: &DhcpLease4) -> Vec<(Dhcp4Route, ManagedRoute)> {
+    lease
+        .routes
+        .iter()
+        .copied()
+        .map(|route| {
+            (
+                route,
+                ManagedRoute {
+                    link: lease.link,
+                    family: IpFamily::Ipv4,
+                    destination: route.destination,
+                    gateway: route.gateway.map(std::net::IpAddr::V4),
+                    preferred_source: None,
+                    table: dhcp4_route_table(),
+                    metric: Some(lease.route_metric),
+                    protocol: ManagedRouteProtocol::Dhcp,
+                },
+            )
+        })
+        .collect()
 }
 
 /// Startup readiness classification for one configured profile.
@@ -1129,8 +1405,9 @@ pub fn verify_plan(
                 return Err(Error::new(
                     ErrorCode::Conflict,
                     format!(
-                        "post-apply verification failed for {}",
-                        resource.lease
+                        "post-apply verification failed for {}: \
+                         {expectation:?}",
+                        resource.lease,
                     ),
                     Retryability::AfterExternalChange,
                 )
@@ -1232,17 +1509,17 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr};
 
     use zyri_model::{
-        DESIRED_STATE_VERSION, DesiredState, InterfaceKind, InterfaceProfile,
-        IpPrefix, LinkId, LinkIncarnation, LinkSelector, LinkUdevState,
-        NetworkNamespaceId, ObservedAddress, ObservedLink, ObservedRoute,
-        ObservedRule, ObservedSnapshot, RouteId, RuleId, StaticRoute,
-        StaticRule, UdevState,
+        DESIRED_STATE_VERSION, DesiredState, Dhcp4Config, Dhcp4Route,
+        DhcpLease4, InterfaceKind, InterfaceProfile, IpPrefix, LinkId,
+        LinkIncarnation, LinkSelector, LinkUdevState, NetworkNamespaceId,
+        ObservedAddress, ObservedLink, ObservedRoute, ObservedRule,
+        ObservedSnapshot, RouteId, RuleId, StaticRoute, StaticRule, UdevState,
     };
 
     use super::{
-        NetworkOperation, ProfileBootState, classify_profile, plan_apply,
-        plan_boot_rules, plan_carrier_activation, plan_profile_restore,
-        verify_plan,
+        NetworkExpectation, NetworkOperation, ProfileBootState,
+        classify_profile, plan_apply, plan_boot_rules, plan_carrier_activation,
+        plan_dhcp4_lease, plan_profile_restore, verify_plan,
     };
 
     fn namespace() -> NetworkNamespaceId {
@@ -1273,6 +1550,8 @@ mod tests {
                 initialized_usec: None,
             },
             wifi_phy: None,
+            address_network_key: None,
+            phy_authorized: true,
         }
     }
 
@@ -1309,6 +1588,7 @@ mod tests {
                 mtu: Some(1500),
                 mac_address: Some("02:00:00:00:00:01".to_owned()),
                 addresses: vec![address()],
+                dhcp4: None,
             }],
             routes: vec![StaticRoute {
                 profile: "lan".to_owned(),
@@ -1781,6 +2061,237 @@ mod tests {
                 )
             })
         }));
+    }
+
+    fn dhcp_profile() -> InterfaceProfile {
+        let mut profile = desired().profiles.remove(0);
+        profile.addresses.clear();
+        profile.mtu = None;
+        profile.dhcp4 = Some(Dhcp4Config::default());
+        profile
+    }
+
+    fn dhcp_lease(address: [u8; 4], gateway: [u8; 4]) -> DhcpLease4 {
+        DhcpLease4 {
+            profile: "lan".to_owned(),
+            link: link_id(),
+            network_key: "wired:mac:020000000001".to_owned(),
+            profile_generation: 7,
+            address: IpPrefix::new(IpAddr::V4(Ipv4Addr::from(address)), 24)
+                .expect("lease address"),
+            server: Ipv4Addr::from(gateway),
+            routes: vec![Dhcp4Route {
+                destination: None,
+                gateway: Some(Ipv4Addr::from(gateway)),
+            }],
+            dns_servers: vec![Ipv4Addr::new(192, 0, 2, 53)],
+            search_domains: vec!["example.test".to_owned()],
+            mtu: Some(1400),
+            original_mtu: Some(1500),
+            route_metric: 100,
+            lease_duration_seconds: 3600,
+            renewed_at_unix_ms: 1_000,
+            renew_at_unix_ms: 1_800_000,
+            rebind_at_unix_ms: 3_000_000,
+            expires_at_unix_ms: 3_600_000,
+        }
+    }
+
+    fn dhcp_observed(
+        lease: &DhcpLease4,
+        include_address: bool,
+        include_route: bool,
+    ) -> ObservedSnapshot {
+        let mut observed = snapshot(true);
+        if include_address {
+            observed.addresses.push(ObservedAddress {
+                id: AddressId {
+                    link: lease.link,
+                    address: lease.address.address,
+                    prefix_len: lease.address.prefix_len,
+                },
+                link: lease.link,
+                family: IpFamily::Ipv4,
+                address: lease.address.address,
+                prefix_len: lease.address.prefix_len,
+                scope: "universe".to_owned(),
+                flags: 0,
+                label: None,
+            });
+        }
+        if include_route && let Some(route) = lease.routes.first() {
+            observed.routes.push(ObservedRoute {
+                id: RouteId {
+                    network_namespace: namespace(),
+                    family: IpFamily::Ipv4,
+                    destination: route.destination,
+                    table: 254,
+                    priority: Some(lease.route_metric),
+                },
+                destination: route.destination,
+                gateway: route.gateway.map(IpAddr::V4),
+                source: None,
+                output_link: Some(lease.link),
+                protocol: "dhcp".to_owned(),
+                scope: if route.destination.is_some() {
+                    "link".to_owned()
+                } else {
+                    "universe".to_owned()
+                },
+                kind: "unicast".to_owned(),
+                flags: 0,
+            });
+        }
+        observed
+    }
+
+    #[test]
+    fn dhcp_acquire_plans_address_default_route_and_mtu() {
+        let profile = dhcp_profile();
+        let lease = dhcp_lease([192, 0, 2, 10], [192, 0, 2, 1]);
+        let plan =
+            plan_dhcp4_lease(&profile, None, Some(&lease), &snapshot(true))
+                .expect("acquire plan");
+        let operations = plan
+            .resources
+            .iter()
+            .flat_map(|resource| &resource.operations)
+            .map(|operation| &operation.operation)
+            .collect::<Vec<_>>();
+        assert!(operations.iter().any(|operation| matches!(
+            operation,
+            NetworkOperation::AddAddress(id) if id.address == lease.address.address
+        )));
+        assert!(operations.iter().any(|operation| matches!(
+            operation,
+            NetworkOperation::AddRoute(route) if route.destination.is_none()
+        )));
+        assert!(operations.iter().any(|operation| matches!(
+            operation,
+            NetworkOperation::SetMtu { mtu: 1400, .. }
+        )));
+    }
+
+    #[test]
+    fn explicit_profile_mtu_overrides_the_dhcp_mtu_option() {
+        let mut profile = dhcp_profile();
+        profile.mtu = Some(1300);
+        let lease = dhcp_lease([192, 0, 2, 10], [192, 0, 2, 1]);
+        let plan =
+            plan_dhcp4_lease(&profile, None, Some(&lease), &snapshot(true))
+                .expect("DHCP plan with explicit MTU");
+        assert!(plan.resources.iter().all(|resource| {
+            resource.operations.iter().all(|operation| {
+                !matches!(operation.operation, NetworkOperation::SetMtu { .. })
+            })
+        }));
+    }
+
+    #[test]
+    fn dhcp_route_does_not_replace_a_static_route_with_the_same_key() {
+        let profile = dhcp_profile();
+        let lease = dhcp_lease([192, 0, 2, 10], [192, 0, 2, 1]);
+        let mut observed = snapshot(true);
+        observed.routes.push(ObservedRoute {
+            id: RouteId {
+                network_namespace: namespace(),
+                family: IpFamily::Ipv4,
+                destination: None,
+                table: 254,
+                priority: Some(lease.route_metric),
+            },
+            destination: None,
+            gateway: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))),
+            source: None,
+            output_link: Some(link_id()),
+            protocol: "static".to_owned(),
+            scope: "universe".to_owned(),
+            kind: "unicast".to_owned(),
+            flags: 0,
+        });
+        let error = plan_dhcp4_lease(&profile, None, Some(&lease), &observed)
+            .expect_err("static route ownership conflict");
+        assert_eq!(error.code(), zyri_model::ErrorCode::Conflict);
+    }
+
+    #[test]
+    fn dhcp_renewal_repairs_a_route_removed_before_the_address() {
+        let profile = dhcp_profile();
+        let lease = dhcp_lease([192, 0, 2, 10], [192, 0, 2, 1]);
+        let observed = dhcp_observed(&lease, true, false);
+        let plan =
+            plan_dhcp4_lease(&profile, Some(&lease), Some(&lease), &observed)
+                .expect("renewal repair");
+        assert!(plan.resources[0].operations.iter().any(|operation| {
+            matches!(operation.operation, NetworkOperation::AddRoute(_))
+        }));
+        assert!(!plan.resources[0].operations.iter().any(|operation| {
+            matches!(operation.operation, NetworkOperation::AddAddress(_))
+        }));
+    }
+
+    #[test]
+    fn dhcp_expiry_withdraws_address_route_and_managed_mtu() {
+        let profile = dhcp_profile();
+        let lease = dhcp_lease([192, 0, 2, 10], [192, 0, 2, 1]);
+        let mut observed = dhcp_observed(&lease, true, true);
+        observed.links[0].mtu = Some(1400);
+        let plan = plan_dhcp4_lease(&profile, Some(&lease), None, &observed)
+            .expect("expiry plan");
+        let operations = &plan.resources[0].operations;
+        assert!(operations.iter().any(|operation| matches!(
+            operation.operation,
+            NetworkOperation::RemoveAddress(_)
+        )));
+        assert!(operations.iter().any(|operation| matches!(
+            operation.operation,
+            NetworkOperation::RemoveRoute(_)
+        )));
+        assert!(operations.iter().any(|operation| matches!(
+            operation.operation,
+            NetworkOperation::SetMtu { mtu: 1500, .. }
+        )));
+    }
+
+    #[test]
+    fn dhcp_expiry_keeps_an_identical_static_address() {
+        let mut profile = dhcp_profile();
+        let lease = dhcp_lease([192, 0, 2, 10], [192, 0, 2, 1]);
+        profile.addresses = vec![lease.address];
+        let observed = dhcp_observed(&lease, true, true);
+        let plan = plan_dhcp4_lease(&profile, Some(&lease), None, &observed)
+            .expect("expiry with static address");
+        assert!(plan.resources[0].operations.iter().all(|operation| {
+            !matches!(operation.operation, NetworkOperation::RemoveAddress(_))
+        }));
+        assert!(plan.resources[0].expectations.iter().any(|expectation| {
+            matches!(
+                expectation,
+                NetworkExpectation::Address { present: true, .. }
+            )
+        }));
+    }
+
+    #[test]
+    fn dhcp_replacement_swaps_the_default_route() {
+        let profile = dhcp_profile();
+        let old = dhcp_lease([192, 0, 2, 10], [192, 0, 2, 1]);
+        let new = dhcp_lease([192, 0, 2, 11], [192, 0, 2, 2]);
+        let observed = dhcp_observed(&old, true, true);
+        let plan =
+            plan_dhcp4_lease(&profile, Some(&old), Some(&new), &observed)
+                .expect("replacement plan");
+        let operations = &plan.resources[0].operations;
+        assert!(operations.iter().any(|operation| matches!(
+            &operation.operation,
+            NetworkOperation::RemoveRoute(route)
+                if route.gateway == Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)))
+        )));
+        assert!(operations.iter().any(|operation| matches!(
+            &operation.operation,
+            NetworkOperation::AddRoute(route)
+                if route.gateway == Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)))
+        )));
     }
 
     fn missing_selector(name: &str) -> DesiredState {

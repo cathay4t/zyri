@@ -10,8 +10,10 @@ publish = false
 [dependencies]
 futures-channel.workspace = true
 futures-util.workspace = true
+libc.workspace = true
 nix.workspace = true
 rtnetlink.workspace = true
+socket2.workspace = true
 tokio.workspace = true
 udev.workspace = true
 zyri-engine.workspace = true

@@ -30,6 +30,13 @@ pub const APPLY_JOB_STAGES: &[&str] = &[
     "complete",
 ];
 
+/// Stages reported by one DHCPv4 lifecycle job.
+#[cfg(feature = "core-network")]
+pub const DHCP4_JOB_STAGES: &[&str] = &[
+    "queued", "prepare", "discover", "request", "restore", "execute", "verify",
+    "persist", "finalize", "complete",
+];
+
 const DEADLINE_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const MAX_CONTROL_JOB_DEADLINE_MS: u64 = 120_000;
 const MAX_CONTROL_JOB_STAGE_DELAY_MS: u64 = 5_000;
@@ -66,6 +73,7 @@ struct Job {
     expires_at: Instant,
     error: Option<Error>,
     cancel: Arc<AtomicBool>,
+    worker_done: bool,
 }
 
 impl Job {
@@ -324,6 +332,7 @@ impl JobManager {
                 expires_at: now + deadline,
                 error: None,
                 cancel: Arc::clone(&cancel),
+                worker_done: false,
             };
             let details = job.details(id, self.shared.epoch);
             state.jobs.insert(id, job);
@@ -447,6 +456,45 @@ impl JobManager {
                 .shared
                 .changed
                 .wait_timeout(state, wake_after)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state = next_state;
+        }
+    }
+
+    /// Waits until the worker that owns a job has stopped executing it.
+    ///
+    /// Cancellation marks a job terminal immediately; this method closes the
+    /// additional gap before shutdown cleanup can safely reuse its resources.
+    #[cfg(feature = "core-network")]
+    pub(crate) fn wait_worker(
+        &self,
+        id: JobId,
+        timeout: Duration,
+    ) -> Result<(), Error> {
+        let wait_deadline = Instant::now() + timeout;
+        let mut state = self.shared.lock_state();
+        loop {
+            let job = state.jobs.get(&id).ok_or_else(|| job_not_found(id))?;
+            if job.worker_done {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= wait_deadline {
+                return Err(Error::new(
+                    ErrorCode::Timeout,
+                    format!(
+                        "waiting for job {id} worker exceeded its deadline"
+                    ),
+                    Retryability::AfterDelay,
+                ));
+            }
+            let (next_state, _) = self
+                .shared
+                .changed
+                .wait_timeout(
+                    state,
+                    wait_deadline.saturating_duration_since(now),
+                )
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state = next_state;
         }
@@ -661,6 +709,8 @@ fn run_job(shared: &Arc<Shared>, assignment: Assignment) {
                 JobState::TimedOut,
                 Some(timeout_error(assignment.id)),
             );
+        } else {
+            mark_worker_done(shared, assignment.id);
         }
         return;
     };
@@ -735,6 +785,7 @@ fn finish_job(
     let Some(job) = state.jobs.get_mut(&id) else {
         return;
     };
+    job.worker_done = true;
     let deadline_event = expire_job(job, id, Instant::now());
     if let Some(event) = deadline_event {
         shared.changed.notify_all();
@@ -762,6 +813,7 @@ fn finish_job(
             drop(state);
             shared.publish(event);
         }
+        shared.changed.notify_all();
         return;
     }
     job.state = terminal;
@@ -783,6 +835,14 @@ fn finish_job(
     shared.changed.notify_all();
     drop(state);
     shared.publish(event);
+}
+
+fn mark_worker_done(shared: &Shared, id: JobId) {
+    let mut state = shared.lock_state();
+    if let Some(job) = state.jobs.get_mut(&id) {
+        job.worker_done = true;
+        shared.changed.notify_all();
+    }
 }
 
 fn terminal_state_for_error(code: ErrorCode) -> JobState {
@@ -1074,6 +1134,10 @@ mod tests {
 
         let cancelled = manager.cancel(job.id).expect("cancel job");
         assert_eq!(cancelled.state, JobState::Cancelled);
+        #[cfg(feature = "core-network")]
+        manager
+            .wait_worker(job.id, Duration::from_secs(1))
+            .expect("worker stopped");
         assert_eq!(
             manager.cancel(job.id).expect("idempotent cancel").state,
             JobState::Cancelled

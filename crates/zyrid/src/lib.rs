@@ -2,6 +2,8 @@
 
 mod access;
 mod configuration;
+#[cfg(feature = "core-network")]
+mod dhcp;
 mod jobs;
 mod observation;
 mod persistence;
