@@ -2,6 +2,7 @@ use std::sync::{Arc, RwLock};
 #[cfg(feature = "core-network")]
 use std::{
     collections::{BTreeMap, BTreeSet},
+    net::Ipv6Addr,
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
@@ -12,27 +13,37 @@ use std::{
 
 #[cfg(feature = "core-network")]
 use zyri_engine::{
-    ActivationTracker, NetworkOperation, Plan, ResourceLeaseKey,
-    ResourceLeaseManager, SimpleHooks, TransactionAdapter, TransactionHooks,
-    classify_profile, dhcp4_network_key, dhcp4_session_identity, execute_plan,
-    plan_apply, plan_boot_rules, plan_carrier_activation, plan_dhcp4_lease,
-    plan_profile_restore, resolve_profile,
+    ActivationTracker, Ipv6KernelState, NetworkOperation, Plan,
+    ResourceLeaseKey, ResourceLeaseManager, SimpleHooks, TransactionAdapter,
+    TransactionHooks, classify_profile, dhcp4_network_key,
+    dhcp4_session_identity, dhcp6_iaid, dhcp6_kernel_state,
+    dhcp6_onlink_prefixes, dhcp6_session_identity, execute_plan, plan_apply,
+    plan_boot_rules, plan_carrier_activation, plan_dhcp4_lease,
+    plan_ipv6_kernel_state, plan_profile_restore, ra_kernel_state,
+    ra_session_identity, resolve_profile,
 };
-use zyri_model::{DesiredState, Error, ErrorCode, Retryability};
+use zyri_model::{DesiredState, Error, ErrorCode, ResolverFacts, Retryability};
 #[cfg(feature = "core-network")]
 use zyri_model::{
-    DhcpLease4, ErrorContext, InterfaceKind, InterfaceProfile, LinkId,
-    LinkSelector, LinkUdevState, ObservedLink, ObservedSnapshot, UdevState,
+    Dhcp6Mode, DhcpLease4, DhcpLease6, ErrorContext, InterfaceKind,
+    InterfaceProfile, LinkId, LinkSelector, LinkUdevState, ObservedLink,
+    ObservedSnapshot, RouterAdvertisementFacts, UdevState,
 };
 #[cfg(feature = "core-network")]
 use zyri_proto::{
-    BootActivationState, BootActivationStatus, Dhcp4SessionState, JobId,
+    BootActivationState, BootActivationStatus, Dhcp4SessionState,
+    Dhcp6SessionState, JobId, RaSessionState,
 };
-use zyri_proto::{JobDetails, PersistenceStatus};
+use zyri_proto::{Ipv6Status, JobDetails, PersistenceStatus};
 
 #[cfg(feature = "core-network")]
 use crate::dhcp::{
     Dhcp4JobKind, Dhcp4JobRequest, Dhcp4Runtime, retry_delay_ms,
+};
+#[cfg(feature = "core-network")]
+use crate::ipv6::{
+    Ipv6JobKind, Ipv6JobRequest, Ipv6Runtime, ManagedDhcp6Session,
+    ipv6_retry_delay_ms,
 };
 #[cfg(feature = "core-network")]
 use crate::jobs::{APPLY_JOB_STAGES, DHCP4_JOB_STAGES, JobContext};
@@ -50,6 +61,20 @@ const RECONCILE_INTERVAL: Duration = Duration::from_millis(100);
 const BOOT_JOB_DEADLINE_MS: u64 = 30_000;
 #[cfg(feature = "core-network")]
 const DHCP4_JOB_DEADLINE_MS: u64 = 20_000;
+#[cfg(feature = "core-network")]
+const IPV6_RA_JOB_DEADLINE_MS: u64 = 20_000;
+#[cfg(feature = "core-network")]
+const DHCP6_JOB_DEADLINE_MS: u64 = 20_000;
+#[cfg(feature = "core-network")]
+const IPV6_RA_JOB_STAGES: &[&str] = &[
+    "queued", "prepare", "solicit", "execute", "verify", "dad", "persist",
+    "finalize", "complete",
+];
+#[cfg(feature = "core-network")]
+const DHCP6_JOB_STAGES: &[&str] = &[
+    "queued", "prepare", "discover", "request", "restore", "execute", "verify",
+    "dad", "persist", "finalize", "complete",
+];
 
 #[derive(Debug, Clone, Default)]
 struct CommittedState {
@@ -97,6 +122,8 @@ pub(crate) struct ConfigurationService {
     boot: Mutex<BootRuntime>,
     #[cfg(feature = "core-network")]
     dhcp: Mutex<Dhcp4Runtime>,
+    #[cfg(feature = "core-network")]
+    ipv6: Mutex<Ipv6Runtime>,
 }
 
 impl ConfigurationService {
@@ -131,6 +158,8 @@ impl ConfigurationService {
             boot: Mutex::new(BootRuntime::default()),
             #[cfg(feature = "core-network")]
             dhcp: Mutex::new(Dhcp4Runtime::default()),
+            #[cfg(feature = "core-network")]
+            ipv6: Mutex::new(Ipv6Runtime::default()),
         }
     }
 
@@ -259,6 +288,7 @@ impl ConfigurationService {
                         let _ =
                             service.reconcile_auto_connect(&manager, &snapshot);
                         let _ = service.reconcile_dhcp(&manager, &snapshot);
+                        let _ = service.reconcile_ipv6(&manager, &snapshot);
                         processed_generation = snapshot.generation;
                     }
                     match service.observation.wait_for_change(
@@ -271,6 +301,7 @@ impl ConfigurationService {
                             let _ = service
                                 .reconcile_auto_connect(&manager, &snapshot);
                             let _ = service.reconcile_dhcp(&manager, &snapshot);
+                            let _ = service.reconcile_ipv6(&manager, &snapshot);
                             processed_generation = snapshot.generation;
                         }
                         Err(error) if error.code() == ErrorCode::Timeout => {
@@ -279,6 +310,8 @@ impl ConfigurationService {
                             {
                                 let _ =
                                     service.reconcile_dhcp(&manager, &snapshot);
+                                let _ =
+                                    service.reconcile_ipv6(&manager, &snapshot);
                             }
                         }
                         Err(_) => thread::sleep(RECONCILE_INTERVAL),
@@ -1004,6 +1037,130 @@ impl ConfigurationService {
         Ok(())
     }
 
+    /// Returns the current IPv6 autoconfiguration state.
+    #[cfg(feature = "core-network")]
+    pub(crate) fn ipv6_status(&self) -> Ipv6Status {
+        self.ipv6
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .status()
+    }
+
+    /// Returns the current IPv6 autoconfiguration state.
+    #[cfg(not(feature = "core-network"))]
+    pub(crate) fn ipv6_status(&self) -> Ipv6Status {
+        Ipv6Status::default()
+    }
+
+    /// Returns provider-neutral resolver facts from every dynamic source.
+    #[cfg(feature = "core-network")]
+    pub(crate) fn resolver_facts(&self) -> ResolverFacts {
+        let now = unix_time_ms();
+        let (_, desired) = self.show();
+        let dhcp4 = self
+            .dhcp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .status()
+            .sessions
+            .into_iter()
+            .filter_map(|session| session.lease)
+            .filter(|lease| {
+                desired.as_ref().is_none_or(|desired| {
+                    desired
+                        .profile(&lease.profile)
+                        .is_some_and(|profile| profile.dhcp4.is_some())
+                })
+            })
+            .collect::<Vec<_>>();
+        let ipv6 = self
+            .ipv6
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dhcp6 = ipv6
+            .dhcp6_leases()
+            .into_iter()
+            .filter(|lease| {
+                desired.as_ref().is_none_or(|desired| {
+                    desired.profile(&lease.profile).is_some_and(|profile| {
+                        profile.ipv6.as_ref().is_some_and(|config| {
+                            config.dhcp6 != Dhcp6Mode::Off
+                        })
+                    })
+                })
+            })
+            .collect::<Vec<_>>();
+        let ra = ipv6
+            .ra_facts()
+            .into_iter()
+            .filter(|facts| {
+                desired.as_ref().is_none_or(|desired| {
+                    desired.profile(&facts.profile).is_some_and(|profile| {
+                        profile.ipv6.as_ref().is_some_and(|config| config.ra)
+                    })
+                })
+            })
+            .collect::<Vec<_>>();
+        ResolverFacts::aggregate(&dhcp4, &dhcp6, &ra, now)
+    }
+
+    /// Returns provider-neutral resolver facts from every dynamic source.
+    #[cfg(not(feature = "core-network"))]
+    pub(crate) fn resolver_facts(&self) -> ResolverFacts {
+        ResolverFacts::default()
+    }
+
+    #[cfg(feature = "core-network")]
+    pub(crate) fn load_dhcp6_leases(&self) -> Result<(), Error> {
+        let loaded = self
+            .ipv6
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .loaded;
+        if loaded {
+            return Ok(());
+        }
+        if let Some(error) = self
+            .ipv6
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .load_error
+            .clone()
+        {
+            return Err(error);
+        }
+        let leases = match self.persistence.load_dhcp6_leases() {
+            Ok(leases) => leases,
+            Err(error) => {
+                let mut runtime = self
+                    .ipv6
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if self.persistence.policy()
+                    == zyri_proto::RestorePolicy::FailClosed
+                {
+                    runtime.load_error = Some(error.clone());
+                } else {
+                    runtime.loaded = true;
+                    runtime.persisted.clear();
+                }
+                return Err(error);
+            }
+        };
+        let mut runtime = self
+            .ipv6
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !runtime.loaded {
+            runtime.persisted = leases
+                .into_iter()
+                .map(|lease| (lease.profile.clone(), lease))
+                .collect();
+            runtime.loaded = true;
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "core-network")]
     fn reconcile_dhcp(
         self: &Arc<Self>,
@@ -1399,6 +1556,1204 @@ impl ConfigurationService {
             self.persistence.commit_dhcp4_leases(&leases)?;
         }
         Ok(())
+    }
+
+    #[cfg(feature = "core-network")]
+    fn find_dad_failed(
+        &self,
+        context: &JobContext,
+        link: LinkId,
+        addresses: &[zyri_model::AddressId],
+    ) -> Option<zyri_model::AddressId> {
+        let deadline = context
+            .deadline()
+            .min(Instant::now() + Duration::from_secs(2));
+        let observed = self.fresh(deadline).ok()?;
+        addresses.iter().find_map(|id| {
+            observed
+                .addresses
+                .iter()
+                .any(|address| {
+                    address.id.link == link
+                        && address.address == id.address
+                        && address.prefix_len == id.prefix_len
+                        && address.is_dad_failed()
+                })
+                .then(|| id.clone())
+        })
+    }
+
+    #[cfg(feature = "core-network")]
+    fn reconcile_ipv6(
+        self: &Arc<Self>,
+        manager: &Arc<JobManager>,
+        snapshot: &ObservedSnapshot,
+    ) -> Result<(), Error> {
+        self.load_dhcp6_leases()?;
+        let (_, desired) = self.show();
+        let profiles = desired
+            .as_ref()
+            .map(|desired| desired.profiles.clone())
+            .unwrap_or_default();
+        let now = unix_time_ms();
+        let mut actions = Vec::new();
+        let mut persist_cleanup = false;
+        let mut enabled_ra = BTreeSet::new();
+        let mut enabled_dhcp6 = BTreeSet::new();
+
+        {
+            let mut runtime = self
+                .ipv6
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if runtime.shutting_down {
+                return Ok(());
+            }
+            for profile in &profiles {
+                let Some(config) = profile.ipv6.as_ref() else {
+                    continue;
+                };
+                if config.ra {
+                    enabled_ra.insert(profile.id.clone());
+                }
+                if config.dhcp6 != Dhcp6Mode::Off {
+                    enabled_dhcp6.insert(profile.id.clone());
+                }
+                let link = match resolve_profile(profile, snapshot) {
+                    Ok(link) => link,
+                    Err(error) => {
+                        if config.ra
+                            && let Some(session) =
+                                runtime.ra_sessions.get_mut(&profile.id)
+                        {
+                            session.error = Some(error.clone());
+                            if session.facts.is_none() {
+                                session.state = RaSessionState::RetryWait;
+                            }
+                        }
+                        if config.dhcp6 != Dhcp6Mode::Off
+                            && let Some(session) =
+                                runtime.dhcp6_sessions.get_mut(&profile.id)
+                        {
+                            session.error = Some(error.clone());
+                            if session.lease.is_none() {
+                                session.state = Dhcp6SessionState::RetryWait;
+                            }
+                        }
+                        continue;
+                    }
+                };
+                if config.ra {
+                    reconcile_ra_session(
+                        &mut runtime,
+                        profile,
+                        link,
+                        now,
+                        &mut actions,
+                    );
+                }
+                if config.dhcp6 != Dhcp6Mode::Off {
+                    reconcile_dhcp6_session(
+                        &mut runtime,
+                        profile,
+                        link,
+                        now,
+                        &mut actions,
+                    );
+                }
+            }
+
+            let retired_ra = runtime
+                .ra_sessions
+                .keys()
+                .filter(|profile| !enabled_ra.contains(*profile))
+                .cloned()
+                .collect::<Vec<_>>();
+            for profile in retired_ra {
+                if runtime.active_for_profile(&profile).is_some() {
+                    continue;
+                }
+                let Some(session) = runtime.ra_sessions.get(&profile).cloned()
+                else {
+                    continue;
+                };
+                let previous = session
+                    .kernel
+                    .clone()
+                    .or_else(|| session.obsolete_kernel.clone());
+                let Some(previous) = previous else {
+                    runtime.retire_ra_profile(&profile);
+                    continue;
+                };
+                let link = snapshot
+                    .links
+                    .iter()
+                    .find(|link| link.id == previous.link)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        link_placeholder_for(
+                            previous.link,
+                            &session.identity.network_key,
+                        )
+                    });
+                let token = runtime.begin_job(&profile);
+                actions.push(Ipv6JobRequest {
+                    token,
+                    identity: session.identity.clone(),
+                    generation: session.generation,
+                    kind: Ipv6JobKind::RaCleanup,
+                    link,
+                    facts: None,
+                    previous_kernel: Some(previous),
+                    previous_lease: None,
+                    cleanup_lease: None,
+                    restore_lease: None,
+                });
+            }
+
+            let retired_dhcp6 = runtime
+                .dhcp6_sessions
+                .keys()
+                .filter(|profile| !enabled_dhcp6.contains(*profile))
+                .cloned()
+                .collect::<Vec<_>>();
+            for profile in retired_dhcp6 {
+                if runtime.active_for_profile(&profile).is_some() {
+                    continue;
+                }
+                let Some(session) =
+                    runtime.dhcp6_sessions.get(&profile).cloned()
+                else {
+                    continue;
+                };
+                let lease = session
+                    .lease
+                    .clone()
+                    .or_else(|| session.obsolete_lease.clone());
+                let previous_kernel = session
+                    .kernel
+                    .clone()
+                    .or_else(|| session.obsolete_kernel.clone());
+                if lease.is_none() && previous_kernel.is_none() {
+                    runtime.retire_dhcp6_profile(&profile);
+                    persist_cleanup = true;
+                    continue;
+                }
+                let link = snapshot
+                    .links
+                    .iter()
+                    .find(|link| link.id == session.identity.link)
+                    .cloned()
+                    .unwrap_or_else(|| session_link_placeholder6(&session));
+                let release = dhcp4_network_key(&link)
+                    .is_ok_and(|key| key == session.identity.network_key);
+                let token = runtime.begin_job(&profile);
+                actions.push(Ipv6JobRequest {
+                    token,
+                    identity: session.identity.clone(),
+                    generation: session.generation,
+                    kind: if release && lease.is_some() {
+                        Ipv6JobKind::Dhcp6Release
+                    } else {
+                        Ipv6JobKind::Dhcp6Cleanup
+                    },
+                    link,
+                    facts: None,
+                    previous_kernel,
+                    previous_lease: None,
+                    cleanup_lease: lease,
+                    restore_lease: None,
+                });
+            }
+
+            let orphaned = runtime
+                .persisted
+                .keys()
+                .filter(|profile| {
+                    !enabled_dhcp6.contains(*profile)
+                        && !runtime.dhcp6_sessions.contains_key(*profile)
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            for profile in orphaned {
+                let Some(lease) = runtime.persisted.get(&profile).cloned()
+                else {
+                    continue;
+                };
+                let current_link = snapshot.links.iter().find(|link| {
+                    dhcp4_network_key(link)
+                        .is_ok_and(|key| key == lease.network_key)
+                });
+                let link = current_link
+                    .cloned()
+                    .unwrap_or_else(|| link_placeholder6(&lease));
+                let identity = zyri_engine::Ipv6SessionIdentity {
+                    profile: profile.clone(),
+                    link: link.id,
+                    network_key: lease.network_key.clone(),
+                    profile_generation: lease.profile_generation,
+                };
+                let generation =
+                    runtime.select_dhcp6(identity.clone()).generation;
+                if let Some(session) = runtime.dhcp6_sessions.get_mut(&profile)
+                {
+                    session.obsolete_lease = Some(lease.clone());
+                    session.state = Dhcp6SessionState::Releasing;
+                }
+                let token = runtime.begin_job(&profile);
+                actions.push(Ipv6JobRequest {
+                    token,
+                    identity,
+                    generation,
+                    kind: if current_link.is_some() {
+                        Ipv6JobKind::Dhcp6Release
+                    } else {
+                        Ipv6JobKind::Dhcp6Cleanup
+                    },
+                    link,
+                    facts: None,
+                    previous_kernel: None,
+                    previous_lease: None,
+                    cleanup_lease: Some(lease),
+                    restore_lease: None,
+                });
+            }
+        }
+
+        for action in actions {
+            if let Err(error) = self.start_ipv6_job(manager, action.clone()) {
+                self.finish_ipv6_job(action.token, &action, Some(error));
+            }
+        }
+        if persist_cleanup {
+            let leases = self
+                .ipv6
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .persisted
+                .values()
+                .cloned()
+                .collect::<Vec<_>>();
+            self.persistence.commit_dhcp6_leases(&leases)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "core-network")]
+    fn start_ipv6_job(
+        self: &Arc<Self>,
+        manager: &Arc<JobManager>,
+        request: Ipv6JobRequest,
+    ) -> Result<(), Error> {
+        let service = Arc::clone(self);
+        let token = request.token;
+        let finish_request = request.clone();
+        let deadline = if request.kind.is_ra() {
+            IPV6_RA_JOB_DEADLINE_MS
+        } else {
+            DHCP6_JOB_DEADLINE_MS
+        };
+        let stages = if request.kind.is_ra() {
+            IPV6_RA_JOB_STAGES
+        } else {
+            DHCP6_JOB_STAGES
+        };
+        let job = manager.start_job(deadline, stages, move |context| {
+            let result = service.run_ipv6_job(context, &request);
+            service.finish_ipv6_job(
+                token,
+                &finish_request,
+                result.as_ref().err().cloned(),
+            );
+            result
+        })?;
+        self.ipv6
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .attach_job_id(token, job.id);
+        Ok(())
+    }
+
+    #[cfg(feature = "core-network")]
+    fn run_ipv6_job(
+        self: &Arc<Self>,
+        context: &JobContext,
+        request: &Ipv6JobRequest,
+    ) -> Result<(), Error> {
+        match request.kind {
+            Ipv6JobKind::RaSolicit
+            | Ipv6JobKind::RaApply
+            | Ipv6JobKind::RaCleanup => self.run_ra_job(context, request),
+            _ => self.run_dhcp6_job(context, request),
+        }
+    }
+
+    #[cfg(feature = "core-network")]
+    fn run_ra_job(
+        self: &Arc<Self>,
+        context: &JobContext,
+        request: &Ipv6JobRequest,
+    ) -> Result<(), Error> {
+        context.stage("prepare")?;
+        context.check_active("prepare")?;
+        let observed = self
+            .fresh(context.deadline())
+            .map_err(|error| with_job(error, context.id()))?;
+        if !self.ipv6_request_is_current(request)
+            || (!request.kind.is_ra()
+                || !self.ipv6_request_matches_current(request, &observed))
+        {
+            return Err(Error::new(
+                ErrorCode::Cancelled,
+                format!(
+                    "router-discovery session {} generation {} was retired",
+                    request.identity.profile, request.generation
+                ),
+                Retryability::Never,
+            ));
+        }
+        if request.kind == Ipv6JobKind::RaCleanup {
+            let (_, desired) = self.show();
+            let profile = desired
+                .as_ref()
+                .and_then(|desired| desired.profile(&request.identity.profile))
+                .cloned()
+                .unwrap_or_else(|| cleanup_profile(&request.identity.profile));
+            let previous = request.previous_kernel.as_ref();
+            let plan =
+                plan_ipv6_kernel_state(&profile, previous, None, &observed)
+                    .map_err(|error| with_job(error, context.id()))?;
+            let adapter = HostAdapter {
+                observation: &self.observation,
+                executor: &self.executor,
+            };
+            let hooks = JobHooks { context };
+            return execute_plan(&plan, &adapter, &self.leases, &hooks, || {
+                self.commit_ra_state(request, None, None, None)
+            })
+            .map(|_| ())
+            .map_err(|error| with_job(error, context.id()));
+        }
+        let (_, desired) = self.show();
+        let profile = desired
+            .as_ref()
+            .and_then(|desired| desired.profile(&request.identity.profile))
+            .cloned()
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Cancelled,
+                    "router-discovery profile was removed",
+                    Retryability::Never,
+                )
+            })?;
+        let live_link = observed
+            .links
+            .iter()
+            .find(|link| link.id == request.identity.link)
+            .cloned()
+            .or_else(|| {
+                (request.kind == Ipv6JobKind::RaCleanup)
+                    .then(|| request.link.clone())
+            })
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::DependencyUnavailable,
+                    "router-discovery link disappeared",
+                    Retryability::AfterDelay,
+                )
+            })?;
+        let previous_facts = self
+            .ipv6
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ra_sessions
+            .get(&request.identity.profile)
+            .and_then(|session| session.facts.clone());
+        let dad_retry = self
+            .ipv6
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ra_sessions
+            .get(&request.identity.profile)
+            .map_or(0, |session| session.dad_retry);
+        let mut merged = if request.kind == Ipv6JobKind::RaApply {
+            request.facts.clone()
+        } else {
+            previous_facts
+        }
+        .unwrap_or_else(|| {
+            RouterAdvertisementFacts::empty(
+                &request.identity.profile,
+                request.identity.link,
+                &request.identity.network_key,
+                request.identity.profile_generation,
+                unix_time_ms(),
+            )
+        });
+        let mut received_advertisement = request.kind == Ipv6JobKind::RaApply;
+        if request.kind == Ipv6JobKind::RaSolicit {
+            zyri_linux::Ipv6Host::new()
+                .disable_kernel_autoconf(&live_link)
+                .map_err(|error| with_job(error, context.id()))?;
+            let source = link_local_address(&observed, live_link.id)
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::DependencyUnavailable,
+                        "link has no usable IPv6 link-local address",
+                        Retryability::AfterDelay,
+                    )
+                })?;
+            context.stage("solicit")?;
+            let advertisements = zyri_linux::RaClient::new()
+                .solicit(
+                    zyri_linux::RaSolicitRequest {
+                        profile: &profile.id,
+                        link: &live_link,
+                        network_key: &request.identity.network_key,
+                        profile_generation: request.identity.profile_generation,
+                        source: Some(source),
+                    },
+                    context.deadline(),
+                    || context.is_cancelled(),
+                )
+                .map_err(|error| with_job(error, context.id()))?;
+            let now = unix_time_ms();
+            let mut changed = false;
+            for advertisement in advertisements {
+                received_advertisement = true;
+                changed |= merged
+                    .merge(advertisement, now)
+                    .map_err(|error| with_job(error, context.id()))?;
+            }
+            changed |= merged.prune(now);
+            if !changed
+                && merged.routers.is_empty()
+                && merged.prefixes.is_empty()
+            {
+                return Err(Error::new(
+                    ErrorCode::DependencyUnavailable,
+                    "no router advertisements were received",
+                    Retryability::AfterDelay,
+                ));
+            }
+        } else {
+            merged.prune(unix_time_ms());
+        }
+        let now = unix_time_ms();
+        let next_kernel = ra_kernel_state(
+            &profile,
+            &live_link,
+            Some(&merged),
+            dad_retry,
+            now,
+        );
+        let previous_kernel = request.previous_kernel.clone().or_else(|| {
+            self.ipv6
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .ra_sessions
+                .get(&request.identity.profile)
+                .and_then(|session| session.kernel.clone())
+        });
+        let plan = plan_ipv6_kernel_state(
+            &profile,
+            previous_kernel.as_ref(),
+            Some(&next_kernel),
+            &observed,
+        )
+        .map_err(|error| with_job(error, context.id()))?;
+        let next_solicit = if request.kind == Ipv6JobKind::RaSolicit
+            && !received_advertisement
+        {
+            now.saturating_add(5_000)
+        } else {
+            ra_next_solicit(&merged, now)
+        };
+        let adapter = HostAdapter {
+            observation: &self.observation,
+            executor: &self.executor,
+        };
+        let hooks = JobHooks { context };
+        let merged_for_commit = merged.clone();
+        let kernel_for_commit = next_kernel.clone();
+        execute_plan(&plan, &adapter, &self.leases, &hooks, || {
+            self.commit_ra_state(
+                request,
+                Some(merged_for_commit),
+                Some(kernel_for_commit),
+                Some(next_solicit),
+            )
+        })
+        .map_err(|error| with_job(error, context.id()))?;
+        let addresses = next_kernel
+            .addresses
+            .iter()
+            .map(|address| address.id.clone())
+            .collect::<Vec<_>>();
+        self.wait_dad(context, live_link.id, &addresses)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "core-network")]
+    fn run_dhcp6_job(
+        self: &Arc<Self>,
+        context: &JobContext,
+        request: &Ipv6JobRequest,
+    ) -> Result<(), Error> {
+        context.stage("prepare")?;
+        context.check_active("prepare")?;
+        let observed = self
+            .fresh(context.deadline())
+            .map_err(|error| with_job(error, context.id()))?;
+        if !self.ipv6_request_is_current(request)
+            || !self.ipv6_request_matches_current(request, &observed)
+        {
+            return Err(Error::new(
+                ErrorCode::Cancelled,
+                format!(
+                    "DHCPv6 session {} generation {} was retired",
+                    request.identity.profile, request.generation
+                ),
+                Retryability::Never,
+            ));
+        }
+        let (_, desired) = self.show();
+        let profile = desired
+            .as_ref()
+            .and_then(|desired| desired.profile(&request.identity.profile))
+            .cloned()
+            .unwrap_or_else(|| cleanup_profile(&request.identity.profile));
+        let live_link = observed
+            .links
+            .iter()
+            .find(|link| link.id == request.identity.link)
+            .cloned();
+        if request.restore_lease.is_none()
+            && matches!(
+                request.kind,
+                Ipv6JobKind::Dhcp6Acquire
+                    | Ipv6JobKind::Dhcp6Renew
+                    | Ipv6JobKind::Dhcp6Rebind
+            )
+            && live_link.is_none()
+        {
+            return Err(Error::new(
+                ErrorCode::DependencyUnavailable,
+                "DHCPv6 link disappeared before its worker ran",
+                Retryability::AfterDelay,
+            ));
+        }
+        let next_lease = match request.kind {
+            Ipv6JobKind::Dhcp6Restore => {
+                context.stage("restore")?;
+                request.restore_lease.clone()
+            }
+            Ipv6JobKind::Dhcp6Acquire
+            | Ipv6JobKind::Dhcp6Renew
+            | Ipv6JobKind::Dhcp6Rebind => {
+                context.stage(
+                    if request.kind == Ipv6JobKind::Dhcp6Acquire {
+                        "discover"
+                    } else {
+                        "request"
+                    },
+                )?;
+                let link = live_link.as_ref().ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::DependencyUnavailable,
+                        "DHCPv6 link disappeared before exchange",
+                        Retryability::AfterDelay,
+                    )
+                })?;
+                let config = profile.ipv6.as_ref().ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Cancelled,
+                        "DHCPv6 was disabled before exchange",
+                        Retryability::Never,
+                    )
+                })?;
+                let ra_facts = self
+                    .ipv6
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .ra_sessions
+                    .get(&profile.id)
+                    .and_then(|session| session.facts.clone());
+                let onlink =
+                    dhcp6_onlink_prefixes(ra_facts.as_ref(), unix_time_ms());
+                let previous = request.previous_lease.as_ref();
+                let dad_retry = self
+                    .ipv6
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .dhcp6_sessions
+                    .get(&profile.id)
+                    .map_or(0, |session| session.dad_retry);
+                Some(
+                    zyri_linux::Dhcp6Client::new()
+                        .exchange(
+                            zyri_linux::Dhcp6ExchangeRequest {
+                                profile: &profile.id,
+                                link,
+                                network_key: &request.identity.network_key,
+                                profile_generation: request
+                                    .identity
+                                    .profile_generation,
+                                iaid: previous.map_or_else(
+                                    || {
+                                        dhcp6_iaid(
+                                            &profile.id,
+                                            &request.identity.network_key,
+                                            dad_retry,
+                                        )
+                                    },
+                                    |lease| lease.iaid,
+                                ),
+                                stateless: config.dhcp6 == Dhcp6Mode::Stateless,
+                                request_prefix_delegation: config
+                                    .request_prefix_delegation,
+                                onlink_prefixes: &onlink,
+                                previous,
+                            },
+                            context.deadline(),
+                            || context.is_cancelled(),
+                        )
+                        .map_err(|error| with_job(error, context.id()))?,
+                )
+            }
+            Ipv6JobKind::Dhcp6Replan => {
+                request.previous_lease.clone().map(|mut lease| {
+                    let now = unix_time_ms();
+                    lease
+                        .addresses
+                        .retain(|address| address.valid_until_unix_ms > now);
+                    lease
+                })
+            }
+            Ipv6JobKind::Dhcp6Expire
+            | Ipv6JobKind::Dhcp6Release
+            | Ipv6JobKind::Dhcp6Cleanup => {
+                if request.kind == Ipv6JobKind::Dhcp6Release {
+                    context.stage("request")?;
+                    if let Some(link) = live_link.as_ref()
+                        && let Some(lease) = request.cleanup_lease.as_ref()
+                        && dhcp4_network_key(link)
+                            .is_ok_and(|key| key == lease.network_key)
+                    {
+                        let _ = zyri_linux::Dhcp6Client::new().release(
+                            link,
+                            lease,
+                            context.deadline(),
+                            || context.is_cancelled(),
+                        );
+                    }
+                }
+                None
+            }
+            Ipv6JobKind::RaSolicit
+            | Ipv6JobKind::RaApply
+            | Ipv6JobKind::RaCleanup => unreachable!(),
+        };
+        let next_lease = next_lease.map(|lease| {
+            if lease.link == request.identity.link {
+                lease
+            } else {
+                lease.with_link(request.identity.link)
+            }
+        });
+        if !self.ipv6_request_is_current(request) {
+            return Err(Error::new(
+                ErrorCode::Cancelled,
+                "DHCPv6 worker result belongs to an obsolete session",
+                Retryability::Never,
+            ));
+        }
+        let observed = self
+            .fresh(context.deadline())
+            .map_err(|error| with_job(error, context.id()))?;
+        if !self.ipv6_request_matches_current(request, &observed) {
+            return Err(Error::new(
+                ErrorCode::Cancelled,
+                "DHCPv6 worker result no longer matches current intent",
+                Retryability::Never,
+            ));
+        }
+        let next_kernel = next_lease
+            .as_ref()
+            .map(|lease| dhcp6_kernel_state(&profile, lease, unix_time_ms()));
+        let operation_link = next_lease
+            .as_ref()
+            .map(|lease| lease.link)
+            .or_else(|| request.cleanup_lease.as_ref().map(|lease| lease.link))
+            .unwrap_or(request.identity.link);
+        let operation_live =
+            observed.links.iter().any(|link| link.id == operation_link);
+        if !operation_live && next_lease.is_none() {
+            context.stage("persist")?;
+            return self.commit_dhcp6_state(request, None, None);
+        }
+        let plan = plan_ipv6_kernel_state(
+            &profile,
+            request.previous_kernel.as_ref(),
+            next_kernel.as_ref(),
+            &observed,
+        )
+        .map_err(|error| with_job(error, context.id()))?;
+        let adapter = HostAdapter {
+            observation: &self.observation,
+            executor: &self.executor,
+        };
+        let hooks = JobHooks { context };
+        let previous_persisted =
+            self.persist_pending_dhcp6_lease(request, next_lease.as_ref())?;
+        let lease_for_commit = next_lease.clone();
+        let kernel_for_commit = next_kernel.clone();
+        let result =
+            execute_plan(&plan, &adapter, &self.leases, &hooks, || {
+                context.stage("persist")?;
+                self.commit_dhcp6_state(
+                    request,
+                    lease_for_commit.clone(),
+                    kernel_for_commit.clone(),
+                )
+            });
+        if let Err(error) = result {
+            if let Err(restore_error) = self.restore_persisted_dhcp6_lease(
+                &request.identity.profile,
+                previous_persisted,
+            ) {
+                return Err(Error::new(
+                    ErrorCode::StateCorrupt,
+                    "DHCPv6 transaction failed and its pending lease snapshot \
+                     could not be restored",
+                    Retryability::AfterExternalChange,
+                )
+                .with_cause(zyri_model::ErrorCause::new(format!(
+                    "transaction error: {error}; persistence restore error: \
+                     {restore_error}"
+                ))));
+            }
+            return Err(with_job(error, context.id()));
+        }
+        let addresses = next_kernel
+            .as_ref()
+            .map(|state| {
+                state
+                    .addresses
+                    .iter()
+                    .map(|address| address.id.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if let Err(error) = self.wait_dad(context, operation_link, &addresses) {
+            if let (Some(link), Some(lease)) =
+                (live_link.as_ref(), next_lease.as_ref())
+                && let Some(address) =
+                    self.find_dad_failed(context, operation_link, &addresses)
+                && let std::net::IpAddr::V6(address) = address.address
+            {
+                let _ = zyri_linux::Dhcp6Client::new().decline(
+                    link,
+                    lease,
+                    address,
+                    context.deadline(),
+                    || context.is_cancelled(),
+                );
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "core-network")]
+    fn ipv6_request_is_current(&self, request: &Ipv6JobRequest) -> bool {
+        let runtime = self
+            .ipv6
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if request.kind.is_ra() {
+            runtime
+                .ra_tracker
+                .accepts(&request.identity, request.generation)
+        } else {
+            runtime
+                .dhcp6_tracker
+                .accepts(&request.identity, request.generation)
+        }
+    }
+
+    #[cfg(feature = "core-network")]
+    fn ipv6_request_matches_current(
+        &self,
+        request: &Ipv6JobRequest,
+        observed: &ObservedSnapshot,
+    ) -> bool {
+        if matches!(
+            request.kind,
+            Ipv6JobKind::Dhcp6Expire
+                | Ipv6JobKind::Dhcp6Release
+                | Ipv6JobKind::Dhcp6Cleanup
+                | Ipv6JobKind::RaCleanup
+        ) {
+            return true;
+        }
+        let (_, desired) = self.show();
+        let Some(profile) = desired
+            .as_ref()
+            .and_then(|desired| desired.profile(&request.identity.profile))
+        else {
+            return false;
+        };
+        let Some(link) = observed
+            .links
+            .iter()
+            .find(|link| link.id == request.identity.link)
+        else {
+            return false;
+        };
+        if request.kind.is_ra() {
+            ra_session_identity(profile, link)
+                .is_ok_and(|identity| identity == request.identity)
+        } else {
+            dhcp6_session_identity(profile, link)
+                .is_ok_and(|identity| identity == request.identity)
+        }
+    }
+
+    #[cfg(feature = "core-network")]
+    fn commit_ra_state(
+        &self,
+        request: &Ipv6JobRequest,
+        facts: Option<RouterAdvertisementFacts>,
+        kernel: Option<Ipv6KernelState>,
+        next_solicit_at_unix_ms: Option<u64>,
+    ) -> Result<(), Error> {
+        let mut runtime = self
+            .ipv6
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !runtime
+            .ra_tracker
+            .accepts(&request.identity, request.generation)
+        {
+            return Err(Error::new(
+                ErrorCode::Cancelled,
+                "refusing to commit an obsolete router-discovery result",
+                Retryability::Never,
+            ));
+        }
+        let Some(session) =
+            runtime.ra_sessions.get_mut(&request.identity.profile)
+        else {
+            return Ok(());
+        };
+        if session.generation != request.generation {
+            return Ok(());
+        }
+        session.facts = facts;
+        session.kernel = kernel;
+        session.obsolete_kernel = None;
+        session.error = None;
+        session.next_solicit_at_unix_ms = next_solicit_at_unix_ms;
+        session.state = if session.facts.is_none() {
+            RaSessionState::Released
+        } else if session
+            .facts
+            .as_ref()
+            .is_some_and(|facts| facts.has_active_router(unix_time_ms()))
+        {
+            RaSessionState::Bound
+        } else {
+            RaSessionState::RetryWait
+        };
+        Ok(())
+    }
+
+    #[cfg(feature = "core-network")]
+    fn commit_dhcp6_state(
+        &self,
+        request: &Ipv6JobRequest,
+        lease: Option<DhcpLease6>,
+        kernel: Option<Ipv6KernelState>,
+    ) -> Result<(), Error> {
+        let mut runtime = self
+            .ipv6
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !runtime
+            .dhcp6_tracker
+            .accepts(&request.identity, request.generation)
+        {
+            return Err(Error::new(
+                ErrorCode::Cancelled,
+                "refusing to commit an obsolete DHCPv6 result",
+                Retryability::Never,
+            ));
+        }
+        let current_observed = self.observation.cached();
+        if let Some((observed, _)) = &current_observed
+            && !self.ipv6_request_matches_current(request, observed)
+        {
+            return Err(Error::new(
+                ErrorCode::Cancelled,
+                "refusing to commit a DHCPv6 result for stale intent",
+                Retryability::Never,
+            ));
+        }
+        let mut leases = runtime.persisted.clone();
+        if let Some(lease) = lease.as_ref() {
+            leases.insert(lease.profile.clone(), lease.clone());
+        } else {
+            leases.remove(&request.identity.profile);
+        }
+        let lease_values = leases.values().cloned().collect::<Vec<_>>();
+        self.persistence.commit_dhcp6_leases(&lease_values)?;
+        runtime.persisted = leases;
+        if let Some(session) =
+            runtime.dhcp6_sessions.get_mut(&request.identity.profile)
+            && session.generation == request.generation
+        {
+            session.lease = lease;
+            session.kernel = kernel;
+            session.obsolete_lease = None;
+            session.obsolete_kernel = None;
+            session.state = if session.lease.is_some() {
+                Dhcp6SessionState::Bound
+            } else {
+                Dhcp6SessionState::Released
+            };
+            session.error = None;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "core-network")]
+    fn persist_pending_dhcp6_lease(
+        &self,
+        request: &Ipv6JobRequest,
+        lease: Option<&DhcpLease6>,
+    ) -> Result<Option<DhcpLease6>, Error> {
+        let Some(lease) = lease else {
+            return Ok(None);
+        };
+        let mut runtime = self
+            .ipv6
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !runtime
+            .dhcp6_tracker
+            .accepts(&request.identity, request.generation)
+        {
+            return Err(Error::new(
+                ErrorCode::Cancelled,
+                "refusing to persist an obsolete DHCPv6 result",
+                Retryability::Never,
+            ));
+        }
+        let previous = runtime.persisted.get(&lease.profile).cloned();
+        let mut leases = runtime.persisted.clone();
+        leases.insert(lease.profile.clone(), lease.clone());
+        self.persistence.commit_dhcp6_leases(
+            &leases.values().cloned().collect::<Vec<_>>(),
+        )?;
+        runtime.persisted = leases;
+        Ok(previous)
+    }
+
+    #[cfg(feature = "core-network")]
+    fn restore_persisted_dhcp6_lease(
+        &self,
+        profile: &str,
+        lease: Option<DhcpLease6>,
+    ) -> Result<(), Error> {
+        let mut runtime = self
+            .ipv6
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut leases = runtime.persisted.clone();
+        if let Some(lease) = lease {
+            leases.insert(profile.to_owned(), lease);
+        } else {
+            leases.remove(profile);
+        }
+        self.persistence.commit_dhcp6_leases(
+            &leases.values().cloned().collect::<Vec<_>>(),
+        )?;
+        runtime.persisted = leases;
+        Ok(())
+    }
+
+    #[cfg(feature = "core-network")]
+    fn finish_ipv6_job(
+        &self,
+        token: u64,
+        request: &Ipv6JobRequest,
+        error: Option<Error>,
+    ) {
+        let mut runtime = self
+            .ipv6
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        runtime.finish_job(token);
+        let now = unix_time_ms();
+        if request.kind.is_ra() {
+            let Some(session) =
+                runtime.ra_sessions.get_mut(&request.identity.profile)
+            else {
+                return;
+            };
+            if session.generation != request.generation {
+                return;
+            }
+            if let Some(error) = error {
+                if error.cause().and_then(zyri_model::ErrorCause::code)
+                    == Some("ipv6.dad_failed")
+                {
+                    session.dad_retry = session.dad_retry.saturating_add(1);
+                }
+                let retryability = error.retryability();
+                session.attempts = session.attempts.saturating_add(1);
+                session.state = if retryability == Retryability::Never {
+                    RaSessionState::Failed
+                } else {
+                    RaSessionState::RetryWait
+                };
+                session.next_solicit_at_unix_ms =
+                    (retryability != Retryability::Never).then(|| {
+                        now.saturating_add(ipv6_retry_delay_ms(
+                            session.attempts,
+                        ))
+                    });
+                session.error = Some(error);
+                return;
+            }
+            session.attempts = 0;
+            session.error = None;
+            session.state = if session
+                .facts
+                .as_ref()
+                .is_some_and(|facts| facts.has_active_router(now))
+            {
+                RaSessionState::Bound
+            } else if session.facts.is_some() {
+                RaSessionState::RetryWait
+            } else {
+                RaSessionState::Released
+            };
+            return;
+        }
+        let Some(session) =
+            runtime.dhcp6_sessions.get_mut(&request.identity.profile)
+        else {
+            return;
+        };
+        if session.generation != request.generation {
+            return;
+        }
+        if let Some(error) = error {
+            if error.cause().and_then(zyri_model::ErrorCause::code)
+                == Some("ipv6.dad_failed")
+            {
+                session.dad_retry = session.dad_retry.saturating_add(1);
+                session.obsolete_lease = session.lease.take();
+                session.restore_attempted = true;
+            }
+            let retryability = error.retryability();
+            session.attempts = session.attempts.saturating_add(1);
+            session.state = if retryability == Retryability::Never {
+                Dhcp6SessionState::Failed
+            } else {
+                Dhcp6SessionState::RetryWait
+            };
+            session.next_retry_at_unix_ms =
+                (retryability != Retryability::Never).then(|| {
+                    now.saturating_add(ipv6_retry_delay_ms(session.attempts))
+                });
+            session.error = Some(error);
+            if request.kind == Ipv6JobKind::Dhcp6Restore {
+                session.restore_attempted = true;
+            }
+            return;
+        }
+        session.attempts = 0;
+        session.next_retry_at_unix_ms = None;
+        session.error = None;
+        session.state = match request.kind {
+            Ipv6JobKind::Dhcp6Restore
+            | Ipv6JobKind::Dhcp6Acquire
+            | Ipv6JobKind::Dhcp6Renew
+            | Ipv6JobKind::Dhcp6Rebind => Dhcp6SessionState::Bound,
+            Ipv6JobKind::Dhcp6Expire
+            | Ipv6JobKind::Dhcp6Release
+            | Ipv6JobKind::Dhcp6Cleanup => Dhcp6SessionState::Released,
+            Ipv6JobKind::Dhcp6Replan => Dhcp6SessionState::Bound,
+            _ => session.state,
+        };
+    }
+
+    #[cfg(feature = "core-network")]
+    fn wait_dad(
+        &self,
+        context: &JobContext,
+        link: LinkId,
+        addresses: &[zyri_model::AddressId],
+    ) -> Result<(), Error> {
+        if addresses.is_empty() {
+            return Ok(());
+        }
+        let started = Instant::now();
+        loop {
+            context.check_active("dad")?;
+            let deadline = context
+                .deadline()
+                .min(Instant::now() + Duration::from_secs(5));
+            let observed = self
+                .fresh(deadline)
+                .map_err(|error| with_job(error, context.id()))?;
+            let mut tentative = false;
+            for id in addresses {
+                match observed.addresses.iter().find(|address| {
+                    address.id.link == link
+                        && address.address == id.address
+                        && address.prefix_len == id.prefix_len
+                }) {
+                    Some(address) if address.is_dad_failed() => {
+                        return Err(Error::new(
+                            ErrorCode::Conflict,
+                            format!(
+                                "duplicate IPv6 address {} detected on link {}",
+                                id.address, link
+                            ),
+                            Retryability::AfterExternalChange,
+                        )
+                        .with_cause(
+                            zyri_model::ErrorCause::new(
+                                "duplicate address detection failed",
+                            )
+                            .with_code("ipv6.dad_failed"),
+                        ));
+                    }
+                    Some(address) if address.is_tentative() => tentative = true,
+                    Some(_) => {}
+                    None if started.elapsed() > Duration::from_millis(500) => {
+                        return Err(Error::new(
+                            ErrorCode::DependencyUnavailable,
+                            format!(
+                                "IPv6 address {} disappeared during duplicate \
+                                 address detection",
+                                id.address
+                            ),
+                            Retryability::AfterDelay,
+                        ));
+                    }
+                    None => tentative = true,
+                }
+            }
+            if !tentative {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
     }
 
     #[cfg(feature = "core-network")]
@@ -2015,6 +3370,173 @@ impl ConfigurationService {
         }
     }
 
+    /// Releases IPv6 leases and withdraws dynamic IPv6 state before daemon
+    /// shutdown.
+    #[cfg(feature = "core-network")]
+    pub(crate) fn shutdown_ipv6(
+        &self,
+        manager: &JobManager,
+    ) -> Result<(), Error> {
+        let (leases, kernels, jobs) = {
+            let mut runtime = self
+                .ipv6
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            runtime.shutting_down = true;
+            for session in runtime.ra_sessions.values_mut() {
+                session.state = RaSessionState::Released;
+                session.facts = None;
+            }
+            for session in runtime.dhcp6_sessions.values_mut() {
+                if session.lease.is_some() {
+                    session.state = Dhcp6SessionState::Releasing;
+                }
+            }
+            let leases = runtime
+                .dhcp6_sessions
+                .values()
+                .filter_map(|session| {
+                    session
+                        .lease
+                        .clone()
+                        .or_else(|| session.obsolete_lease.clone())
+                })
+                .collect::<Vec<_>>();
+            let kernels = runtime
+                .ra_sessions
+                .values()
+                .filter_map(|session| {
+                    session
+                        .kernel
+                        .clone()
+                        .or_else(|| session.obsolete_kernel.clone())
+                })
+                .chain(runtime.dhcp6_sessions.values().filter_map(|session| {
+                    session
+                        .kernel
+                        .clone()
+                        .or_else(|| session.obsolete_kernel.clone())
+                }))
+                .collect::<Vec<_>>();
+            let jobs = runtime
+                .active
+                .values()
+                .filter_map(|job| job.job_id)
+                .collect::<Vec<_>>();
+            (leases, kernels, jobs)
+        };
+        for job in jobs {
+            let _ = manager.cancel(job);
+            if let Err(error) = manager.wait_worker(job, Duration::from_secs(2))
+                && error.code() != ErrorCode::NotFound
+            {
+                return Err(error);
+            }
+        }
+        let mut first_error = None;
+        for lease in leases {
+            let observed =
+                match self.fresh(Instant::now() + Duration::from_secs(5)) {
+                    Ok(observed) => observed,
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                        continue;
+                    }
+                };
+            let current_link =
+                observed.links.iter().find(|link| link.id == lease.link);
+            if let Some(link) = current_link
+                && dhcp4_network_key(link)
+                    .is_ok_and(|key| key == lease.network_key)
+            {
+                let _ = zyri_linux::Dhcp6Client::new().release(
+                    link,
+                    &lease,
+                    Instant::now() + Duration::from_secs(2),
+                    || false,
+                );
+            }
+        }
+        for kernel in kernels {
+            let observed =
+                match self.fresh(Instant::now() + Duration::from_secs(5)) {
+                    Ok(observed) => observed,
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                        continue;
+                    }
+                };
+            if observed.links.iter().all(|link| link.id != kernel.link) {
+                continue;
+            }
+            let (_, desired) = self.show();
+            let profile = desired
+                .as_ref()
+                .and_then(|desired| desired.profile(&kernel.profile))
+                .cloned()
+                .unwrap_or_else(|| cleanup_profile(&kernel.profile));
+            let plan = match plan_ipv6_kernel_state(
+                &profile,
+                Some(&kernel),
+                None,
+                &observed,
+            ) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    continue;
+                }
+            };
+            let hooks =
+                SimpleHooks::new(Instant::now() + Duration::from_secs(5));
+            if let Err(error) = execute_plan(
+                &plan,
+                &HostAdapter {
+                    observation: &self.observation,
+                    executor: &self.executor,
+                },
+                &self.leases,
+                &hooks,
+                || self.commit_shutdown_ipv6_cleanup(&kernel.profile),
+            ) {
+                first_error.get_or_insert(error);
+            }
+        }
+        if let Err(error) = self.commit_shutdown_ipv6_cleanup("") {
+            first_error.get_or_insert(error);
+        }
+        if let Some(error) = first_error {
+            Err(error)
+        } else {
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "core-network")]
+    fn commit_shutdown_ipv6_cleanup(&self, profile: &str) -> Result<(), Error> {
+        let mut runtime = self
+            .ipv6
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !profile.is_empty() {
+            if let Some(session) = runtime.ra_sessions.get_mut(profile) {
+                session.kernel = None;
+                session.obsolete_kernel = None;
+                session.facts = None;
+                session.state = RaSessionState::Released;
+            }
+            if let Some(session) = runtime.dhcp6_sessions.get_mut(profile) {
+                session.kernel = None;
+                session.obsolete_kernel = None;
+                session.lease = None;
+                session.obsolete_lease = None;
+                session.state = Dhcp6SessionState::Released;
+            }
+        }
+        runtime.persisted.clear();
+        self.persistence.commit_dhcp6_leases(&[])
+    }
+
     #[cfg(feature = "core-network")]
     fn commit_shutdown_dhcp_cleanup(&self, profile: &str) -> Result<(), Error> {
         let mut runtime = self
@@ -2054,6 +3576,397 @@ fn boot_rules_generation(profiles: &BTreeSet<String>) -> u64 {
         generation = generation.wrapping_mul(0x0000_0100_0000_01b3);
     }
     generation
+}
+
+#[cfg(feature = "core-network")]
+fn reconcile_ra_session(
+    runtime: &mut Ipv6Runtime,
+    profile: &InterfaceProfile,
+    link: &ObservedLink,
+    now_unix_ms: u64,
+    actions: &mut Vec<Ipv6JobRequest>,
+) {
+    let identity = match ra_session_identity(profile, link) {
+        Ok(identity) => identity,
+        Err(error) => {
+            if let Some(session) = runtime.ra_sessions.get_mut(&profile.id) {
+                session.error = Some(error);
+                if session.facts.is_none() {
+                    session.state = RaSessionState::RetryWait;
+                }
+            }
+            return;
+        }
+    };
+    runtime.select_ra(identity.clone());
+    if runtime.active_for_profile(&profile.id).is_some() {
+        return;
+    }
+    let Some(session) = runtime.ra_sessions.get(&profile.id).cloned() else {
+        return;
+    };
+    let obsolete = session.obsolete_kernel.clone();
+    let previous_kernel = session.kernel.clone();
+    if let Some(obsolete) = obsolete {
+        let cleanup_link = if link.id == obsolete.link {
+            link.clone()
+        } else {
+            link_placeholder_for(obsolete.link, &identity.network_key)
+        };
+        let token = runtime.begin_job(&profile.id);
+        actions.push(Ipv6JobRequest {
+            token,
+            identity,
+            generation: session.generation,
+            kind: Ipv6JobKind::RaCleanup,
+            link: cleanup_link,
+            facts: None,
+            previous_kernel: Some(obsolete),
+            previous_lease: None,
+            cleanup_lease: None,
+            restore_lease: None,
+        });
+        return;
+    }
+    let mut facts = session.facts.clone();
+    let mut pruned = false;
+    if let Some(facts) = facts.as_mut() {
+        pruned = facts.prune(now_unix_ms);
+    }
+    if let Some(current) = runtime.ra_sessions.get_mut(&profile.id) {
+        current.facts = facts.clone();
+        if pruned && current.state == RaSessionState::Bound {
+            current.state = RaSessionState::Applying;
+        }
+    }
+    if pruned {
+        let token = runtime.begin_job(&profile.id);
+        actions.push(Ipv6JobRequest {
+            token,
+            identity,
+            generation: session.generation,
+            kind: Ipv6JobKind::RaApply,
+            link: link.clone(),
+            facts,
+            previous_kernel,
+            previous_lease: None,
+            cleanup_lease: None,
+            restore_lease: None,
+        });
+        return;
+    }
+    if !link.carrier {
+        if let Some(current) = runtime.ra_sessions.get_mut(&profile.id)
+            && current.facts.is_none()
+        {
+            current.state = RaSessionState::RetryWait;
+        }
+        return;
+    }
+    let due = session
+        .next_solicit_at_unix_ms
+        .is_none_or(|next| now_unix_ms >= next);
+    if !due {
+        return;
+    }
+    let token = runtime.begin_job(&profile.id);
+    if let Some(current) = runtime.ra_sessions.get_mut(&profile.id) {
+        current.state = RaSessionState::Soliciting;
+    }
+    actions.push(Ipv6JobRequest {
+        token,
+        identity,
+        generation: session.generation,
+        kind: Ipv6JobKind::RaSolicit,
+        link: link.clone(),
+        facts: None,
+        previous_kernel,
+        previous_lease: None,
+        cleanup_lease: None,
+        restore_lease: None,
+    });
+}
+
+#[cfg(feature = "core-network")]
+fn reconcile_dhcp6_session(
+    runtime: &mut Ipv6Runtime,
+    profile: &InterfaceProfile,
+    link: &ObservedLink,
+    now_unix_ms: u64,
+    actions: &mut Vec<Ipv6JobRequest>,
+) {
+    let identity = match dhcp6_session_identity(profile, link) {
+        Ok(identity) => identity,
+        Err(error) => {
+            let session = runtime.dhcp6_sessions.get(&profile.id).cloned();
+            if let Some(current) = runtime.dhcp6_sessions.get_mut(&profile.id) {
+                current.error = Some(error);
+                if current.lease.is_none() {
+                    current.state = Dhcp6SessionState::RetryWait;
+                }
+            }
+            if let Some(session) = session
+                && session.state != Dhcp6SessionState::Releasing
+            {
+                runtime.invalidate_dhcp6(&profile.id);
+            }
+            return;
+        }
+    };
+    let selection = runtime.select_dhcp6(identity.clone());
+    if runtime.active_for_profile(&profile.id).is_some() {
+        return;
+    }
+    let Some(session) = runtime.dhcp6_sessions.get(&profile.id).cloned() else {
+        return;
+    };
+    let saved =
+        restored_saved_dhcp6_lease(runtime, &identity, link.id, now_unix_ms);
+    let expired_saved =
+        expired_saved_dhcp6_lease(runtime, &identity, link.id, now_unix_ms);
+    let cleanup_kernel = session
+        .obsolete_kernel
+        .clone()
+        .or_else(|| session.kernel.clone());
+    let cleanup_lease = session
+        .obsolete_lease
+        .clone()
+        .or_else(|| session.lease.clone());
+    if let Some(kernel) = session.obsolete_kernel.clone()
+        && kernel.link != identity.link
+    {
+        let cleanup_link =
+            link_placeholder_for(kernel.link, &identity.network_key);
+        let token = runtime.begin_job(&profile.id);
+        actions.push(Ipv6JobRequest {
+            token,
+            identity,
+            generation: session.generation,
+            kind: Ipv6JobKind::Dhcp6Cleanup,
+            link: cleanup_link,
+            facts: None,
+            previous_kernel: Some(kernel),
+            previous_lease: None,
+            cleanup_lease,
+            restore_lease: None,
+        });
+        return;
+    }
+    if !link.carrier {
+        if let Some(current) = runtime.dhcp6_sessions.get_mut(&profile.id)
+            && current.lease.is_none()
+        {
+            current.state = Dhcp6SessionState::RetryWait;
+        }
+        return;
+    }
+    let terminal_failure = session.state == Dhcp6SessionState::Failed
+        && session.next_retry_at_unix_ms.is_none()
+        && cleanup_lease
+            .as_ref()
+            .is_none_or(|lease| !lease.is_expired_at(now_unix_ms));
+    let mut action = None;
+    if selection.changed {
+        if let Some(lease) = expired_saved {
+            action = Some((Ipv6JobKind::Dhcp6Cleanup, None, Some(lease)));
+        } else if saved.is_some() && session.lease.is_none() {
+            action = Some((Ipv6JobKind::Dhcp6Restore, None, saved.clone()));
+        } else {
+            action = Some((Ipv6JobKind::Dhcp6Acquire, None, None));
+        }
+    } else if terminal_failure {
+        return;
+    } else if let Some(lease) = session.lease.clone() {
+        if lease.is_expired_at(now_unix_ms) {
+            action = Some((Ipv6JobKind::Dhcp6Expire, None, Some(lease)));
+        } else if lease
+            .addresses
+            .iter()
+            .any(|address| address.valid_until_unix_ms <= now_unix_ms)
+        {
+            action = Some((
+                Ipv6JobKind::Dhcp6Replan,
+                Some(lease.clone()),
+                Some(lease),
+            ));
+        } else if session
+            .next_retry_at_unix_ms
+            .is_some_and(|retry| now_unix_ms < retry)
+        {
+            return;
+        } else if now_unix_ms >= lease.rebind_at_unix_ms {
+            action = Some((
+                Ipv6JobKind::Dhcp6Rebind,
+                Some(lease.clone()),
+                Some(lease),
+            ));
+        } else if now_unix_ms >= lease.renew_at_unix_ms {
+            action = Some((
+                Ipv6JobKind::Dhcp6Renew,
+                Some(lease.clone()),
+                Some(lease),
+            ));
+        }
+    } else if session.restore_attempted {
+        if session
+            .next_retry_at_unix_ms
+            .is_some_and(|retry| now_unix_ms < retry)
+        {
+            return;
+        }
+        action = Some((Ipv6JobKind::Dhcp6Acquire, None, None));
+    } else if let Some(saved) = saved {
+        action = Some((Ipv6JobKind::Dhcp6Restore, None, Some(saved)));
+    } else if session
+        .next_retry_at_unix_ms
+        .is_none_or(|retry| now_unix_ms >= retry)
+    {
+        action = Some((Ipv6JobKind::Dhcp6Acquire, None, None));
+    }
+    let Some((kind, previous_lease, restore_lease)) = action else {
+        return;
+    };
+    let token = runtime.begin_job(&profile.id);
+    if let Some(current) = runtime.dhcp6_sessions.get_mut(&profile.id) {
+        current.state = match kind {
+            Ipv6JobKind::Dhcp6Restore => Dhcp6SessionState::Restoring,
+            Ipv6JobKind::Dhcp6Acquire => Dhcp6SessionState::Soliciting,
+            Ipv6JobKind::Dhcp6Renew => Dhcp6SessionState::Renewing,
+            Ipv6JobKind::Dhcp6Rebind => Dhcp6SessionState::Rebinding,
+            Ipv6JobKind::Dhcp6Expire | Ipv6JobKind::Dhcp6Replan => {
+                Dhcp6SessionState::Expiring
+            }
+            _ => Dhcp6SessionState::Releasing,
+        };
+        if kind == Ipv6JobKind::Dhcp6Restore {
+            current.restore_attempted = true;
+        }
+    }
+    actions.push(Ipv6JobRequest {
+        token,
+        identity,
+        generation: session.generation,
+        kind,
+        link: link.clone(),
+        facts: None,
+        previous_kernel: cleanup_kernel,
+        previous_lease,
+        cleanup_lease,
+        restore_lease,
+    });
+}
+
+#[cfg(feature = "core-network")]
+fn restored_saved_dhcp6_lease(
+    runtime: &Ipv6Runtime,
+    identity: &zyri_engine::Ipv6SessionIdentity,
+    link: LinkId,
+    now_unix_ms: u64,
+) -> Option<DhcpLease6> {
+    runtime
+        .persisted
+        .get(&identity.profile)
+        .filter(|lease| {
+            lease.profile_generation == identity.profile_generation
+                && lease.network_key == identity.network_key
+                && !lease.is_expired_at(now_unix_ms)
+        })
+        .cloned()
+        .map(|lease| lease.with_link(link))
+}
+
+#[cfg(feature = "core-network")]
+fn expired_saved_dhcp6_lease(
+    runtime: &Ipv6Runtime,
+    identity: &zyri_engine::Ipv6SessionIdentity,
+    link: LinkId,
+    now_unix_ms: u64,
+) -> Option<DhcpLease6> {
+    runtime
+        .persisted
+        .get(&identity.profile)
+        .filter(|lease| {
+            lease.profile_generation == identity.profile_generation
+                && lease.network_key == identity.network_key
+                && lease.is_expired_at(now_unix_ms)
+        })
+        .cloned()
+        .map(|lease| lease.with_link(link))
+}
+
+#[cfg(feature = "core-network")]
+fn session_link_placeholder6(session: &ManagedDhcp6Session) -> ObservedLink {
+    link_placeholder_for(session.identity.link, &session.identity.network_key)
+}
+
+#[cfg(feature = "core-network")]
+fn link_placeholder6(lease: &DhcpLease6) -> ObservedLink {
+    link_placeholder_for(lease.link, &lease.network_key)
+}
+
+#[cfg(feature = "core-network")]
+fn link_local_address(
+    observed: &ObservedSnapshot,
+    link: LinkId,
+) -> Option<Ipv6Addr> {
+    let mut addresses = observed
+        .addresses
+        .iter()
+        .filter(|address| {
+            address.id.link == link
+                && !address.is_tentative()
+                && !address.is_dad_failed()
+                && address.family == zyri_model::IpFamily::Ipv6
+                && match address.address {
+                    std::net::IpAddr::V6(address) => {
+                        address.segments()[0] & 0xffc0 == 0xfe80
+                    }
+                    std::net::IpAddr::V4(_) => false,
+                }
+                && address.valid_lifetime_seconds != Some(0)
+        })
+        .filter_map(|address| match address.address {
+            std::net::IpAddr::V6(address) => Some(address),
+            std::net::IpAddr::V4(_) => None,
+        })
+        .collect::<Vec<_>>();
+    addresses.sort();
+    addresses.into_iter().next()
+}
+
+#[cfg(feature = "core-network")]
+fn ra_next_solicit(facts: &RouterAdvertisementFacts, now_unix_ms: u64) -> u64 {
+    let deadline = facts
+        .routers
+        .iter()
+        .map(|router| router.expires_at_unix_ms)
+        .chain(
+            facts
+                .prefixes
+                .iter()
+                .filter(|prefix| prefix.autonomous)
+                .map(|prefix| prefix.valid_until_unix_ms),
+        )
+        .chain(
+            facts
+                .dns_servers
+                .iter()
+                .map(|server| server.expires_at_unix_ms),
+        )
+        .chain(
+            facts
+                .search_domains
+                .iter()
+                .map(|domain| domain.expires_at_unix_ms),
+        )
+        .chain(facts.mtu.as_ref().map(|mtu| mtu.expires_at_unix_ms))
+        .filter(|deadline| *deadline > now_unix_ms)
+        .min();
+    let delay = deadline
+        .map(|deadline| (deadline - now_unix_ms) / 2)
+        .unwrap_or(5_000)
+        .clamp(1_000, 60_000);
+    now_unix_ms.saturating_add(delay)
 }
 
 #[cfg(feature = "core-network")]
@@ -2106,6 +4019,7 @@ fn cleanup_profile(profile: &str) -> InterfaceProfile {
         mac_address: None,
         addresses: Vec::new(),
         dhcp4: None,
+        ipv6: None,
     }
 }
 
@@ -2459,6 +4373,7 @@ mod tests {
                 mac_address: None,
                 addresses: Vec::new(),
                 dhcp4: None,
+                ipv6: None,
             }],
             routes: Vec::new(),
             rules: Vec::new(),
@@ -2589,6 +4504,7 @@ mod tests {
                 mac_address: None,
                 addresses: Vec::new(),
                 dhcp4: Some(Dhcp4Config::default()),
+                ipv6: None,
             }],
             routes: Vec::new(),
             rules: Vec::new(),

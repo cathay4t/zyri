@@ -144,6 +144,7 @@ mod tests {
                         .expect("prefix"),
                 ],
                 dhcp4: None,
+                ipv6: None,
             }],
             routes: Vec::new(),
             rules: Vec::new(),

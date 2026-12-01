@@ -357,6 +357,11 @@ const fn default_phy_authorized() -> bool {
     true
 }
 
+/// IPv6 address flag indicating duplicate-address detection is in progress.
+pub const IFA_F_TENTATIVE: u32 = 0x40;
+/// IPv6 address flag indicating duplicate-address detection failed.
+pub const IFA_F_DADFAILED: u32 = 0x08;
+
 /// One observed IP address.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObservedAddress {
@@ -368,6 +373,36 @@ pub struct ObservedAddress {
     pub scope: String,
     pub flags: u32,
     pub label: Option<String>,
+    /// Remaining preferred lifetime in seconds for address-lifetime aware
+    /// addresses. `None` means the kernel did not report a lifetime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_lifetime_seconds: Option<u32>,
+    /// Remaining valid lifetime in seconds for address-lifetime aware
+    /// addresses. `None` means the kernel did not report a lifetime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_lifetime_seconds: Option<u32>,
+}
+
+impl ObservedAddress {
+    /// Returns whether duplicate-address detection is still running.
+    #[must_use]
+    pub const fn is_tentative(&self) -> bool {
+        self.flags & IFA_F_TENTATIVE != 0
+    }
+
+    /// Returns whether duplicate-address detection rejected this address.
+    #[must_use]
+    pub const fn is_dad_failed(&self) -> bool {
+        self.flags & IFA_F_DADFAILED != 0
+    }
+
+    /// Returns whether this address is usable for new connections.
+    #[must_use]
+    pub fn is_preferred(&self) -> bool {
+        !self.is_tentative()
+            && !self.is_dad_failed()
+            && self.preferred_lifetime_seconds != Some(0)
+    }
 }
 
 /// One observed route.
@@ -382,6 +417,9 @@ pub struct ObservedRoute {
     pub scope: String,
     pub kind: String,
     pub flags: u32,
+    /// Remaining route lifetime in seconds when the kernel exposes one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifetime_seconds: Option<u32>,
 }
 
 /// One observed policy routing rule.
@@ -503,8 +541,9 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr};
 
     use super::{
-        IpFamily, IpPrefix, LinkId, LinkIncarnation, LinkSelector,
-        LinkUdevState, NetworkNamespaceId, ObservedLink, UdevState,
+        AddressId, IFA_F_DADFAILED, IFA_F_TENTATIVE, IpFamily, IpPrefix,
+        LinkId, LinkIncarnation, LinkSelector, LinkUdevState,
+        NetworkNamespaceId, ObservedAddress, ObservedLink, UdevState,
     };
 
     fn observed_link() -> ObservedLink {
@@ -561,6 +600,50 @@ mod tests {
         assert!(!link.is_ready());
         link.udev.state = UdevState::Unavailable;
         assert!(!link.is_ready());
+    }
+
+    #[test]
+    fn duplicate_address_flags_control_preference() {
+        let address = ObservedAddress {
+            id: AddressId {
+                link: LinkId::new(
+                    NetworkNamespaceId::new(1, 2),
+                    7,
+                    LinkIncarnation::new(42),
+                ),
+                address: IpAddr::V6("2001:db8::10".parse().expect("address")),
+                prefix_len: 64,
+            },
+            link: LinkId::new(
+                NetworkNamespaceId::new(1, 2),
+                7,
+                LinkIncarnation::new(42),
+            ),
+            family: IpFamily::Ipv6,
+            address: IpAddr::V6("2001:db8::10".parse().expect("address")),
+            prefix_len: 64,
+            scope: "universe".to_owned(),
+            flags: IFA_F_TENTATIVE,
+            label: None,
+            preferred_lifetime_seconds: Some(3600),
+            valid_lifetime_seconds: Some(7200),
+        };
+        assert!(address.is_tentative());
+        assert!(!address.is_preferred());
+
+        let failed = ObservedAddress {
+            flags: IFA_F_DADFAILED,
+            ..address.clone()
+        };
+        assert!(failed.is_dad_failed());
+        assert!(!failed.is_preferred());
+
+        let deprecated = ObservedAddress {
+            flags: 0,
+            preferred_lifetime_seconds: Some(0),
+            ..address
+        };
+        assert!(!deprecated.is_preferred());
     }
 
     #[test]

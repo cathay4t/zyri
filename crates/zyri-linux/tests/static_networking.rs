@@ -75,6 +75,7 @@ fn static_ipv4_ipv6_links_addresses_routes_and_rules() {
         table: 100,
         metric: Some(42),
         protocol: zyri_engine::ManagedRouteProtocol::Static,
+        lifetime_seconds: None,
     };
     let ipv6_route = ManagedRoute {
         link,
@@ -93,6 +94,7 @@ fn static_ipv4_ipv6_links_addresses_routes_and_rules() {
         table: 100,
         metric: Some(42),
         protocol: zyri_engine::ManagedRouteProtocol::Static,
+        lifetime_seconds: None,
     };
     executor
         .execute(&NetworkOperation::AddRoute(ipv4_route.clone()), deadline())

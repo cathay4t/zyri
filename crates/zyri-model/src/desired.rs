@@ -6,8 +6,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Dhcp4Config, Error, ErrorCode, IpFamily, IpPrefix, LinkSelector,
-    Retryability,
+    Dhcp4Config, Error, ErrorCode, IpFamily, IpPrefix, Ipv6Config,
+    LinkSelector, Retryability,
 };
 
 /// Version of the desired-state document accepted from administrators.
@@ -196,6 +196,9 @@ pub struct InterfaceProfile {
     /// DHCPv4-managed address configuration for this profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dhcp4: Option<Dhcp4Config>,
+    /// IPv6 router-discovery, SLAAC, and DHCPv6 configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6: Option<Ipv6Config>,
 }
 
 impl InterfaceProfile {
@@ -225,6 +228,12 @@ impl InterfaceProfile {
         if self.kind != InterfaceKind::Ethernet && self.dhcp4.is_some() {
             return Err(invalid(format!(
                 "profile {:?} enables DHCPv4 on an unsupported link kind",
+                self.id
+            )));
+        }
+        if self.kind != InterfaceKind::Ethernet && self.ipv6.is_some() {
+            return Err(invalid(format!(
+                "profile {:?} enables IPv6 autoconfiguration on an                  unsupported link kind",
                 self.id
             )));
         }
@@ -276,6 +285,9 @@ impl InterfaceProfile {
         }
         if let Some(dhcp4) = &self.dhcp4 {
             dhcp4.validate()?;
+        }
+        if let Some(ipv6) = &self.ipv6 {
+            ipv6.validate()?;
         }
         Ok(())
     }
@@ -667,6 +679,7 @@ mod tests {
                     .expect("valid address"),
             ],
             dhcp4: None,
+            ipv6: None,
         }
     }
 

@@ -9,13 +9,17 @@ use rtnetlink::{
     AddressMessageBuilder, LinkUnspec, RouteMessageBuilder, new_connection,
     packet_route::{
         AddressFamily,
-        address::AddressMessage,
-        route::{RouteProtocol, RouteScope, RouteType},
+        address::{AddressAttribute, AddressMessage, CacheInfo},
+        route::{
+            RouteAttribute, RouteCacheInfo, RouteProtocol, RouteScope,
+            RouteType,
+        },
         rule::{RuleAction, RuleAttribute, RuleMessage},
     },
 };
 use zyri_engine::{
-    ManagedRoute, ManagedRouteProtocol, ManagedRule, NetworkOperation,
+    ManagedAddress, ManagedRoute, ManagedRouteProtocol, ManagedRule,
+    NetworkOperation,
 };
 use zyri_model::{
     AddressId, Error, ErrorCause, ErrorCode, IpFamily, NetworkNamespaceId,
@@ -118,6 +122,30 @@ async fn execute_with_handle(
             .execute()
             .await
             .map_err(netlink_error),
+        NetworkOperation::AddAddressWithLifetime(address) => {
+            let mut request = handle
+                .address()
+                .add(
+                    address.id.link.ifindex,
+                    address.id.address,
+                    address.id.prefix_len,
+                )
+                .replace();
+            if address.preferred_lifetime_seconds.is_some()
+                || address.valid_lifetime_seconds.is_some()
+            {
+                let mut info = CacheInfo::default();
+                info.ifa_preferred =
+                    address.preferred_lifetime_seconds.unwrap_or(u32::MAX);
+                info.ifa_valid =
+                    address.valid_lifetime_seconds.unwrap_or(u32::MAX);
+                request
+                    .message_mut()
+                    .attributes
+                    .push(AddressAttribute::CacheInfo(info));
+            }
+            request.execute().await.map_err(netlink_error)
+        }
         NetworkOperation::RemoveAddress(id) => {
             let message = address_message(id);
             handle
@@ -192,6 +220,7 @@ const fn route_protocol(protocol: ManagedRouteProtocol) -> RouteProtocol {
     match protocol {
         ManagedRouteProtocol::Static => RouteProtocol::Static,
         ManagedRouteProtocol::Dhcp => RouteProtocol::Dhcp,
+        ManagedRouteProtocol::Ra => RouteProtocol::Ra,
     }
 }
 
@@ -266,6 +295,14 @@ fn route_message(
             builder.build()
         }
     };
+    let mut message = message;
+    if let Some(lifetime) = route.lifetime_seconds {
+        let mut info = RouteCacheInfo::parse(&[0_u8; 32]).map_err(|error| {
+            invalid(format!("build route lifetime: {error}"))
+        })?;
+        info.expires = lifetime;
+        message.attributes.push(RouteAttribute::CacheInfo(info));
+    }
     Ok(message)
 }
 
@@ -323,6 +360,9 @@ fn validate_namespace(operation: &NetworkOperation) -> Result<(), Error> {
             link.network_namespace
         }
         NetworkOperation::AddAddress(id)
+        | NetworkOperation::AddAddressWithLifetime(ManagedAddress {
+            id, ..
+        })
         | NetworkOperation::RemoveAddress(id) => id.link.network_namespace,
         NetworkOperation::AddRoute(route)
         | NetworkOperation::RemoveRoute(route) => route.link.network_namespace,
@@ -452,6 +492,7 @@ mod tests {
             table: 100,
             metric: Some(20),
             protocol: ManagedRouteProtocol::Static,
+            lifetime_seconds: None,
         };
         let message = route_message(&route).expect("route message");
         assert_eq!(message.header.table, 100);
@@ -478,6 +519,7 @@ mod tests {
             table: 254,
             metric: Some(100),
             protocol: ManagedRouteProtocol::Dhcp,
+            lifetime_seconds: None,
         };
         let message = route_message(&route).expect("DHCP route message");
         assert_eq!(

@@ -4,6 +4,8 @@ mod access;
 mod configuration;
 #[cfg(feature = "core-network")]
 mod dhcp;
+#[cfg(feature = "core-network")]
+mod ipv6;
 mod jobs;
 mod observation;
 mod persistence;

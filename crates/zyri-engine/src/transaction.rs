@@ -419,6 +419,7 @@ mod tests {
                 .expect("prefix"),
             ],
             dhcp4: None,
+            ipv6: None,
         }
     }
 
@@ -572,6 +573,33 @@ mod tests {
                         scope: "universe".to_owned(),
                         flags: 0,
                         label: None,
+                        preferred_lifetime_seconds: None,
+                        valid_lifetime_seconds: None,
+                    });
+                }
+            }
+            NetworkOperation::AddAddressWithLifetime(address) => {
+                let id = &address.id;
+                if let Some(item) =
+                    snapshot.addresses.iter_mut().find(|item| item.id == *id)
+                {
+                    item.preferred_lifetime_seconds =
+                        address.preferred_lifetime_seconds;
+                    item.valid_lifetime_seconds =
+                        address.valid_lifetime_seconds;
+                } else {
+                    snapshot.addresses.push(ObservedAddress {
+                        id: id.clone(),
+                        link: id.link,
+                        family: IpFamily::of(id.address),
+                        address: id.address,
+                        prefix_len: id.prefix_len,
+                        scope: "universe".to_owned(),
+                        flags: 0,
+                        label: None,
+                        preferred_lifetime_seconds: address
+                            .preferred_lifetime_seconds,
+                        valid_lifetime_seconds: address.valid_lifetime_seconds,
                     });
                 }
             }
@@ -597,10 +625,20 @@ mod tests {
                         gateway: route.gateway,
                         source: route.preferred_source,
                         output_link: Some(route.link),
-                        protocol: "static".to_owned(),
+                        protocol: match route.protocol {
+                            crate::planner::ManagedRouteProtocol::Static => {
+                                "static"
+                            }
+                            crate::planner::ManagedRouteProtocol::Dhcp => {
+                                "dhcp"
+                            }
+                            crate::planner::ManagedRouteProtocol::Ra => "ra",
+                        }
+                        .to_owned(),
                         scope: "universe".to_owned(),
                         kind: "unicast".to_owned(),
                         flags: 0,
+                        lifetime_seconds: None,
                     });
                 }
             }

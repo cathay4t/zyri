@@ -352,6 +352,17 @@ async fn read_addresses(
                 None
             }
         });
+        let (preferred_lifetime_seconds, valid_lifetime_seconds) = message
+            .attributes
+            .iter()
+            .find_map(|attribute| {
+                if let AddressAttribute::CacheInfo(info) = attribute {
+                    Some((Some(info.ifa_preferred), Some(info.ifa_valid)))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or((None, None));
         let id = AddressId {
             link,
             address,
@@ -366,6 +377,8 @@ async fn read_addresses(
             scope: address_scope_name(message.header.scope),
             flags,
             label,
+            preferred_lifetime_seconds,
+            valid_lifetime_seconds,
         });
         if message
             .attributes
@@ -429,6 +442,7 @@ fn normalize_route(
     let mut output_link = None;
     let mut table = u32::from(message.header.table);
     let mut priority = None;
+    let mut lifetime_seconds = None;
     for attribute in &message.attributes {
         match attribute {
             RouteAttribute::Destination(address) => {
@@ -457,6 +471,9 @@ fn normalize_route(
             }
             RouteAttribute::Table(value) => table = *value,
             RouteAttribute::Priority(value) => priority = Some(*value),
+            RouteAttribute::CacheInfo(info) if info.expires > 0 => {
+                lifetime_seconds = Some(info.expires);
+            }
             _ => {}
         }
     }
@@ -486,6 +503,7 @@ fn normalize_route(
         scope: route_scope_name(message.header.scope),
         kind: route_type_name(message.header.kind),
         flags: message.header.flags.bits(),
+        lifetime_seconds,
     };
     if message
         .attributes

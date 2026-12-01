@@ -1,8 +1,10 @@
-use std::collections::BTreeMap;
-
 use zyri_model::{
     Error, ErrorCode, InterfaceProfile, LinkSelector, ObservedLink,
     Retryability,
+};
+
+use crate::session::{
+    SessionGenerationTracker, SessionIdentity, SessionSelection,
 };
 
 /// Stable identity for one DHCPv4 session.
@@ -14,102 +16,22 @@ pub struct Dhcp4SessionIdentity {
     pub profile_generation: u64,
 }
 
-/// Generation comparison for one selected DHCPv4 session.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Dhcp4SessionSelection {
-    /// Session replaced by this selection, if the address network changed.
-    pub previous: Option<Dhcp4SessionIdentity>,
-    /// Generation assigned to the selected identity.
-    pub generation: u64,
-    /// Whether the currently selected identity is new or changed.
-    pub changed: bool,
-    /// Whether the previous lease may be released over the new link.
-    ///
-    /// This is false for a changed link incarnation or address-network key, so
-    /// a lease from the old network is never released through the new one.
-    pub release_previous: bool,
+impl SessionIdentity for Dhcp4SessionIdentity {
+    fn profile(&self) -> &str {
+        &self.profile
+    }
+
+    fn can_release(&self, previous: &Self) -> bool {
+        previous.link == self.link && previous.network_key == self.network_key
+    }
 }
+
+/// Generation comparison for one selected DHCPv4 session.
+pub type Dhcp4SessionSelection = SessionSelection<Dhcp4SessionIdentity>;
 
 /// Monotonic generation assignment for DHCPv4 session results.
-#[derive(Debug, Default)]
-pub struct Dhcp4GenerationTracker {
-    next_generation: u64,
-    selected: BTreeMap<String, (Dhcp4SessionIdentity, u64)>,
-}
-
-impl Dhcp4GenerationTracker {
-    /// Creates an empty generation tracker.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Selects the current identity and assigns a new generation when the
-    /// link incarnation, network key, or profile generation changes.
-    pub fn select(
-        &mut self,
-        identity: Dhcp4SessionIdentity,
-    ) -> Dhcp4SessionSelection {
-        if let Some((current, generation)) =
-            self.selected.get(&identity.profile)
-            && current == &identity
-        {
-            return Dhcp4SessionSelection {
-                previous: None,
-                generation: *generation,
-                changed: false,
-                release_previous: false,
-            };
-        }
-
-        let previous = self
-            .selected
-            .get(&identity.profile)
-            .map(|(identity, _)| identity.clone());
-        let release_previous = previous.as_ref().is_some_and(|previous| {
-            previous.link == identity.link
-                && previous.network_key == identity.network_key
-        });
-        self.next_generation = self.next_generation.wrapping_add(1).max(1);
-        let generation = self.next_generation;
-        self.selected
-            .insert(identity.profile.clone(), (identity, generation));
-        Dhcp4SessionSelection {
-            previous,
-            generation,
-            changed: true,
-            release_previous,
-        }
-    }
-
-    /// Returns whether a worker result still belongs to the selected session.
-    #[must_use]
-    pub fn accepts(
-        &self,
-        identity: &Dhcp4SessionIdentity,
-        generation: u64,
-    ) -> bool {
-        self.selected.get(&identity.profile).is_some_and(
-            |(selected, selected_generation)| {
-                selected == identity && *selected_generation == generation
-            },
-        )
-    }
-
-    /// Removes a profile after its DHCP session has been retired.
-    pub fn remove(&mut self, profile: &str) {
-        self.selected.remove(profile);
-    }
-
-    /// Invalidates all worker results for a profile while retaining its
-    /// identity for cleanup.
-    pub fn invalidate(&mut self, profile: &str) -> Option<u64> {
-        let (_, generation) = self.selected.get_mut(profile)?;
-        self.next_generation = self.next_generation.wrapping_add(1).max(1);
-        *generation = self.next_generation;
-        Some(*generation)
-    }
-}
+pub type Dhcp4GenerationTracker =
+    SessionGenerationTracker<Dhcp4SessionIdentity>;
 
 /// Builds the identity used to reject late DHCP worker results.
 pub fn dhcp4_session_identity(
@@ -294,6 +216,7 @@ mod tests {
             mac_address: None,
             addresses: Vec::new(),
             dhcp4: Some(Dhcp4Config::default()),
+            ipv6: None,
         }
     }
 

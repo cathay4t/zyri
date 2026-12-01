@@ -305,6 +305,8 @@ impl Daemon {
         let _ = reconciler.join();
         #[cfg(feature = "core-network")]
         self.configuration.shutdown_dhcp4(&self.manager)?;
+        #[cfg(feature = "core-network")]
+        self.configuration.shutdown_ipv6(&self.manager)?;
         Ok(())
     }
 }
@@ -568,6 +570,8 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
                     secret_material,
                     persistence,
                     dhcp: configuration.dhcp_status(),
+                    ipv6: configuration.ipv6_status(),
+                    resolver: configuration.resolver_facts(),
                     observed,
                     observation: observation_health,
                 }),

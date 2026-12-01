@@ -878,7 +878,12 @@ fn parse_ipv4_list(value: &[u8]) -> Result<Vec<Ipv4Addr>, Error> {
             "DHCPv4 IPv4 option list has an invalid length",
         ));
     }
-    Ok(value.chunks_exact(4).filter_map(ipv4_from_bytes).collect())
+    Ok(value
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter_map(|bytes| ipv4_from_bytes(bytes))
+        .collect())
 }
 
 fn parse_u16(value: &[u8]) -> Result<u16, Error> {

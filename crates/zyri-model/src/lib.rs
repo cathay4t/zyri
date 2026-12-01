@@ -4,7 +4,9 @@
 mod desired;
 mod dhcp;
 mod error;
+mod ipv6;
 mod observed;
+mod resolver;
 
 pub use desired::{
     DESIRED_STATE_VERSION, DesiredState, InterfaceKind, InterfaceProfile,
@@ -16,13 +18,23 @@ pub use dhcp::{
     dhcp4_route_table,
 };
 pub use error::{Error, ErrorCause, ErrorCode, ErrorContext, Retryability};
+pub use ipv6::{
+    Dhcp6Address, Dhcp6DelegatedPrefix, Dhcp6Mode, DhcpLease6,
+    IPV6_RA_DEFAULT_ROUTE_METRIC, Ipv6Config, RaDnsServer, RaMtu, RaPreference,
+    RaPrefix, RaRoute, RaRouter, RaSearchDomain, RouterAdvertisementFacts,
+    ipv6_route_table,
+};
 pub use observed::{
-    AddressId, IpFamily, IpPrefix, LinkId, LinkIncarnation, LinkSelector,
-    LinkUdevState, NetworkNamespaceId, NormalizedObservation,
-    ObservationCounts, ObservationFacet, ObservationHealth, ObservationSource,
-    ObservationWarning, ObservedAddress, ObservedLink, ObservedResource,
-    ObservedRoute, ObservedRule, ObservedSnapshot, RouteId, RuleId, UdevState,
-    WifiPhyObservation,
+    AddressId, IFA_F_DADFAILED, IFA_F_TENTATIVE, IpFamily, IpPrefix, LinkId,
+    LinkIncarnation, LinkSelector, LinkUdevState, NetworkNamespaceId,
+    NormalizedObservation, ObservationCounts, ObservationFacet,
+    ObservationHealth, ObservationSource, ObservationWarning, ObservedAddress,
+    ObservedLink, ObservedResource, ObservedRoute, ObservedRule,
+    ObservedSnapshot, RouteId, RuleId, UdevState, WifiPhyObservation,
+};
+pub use resolver::{
+    ResolverFacts, ResolverProfileFacts, ResolverSearchDomain, ResolverServer,
+    ResolverSource, ipv6_resolver_address,
 };
 use serde::{Deserialize, Serialize};
 
@@ -44,7 +56,7 @@ pub struct ContractVersion(u16);
 
 impl ContractVersion {
     /// The model contract implemented by this crate.
-    pub const CURRENT: Self = Self(5);
+    pub const CURRENT: Self = Self(6);
 
     /// Constructs a contract version from its wire value.
     #[must_use]
@@ -76,7 +88,7 @@ mod tests {
         let decoded: ContractVersion =
             serde_json::from_str(&json).expect("deserialize version");
 
-        assert_eq!(json, "5");
+        assert_eq!(json, "6");
         assert_eq!(decoded, ContractVersion::CURRENT);
     }
 }

@@ -10,12 +10,13 @@ use serde::{
     Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned,
 };
 use zyri_model::{
-    ContractVersion, DesiredState, DhcpLease4, Error, ErrorCode, LinkId,
-    ObservationHealth, ObservedSnapshot, Retryability,
+    ContractVersion, DesiredState, DhcpLease4, DhcpLease6, Error, ErrorCode,
+    LinkId, ObservationHealth, ObservedSnapshot, ResolverFacts, Retryability,
+    RouterAdvertisementFacts,
 };
 
 /// Version of the wire protocol. It is independent of the model version.
-pub const PROTOCOL_VERSION: u16 = 5;
+pub const PROTOCOL_VERSION: u16 = 6;
 
 /// Default control socket used by both binaries.
 pub const DEFAULT_SOCKET_PATH: &str = "/run/zyri/zyri.sock";
@@ -548,6 +549,76 @@ pub struct Dhcp4Status {
     pub sessions: Vec<Dhcp4SessionStatus>,
 }
 
+/// Lifecycle state of one router-discovery session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RaSessionState {
+    Soliciting,
+    Applying,
+    Bound,
+    RetryWait,
+    Released,
+    Failed,
+}
+
+/// Non-secret status and latest facts for one router-discovery session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RaSessionStatus {
+    pub profile: String,
+    pub link: LinkId,
+    pub network_key: String,
+    pub profile_generation: u64,
+    pub generation: u64,
+    pub state: RaSessionState,
+    pub facts: Option<RouterAdvertisementFacts>,
+    pub job_id: Option<JobId>,
+    pub attempts: u32,
+    pub next_solicit_at_unix_ms: Option<u64>,
+    pub dad_retry: u32,
+    pub error: Option<Error>,
+}
+
+/// Lifecycle state of one DHCPv6 session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Dhcp6SessionState {
+    Restoring,
+    Soliciting,
+    Requesting,
+    Bound,
+    Renewing,
+    Rebinding,
+    RetryWait,
+    Expiring,
+    Releasing,
+    Released,
+    Failed,
+}
+
+/// Non-secret status and latest lease facts for one DHCPv6 session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dhcp6SessionStatus {
+    pub profile: String,
+    pub link: LinkId,
+    pub network_key: String,
+    pub profile_generation: u64,
+    pub generation: u64,
+    pub state: Dhcp6SessionState,
+    pub lease: Option<DhcpLease6>,
+    pub job_id: Option<JobId>,
+    pub attempts: u32,
+    pub next_retry_at_unix_ms: Option<u64>,
+    pub dad_retry: u32,
+    pub error: Option<Error>,
+}
+
+/// Aggregate IPv6 autoconfiguration runtime health.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ipv6Status {
+    pub ra_sessions: Vec<RaSessionStatus>,
+    pub dhcp6_sessions: Vec<Dhcp6SessionStatus>,
+}
+
 /// Non-secret control-plane status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
@@ -566,6 +637,8 @@ pub struct Status {
     pub secret_material: SecretValue,
     pub persistence: PersistenceStatus,
     pub dhcp: Dhcp4Status,
+    pub ipv6: Ipv6Status,
+    pub resolver: ResolverFacts,
     pub observed: Option<ObservedSnapshot>,
     pub observation: Option<ObservationHealth>,
 }

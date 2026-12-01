@@ -792,7 +792,7 @@ execution priority; detailed sections below remain ordered by ID.
 | P0 | M04 | Transactions and static networking | M03 | Complete |
 | P0 | M05 | Persistence and recovery | M04 | Complete |
 | P0 | M08 | DHCPv4 lifecycle | M04, M05 | Complete |
-| P0 | M09 | IPv6 lifecycle | M08 | Planned |
+| P0 | M09 | IPv6 lifecycle | M08 | Complete |
 | P0 | M10 | Wi-Fi through shuli | M03, M08, M09 | Planned |
 | P0 | M11 | Resolver-file ownership | M08, M09 | Planned |
 | P0 | M12 | UDP/TCP DNS cache | M11 | Planned |

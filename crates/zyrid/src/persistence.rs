@@ -13,11 +13,11 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "core-network")]
-use zyri_model::DhcpLease4;
 use zyri_model::{
     DesiredState, Error, ErrorCause, ErrorCode, ErrorContext, Retryability,
 };
+#[cfg(feature = "core-network")]
+use zyri_model::{DhcpLease4, DhcpLease6};
 use zyri_proto::{
     PersistenceSource, PersistenceState, PersistenceStatus, RestorePolicy,
 };
@@ -29,6 +29,8 @@ const LAST_GOOD_CONFIG_FILE: &str = "configuration.last-good.json";
 const SECRET_DIRECTORY: &str = "secrets";
 #[cfg(feature = "core-network")]
 const DHCP_LEASES_FILE: &str = "dhcp4-leases.json";
+#[cfg(feature = "core-network")]
+const DHCP6_LEASES_FILE: &str = "dhcp6-leases.json";
 #[cfg(feature = "core-network")]
 const PENDING_DIRECTORY: &str = "pending";
 const QUARANTINE_DIRECTORY: &str = "quarantine";
@@ -83,6 +85,14 @@ struct SecretSnapshot {
 struct DhcpLeaseSnapshot {
     format_version: u16,
     leases: Vec<DhcpLease4>,
+}
+
+#[cfg(feature = "core-network")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Dhcp6LeaseSnapshot {
+    format_version: u16,
+    leases: Vec<DhcpLease6>,
 }
 
 /// One network transaction that has not yet completed durable commit.
@@ -446,6 +456,58 @@ impl PersistenceStore {
         })?;
         write_atomic(
             &self.directory.join(DHCP_LEASES_FILE),
+            &bytes,
+            &mut |_| Ok(()),
+        )
+    }
+
+    /// Loads saved DHCPv6 leases, quarantining an invalid snapshot.
+    #[cfg(feature = "core-network")]
+    pub(crate) fn load_dhcp6_leases(&self) -> Result<Vec<DhcpLease6>, Error> {
+        let path = self.directory.join(DHCP6_LEASES_FILE);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Vec::new());
+            }
+            Err(error) => {
+                return Err(Error::from_io(
+                    format!("inspect DHCPv6 lease snapshot {}", path.display()),
+                    &error,
+                ));
+            }
+        }
+        let result = read_json_file::<Dhcp6LeaseSnapshot>(&path)
+            .and_then(validate_dhcp6_lease_snapshot);
+        match result {
+            Ok(leases) => Ok(leases),
+            Err(error) => {
+                let _ = quarantine_file(&self.directory, &path)?;
+                if self.policy == RestorePolicy::FailClosed {
+                    return Err(error);
+                }
+                self.mark_recovery_error(error);
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    /// Atomically replaces the persisted DHCPv6 lease set.
+    #[cfg(feature = "core-network")]
+    pub(crate) fn commit_dhcp6_leases(
+        &self,
+        leases: &[DhcpLease6],
+    ) -> Result<(), Error> {
+        validate_dhcp6_leases(leases)?;
+        let snapshot = Dhcp6LeaseSnapshot {
+            format_version: STATE_FORMAT_VERSION,
+            leases: leases.to_vec(),
+        };
+        let bytes = serde_json::to_vec(&snapshot).map_err(|error| {
+            state_error(format!("serialize DHCPv6 leases: {error}"))
+        })?;
+        write_atomic(
+            &self.directory.join(DHCP6_LEASES_FILE),
             &bytes,
             &mut |_| Ok(()),
         )
@@ -959,6 +1021,40 @@ fn validate_dhcp_leases(leases: &[DhcpLease4]) -> Result<(), Error> {
         if !profiles.insert(lease.profile.as_str()) {
             return Err(state_error(format!(
                 "DHCPv4 lease snapshot contains duplicate profile {:?}",
+                lease.profile
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "core-network")]
+fn validate_dhcp6_lease_snapshot(
+    snapshot: Dhcp6LeaseSnapshot,
+) -> Result<Vec<DhcpLease6>, Error> {
+    if snapshot.format_version != STATE_FORMAT_VERSION {
+        return Err(state_error(format!(
+            "DHCPv6 lease snapshot format {} is unsupported; expected {}",
+            snapshot.format_version, STATE_FORMAT_VERSION
+        )));
+    }
+    validate_dhcp6_leases(&snapshot.leases)?;
+    Ok(snapshot.leases)
+}
+
+#[cfg(feature = "core-network")]
+fn validate_dhcp6_leases(leases: &[DhcpLease6]) -> Result<(), Error> {
+    if leases.len() > 128 {
+        return Err(state_error(
+            "DHCPv6 lease snapshot contains more than 128 leases",
+        ));
+    }
+    let mut profiles = std::collections::HashSet::new();
+    for lease in leases {
+        lease.validate()?;
+        if !profiles.insert(lease.profile.as_str()) {
+            return Err(state_error(format!(
+                "DHCPv6 lease snapshot contains duplicate profile {:?}",
                 lease.profile
             )));
         }

@@ -21,6 +21,8 @@ pub struct ManagedRoute {
     pub table: u32,
     pub metric: Option<u32>,
     pub protocol: ManagedRouteProtocol,
+    /// Remaining route lifetime in seconds when the route is temporary.
+    pub lifetime_seconds: Option<u32>,
 }
 
 /// Kernel ownership protocol for a managed route.
@@ -28,6 +30,7 @@ pub struct ManagedRoute {
 pub enum ManagedRouteProtocol {
     Static,
     Dhcp,
+    Ra,
 }
 
 impl ManagedRouteProtocol {
@@ -35,6 +38,7 @@ impl ManagedRouteProtocol {
         match self {
             Self::Static => "static",
             Self::Dhcp => "dhcp",
+            Self::Ra => "ra",
         }
     }
 }
@@ -60,6 +64,7 @@ impl ManagedRoute {
             table: route.table,
             metric: route.metric,
             protocol: ManagedRouteProtocol::Static,
+            lifetime_seconds: None,
         })
     }
 
@@ -78,6 +83,7 @@ impl ManagedRoute {
             table: route.table,
             metric: route.metric,
             protocol: ManagedRouteProtocol::Static,
+            lifetime_seconds: None,
         }
         .with_observed_facts(observed)
     }
@@ -95,7 +101,7 @@ impl ManagedRoute {
         self
     }
 
-    fn matches(&self, observed: &ObservedRoute) -> bool {
+    pub(crate) fn matches(&self, observed: &ObservedRoute) -> bool {
         observed.id.family == self.family
             && observed.output_link == Some(self.link)
             && observed.destination == self.destination
@@ -157,13 +163,35 @@ impl ManagedRule {
     }
 }
 
+/// One address together with optional kernel lifetimes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedAddress {
+    pub id: AddressId,
+    /// Preferred lifetime in seconds. `None` uses the kernel default.
+    pub preferred_lifetime_seconds: Option<u32>,
+    /// Valid lifetime in seconds. `None` uses the kernel default.
+    pub valid_lifetime_seconds: Option<u32>,
+}
+
 /// One reversible kernel operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetworkOperation {
-    SetAdminState { link: LinkId, up: bool },
-    SetMtu { link: LinkId, mtu: u32 },
-    SetMacAddress { link: LinkId, address: String },
+    SetAdminState {
+        link: LinkId,
+        up: bool,
+    },
+    SetMtu {
+        link: LinkId,
+        mtu: u32,
+    },
+    SetMacAddress {
+        link: LinkId,
+        address: String,
+    },
     AddAddress(AddressId),
+    /// Adds or updates an address together with its preferred and valid
+    /// lifetimes in seconds.
+    AddAddressWithLifetime(ManagedAddress),
     RemoveAddress(AddressId),
     AddRoute(ManagedRoute),
     RemoveRoute(ManagedRoute),
@@ -179,7 +207,9 @@ impl NetworkOperation {
             Self::SetAdminState { link, .. }
             | Self::SetMtu { link, .. }
             | Self::SetMacAddress { link, .. } => Some(*link),
-            Self::AddAddress(id) | Self::RemoveAddress(id) => Some(id.link),
+            Self::AddAddress(id)
+            | Self::AddAddressWithLifetime(ManagedAddress { id, .. })
+            | Self::RemoveAddress(id) => Some(id.link),
             Self::AddRoute(route) | Self::RemoveRoute(route) => {
                 Some(route.link)
             }
@@ -192,7 +222,9 @@ impl NetworkOperation {
             Self::SetAdminState { link, .. }
             | Self::SetMtu { link, .. }
             | Self::SetMacAddress { link, .. } => link.to_string(),
-            Self::AddAddress(id) | Self::RemoveAddress(id) => {
+            Self::AddAddress(id)
+            | Self::AddAddressWithLifetime(ManagedAddress { id, .. })
+            | Self::RemoveAddress(id) => {
                 format!("{}/{}/{}", id.link, id.address, id.prefix_len)
             }
             Self::AddRoute(route) | Self::RemoveRoute(route) => {
@@ -217,7 +249,10 @@ pub struct PlannedOperation {
 }
 
 impl PlannedOperation {
-    fn new(operation: NetworkOperation, inverse: NetworkOperation) -> Self {
+    pub(crate) fn new(
+        operation: NetworkOperation,
+        inverse: NetworkOperation,
+    ) -> Self {
         Self { operation, inverse }
     }
 }
@@ -244,7 +279,10 @@ pub struct ResourcePlan {
 }
 
 impl ResourcePlan {
-    fn new(lease: ResourceLeaseKey, profile: Option<String>) -> Self {
+    pub(crate) fn new(
+        lease: ResourceLeaseKey,
+        profile: Option<String>,
+    ) -> Self {
         Self {
             lease,
             profile,
@@ -774,6 +812,7 @@ fn dhcp4_managed_routes(lease: &DhcpLease4) -> Vec<(Dhcp4Route, ManagedRoute)> {
                     table: dhcp4_route_table(),
                     metric: Some(lease.route_metric),
                     protocol: ManagedRouteProtocol::Dhcp,
+                    lifetime_seconds: None,
                 },
             )
         })
@@ -1478,6 +1517,9 @@ pub fn operation_is_satisfied(
             .and_then(|item| item.hardware_address.as_deref())
             .is_some_and(|actual| mac_equal(actual, address)),
         NetworkOperation::AddAddress(id) => address_present(observed, id),
+        NetworkOperation::AddAddressWithLifetime(ManagedAddress {
+            id, ..
+        }) => address_present(observed, id),
         NetworkOperation::RemoveAddress(id) => !address_present(observed, id),
         NetworkOperation::AddRoute(route) => {
             observed.routes.iter().any(|item| route.matches(item))
@@ -1589,6 +1631,7 @@ mod tests {
                 mac_address: Some("02:00:00:00:00:01".to_owned()),
                 addresses: vec![address()],
                 dhcp4: None,
+                ipv6: None,
             }],
             routes: vec![StaticRoute {
                 profile: "lan".to_owned(),
@@ -1667,6 +1710,8 @@ mod tests {
             scope: "universe".to_owned(),
             flags: 0,
             label: None,
+            preferred_lifetime_seconds: None,
+            valid_lifetime_seconds: None,
         });
         observed.routes.push(ObservedRoute {
             id: RouteId {
@@ -1684,6 +1729,7 @@ mod tests {
             scope: "universe".to_owned(),
             kind: "unicast".to_owned(),
             flags: 0,
+            lifetime_seconds: None,
         });
 
         let plan = plan_apply(&desired, Some(&desired), &observed)
@@ -1736,6 +1782,8 @@ mod tests {
             scope: "universe".to_owned(),
             flags: 0,
             label: None,
+            preferred_lifetime_seconds: None,
+            valid_lifetime_seconds: None,
         });
         observed.routes.push(ObservedRoute {
             id: RouteId {
@@ -1753,6 +1801,7 @@ mod tests {
             scope: "universe".to_owned(),
             kind: "unicast".to_owned(),
             flags: 0,
+            lifetime_seconds: None,
         });
 
         let plan = plan_apply(&desired, Some(&previous), &observed)
@@ -1910,6 +1959,8 @@ mod tests {
             scope: "universe".to_owned(),
             flags: 0,
             label: None,
+            preferred_lifetime_seconds: None,
+            valid_lifetime_seconds: None,
         });
         observed.routes.push(ObservedRoute {
             id: RouteId {
@@ -1927,6 +1978,7 @@ mod tests {
             scope: "universe".to_owned(),
             kind: "unicast".to_owned(),
             flags: 0,
+            lifetime_seconds: None,
         });
 
         let plan =
@@ -1992,6 +2044,7 @@ mod tests {
             scope: "universe".to_owned(),
             kind: "unicast".to_owned(),
             flags: 0,
+            lifetime_seconds: None,
         });
         let error = plan_apply(&desired(), None, &observed)
             .expect_err("conflicting route must fail");
@@ -2018,6 +2071,8 @@ mod tests {
             scope: "universe".to_owned(),
             flags: 0,
             label: None,
+            preferred_lifetime_seconds: None,
+            valid_lifetime_seconds: None,
         });
         observed.routes.push(ObservedRoute {
             id: RouteId {
@@ -2035,6 +2090,7 @@ mod tests {
             scope: "universe".to_owned(),
             kind: "unicast".to_owned(),
             flags: 0,
+            lifetime_seconds: None,
         });
         let mut replacement = observed.links[0].clone();
         replacement.id = LinkId::new(namespace(), 8, LinkIncarnation::new(43));
@@ -2117,6 +2173,8 @@ mod tests {
                 scope: "universe".to_owned(),
                 flags: 0,
                 label: None,
+                preferred_lifetime_seconds: None,
+                valid_lifetime_seconds: None,
             });
         }
         if include_route && let Some(route) = lease.routes.first() {
@@ -2140,6 +2198,7 @@ mod tests {
                 },
                 kind: "unicast".to_owned(),
                 flags: 0,
+                lifetime_seconds: None,
             });
         }
         observed
@@ -2208,6 +2267,7 @@ mod tests {
             scope: "universe".to_owned(),
             kind: "unicast".to_owned(),
             flags: 0,
+            lifetime_seconds: None,
         });
         let error = plan_dhcp4_lease(&profile, None, Some(&lease), &observed)
             .expect_err("static route ownership conflict");

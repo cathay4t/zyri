@@ -35,8 +35,7 @@ fn run() -> Result<(), Error> {
             || options.deadline_ms > MAX_REQUEST_DEADLINE_MS)
     {
         return Err(invalid_argument(format!(
-            "wait deadline must be between 1 and \
-             {MAX_REQUEST_DEADLINE_MS} ms"
+            "wait deadline must be between 1 and {MAX_REQUEST_DEADLINE_MS} ms"
         )));
     }
     let mut client = Client::connect(&options.socket)?;
@@ -387,8 +386,8 @@ fn print_help() {
          [--wait] ID     Show job status or wait for completion\napply --file \
          PATH [--wait] [--job-timeout-ms N]\nApply a JSON desired \
          configuration (root)\nshow --config              Show the current \
-         durable configuration\ncancel ID                  Cancel a queued \
-         or running job (root)"
+         durable configuration\ncancel ID                  Cancel a queued or \
+         running job (root)"
     );
 }
 
