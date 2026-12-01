@@ -6,8 +6,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Dhcp4Config, Error, ErrorCode, IpFamily, IpPrefix, Ipv6Config,
-    LinkSelector, Retryability, WifiDesired,
+    Dhcp4Config, DnsCacheDesired, Error, ErrorCode, IpFamily, IpPrefix,
+    Ipv6Config, LinkSelector, ResolverDesired, Retryability, WifiDesired,
 };
 
 /// Version of the desired-state document accepted from administrators.
@@ -45,6 +45,12 @@ pub struct DesiredState {
     pub routes: Vec<StaticRoute>,
     #[serde(default)]
     pub rules: Vec<StaticRule>,
+    /// Resolver-file ownership policy. Absence disables ownership.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolver: Option<ResolverDesired>,
+    /// Embedded UDP/TCP DNS cache policy. Absence disables the cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<DnsCacheDesired>,
 }
 
 impl DesiredState {
@@ -57,6 +63,8 @@ impl DesiredState {
             wifi: Vec::new(),
             routes: Vec::new(),
             rules: Vec::new(),
+            resolver: None,
+            cache: None,
         }
     }
 
@@ -163,6 +171,14 @@ impl DesiredState {
                     route.profile
                 )));
             }
+        }
+
+        if let Some(resolver) = &self.resolver {
+            resolver.validate()?;
+        }
+        if let Some(cache) = &self.cache {
+            cache.validate()?;
+            cache.validate_references(&profiles)?;
         }
 
         let mut rules = HashSet::new();
@@ -784,6 +800,8 @@ mod tests {
                 fwmark: Some(7),
                 fwmask: Some(7),
             }],
+            resolver: None,
+            cache: None,
         }
     }
 

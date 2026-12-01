@@ -63,6 +63,7 @@ impl SocketIdentity {
 pub struct DaemonConfig {
     pub socket_path: PathBuf,
     pub state_directory: PathBuf,
+    pub resolver_path: PathBuf,
     pub restore_policy: RestorePolicy,
     pub job_workers: usize,
     pub job_queue_capacity: usize,
@@ -75,6 +76,7 @@ impl Default for DaemonConfig {
         Self {
             socket_path: PathBuf::from(DEFAULT_SOCKET_PATH),
             state_directory: PathBuf::from("/var/lib/zyri"),
+            resolver_path: PathBuf::from("/etc/resolv.conf"),
             restore_policy: RestorePolicy::Degraded,
             job_workers: JobManagerConfig::default().worker_count,
             job_queue_capacity: JobManagerConfig::default().queue_capacity,
@@ -128,6 +130,8 @@ impl Daemon {
             Arc::clone(&observation),
             persistence,
             loaded,
+            config.resolver_path.clone(),
+            &config.state_directory,
         ));
         #[cfg(feature = "core-network")]
         configuration.recover_pending_transactions()?;
@@ -187,6 +191,11 @@ impl Daemon {
                 "set control socket nonblocking mode",
                 &error,
             ));
+        }
+        if let Err(error) = configuration.initialize_dns_cache() {
+            cleanup_owned_socket(&config.socket_path, socket_identity);
+            drop(listener);
+            return Err(error);
         }
         Ok(Self {
             config,
@@ -310,12 +319,16 @@ impl Daemon {
         #[cfg(feature = "core-network")]
         self.configuration.shutdown_ipv6(&self.manager)?;
         self.configuration.shutdown_wifi();
+        self.configuration.shutdown_dns();
+        self.configuration.shutdown_resolver()?;
         Ok(())
     }
 }
 
 impl Drop for Daemon {
     fn drop(&mut self) {
+        self.configuration.shutdown_dns();
+        let _ = self.configuration.shutdown_resolver();
         cleanup_owned_socket(&self.config.socket_path, self.socket_identity);
     }
 }
@@ -580,6 +593,8 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
                     ipv6: configuration.ipv6_status(),
                     wifi,
                     resolver: configuration.resolver_facts(),
+                    resolver_file: configuration.resolver_status(),
+                    dns_cache: configuration.dns_status(),
                     observed,
                     observation: observation_health,
                 }),
@@ -666,7 +681,7 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
                 .with_context(ErrorContext::default().with_operation("apply")))
             } else {
                 configuration
-                    .start_apply(manager, desired, job_deadline_ms)
+                    .start_apply(manager, *desired, job_deadline_ms)
                     .map(|job| ReplyPayload::Job { job })
             }
         }
@@ -987,6 +1002,8 @@ mod tests {
             }],
             routes: Vec::new(),
             rules: Vec::new(),
+            resolver: None,
+            cache: None,
         };
         let root = visible_configuration(true, Some(desired.clone()))
             .expect("root configuration");

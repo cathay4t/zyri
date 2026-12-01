@@ -174,7 +174,7 @@ mod tests {
                 job_deadline_ms: 100,
             },
             Command::Apply {
-                configuration: zyri_model::DesiredState::empty(),
+                configuration: Box::new(zyri_model::DesiredState::empty()),
                 job_deadline_ms: 100,
             },
         ] {
@@ -209,7 +209,7 @@ mod tests {
                 job_deadline_ms: 100,
             },
             Command::Apply {
-                configuration: zyri_model::DesiredState::empty(),
+                configuration: Box::new(zyri_model::DesiredState::empty()),
                 job_deadline_ms: 100,
             },
             Command::ShowConfig,

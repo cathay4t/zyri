@@ -444,6 +444,8 @@ mod tests {
             profiles,
             routes,
             rules: Vec::new(),
+            resolver: None,
+            cache: None,
         }
     }
 

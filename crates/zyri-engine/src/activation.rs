@@ -150,6 +150,8 @@ mod tests {
             }],
             routes: Vec::new(),
             rules: Vec::new(),
+            resolver: None,
+            cache: None,
         }
     }
 

@@ -1657,6 +1657,8 @@ mod tests {
                 metric: None,
             }],
             rules: Vec::new(),
+            resolver: None,
+            cache: None,
         }
     }
 

@@ -1,4 +1,7 @@
-use std::sync::{Arc, RwLock};
+#[cfg(all(feature = "core-network", feature = "dns-cache"))]
+use std::collections::HashMap;
+#[cfg(all(feature = "dns-cache", not(feature = "core-network")))]
+use std::{collections::BTreeMap, sync::Mutex};
 #[cfg(feature = "core-network")]
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -10,7 +13,13 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, RwLock},
+};
 
+#[cfg(feature = "dns-cache")]
+use zyri_dns::{DnsServer, ResolverFile, ResolverSnapshot};
 #[cfg(feature = "core-network")]
 use zyri_engine::{
     ActivationTracker, Ipv6KernelState, NetworkOperation, Plan,
@@ -22,9 +31,13 @@ use zyri_engine::{
     plan_ipv6_kernel_state, plan_profile_restore, ra_kernel_state,
     ra_session_identity, resolve_profile,
 };
+#[cfg(feature = "dns-cache")]
+use zyri_model::DnsCacheDesired;
+#[cfg(all(feature = "dns-cache", not(feature = "core-network")))]
+use zyri_model::LinkSelector;
 use zyri_model::{
-    DesiredState, Error, ErrorCode, ObservedSnapshot, ResolverFacts,
-    Retryability,
+    DesiredState, DnsCacheStatus, Error, ErrorCode, ObservedSnapshot,
+    ResolverFacts, ResolverStatus, Retryability,
 };
 #[cfg(feature = "core-network")]
 use zyri_model::{
@@ -109,6 +122,138 @@ struct BootResourceMetadata {
     carrier_ready: bool,
 }
 
+#[cfg(feature = "dns-cache")]
+#[derive(Default)]
+struct DnsRuntime {
+    server: Option<DnsServer>,
+    config: Option<DnsCacheDesired>,
+    error: Option<Error>,
+}
+
+#[cfg(feature = "dns-cache")]
+#[cfg_attr(not(feature = "core-network"), allow(dead_code))]
+struct DnsRollback {
+    changed: bool,
+    old_config: Option<DnsCacheDesired>,
+    old_profiles: BTreeMap<String, LinkSelector>,
+}
+
+#[cfg(feature = "dns-cache")]
+struct CacheEnvironment {
+    profiles: RwLock<BTreeMap<String, LinkSelector>>,
+}
+
+#[cfg(feature = "dns-cache")]
+impl CacheEnvironment {
+    fn new(desired: Option<&DesiredState>) -> Self {
+        let environment = Self {
+            profiles: RwLock::new(BTreeMap::new()),
+        };
+        if let Some(desired) = desired {
+            environment.set_profiles(desired);
+        }
+        environment
+    }
+
+    fn set_profiles(&self, desired: &DesiredState) -> bool {
+        let profiles = desired
+            .profiles
+            .iter()
+            .map(|profile| (profile.id.clone(), profile.selector.clone()))
+            .collect::<BTreeMap<_, _>>();
+        let mut current = self
+            .profiles
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *current == profiles {
+            false
+        } else {
+            *current = profiles;
+            true
+        }
+    }
+
+    fn profiles_snapshot(&self) -> BTreeMap<String, LinkSelector> {
+        self.profiles
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn restore_profiles(&self, profiles: BTreeMap<String, LinkSelector>) {
+        *self
+            .profiles
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = profiles;
+    }
+}
+
+#[cfg(feature = "dns-cache")]
+impl zyri_dns::DnsEnvironment for CacheEnvironment {
+    fn resolve_interface(
+        &self,
+        profile: &str,
+        observed: Option<&ObservedSnapshot>,
+    ) -> Option<String> {
+        let selector = self
+            .profiles
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(profile)
+            .cloned()?;
+        let observed = observed?;
+        observed
+            .links
+            .iter()
+            .find(|link| {
+                selector.matches(link)
+                    && link.is_ready()
+                    && link.is_l3_authorized()
+            })
+            .map(|link| link.name.clone())
+    }
+
+    fn route_path(
+        &self,
+        address: std::net::IpAddr,
+        interface: Option<&str>,
+        mark: Option<u32>,
+        observed: Option<&ObservedSnapshot>,
+    ) -> Result<zyri_dns::RoutePath, Error> {
+        #[cfg(feature = "core-network")]
+        {
+            let mut links = HashMap::new();
+            let mut ifindex = None;
+            if let Some(observed) = observed {
+                for link in &observed.links {
+                    links.insert(link.id.ifindex, link.id);
+                    if interface == Some(link.name.as_str()) {
+                        ifindex = Some(link.id.ifindex);
+                    }
+                }
+            }
+            if interface.is_some() && ifindex.is_none() {
+                return Ok(zyri_dns::RoutePath::Unreachable {
+                    family: zyri_model::IpFamily::of(address),
+                    reason: format!(
+                        "interface {interface:?} is not present in the \
+                         observed snapshot"
+                    ),
+                });
+            }
+            zyri_linux::lookup_route_path(address, ifindex, mark, &links)
+        }
+        #[cfg(not(feature = "core-network"))]
+        {
+            let _ = (interface, mark, observed);
+            Ok(zyri_dns::RoutePath::Unreachable {
+                family: zyri_model::IpFamily::of(address),
+                reason: "core-network feature is disabled".to_owned(),
+            })
+        }
+    }
+}
+
 /// Durable committed desired state and network transaction coordinator.
 pub(crate) struct ConfigurationService {
     state: RwLock<CommittedState>,
@@ -131,6 +276,16 @@ pub(crate) struct ConfigurationService {
     ipv6: Mutex<Ipv6Runtime>,
     #[cfg(all(feature = "wifi", feature = "core-network"))]
     wifi: Mutex<WifiManager>,
+    #[cfg(feature = "dns-cache")]
+    resolver: ResolverFile,
+    #[cfg(feature = "dns-cache")]
+    resolver_lock: Mutex<()>,
+    #[cfg(feature = "dns-cache")]
+    resolver_error: Mutex<Option<Error>>,
+    #[cfg(feature = "dns-cache")]
+    dns_environment: Arc<CacheEnvironment>,
+    #[cfg(feature = "dns-cache")]
+    dns: Mutex<DnsRuntime>,
 }
 
 impl ConfigurationService {
@@ -139,9 +294,16 @@ impl ConfigurationService {
         observation: Arc<ObservationService>,
         persistence: Arc<PersistenceStore>,
         loaded: Option<LoadedConfiguration>,
+        resolver_path: PathBuf,
+        state_directory: &Path,
     ) -> Self {
+        #[cfg(not(feature = "dns-cache"))]
+        let _ = (resolver_path, state_directory);
         #[cfg(not(feature = "core-network"))]
         let _ = observation;
+        #[cfg(feature = "dns-cache")]
+        let initial_desired =
+            loaded.as_ref().map(|loaded| loaded.desired.clone());
         let state = loaded.map_or_else(CommittedState::default, |loaded| {
             CommittedState {
                 revision: loaded.revision,
@@ -169,6 +331,18 @@ impl ConfigurationService {
             ipv6: Mutex::new(Ipv6Runtime::default()),
             #[cfg(all(feature = "wifi", feature = "core-network"))]
             wifi: Mutex::new(WifiManager::default()),
+            #[cfg(feature = "dns-cache")]
+            resolver: ResolverFile::new(resolver_path, state_directory),
+            #[cfg(feature = "dns-cache")]
+            resolver_lock: Mutex::new(()),
+            #[cfg(feature = "dns-cache")]
+            resolver_error: Mutex::new(None),
+            #[cfg(feature = "dns-cache")]
+            dns_environment: Arc::new(CacheEnvironment::new(
+                initial_desired.as_ref(),
+            )),
+            #[cfg(feature = "dns-cache")]
+            dns: Mutex::new(DnsRuntime::default()),
         }
     }
 
@@ -248,6 +422,337 @@ impl ConfigurationService {
         self.persistence.secret_material()
     }
 
+    /// Starts the configured DNS cache and writes the initial resolver file.
+    #[cfg(not(feature = "dns-cache"))]
+    pub(crate) fn initialize_dns_cache(&self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /// Starts the configured DNS cache and writes the initial resolver file.
+    #[cfg(feature = "dns-cache")]
+    pub(crate) fn initialize_dns_cache(&self) -> Result<(), Error> {
+        let (_, desired) = self.show();
+        let observed = self.cached_observation();
+        let _rollback =
+            self.prepare_dns(desired.as_ref(), observed.as_ref())?;
+        self.reconcile_resolver()
+    }
+
+    /// Returns the current non-secret resolver-file status.
+    #[cfg(feature = "dns-cache")]
+    pub(crate) fn resolver_status(&self) -> ResolverStatus {
+        ResolverStatus {
+            managed: self.resolver.is_managed(),
+            path: self.resolver.path().display().to_string(),
+            error: self
+                .resolver_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+        }
+    }
+
+    /// Returns non-secret resolver-file status.
+    #[cfg(not(feature = "dns-cache"))]
+    pub(crate) fn resolver_status(&self) -> ResolverStatus {
+        ResolverStatus::default()
+    }
+
+    /// Returns the current non-secret DNS cache status.
+    #[cfg(feature = "dns-cache")]
+    pub(crate) fn dns_status(&self) -> DnsCacheStatus {
+        let (_, desired) = self.show();
+        let configured =
+            desired.as_ref().and_then(|desired| desired.cache.as_ref());
+        let configured_max = configured.map_or(0, |cache| cache.max_entries);
+        let configured_bytes = configured.map_or(0, |cache| cache.max_bytes);
+        let dns = self
+            .dns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(server) = &dns.server {
+            server.status()
+        } else {
+            DnsCacheStatus {
+                max_entries: configured_max,
+                max_bytes: configured_bytes,
+                error: dns.error.clone(),
+                ..DnsCacheStatus::default()
+            }
+        }
+    }
+
+    /// Returns the current non-secret DNS cache status.
+    #[cfg(not(feature = "dns-cache"))]
+    pub(crate) fn dns_status(&self) -> DnsCacheStatus {
+        DnsCacheStatus::default()
+    }
+
+    #[cfg(feature = "dns-cache")]
+    fn cached_observation(&self) -> Option<ObservedSnapshot> {
+        #[cfg(feature = "core-network")]
+        {
+            self.observation.cached().map(|(snapshot, _)| snapshot)
+        }
+        #[cfg(not(feature = "core-network"))]
+        {
+            None
+        }
+    }
+
+    #[cfg(feature = "dns-cache")]
+    fn prepare_dns(
+        &self,
+        desired: Option<&DesiredState>,
+        observed: Option<&ObservedSnapshot>,
+    ) -> Result<DnsRollback, Error> {
+        let new_config = desired.and_then(|desired| desired.cache.clone());
+        let old_profiles = self.dns_environment.profiles_snapshot();
+        let profiles_changed = match desired {
+            Some(desired) => self.dns_environment.set_profiles(desired),
+            None => self.dns_environment.set_profiles(&DesiredState::empty()),
+        };
+        let mut dns = self
+            .dns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let old_config = dns.config.clone();
+        let restart = dns.config != new_config
+            || dns.server.is_some() != new_config.is_some()
+            || dns.error.is_some();
+        if !restart {
+            return Ok(DnsRollback {
+                changed: profiles_changed,
+                old_config: None,
+                old_profiles,
+            });
+        }
+        if let Some(server) = dns.server.take() {
+            server.shutdown();
+        }
+        if let Some(config) = &new_config {
+            match DnsServer::start(
+                config,
+                Arc::clone(&self.dns_environment)
+                    as Arc<dyn zyri_dns::DnsEnvironment>,
+                observed.cloned(),
+            ) {
+                Ok(server) => {
+                    dns.server = Some(server);
+                    dns.config = Some(config.clone());
+                    dns.error = None;
+                }
+                Err(error) => {
+                    dns.error = Some(error.clone());
+                    self.dns_environment.restore_profiles(old_profiles.clone());
+                    if let Some(old_config) = &old_config {
+                        match DnsServer::start(
+                            old_config,
+                            Arc::clone(&self.dns_environment)
+                                as Arc<dyn zyri_dns::DnsEnvironment>,
+                            observed.cloned(),
+                        ) {
+                            Ok(server) => {
+                                dns.server = Some(server);
+                                dns.config = Some(old_config.clone());
+                            }
+                            Err(restore_error) => {
+                                dns.error = Some(restore_error);
+                            }
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+        } else {
+            dns.config = None;
+            dns.error = None;
+        }
+        Ok(DnsRollback {
+            changed: true,
+            old_config,
+            old_profiles,
+        })
+    }
+
+    #[cfg(all(feature = "dns-cache", feature = "core-network"))]
+    fn rollback_dns(&self, rollback: DnsRollback) {
+        if !rollback.changed {
+            return;
+        }
+        let observed = self.cached_observation();
+        let mut dns = self
+            .dns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(server) = dns.server.take() {
+            server.shutdown();
+        }
+        dns.server = None;
+        dns.config = None;
+        self.dns_environment.restore_profiles(rollback.old_profiles);
+        if let Some(old_config) = rollback.old_config {
+            match DnsServer::start(
+                &old_config,
+                Arc::clone(&self.dns_environment)
+                    as Arc<dyn zyri_dns::DnsEnvironment>,
+                observed,
+            ) {
+                Ok(server) => {
+                    dns.server = Some(server);
+                    dns.config = Some(old_config);
+                }
+                Err(error) => {
+                    dns.error = Some(error);
+                }
+            }
+        }
+    }
+
+    /// Reconciles DNS group paths against a new observed snapshot.
+    #[cfg(all(feature = "dns-cache", feature = "core-network"))]
+    pub(crate) fn reconcile_dns(&self, snapshot: &ObservedSnapshot) {
+        let dns = self
+            .dns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(server) = &dns.server {
+            server.reconcile(Some(snapshot));
+        }
+    }
+
+    /// Reconciles DNS group paths against a new observed snapshot.
+    #[cfg(all(not(feature = "dns-cache"), feature = "core-network"))]
+    pub(crate) fn reconcile_dns(&self, _snapshot: &ObservedSnapshot) {}
+
+    /// Rewrites or restores the resolver file from current facts.
+    #[cfg(feature = "dns-cache")]
+    pub(crate) fn reconcile_resolver(&self) -> Result<(), Error> {
+        let result = self.reconcile_resolver_inner();
+        let mut error = self
+            .resolver_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &result {
+            Ok(()) => *error = None,
+            Err(failure) => *error = Some(failure.clone()),
+        }
+        result
+    }
+
+    /// Rewrites or restores the resolver file from current facts.
+    #[cfg(all(not(feature = "dns-cache"), feature = "core-network"))]
+    pub(crate) fn reconcile_resolver(&self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    #[cfg(feature = "dns-cache")]
+    fn reconcile_resolver_inner(&self) -> Result<(), Error> {
+        let _resolver = self
+            .resolver_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_, desired) = self.show();
+        let Some(desired) = desired else {
+            if self.resolver.is_managed() || self.resolver.has_saved_original()
+            {
+                return self.resolver.restore();
+            }
+            return Ok(());
+        };
+        let Some(resolver) = desired.resolver.as_ref() else {
+            if self.resolver.is_managed() || self.resolver.has_saved_original()
+            {
+                return self.resolver.restore();
+            }
+            return Ok(());
+        };
+        let facts = self.resolver_facts();
+        let cache_bind = if desired
+            .cache
+            .as_ref()
+            .is_some_and(|cache| cache.bind_resolver)
+        {
+            self.dns_resolver_bind_addresses()
+        } else {
+            Vec::new()
+        };
+        let snapshot = ResolverSnapshot::build(resolver, &facts, &cache_bind);
+        self.resolver.apply(&snapshot)?;
+        Ok(())
+    }
+
+    #[cfg(all(feature = "dns-cache", feature = "core-network"))]
+    fn write_resolver_file(&self, desired: &DesiredState) -> Result<(), Error> {
+        let Some(resolver) = desired.resolver.as_ref() else {
+            if self.resolver.is_managed() || self.resolver.has_saved_original()
+            {
+                self.resolver.restore()?;
+            }
+            return Ok(());
+        };
+        let facts = self.resolver_facts();
+        let cache_bind = if desired
+            .cache
+            .as_ref()
+            .is_some_and(|cache| cache.bind_resolver)
+        {
+            self.dns_resolver_bind_addresses()
+        } else {
+            Vec::new()
+        };
+        let snapshot = ResolverSnapshot::build(resolver, &facts, &cache_bind);
+        self.resolver.apply(&snapshot)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "dns-cache")]
+    fn dns_resolver_bind_addresses(&self) -> Vec<std::net::IpAddr> {
+        self.dns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .server
+            .as_ref()
+            .map(DnsServer::resolver_bind_addresses)
+            .unwrap_or_default()
+    }
+
+    /// Stops the DNS cache during daemon shutdown.
+    #[cfg(feature = "dns-cache")]
+    pub(crate) fn shutdown_dns(&self) {
+        let mut dns = self
+            .dns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(server) = dns.server.take() {
+            server.shutdown();
+        }
+        dns.config = None;
+    }
+
+    /// Stops the DNS cache during daemon shutdown.
+    #[cfg(not(feature = "dns-cache"))]
+    pub(crate) fn shutdown_dns(&self) {}
+
+    /// Restores the pre-takeover resolver file during daemon shutdown.
+    #[cfg(feature = "dns-cache")]
+    pub(crate) fn shutdown_resolver(&self) -> Result<(), Error> {
+        let _resolver = self
+            .resolver_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.resolver.is_managed() || self.resolver.has_saved_original() {
+            self.resolver.restore()?;
+        }
+        Ok(())
+    }
+
+    /// Restores the pre-takeover resolver file during daemon shutdown.
+    #[cfg(not(feature = "dns-cache"))]
+    pub(crate) fn shutdown_resolver(&self) -> Result<(), Error> {
+        Ok(())
+    }
+
     /// Validates and enqueues an asynchronous apply transaction.
     pub(crate) fn start_apply(
         self: &Arc<Self>,
@@ -256,6 +761,15 @@ impl ConfigurationService {
         job_deadline_ms: u64,
     ) -> Result<JobDetails, Error> {
         configuration.validate()?;
+        #[cfg(not(feature = "dns-cache"))]
+        if configuration.resolver.is_some() || configuration.cache.is_some() {
+            return Err(Error::new(
+                ErrorCode::UnsupportedCapability,
+                "DNS resolver or cache configuration requires the dns-cache \
+                 feature",
+                Retryability::Never,
+            ));
+        }
         #[cfg(not(feature = "wifi"))]
         if !configuration.wifi.is_empty() {
             return Err(Error::new(
@@ -296,57 +810,41 @@ impl ConfigurationService {
             .name("zyrid-config-reconciler".to_owned())
             .spawn(move || {
                 let mut processed_generation = 0;
+                let mut dns_generation = 0;
                 while !stop.load(Ordering::Acquire) {
-                    if let Some((snapshot, _)) = service.observation.cached()
-                        && snapshot.generation > processed_generation
-                    {
-                        let mut snapshot = snapshot;
-                        let _ = service.reconcile_wifi(&snapshot);
-                        service.overlay_wifi(&mut snapshot);
+                    let mut snapshot = match service
+                        .observation
+                        .wait_for_change(
+                            processed_generation,
+                            RECONCILE_INTERVAL,
+                        ) {
+                        Ok(snapshot) => Some(snapshot),
+                        Err(error) if error.code() == ErrorCode::Timeout => {
+                            service
+                                .observation
+                                .cached()
+                                .map(|(snapshot, _)| snapshot)
+                        }
+                        Err(_) => None,
+                    };
+                    if let Some(snapshot) = snapshot.as_mut() {
+                        let _ = service.reconcile_wifi(snapshot);
+                        service.overlay_wifi(snapshot);
                         let _ = service
-                            .reconcile_boot_activation(&manager, &snapshot);
+                            .reconcile_boot_activation(&manager, snapshot);
                         let _ =
-                            service.reconcile_auto_connect(&manager, &snapshot);
-                        let _ = service.reconcile_dhcp(&manager, &snapshot);
-                        let _ = service.reconcile_ipv6(&manager, &snapshot);
+                            service.reconcile_auto_connect(&manager, snapshot);
+                        let _ = service.reconcile_dhcp(&manager, snapshot);
+                        let _ = service.reconcile_ipv6(&manager, snapshot);
+                        if snapshot.generation > dns_generation {
+                            service.reconcile_dns(snapshot);
+                            dns_generation = snapshot.generation;
+                        }
                         processed_generation = snapshot.generation;
                     }
-                    match service.observation.wait_for_change(
-                        processed_generation,
-                        RECONCILE_INTERVAL,
-                    ) {
-                        Ok(snapshot) => {
-                            let mut snapshot = snapshot;
-                            let _ = service.reconcile_wifi(&snapshot);
-                            service.overlay_wifi(&mut snapshot);
-                            let _ = service
-                                .reconcile_boot_activation(&manager, &snapshot);
-                            let _ = service
-                                .reconcile_auto_connect(&manager, &snapshot);
-                            let _ = service.reconcile_dhcp(&manager, &snapshot);
-                            let _ = service.reconcile_ipv6(&manager, &snapshot);
-                            processed_generation = snapshot.generation;
-                        }
-                        Err(error) if error.code() == ErrorCode::Timeout => {
-                            if let Some((snapshot, _)) =
-                                service.observation.cached()
-                            {
-                                let mut snapshot = snapshot;
-                                let _ = service.reconcile_wifi(&snapshot);
-                                service.overlay_wifi(&mut snapshot);
-                                let _ = service.reconcile_boot_activation(
-                                    &manager, &snapshot,
-                                );
-                                let _ = service.reconcile_auto_connect(
-                                    &manager, &snapshot,
-                                );
-                                let _ =
-                                    service.reconcile_dhcp(&manager, &snapshot);
-                                let _ =
-                                    service.reconcile_ipv6(&manager, &snapshot);
-                            }
-                        }
-                        Err(_) => thread::sleep(RECONCILE_INTERVAL),
+                    let _ = service.reconcile_resolver();
+                    if snapshot.is_none() {
+                        thread::sleep(RECONCILE_INTERVAL);
                     }
                 }
             })
@@ -376,6 +874,18 @@ impl ConfigurationService {
                 .begin_transaction(transaction_id, base_revision, desired)
                 .map_err(|error| with_job(error, context.id()))?;
         }
+        #[cfg(feature = "dns-cache")]
+        let dns_rollback = match self
+            .prepare_dns(Some(desired), Some(&observed))
+        {
+            Ok(rollback) => rollback,
+            Err(error) => {
+                if journal_transaction {
+                    let _ = self.persistence.finish_transaction(transaction_id);
+                }
+                return Err(with_job(error, context.id()));
+            }
+        };
         let adapter = HostAdapter {
             observation: &self.observation,
             executor: &self.executor,
@@ -387,6 +897,10 @@ impl ConfigurationService {
             })
             .map(|_| ())
             .map_err(|error| with_job(error, context.id()));
+        #[cfg(feature = "dns-cache")]
+        if result.is_err() {
+            self.rollback_dns(dns_rollback);
+        }
         if journal_transaction
             && result
                 .as_ref()
@@ -411,6 +925,33 @@ impl ConfigurationService {
             .commit_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        {
+            let state = self
+                .state
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.revision != base_revision {
+                return Err(Error::new(
+                    ErrorCode::Conflict,
+                    format!(
+                        "configuration changed from revision {base_revision} \
+                         to {} while apply was running",
+                        state.revision
+                    ),
+                    Retryability::AfterExternalChange,
+                ));
+            }
+            if state.desired.as_ref() == Some(desired) {
+                return Ok(());
+            }
+        }
+        #[cfg(feature = "dns-cache")]
+        let _resolver = self
+            .resolver_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(feature = "dns-cache")]
+        self.write_resolver_file(desired)?;
         let mut state = self
             .state
             .write()
@@ -444,6 +985,8 @@ impl ConfigurationService {
         state.revision = revision;
         state.desired = Some(desired.clone());
         drop(state);
+        #[cfg(feature = "dns-cache")]
+        self.dns_environment.set_profiles(desired);
         let _ = self.persistence.finish_transaction(transaction_id);
         let mut boot = self
             .boot
@@ -4432,12 +4975,31 @@ mod tests {
         (store, path)
     }
 
+    fn configuration(
+        observation: Arc<ObservationService>,
+        persistence: Arc<PersistenceStore>,
+    ) -> Arc<ConfigurationService> {
+        let sequence = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let resolver = std::env::temp_dir().join(format!(
+            "zyri-configuration-resolv-{}-{sequence}.conf",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&resolver);
+        Arc::new(ConfigurationService::new(
+            observation,
+            persistence,
+            None,
+            resolver,
+            &std::env::temp_dir(),
+        ))
+    }
+
     #[test]
     fn show_config_is_empty_before_first_commit() {
         let observation =
             Arc::new(ObservationService::start().expect("observer"));
         let (persistence, path) = persistence();
-        let service = ConfigurationService::new(observation, persistence, None);
+        let service = configuration(observation, persistence);
         assert_eq!(service.show(), (0, None));
         assert!(service.summary().contains("no desired"));
         fs::remove_dir_all(path).expect("remove state directory");
@@ -4448,8 +5010,7 @@ mod tests {
         let observation =
             Arc::new(ObservationService::start().expect("observer"));
         let (persistence, path) = persistence();
-        let service =
-            Arc::new(ConfigurationService::new(observation, persistence, None));
+        let service = configuration(observation, persistence);
         let manager = Arc::new(JobManager::new(JobManagerConfig::default()));
         let mut invalid = DesiredState::empty();
         invalid.version = 99;
@@ -4467,8 +5028,7 @@ mod tests {
         let observation =
             Arc::new(ObservationService::start().expect("observer"));
         let (persistence, path) = persistence();
-        let service =
-            Arc::new(ConfigurationService::new(observation, persistence, None));
+        let service = configuration(observation, persistence);
         let manager = Arc::new(JobManager::new(JobManagerConfig::default()));
         let error = service
             .start_apply(&manager, DesiredState::empty(), 2_000)
@@ -4483,7 +5043,7 @@ mod tests {
         let observation =
             Arc::new(ObservationService::start().expect("observer"));
         let (persistence, path) = persistence();
-        let service = ConfigurationService::new(observation, persistence, None);
+        let service = configuration(observation, persistence);
         let desired = DesiredState::empty();
         service
             .commit_apply(0, &desired, 1)
@@ -4557,6 +5117,8 @@ mod tests {
             }],
             routes: Vec::new(),
             rules: Vec::new(),
+            resolver: None,
+            cache: None,
         };
         let (store, _) = PersistenceStore::open(
             path.clone(),
@@ -4583,6 +5145,8 @@ mod tests {
             observation,
             persistence,
             loaded,
+            std::env::temp_dir().join("zyri-configuration-loaded-resolv.conf"),
+            &std::env::temp_dir(),
         ));
         let manager = Arc::new(JobManager::new(JobManagerConfig::default()));
         let namespace = NetworkNamespaceId::new(1, 2);
@@ -4667,11 +5231,7 @@ mod tests {
         let (persistence, path) = persistence();
         let observation =
             Arc::new(ObservationService::start().expect("observer"));
-        let service = Arc::new(ConfigurationService::new(
-            observation,
-            Arc::clone(&persistence),
-            None,
-        ));
+        let service = configuration(observation, Arc::clone(&persistence));
         let desired = DesiredState {
             version: DESIRED_STATE_VERSION,
             wifi: Vec::new(),
@@ -4689,6 +5249,8 @@ mod tests {
             }],
             routes: Vec::new(),
             rules: Vec::new(),
+            resolver: None,
+            cache: None,
         };
         service
             .commit_apply(0, &desired, 1)

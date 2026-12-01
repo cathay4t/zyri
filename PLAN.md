@@ -793,8 +793,8 @@ execution priority; detailed sections below remain ordered by ID.
 | P0 | M08 | DHCPv4 lifecycle | M04, M05 | Complete |
 | P0 | M09 | IPv6 lifecycle | M08 | Complete |
 | P0 | M10 | Wi-Fi through shuli | M03, M08, M09 | Complete |
-| P0 | M11 | Resolver-file ownership | M08, M09 | Planned |
-| P0 | M12 | UDP/TCP DNS cache | M11 | Planned |
+| P0 | M11 | Resolver-file ownership | M08, M09 | Complete |
+| P0 | M12 | UDP/TCP DNS cache | M11 | Complete |
 | P0 | M16 | Core feature isolation and embedded builds | M08-M12 | Planned |
 | P0 | M17 | Core release hardening and privilege reduction | M16 | Planned |
 | P1 | M06 | Virtual L2 interfaces | M04, M05 | Planned |
@@ -1932,7 +1932,7 @@ From the `dev` host, run the complete Rust 1.96 gate:
 
 ```console
 cd /home/fge/Source/zyri
-rustup run 1.96 make check
+rustup run stable make check
 ```
 
 The M05 suite covers write interruption at every atomic stage, concurrent
@@ -2032,7 +2032,7 @@ From the `dev` host, run the complete Rust 1.96 gate:
 
 ```console
 cd /home/fge/Source/zyri
-rustup run 1.96 make check
+rustup run stable make check
 ```
 
 The M08 suite covers packet option and domain-search parsing, classless route
@@ -2155,6 +2155,190 @@ sudo cargo test --package zyri-wifi --test wifi_live \
 It covers wrong-password rejection, corrected WPA2 credentials, AP loss and
 reappearance, hidden WPA3, open networks, and configuration updates through
 the same long-lived worker.
+
+### M11 - Resolver-File Ownership (2026-12-01)
+
+Implemented outcomes:
+
+- Added a `resolver` desired-state section with static nameservers, search
+  domains, and resolver options. Its presence means Zyri owns the configured
+  resolver file; absence disables ownership.
+- Added atomic resolver-file replacement through a same-directory temporary
+  file, file `fsync`, rename, and parent-directory `fsync`. A symlinked
+  resolver path is replaced by a regular Zyri-owned file rather than its
+  target being modified.
+- Added a durable pre-takeover snapshot in the private state directory. File
+  content and mode and symlink targets are captured once when Zyri first takes
+  ownership. Disabling resolver management, applying a configuration without
+  a resolver section, or gracefully stopping `zyrid` restores that saved
+  state. If the path did not exist before takeover, the owned file is
+  removed. A foreign replacement is never overwritten or removed.
+- Generated content contains only the selected desired resolver state:
+  static servers plus DHCPv4, DHCPv6, and RA facts in stable order, search
+  domains, and options. Dynamic facts are deduplicated against static entries.
+  Dynamic search domains are canonicalized and validated before rendering, so
+  DHCP or RA data cannot inject arbitrary lines into the resolver file.
+  Search lines are truncated to the traditional six-domain and 256-byte
+  glibc limits.
+- The resolver file writer is serialized against the reconciler and the
+  transaction commit path, so a status reconcile cannot re-install an old
+  resolver state between a commit's file replacement and its in-memory state
+  update. The daemon binds its control socket before taking over the resolver
+  file and restores the saved state on both graceful shutdown and drop.
+- When the DNS cache binds port 53, the resolver file uses the cache listener
+  instead of upstream servers. With the cache disabled, the same file is
+  regenerated from the configured static and learned servers.
+- Added resolver-file ownership status with the managed path and the latest
+  replacement or restore error.
+- Bumped the model and protocol contracts to version 8.
+
+Important deviations:
+
+- The restore policy is to restore the exact pre-takeover path state captured
+  by Zyri. This is a defined rollback policy and does not merge or coordinate
+  entries from another running resolver manager.
+- Cache-bind resolver entries are only generated when the cache listens on
+  port 53. `resolv.conf` has no port syntax, so a cache on a non-standard port
+  is not advertised through the resolver file.
+
+Known limitations and deferred work:
+
+- `/etc/hosts` integration remains deferred.
+- DNSSEC validation remains outside resolver-file ownership and the cache.
+
+Relevant tests and how to rerun them:
+
+```console
+cd /home/fge/Source/zyri
+cargo test -p zyri-dns
+cargo test -p zyrid --no-default-features \
+  --features core-network,dns-cache --test dns -- --nocapture
+```
+
+The DNS integration test replaces a resolver symlink, verifies the exact
+generated content, disables ownership and checks symlink restoration, enables
+the cache and checks that the resolver file points at it, disables the cache
+while retaining ownership, and verifies graceful-shutdown restoration.
+
+### M12 - UDP/TCP DNS Cache (2026-12-01)
+
+Implemented outcomes:
+
+- Added an embedded UDP and TCP DNS caching server with no TLS, HTTP, or
+  certificate dependencies. The cache uses a focused in-crate wire-format
+  walker instead of adding the `mudz` server dependency; the `mudz` cache is
+  globally keyed and cannot flush one configured group without restarting the
+  whole resolver.
+- UDP and TCP listeners use bounded worker queues and bounded concurrent TCP
+  connections. Malformed packets are dropped without terminating `zyrid`, and
+  parse failures are panic-isolated in the request workers.
+- Added transparent forwarding, UDP-to-TCP retry on truncated upstream
+  replies, client payload-size enforcement, and truncated-response generation
+  for oversized UDP replies. A TCP client receives the complete answer.
+- Added positive and negative caching. Positive entries use the minimum TTL
+  across stored records. NXDOMAIN and NODATA entries use the SOA minimum and
+  are not cached without an SOA. TTL zero responses are not cached. Cache hits
+  decrement every stored TTL and rewrite the request ID and RD flag.
+- Added EDNS OPT parsing and per-client OPT acknowledgement synthesis. OPT
+  pseudo-records are stripped before storage and never age as DNS records.
+  Queries and responses carrying cache-sensitive EDNS options such as COOKIE,
+  ECS, or other non-padding options bypass the cache.
+- Added deterministic bounded eviction (LRU, then insertion sequence, then
+  lexical key), a configurable entry budget, a configurable byte budget so a
+  small number of large responses cannot exhaust memory, group-scoped cache
+  flushing, and cache statistics including retained bytes.
+- Added longest-suffix domain group matching with label-aligned comparison,
+  explicit default-group routing, overlapping groups, and stable group IDs.
+- Added upstream configuration with optional interface-profile binding,
+  firewall mark, and port. Interface binding uses `SO_BINDTODEVICE`; route
+  selection uses the configured mark and the kernel policy-rule lookup.
+- Added `RTM_GETROUTE`-based route-path fingerprints with strict netlink
+  checking. Fingerprints include address family, selected table, output link
+  incarnation, preferred source, gateway, priority when the kernel returns it,
+  and route type. Link or interface removal is represented as an unreachable
+  path so it flushes changed groups.
+- Added group-scoped path generations. A changed fingerprint increments only
+  that group's generation, flushes only its entries, and clears its upstream
+  failure cooldown. Unchanged fingerprints do not flush. Groups are marked
+  dirty during probing so stale entries are not served; in-flight responses
+  spanning a generation change are returned to their waiter but are not
+  inserted into the new generation's cache.
+- Added bounded upstream failure backoff with recovery after the cooldown,
+  per-upstream error status, and a synthesized SERVFAIL response when no
+  upstream is usable. TCP upstream connect, read, and write operations use
+  absolute deadlines so a blackholed or slow peer cannot exceed the query
+  budget.
+- Added `dns_cache` cache status to the control API, including listeners,
+  counters, group generations, dirty state, upstream paths, failures, and
+  retry times.
+- Wired cache lifecycle into apply transactions: a new cache is bound as part
+  of apply preparation, a failed apply rolls the previous cache back, bind
+  conflicts fail the apply with an `already_exists` error naming the address,
+  and disabling the cache leaves the configured resolver state active.
+
+Important deviations:
+
+- The implementation does not use `mudz`. This avoids pulling its Tokio-based
+  server, DoH/DoT feature stack, and globally keyed cache into `zyri-dns`.
+  The plan permits an alternative single codec.
+- Upstream route metrics are included only when the kernel route lookup
+  returns `RTA_PRIORITY`; IPv4 `RTM_GETROUTE` normally omits it. The selected
+  table, output link incarnation, source, gateway, and route type are always
+  included.
+- `Command::Apply.configuration` is boxed to keep the protocol enum bounded.
+  Its JSON wire shape is unchanged.
+- The DNS cache is only advertised in the resolver file when it can bind port
+  53. A configured non-standard port still serves queries but is not written
+  to `resolv.conf`.
+- EDNS options such as EDE are not cached; responses with an extended RCODE
+  are forwarded but not cached. OPT is acknowledged per client.
+
+Known limitations and deferred work:
+
+- `/etc/hosts` loading is deferred.
+- DNSSEC validation, DNS-over-TLS, and DNS-over-HTTPS remain out of scope.
+- Cache persistence across daemon restart is not implemented.
+- A standalone libFuzzer/cargo-fuzz target is deferred; deterministic packet
+  mutation coverage runs in the `zyri-dns` unit suite.
+- The live route test covers route replacement, policy-rule changes,
+  unrelated-route stability, source changes, and interface-down path changes.
+  The cache-flush behavior for those paths is covered with a deterministic
+  fake environment in the server unit tests.
+- Route probes open a short-lived rtnetlink connection per upstream on each
+  observed snapshot generation. A dedicated long-lived probe worker is a
+  future performance optimization.
+
+Relevant tests and how to rerun them:
+
+```console
+cd /home/fge/Source/zyri
+cargo test -p zyri-dns
+cargo test -p zyri-linux --features dns-cache
+cargo test -p zyrid --no-default-features \
+  --features core-network,dns-cache --test dns -- --nocapture
+sudo cargo test -p zyri-linux --features dns-cache \
+  --test dns_route_live -- --ignored --nocapture
+```
+
+The unit suite covers cache hit, expiry, deterministic eviction, disabled
+cache, NXDOMAIN and NODATA TTLs, TTL zero, EDNS stripping and acknowledgement,
+truncated UDP retry over TCP, longest-suffix and overlapping groups,
+group-scoped path invalidation, in-flight responses spanning a generation
+change, signed-packet cache bypass, upstream backoff recovery, malformed
+packet fuzzing, resolver symlink and permission cases, atomic replacement
+semantics, and resolver restore behavior.
+
+The ignored live route test creates dummy interfaces in a private network
+namespace and verifies that route replacement, a more-specific policy rule,
+an unrelated route, a preferred-source change, and interface down each alter
+the fingerprint only when the selected path changes.
+
+The complete gate from the `dev` host is:
+
+```console
+cd /home/fge/Source/zyri
+rustup run stable make check
+```
 
 ## First Release Scope
 

@@ -73,6 +73,7 @@ impl RunningDaemon {
             DaemonConfig {
                 socket_path: socket.clone(),
                 state_directory,
+                resolver_path: directory.path.join("resolv.conf"),
                 restore_policy: zyri_proto::RestorePolicy::Degraded,
                 job_workers: 2,
                 job_queue_capacity: 8,

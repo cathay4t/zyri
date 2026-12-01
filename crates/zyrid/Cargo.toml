@@ -23,7 +23,7 @@ full = [
 ]
 core-network = ["dep:zyri-engine", "dep:zyri-linux"]
 wifi = ["dep:zyri-wifi"]
-dns-cache = ["dep:zyri-dns"]
+dns-cache = ["dep:zyri-dns", "zyri-linux?/dns-cache"]
 ovs = ["dep:zyri-ovs"]
 macsec = ["dep:zyri-macsec"]
 ipsec = ["dep:zyri-ipsec"]

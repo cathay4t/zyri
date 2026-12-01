@@ -23,7 +23,7 @@ FEATURES = [
 FEATURE_DEPENDENCIES = {
     "core-network": ["dep:zyri-engine", "dep:zyri-linux"],
     "wifi": ["dep:zyri-wifi"],
-    "dns-cache": ["dep:zyri-dns"],
+    "dns-cache": ["dep:zyri-dns", "zyri-linux?/dns-cache"],
     "ovs": ["dep:zyri-ovs"],
     "macsec": ["dep:zyri-macsec"],
     "ipsec": ["dep:zyri-ipsec"],
@@ -126,7 +126,7 @@ def validate_runtime_contracts():
         default_daemon
         == (
             f"zyrid {PACKAGE_VERSION} "
-            "(protocol 7, model 7; "
+            "(protocol 8, model 8; "
             "core-network,wifi,dns-cache,ovs,macsec,ipsec)"
         ),
         f"unexpected default zyrid output: {default_daemon!r}",
@@ -146,7 +146,7 @@ def validate_runtime_contracts():
         empty_daemon
         == (
             f"zyrid {PACKAGE_VERSION} "
-            "(protocol 7, model 7; no optional features)"
+            "(protocol 8, model 8; no optional features)"
         ),
         f"unexpected empty zyrid output: {empty_daemon!r}",
     )
@@ -167,7 +167,7 @@ def validate_runtime_contracts():
         embedded_daemon
         == (
             f"zyrid {PACKAGE_VERSION} "
-            "(protocol 7, model 7; core-network,wifi,dns-cache)"
+            "(protocol 8, model 8; core-network,wifi,dns-cache)"
         ),
         f"unexpected embedded zyrid output: {embedded_daemon!r}",
     )
@@ -182,7 +182,7 @@ def validate_runtime_contracts():
         "--version",
     )
     require(
-        cli == f"zyri {PACKAGE_VERSION} (protocol 7, model 7)",
+        cli == f"zyri {PACKAGE_VERSION} (protocol 8, model 8)",
         f"unexpected zyri output: {cli!r}",
     )
 

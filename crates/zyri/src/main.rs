@@ -243,7 +243,7 @@ fn parse_apply_command(
         })?;
     Ok((
         Command::Apply {
-            configuration,
+            configuration: Box::new(configuration),
             job_deadline_ms,
         },
         wait.then_some(job_deadline_ms),

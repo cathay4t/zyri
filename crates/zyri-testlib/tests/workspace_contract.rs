@@ -137,7 +137,10 @@ fn daemon_feature_contract_is_complete() {
         json!(["dep:zyri-engine", "dep:zyri-linux"])
     );
     assert_eq!(daemon["features"]["wifi"], json!(["dep:zyri-wifi"]));
-    assert_eq!(daemon["features"]["dns-cache"], json!(["dep:zyri-dns"]));
+    assert_eq!(
+        daemon["features"]["dns-cache"],
+        json!(["dep:zyri-dns", "zyri-linux?/dns-cache"])
+    );
     assert_eq!(daemon["features"]["ovs"], json!(["dep:zyri-ovs"]));
     assert_eq!(daemon["features"]["macsec"], json!(["dep:zyri-macsec"]));
     assert_eq!(daemon["features"]["ipsec"], json!(["dep:zyri-ipsec"]));

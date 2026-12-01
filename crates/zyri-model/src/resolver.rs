@@ -5,7 +5,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{DhcpLease4, DhcpLease6, LinkId, RouterAdvertisementFacts};
+use crate::{DhcpLease4, DhcpLease6, Error, LinkId, RouterAdvertisementFacts};
 
 /// Configuration source that supplied resolver facts.
 #[derive(
@@ -268,6 +268,18 @@ fn insert_domain(
 #[must_use]
 pub fn ipv6_resolver_address(value: Ipv6Addr) -> IpAddr {
     IpAddr::V6(value)
+}
+
+/// Non-secret resolver-file ownership status.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolverStatus {
+    /// Whether Zyri currently owns the resolver file.
+    pub managed: bool,
+    /// Managed resolver path.
+    pub path: String,
+    /// Latest replacement or restore error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<Error>,
 }
 
 #[cfg(test)]

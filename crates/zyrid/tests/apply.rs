@@ -362,6 +362,8 @@ fn configuration() -> DesiredState {
             fwmark: None,
             fwmask: None,
         }],
+        resolver: None,
+        cache: None,
     }
 }
 
@@ -369,7 +371,7 @@ fn start_apply(client: &mut Client, configuration: DesiredState) -> JobId {
     match execute(
         client,
         Command::Apply {
-            configuration,
+            configuration: Box::new(configuration),
             job_deadline_ms: 30_000,
         },
     ) {

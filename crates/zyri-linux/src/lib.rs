@@ -2,11 +2,15 @@
 //! Linux host integration boundary.
 
 mod dhcp;
+#[cfg(feature = "dns-cache")]
+mod dns_probe;
 mod executor;
 mod ipv6;
 mod observer;
 
 pub use dhcp::{Dhcp4Client, Dhcp4ExchangeRequest};
+#[cfg(feature = "dns-cache")]
+pub use dns_probe::lookup_route_path;
 pub use executor::NetworkExecutor;
 pub use ipv6::{
     Dhcp6Client, Dhcp6ExchangeRequest, Ipv6Host, RaClient, RaSolicitRequest,

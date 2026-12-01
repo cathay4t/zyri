@@ -8,4 +8,8 @@ license.workspace = true
 publish = false
 
 [dependencies]
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
 zyri-model.workspace = true

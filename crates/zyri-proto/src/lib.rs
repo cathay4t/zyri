@@ -10,13 +10,14 @@ use serde::{
     Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned,
 };
 use zyri_model::{
-    ContractVersion, DesiredState, DhcpLease4, DhcpLease6, Error, ErrorCode,
-    LinkId, ObservationHealth, ObservedSnapshot, ResolverFacts, Retryability,
-    RouterAdvertisementFacts, WifiLinkState, WifiObserved, WifiRfkillState,
+    ContractVersion, DesiredState, DhcpLease4, DhcpLease6, DnsCacheStatus,
+    Error, ErrorCode, LinkId, ObservationHealth, ObservedSnapshot,
+    ResolverFacts, ResolverStatus, Retryability, RouterAdvertisementFacts,
+    WifiLinkState, WifiObserved, WifiRfkillState,
 };
 
 /// Version of the wire protocol. It is independent of the model version.
-pub const PROTOCOL_VERSION: u16 = 7;
+pub const PROTOCOL_VERSION: u16 = 8;
 
 /// Default control socket used by both binaries.
 pub const DEFAULT_SOCKET_PATH: &str = "/run/zyri/zyri.sock";
@@ -226,7 +227,7 @@ pub enum Command {
     },
     /// Validates and applies a complete desired configuration asynchronously.
     Apply {
-        configuration: DesiredState,
+        configuration: Box<DesiredState>,
         job_deadline_ms: u64,
     },
     /// Returns the current durable desired configuration.
@@ -668,6 +669,8 @@ pub struct Status {
     pub ipv6: Ipv6Status,
     pub wifi: WifiStatus,
     pub resolver: ResolverFacts,
+    pub resolver_file: ResolverStatus,
+    pub dns_cache: DnsCacheStatus,
     pub observed: Option<ObservedSnapshot>,
     pub observation: Option<ObservationHealth>,
 }
@@ -1134,7 +1137,7 @@ mod tests {
             request_id: RequestId::new(8),
             deadline_ms: 500,
             command: super::Command::Apply {
-                configuration: zyri_model::DesiredState::empty(),
+                configuration: Box::new(zyri_model::DesiredState::empty()),
                 job_deadline_ms: 30_000,
             },
         };
