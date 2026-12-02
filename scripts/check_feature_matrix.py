@@ -378,17 +378,8 @@ def validate_end_to_end_commands(data):
                 "jobs response",
             )
 
-            config_path = Path(temporary) / "empty-config.json"
-            config_path.write_text(
-                json.dumps(
-                    {
-                        "version": 1,
-                        "profiles": [],
-                        "routes": [],
-                        "rules": [],
-                    }
-                )
-            )
+            config_path = Path(temporary) / "empty-config.yml"
+            config_path.write_text("version: 1\ninterfaces: []\n")
             apply_arguments = [
                 str(cli_binary),
                 "--socket",
@@ -435,16 +426,27 @@ def validate_end_to_end_commands(data):
                     applied["job"]["state"] == "succeeded",
                     "empty apply must succeed",
                 )
-                shown = json_command(
-                    str(cli_binary), socket, "show", "--config"
+                shown = subprocess.run(
+                    [
+                        str(cli_binary),
+                        "--socket",
+                        socket,
+                        "show",
+                        "--config",
+                    ],
+                    cwd=ROOT,
+                    check=True,
+                    text=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=5,
+                ).stdout
+                require(
+                    "version: 1" in shown,
+                    "show configuration did not emit YAML",
                 )
                 require(
-                    shown["kind"] == "desired_configuration",
-                    "show configuration response kind",
-                )
-                require(
-                    shown["revision"] == 1
-                    and shown["configuration"]["profiles"] == [],
+                    "interfaces: []" in shown,
                     "show configuration did not report committed state",
                 )
             else:

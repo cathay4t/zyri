@@ -9,7 +9,7 @@ use std::{
 };
 
 use zyri_client::Client;
-use zyri_model::{DesiredState, Error, ErrorCode, Retryability};
+use zyri_model::{Error, ErrorCode, Retryability};
 use zyri_proto::{
     Command, DEFAULT_REQUEST_DEADLINE_MS, JobId, JobState, MAX_FRAME_BYTES,
     MAX_REQUEST_DEADLINE_MS, ReplyPayload,
@@ -85,6 +85,21 @@ fn run() -> Result<(), Error> {
             print!("{}", zyri_proto::network_state_to_yaml(&state)?);
             Ok(())
         }
+        OutputMode::ShowConfig => {
+            let ReplyPayload::DesiredConfiguration { configuration, .. } =
+                payload
+            else {
+                return Err(invalid_argument(
+                    "daemon returned an unexpected configuration reply",
+                ));
+            };
+            let state = configuration.map_or_else(
+                zyri_proto::NetworkState::empty,
+                |configuration| *configuration,
+            );
+            print!("{}", zyri_proto::network_state_to_yaml(&state)?);
+            Ok(())
+        }
         OutputMode::WifiScan { yaml } => {
             let ReplyPayload::WifiScan {
                 results,
@@ -151,6 +166,7 @@ struct Options {
 enum OutputMode {
     Json,
     ShowRunning,
+    ShowConfig,
     WifiScan { yaml: bool },
     WifiControl,
     WifiConnect,
@@ -330,16 +346,15 @@ fn parse_apply_command(
     let bytes = fs::read(&file).map_err(|error| {
         Error::from_io(format!("read configuration {}", file.display()), &error)
     })?;
-    let configuration: DesiredState =
-        zyri_proto::from_json(&bytes).map_err(|error| {
-            invalid_argument(format!(
-                "invalid configuration {}: {error}",
-                file.display()
-            ))
-        })?;
+    let configuration = String::from_utf8(bytes).map_err(|error| {
+        invalid_argument(format!(
+            "configuration {} is not UTF-8 YAML: {error}",
+            file.display()
+        ))
+    })?;
     Ok((
         Command::Apply {
-            configuration: Box::new(configuration),
+            configuration,
             job_deadline_ms,
         },
         wait.then_some(job_deadline_ms),
@@ -391,7 +406,7 @@ fn parse_show_command(
     {
         Some(value) if value == "--config" => {
             require_no_arguments(args)?;
-            Ok((Command::ShowConfig, OutputMode::Json))
+            Ok((Command::ShowConfig, OutputMode::ShowConfig))
         }
         Some(value) if value == "--running" => {
             require_no_arguments(args)?;
@@ -659,10 +674,10 @@ fn print_help() {
          queried status\ncapabilities               Show compiled and API \
          capabilities\njobs                       List jobs\njob status \
          [--wait] ID     Show job status or wait for completion\napply --file \
-         PATH [--wait] [--job-timeout-ms N]\nApply a JSON desired \
+         PATH [--wait] [--job-timeout-ms N]\nApply a YAML network \
          configuration (root)\nshow [--running]           Show running \
-         network state as YAML\nshow --config              Show the current \
-         durable configuration\nwifi                       Dump cached Wi-Fi \
+         network state as YAML\nshow --config              Show durable \
+         configuration as YAML\nwifi                       Dump cached Wi-Fi \
          scan results\nwifi scan [IFACE] [-y] [--with-hidden SSID]\nActively \
          scan Wi-Fi networks (root)\nwifi connect SSID [--no-pass] \
          [--hidden]\nConnect Wi-Fi (root)\nwifi off|on                Disable \
@@ -697,10 +712,10 @@ mod tests {
     }
 
     #[test]
-    fn show_config_keeps_json_output() {
+    fn show_config_uses_yaml_output() {
         let options = options(&["show", "--config"]);
         assert_eq!(options.command, Command::ShowConfig);
-        assert_eq!(options.output_mode, OutputMode::Json);
+        assert_eq!(options.output_mode, OutputMode::ShowConfig);
     }
 
     #[test]

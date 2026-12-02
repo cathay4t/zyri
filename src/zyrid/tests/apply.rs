@@ -15,7 +15,8 @@ use zyri_model::{
     IpFamily, IpPrefix, LinkSelector, StaticRoute, StaticRule,
 };
 use zyri_proto::{
-    Command, JobId, JobState, PersistenceSource, ReplyPayload, RestorePolicy,
+    Command, JobId, JobState, NetworkState, PersistenceSource, ReplyPayload,
+    RestorePolicy,
 };
 use zyrid::{Daemon, DaemonConfig};
 
@@ -81,7 +82,7 @@ fn apply_is_transactional_and_idempotent() {
         panic!("unexpected configuration reply");
     };
     assert_eq!(revision, 1);
-    assert_eq!(shown, desired);
+    assert_eq!(shown, Box::new(NetworkState::from_desired(&desired)));
 
     let repeated = start_apply(&mut client, desired.clone());
     let repeated = wait_for_job(&mut client, repeated);
@@ -155,10 +156,10 @@ fn apply_is_transactional_and_idempotent() {
         panic!("restarted daemon did not load configured state");
     };
     assert_eq!(revision, 1);
-    assert_eq!(restored, desired);
+    assert_eq!(restored, Box::new(NetworkState::from_desired(&desired)));
     wait_for_restored_state(&mut client);
     assert!(
-        !state_directory.join("pending/transaction-99.json").exists(),
+        !state_directory.join("pending/transaction-99.yml").exists(),
         "completed recovery journal was not removed"
     );
 
@@ -259,14 +260,21 @@ fn add_stale_transaction_state() {
 }
 
 fn write_pending_transaction(state_directory: &Path, target: &DesiredState) {
-    let path = state_directory.join("pending/transaction-99.json");
-    let pending = serde_json::json!({
-        "format_version": 1,
-        "transaction_id": 99,
-        "base_revision": 1,
-        "target": target,
-    });
-    fs::write(&path, serde_json::to_vec(&pending).expect("pending JSON"))
+    let path = state_directory.join("pending/transaction-99.yml");
+    #[derive(serde::Serialize)]
+    struct Pending<'a> {
+        format_version: u16,
+        transaction_id: u64,
+        base_revision: u64,
+        target: &'a DesiredState,
+    }
+    let pending = Pending {
+        format_version: 1,
+        transaction_id: 99,
+        base_revision: 1,
+        target,
+    };
+    fs::write(&path, zyri_proto::to_yaml(&pending).expect("pending YAML"))
         .expect("write pending transaction");
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))
         .expect("set pending transaction permissions");
@@ -371,7 +379,10 @@ fn start_apply(client: &mut Client, configuration: DesiredState) -> JobId {
     match execute(
         client,
         Command::Apply {
-            configuration: Box::new(configuration),
+            configuration: zyri_proto::to_yaml(&NetworkState::from_desired(
+                &configuration,
+            ))
+            .expect("configuration YAML"),
             job_deadline_ms: 30_000,
         },
     ) {

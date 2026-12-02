@@ -180,7 +180,7 @@ mod tests {
                 job_deadline_ms: 100,
             },
             Command::Apply {
-                configuration: Box::new(zyri_model::DesiredState::empty()),
+                configuration: String::new(),
                 job_deadline_ms: 100,
             },
             Command::WifiScan {
@@ -227,7 +227,7 @@ mod tests {
                 job_deadline_ms: 100,
             },
             Command::Apply {
-                configuration: Box::new(zyri_model::DesiredState::empty()),
+                configuration: String::new(),
                 job_deadline_ms: 100,
             },
             Command::ShowConfig,

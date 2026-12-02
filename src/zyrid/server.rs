@@ -672,7 +672,7 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
             .start_control_job(stage_delay_ms, job_deadline_ms)
             .map(|job| ReplyPayload::Job { job }),
         Command::Apply {
-            configuration: desired,
+            configuration: configuration_yaml,
             job_deadline_ms,
         } => {
             if !policy.privileged {
@@ -684,9 +684,38 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
                 )
                 .with_context(ErrorContext::default().with_operation("apply")))
             } else {
-                configuration
-                    .start_apply(manager, *desired, job_deadline_ms)
-                    .map(|job| ReplyPayload::Job { job })
+                let network_state: zyri_proto::NetworkState =
+                    match zyri_proto::from_yaml(configuration_yaml.as_bytes()) {
+                        Ok(configuration) => configuration,
+                        Err(error) => {
+                            return Reply::error(
+                                request_id,
+                                invalid_request(format!(
+                                    "invalid YAML configuration: {error}"
+                                )),
+                            );
+                        }
+                    };
+                let mut observed = match observation.cached() {
+                    Some((snapshot, _)) => snapshot,
+                    None => {
+                        let remaining = request_deadline
+                            .saturating_duration_since(Instant::now());
+                        match observation.fresh(remaining) {
+                            Ok((snapshot, _)) => snapshot,
+                            Err(error) => {
+                                return Reply::error(request_id, error);
+                            }
+                        }
+                    }
+                };
+                configuration.overlay_wifi(&mut observed);
+                match network_state.to_desired(Some(&observed)) {
+                    Ok(desired) => configuration
+                        .start_apply(manager, desired, job_deadline_ms)
+                        .map(|job| ReplyPayload::Job { job }),
+                    Err(error) => Err(error),
+                }
             }
         }
         Command::ShowConfig => {
@@ -696,7 +725,8 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
                 configuration: visible_configuration(
                     peer.is_root(),
                     configuration,
-                ),
+                )
+                .map(Box::new),
             })
         }
         Command::ShowRunning => {
@@ -714,6 +744,8 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
                 configuration.running_dns_resolver().map(|running| {
                     zyri_proto::NetworkDnsResolver {
                         running: Some(running),
+                        config: None,
+                        cache: None,
                     }
                 });
             Ok(ReplyPayload::RunningState {
@@ -876,12 +908,15 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
 fn visible_configuration(
     root: bool,
     configuration: Option<zyri_model::DesiredState>,
-) -> Option<zyri_model::DesiredState> {
-    if root {
-        configuration
-    } else {
-        configuration.map(|configuration| configuration.redacted())
-    }
+) -> Option<zyri_proto::NetworkState> {
+    configuration.map(|configuration| {
+        let configuration = if root {
+            configuration
+        } else {
+            configuration.redacted()
+        };
+        zyri_proto::NetworkState::from_desired(&configuration)
+    })
 }
 
 fn request_timeout(operation: &str) -> Error {
@@ -1172,14 +1207,21 @@ mod tests {
         };
         let root = visible_configuration(true, Some(desired.clone()))
             .expect("root configuration");
-        assert_eq!(
-            root.wifi[0].networks[0].password.as_deref(),
-            Some("correct horse")
-        );
+        let root_wifi = root
+            .interfaces
+            .iter()
+            .find_map(|interface| interface.wifi.as_ref())
+            .expect("root Wi-Fi configuration");
+        assert_eq!(root_wifi.password.as_deref(), Some("correct horse"));
         let unprivileged = visible_configuration(false, Some(desired))
             .expect("non-root configuration");
+        let unprivileged_wifi = unprivileged
+            .interfaces
+            .iter()
+            .find_map(|interface| interface.wifi.as_ref())
+            .expect("non-root Wi-Fi configuration");
         assert_eq!(
-            unprivileged.wifi[0].networks[0].password.as_deref(),
+            unprivileged_wifi.password.as_deref(),
             Some(zyri_model::REDACTED_WIFI_SECRET)
         );
     }

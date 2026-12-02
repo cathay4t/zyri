@@ -5,8 +5,8 @@
     "zyrid-embedded": 109
   },
   "release_binary_bytes": {
-    "zyri": 3670016,
-    "zyrid-default": 12582912,
-    "zyrid-embedded": 12582912
+    "zyri": 4194304,
+    "zyrid-default": 14680064,
+    "zyrid-embedded": 14680064
   }
 }

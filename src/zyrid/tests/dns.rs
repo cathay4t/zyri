@@ -21,7 +21,7 @@ use zyri_model::{
     DnsUpstreamDesired, InterfaceKind, InterfaceProfile, LinkSelector,
     ResolverDesired,
 };
-use zyri_proto::{Command, JobState, ReplyPayload};
+use zyri_proto::{Command, JobState, NetworkState, ReplyPayload};
 use zyrid::{Daemon, DaemonConfig};
 
 const CHILD_ENV: &str = "ZYRI_M12_DNS_CHILD";
@@ -191,7 +191,10 @@ fn apply(client: &mut Client, desired: DesiredState) {
     let job = match client
         .execute(
             Command::Apply {
-                configuration: Box::new(desired),
+                configuration: zyri_proto::to_yaml(
+                    &NetworkState::from_desired(&desired),
+                )
+                .expect("configuration YAML"),
                 job_deadline_ms: 30_000,
             },
             30_000,

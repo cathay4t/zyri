@@ -24,13 +24,13 @@ use zyri_proto::{
 
 const STATE_FORMAT_VERSION: u16 = 1;
 const MAX_STATE_FILE_BYTES: u64 = 1024 * 1024;
-const CURRENT_CONFIG_FILE: &str = "configuration.json";
-const LAST_GOOD_CONFIG_FILE: &str = "configuration.last-good.json";
+const CURRENT_CONFIG_FILE: &str = "configuration.yml";
+const LAST_GOOD_CONFIG_FILE: &str = "configuration.last-good.yml";
 const SECRET_DIRECTORY: &str = "secrets";
 #[cfg(feature = "core-network")]
-const DHCP_LEASES_FILE: &str = "dhcp4-leases.json";
+const DHCP_LEASES_FILE: &str = "dhcp4-leases.yml";
 #[cfg(feature = "core-network")]
-const DHCP6_LEASES_FILE: &str = "dhcp6-leases.json";
+const DHCP6_LEASES_FILE: &str = "dhcp6-leases.yml";
 #[cfg(feature = "core-network")]
 const PENDING_DIRECTORY: &str = "pending";
 const QUARANTINE_DIRECTORY: &str = "quarantine";
@@ -268,9 +268,7 @@ impl PersistenceStore {
             base_revision,
             target: target.clone(),
         };
-        let bytes = serde_json::to_vec(&pending).map_err(|error| {
-            state_error(format!("serialize pending transaction: {error}"))
-        })?;
+        let bytes = yaml_bytes(&pending, "pending transaction")?;
         let path = self.unique_pending_path(id);
         write_atomic(&path, &bytes, &mut |_| Ok(()))?;
         self.pending_paths
@@ -346,7 +344,7 @@ impl PersistenceStore {
         let mut pending = Vec::new();
         let mut first_error = None;
         for path in entries {
-            let result = read_json_file::<PendingTransactionSnapshot>(&path)
+            let result = read_yaml_file::<PendingTransactionSnapshot>(&path)
                 .and_then(validate_pending_transaction)
                 .and_then(|mut transaction| {
                     transaction.path = path.clone();
@@ -355,7 +353,7 @@ impl PersistenceStore {
                         name.to_string_lossy().starts_with(&format!(
                             "transaction-{}-",
                             transaction.id
-                        )) && name.to_string_lossy().ends_with(".json")
+                        )) && name.to_string_lossy().ends_with(".yml")
                     });
                     if expected == path || alternate {
                         Ok(transaction)
@@ -425,7 +423,7 @@ impl PersistenceStore {
                 ));
             }
         }
-        let result = read_json_file::<DhcpLeaseSnapshot>(&path)
+        let result = read_yaml_file::<DhcpLeaseSnapshot>(&path)
             .and_then(validate_dhcp_lease_snapshot);
         match result {
             Ok(leases) => Ok(leases),
@@ -451,9 +449,7 @@ impl PersistenceStore {
             format_version: STATE_FORMAT_VERSION,
             leases: leases.to_vec(),
         };
-        let bytes = serde_json::to_vec(&snapshot).map_err(|error| {
-            state_error(format!("serialize DHCPv4 leases: {error}"))
-        })?;
+        let bytes = yaml_bytes(&snapshot, "DHCPv4 leases")?;
         write_atomic(
             &self.directory.join(DHCP_LEASES_FILE),
             &bytes,
@@ -477,7 +473,7 @@ impl PersistenceStore {
                 ));
             }
         }
-        let result = read_json_file::<Dhcp6LeaseSnapshot>(&path)
+        let result = read_yaml_file::<Dhcp6LeaseSnapshot>(&path)
             .and_then(validate_dhcp6_lease_snapshot);
         match result {
             Ok(leases) => Ok(leases),
@@ -503,9 +499,7 @@ impl PersistenceStore {
             format_version: STATE_FORMAT_VERSION,
             leases: leases.to_vec(),
         };
-        let bytes = serde_json::to_vec(&snapshot).map_err(|error| {
-            state_error(format!("serialize DHCPv6 leases: {error}"))
-        })?;
+        let bytes = yaml_bytes(&snapshot, "DHCPv6 leases")?;
         write_atomic(
             &self.directory.join(DHCP6_LEASES_FILE),
             &bytes,
@@ -570,7 +564,7 @@ impl PersistenceStore {
             path.file_name().is_some_and(|name| {
                 let name = name.to_string_lossy();
                 name.starts_with("control-plane-current-")
-                    && name.ends_with(".json")
+                    && name.ends_with(".yml")
             })
         });
         paths.sort();
@@ -663,7 +657,7 @@ impl PersistenceStore {
     fn pending_path(&self, id: u64) -> PathBuf {
         self.directory
             .join(PENDING_DIRECTORY)
-            .join(format!("transaction-{id}.json"))
+            .join(format!("transaction-{id}.yml"))
     }
 
     #[cfg(feature = "core-network")]
@@ -678,7 +672,7 @@ impl PersistenceStore {
             let candidate = self
                 .directory
                 .join(PENDING_DIRECTORY)
-                .join(format!("transaction-{id}-{sequence}.json"));
+                .join(format!("transaction-{id}-{sequence}.yml"));
             if fs::symlink_metadata(&candidate).is_err() {
                 return candidate;
             }
@@ -730,7 +724,7 @@ impl PersistenceStore {
         let mut loaded_secret = None;
         let result: Result<LoadedConfiguration, Error> = (|| {
             let configuration: ConfigurationSnapshot =
-                read_json_file(&configuration_path)?;
+                read_yaml_file(&configuration_path)?;
             let secret_path = resolve_secret_path(
                 &self.directory,
                 &configuration.secret_file,
@@ -1062,7 +1056,7 @@ fn validate_dhcp6_leases(leases: &[DhcpLease6]) -> Result<(), Error> {
     Ok(())
 }
 
-fn read_json_file<T>(path: &Path) -> Result<T, Error>
+fn read_yaml_file<T>(path: &Path) -> Result<T, Error>
 where
     T: for<'de> Deserialize<'de>,
 {
@@ -1070,12 +1064,18 @@ where
     let bytes = fs::read(path).map_err(|error| {
         Error::from_io(format!("read state file {}", path.display()), &error)
     })?;
-    serde_json::from_slice(&bytes).map_err(|error| {
+    zyri_proto::from_yaml(&bytes).map_err(|error| {
         state_error(format!(
-            "state file {} is not valid JSON: {error}",
+            "state file {} is not valid YAML: {error}",
             path.display()
         ))
     })
+}
+
+fn yaml_bytes<T: Serialize>(value: &T, what: &str) -> Result<Vec<u8>, Error> {
+    zyri_proto::to_yaml(value)
+        .map(String::into_bytes)
+        .map_err(|error| state_error(format!("serialize {what}: {error}")))
 }
 
 fn read_secret_snapshot(path: &Path) -> Result<SecretSnapshot, Error> {
@@ -1083,7 +1083,7 @@ fn read_secret_snapshot(path: &Path) -> Result<SecretSnapshot, Error> {
     let bytes = fs::read(path).map_err(|error| {
         Error::from_io(format!("read state file {}", path.display()), &error)
     })?;
-    let expected_suffix = format!("-{:016x}.json", hash(&bytes));
+    let expected_suffix = format!("-{:016x}.yml", hash(&bytes));
     if !path
         .file_name()
         .is_some_and(|name| name.to_string_lossy().ends_with(&expected_suffix))
@@ -1093,9 +1093,9 @@ fn read_secret_snapshot(path: &Path) -> Result<SecretSnapshot, Error> {
             path.display()
         )));
     }
-    serde_json::from_slice(&bytes).map_err(|error| {
+    zyri_proto::from_yaml(&bytes).map_err(|error| {
         state_error(format!(
-            "state file {} is not valid JSON: {error}",
+            "state file {} is not valid YAML: {error}",
             path.display()
         ))
     })
@@ -1138,11 +1138,9 @@ where
         format_version: STATE_FORMAT_VERSION,
         control_plane_secret: secret.to_owned(),
     };
-    let secret = serde_json::to_vec(&secret).map_err(|error| {
-        state_error(format!("serialize secret snapshot: {error}"))
-    })?;
+    let secret = yaml_bytes(&secret, "secret snapshot")?;
     let relative = format!(
-        "{SECRET_DIRECTORY}/control-plane-{scope}-{:016x}.json",
+        "{SECRET_DIRECTORY}/control-plane-{scope}-{:016x}.yml",
         hash(&secret)
     );
     write_atomic(&directory.join(&relative), &secret, &mut checkpoint)?;
@@ -1165,10 +1163,7 @@ where
         desired: loaded.desired.clone(),
         secret_file: loaded.secret_file.clone(),
     };
-    let configuration =
-        serde_json::to_vec(&configuration).map_err(|error| {
-            state_error(format!("serialize configuration snapshot: {error}"))
-        })?;
+    let configuration = yaml_bytes(&configuration, "configuration snapshot")?;
     write_atomic(
         &directory.join(configuration_name),
         &configuration,
@@ -1207,7 +1202,7 @@ fn resolve_secret_path(
     let relative = Path::new(secret_file);
     let valid = relative.strip_prefix(SECRET_DIRECTORY).is_ok_and(|name| {
         name.components().count() == 1
-            && name.extension().is_some_and(|value| value == "json")
+            && name.extension().is_some_and(|value| value == "yml")
     });
     if !valid {
         return Err(state_error(format!(
@@ -1704,7 +1699,7 @@ mod tests {
     #[test]
     fn interrupted_atomic_write_never_exposes_partial_contents() {
         let directory = test_directory();
-        let path = directory.join("snapshot.json");
+        let path = directory.join("snapshot.yml");
         let old = br#"{"value":"old"}"#;
         let new = br#"{"value":"new"}"#;
         let stages = [
@@ -1808,7 +1803,7 @@ mod tests {
         let loaded = reopened.expect("loaded configuration");
         assert_eq!(loaded.revision, 7);
         assert!(loaded.secret_file.starts_with(SECRET_DIRECTORY));
-        assert!(loaded.secret_file.ends_with(".json"));
+        assert!(loaded.secret_file.ends_with(".yml"));
         assert!(directory.join(&loaded.secret_file).is_file());
         fs::remove_dir_all(directory).expect("remove test directory");
     }

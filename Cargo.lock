@@ -1513,8 +1513,8 @@ name = "zyri-dns"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "rmsd_yaml",
  "serde",
- "serde_json",
  "socket2",
  "zyri-model",
 ]
@@ -1609,7 +1609,6 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "serde",
- "serde_json",
  "zyri-client",
  "zyri-dns",
  "zyri-engine",

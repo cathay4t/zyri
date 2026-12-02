@@ -10,10 +10,10 @@ use serde::{
     Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned,
 };
 use zyri_model::{
-    ContractVersion, DesiredState, DhcpLease4, DhcpLease6, DnsCacheStatus,
-    Error, ErrorCode, LinkId, ObservationHealth, ObservedSnapshot,
-    ResolverFacts, ResolverStatus, Retryability, RouterAdvertisementFacts,
-    WifiLinkState, WifiObserved, WifiRfkillState,
+    ContractVersion, DhcpLease4, DhcpLease6, DnsCacheStatus, Error, ErrorCode,
+    LinkId, ObservationHealth, ObservedSnapshot, ResolverFacts, ResolverStatus,
+    Retryability, RouterAdvertisementFacts, WifiLinkState, WifiObserved,
+    WifiRfkillState,
 };
 
 mod network_state;
@@ -244,7 +244,8 @@ pub enum Command {
     },
     /// Validates and applies a complete desired configuration asynchronously.
     Apply {
-        configuration: Box<DesiredState>,
+        /// YAML network state using the nipart schema.
+        configuration: String,
         job_deadline_ms: u64,
     },
     /// Returns the current durable desired configuration.
@@ -381,7 +382,7 @@ pub enum ReplyPayload {
     },
     DesiredConfiguration {
         revision: u64,
-        configuration: Option<DesiredState>,
+        configuration: Option<Box<NetworkState>>,
     },
     RunningState {
         state: Box<NetworkState>,
@@ -1108,18 +1109,23 @@ where
     Ok(())
 }
 
-/// Serializes a public reply as pretty JSON for the command-line interface.
+/// Serializes a status-style reply as pretty JSON for the command line.
 pub fn to_json_pretty<T: Serialize + ?Sized>(
     value: &T,
 ) -> Result<String, serde_json::Error> {
     serde_json::to_string_pretty(value)
 }
 
-/// Decodes a JSON configuration supplied by a command-line client.
-pub fn from_json<T: DeserializeOwned>(
+/// Serializes a value as YAML for configuration and state files.
+pub fn to_yaml<T: Serialize>(value: &T) -> Result<String, rmsd_yaml::Error> {
+    rmsd_yaml::to_string(value)
+}
+
+/// Decodes one YAML configuration or state document.
+pub fn from_yaml<T: DeserializeOwned>(
     value: &[u8],
-) -> Result<T, serde_json::Error> {
-    serde_json::from_slice(value)
+) -> Result<T, rmsd_yaml::Error> {
+    rmsd_yaml::from_reader(value)
 }
 
 /// Creates a stable protocol error.
@@ -1195,7 +1201,7 @@ mod tests {
             request_id: RequestId::new(8),
             deadline_ms: 500,
             command: super::Command::Apply {
-                configuration: Box::new(zyri_model::DesiredState::empty()),
+                configuration: "version: 1\ninterfaces: []\n".to_owned(),
                 job_deadline_ms: 30_000,
             },
         };
