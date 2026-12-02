@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Foreground Unix-socket control server.
 
 use std::{

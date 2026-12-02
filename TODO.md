@@ -16,6 +16,5 @@
   /etc/zyri/applied.secrets.yml mimicing what nipart
 - After restore from laptop sleep, the WIFI is connected, but DHCP ip
   information gone.
-- Add SPDX header to each code file.
 - Move unit test code to each crate unit_tests folder instead of embedded into
   production code file.

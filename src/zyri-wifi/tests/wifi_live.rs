@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Live Wi-Fi coverage using `mac80211_hwsim` and the `shuli-ap` library.
 //!
 //! Run explicitly as root:

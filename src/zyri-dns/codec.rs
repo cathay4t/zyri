@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Bounded DNS wire-format inspection for caching and forwarding.
 //!
 //! The cache is transparent: forwarded query and response bytes are preserved,

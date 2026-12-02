@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::{env, process::Command};
 
 use serde_json::{Value, json};

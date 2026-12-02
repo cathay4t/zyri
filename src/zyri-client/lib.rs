@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 #![forbid(unsafe_code)]
 //! Synchronous Unix-socket client used by the `zyri` command-line binary.
 

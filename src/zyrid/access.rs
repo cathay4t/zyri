@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Linux peer-credential extraction and command authorization.
 
 use std::{

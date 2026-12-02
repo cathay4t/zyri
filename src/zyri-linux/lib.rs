@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 #![deny(unsafe_code)]
 //! Linux host integration boundary.
 

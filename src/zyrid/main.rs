@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::{path::PathBuf, process::ExitCode};
 
 use zyri_proto::{DEFAULT_SOCKET_PATH, RestorePolicy};

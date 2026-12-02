@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::{
     env, fs,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},

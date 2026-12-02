@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use zyri_model::{Error, IpFamily, LinkId, ObservedSnapshot};
 
 /// Kernel-selected path to one upstream nameserver.

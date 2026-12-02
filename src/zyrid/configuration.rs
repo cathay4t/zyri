@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 #[cfg(all(feature = "core-network", feature = "dns-cache"))]
 use std::collections::HashMap;
 #[cfg(all(feature = "dns-cache", not(feature = "core-network")))]

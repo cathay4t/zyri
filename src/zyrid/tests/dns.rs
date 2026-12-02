@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 #![cfg(all(feature = "dns-cache", feature = "core-network"))]
 
 use std::{

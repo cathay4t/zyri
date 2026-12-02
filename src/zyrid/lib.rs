@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Foreground `zyrid` control plane and lifecycle support.
 
 mod access;

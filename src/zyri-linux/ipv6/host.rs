@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::{fs, io};
 
 use zyri_model::{Error, ErrorCode, ObservedLink, Retryability};

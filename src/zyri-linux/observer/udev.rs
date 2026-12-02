@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::{os::fd::AsFd, sync::Arc};
 
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};

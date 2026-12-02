@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 #![forbid(unsafe_code)]
 //! Versioned, bounded wire contracts for the `zyri` client and `zyrid` daemon.
 

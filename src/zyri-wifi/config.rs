@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::cmp::Reverse;
 
 use shuli_wifi::{NetworkConfig, WifiConfig};

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 #![forbid(unsafe_code)]
 //! MACsec, EAPOL, and MKA integration boundary.
 //!

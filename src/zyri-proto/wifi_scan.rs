@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! nipart-compatible Wi-Fi scan results and terminal table rendering.
 
 use serde::{Deserialize, Serialize};

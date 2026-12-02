@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use zyri_model::{
     Error, ObservedSnapshot, WifiLinkState, WifiObserved, WifiProfile,
     WifiRfkillState, wifi_network_key,

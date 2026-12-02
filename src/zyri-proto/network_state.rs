@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Network state using the nipart version 1 YAML schema.
 
 use std::{collections::BTreeMap, net::IpAddr};

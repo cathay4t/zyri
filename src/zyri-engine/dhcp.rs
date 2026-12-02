@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use zyri_model::{
     Error, ErrorCode, InterfaceProfile, LinkSelector, ObservedLink,
     Retryability,

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::{
     io::{self, IoSliceMut},
     net::{IpAddr, Ipv6Addr},

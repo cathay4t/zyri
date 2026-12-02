@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Wi-Fi scan and kernel scan-dump support.
 
 use std::collections::BTreeMap;
