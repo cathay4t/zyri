@@ -24,14 +24,8 @@ CLI_FORBIDDEN_PACKAGES = {
     "rtnetlink",
     "rustls",
     "tokio",
-    "zyri-dns",
-    "zyri-engine",
-    "zyri-ipsec",
-    "zyri-linux",
-    "zyri-macsec",
-    "zyri-ovs",
-    "zyri-testlib",
-    "zyri-wifi",
+    "zyri-daemon",
+    "zyri-netconf",
 }
 CLI_FORBIDDEN_PREFIXES = ("ethtool", "genetlink", "netlink-", "shuli-")
 CLI_ALLOWED_PACKAGES = {
@@ -55,24 +49,18 @@ CLI_ALLOWED_PACKAGES = {
     "syn",
     "unicode-ident",
     "zmij",
-    "zyri-client",
-    "zyri-model",
-    "zyri-proto",
+    "zyri",
+    "zyri-ipc",
 }
 DEFAULT_DAEMON_FEATURES = {
-    "zyri-dns",
-    "zyri-engine",
-    "zyri-ipsec",
-    "zyri-linux",
-    "zyri-macsec",
-    "zyri-ovs",
-    "zyri-wifi",
+    "zyri",
+    "zyri-ipc",
+    "zyri-netconf",
 }
 EMBEDDED_DAEMON_FEATURES = {
-    "zyri-dns",
-    "zyri-engine",
-    "zyri-linux",
-    "zyri-wifi",
+    "zyri",
+    "zyri-ipc",
+    "zyri-netconf",
 }
 # `syn` 3 is required by current serde/tokio/futures macros, while
 # `zerocopy-derive` still requires `syn` 2. Both are proc-macro build
@@ -192,17 +180,12 @@ def check_architecture(cli_packages, daemon_packages, embedded_packages):
     embedded_names = {name for name, _ in embedded_packages}
     missing = sorted(EMBEDDED_DAEMON_FEATURES - embedded_names)
     if missing:
-        raise SystemExit(f"embedded zyrid graph is missing selected crates: {missing}")
-    excluded = sorted(
-        embedded_names & (DEFAULT_DAEMON_FEATURES - EMBEDDED_DAEMON_FEATURES)
-    )
-    if excluded:
-        raise SystemExit(f"embedded zyrid graph contains unselected crates: {excluded}")
-    if "zyri-testlib" in embedded_names:
-        raise SystemExit("zyri-testlib must not enter the embedded daemon graph")
+        raise SystemExit(
+            f"embedded zyrid graph is missing selected crates: {missing}"
+        )
 
 
-def build_and_check_size(label, package, args=()):
+def build_and_check_size(label, package, binary, args=()):
     run(
         CARGO,
         "build",
@@ -210,6 +193,8 @@ def build_and_check_size(label, package, args=()):
         "--quiet",
         "--package",
         package,
+        "--bin",
+        binary,
         *args,
     )
     metadata_output = subprocess.check_output(
@@ -218,7 +203,7 @@ def build_and_check_size(label, package, args=()):
         text=True,
     )
     data = json.loads(metadata_output)
-    path = Path(data["target_directory"]) / "release" / package
+    path = Path(data["target_directory"]) / "release" / binary
     size = path.stat().st_size
     budget = BUDGETS["release_binary_bytes"][label]
     enforce_binary_size_budget(label, size, budget)
@@ -231,10 +216,10 @@ def enforce_binary_size_budget(label, size, budget):
 
 
 def main():
-    cli_packages = production_packages("zyri")
-    daemon_packages = production_packages("zyrid")
+    cli_packages = production_packages("zyri-cli")
+    daemon_packages = production_packages("zyri-daemon")
     embedded_packages = production_packages(
-        "zyrid",
+        "zyri-daemon",
         ("--no-default-features", "--features", "core-network,wifi,dns-cache"),
     )
 
@@ -246,10 +231,11 @@ def main():
     check_package_budget("zyrid-embedded", embedded_packages)
     check_architecture(cli_packages, daemon_packages, embedded_packages)
 
-    build_and_check_size("zyri", "zyri")
-    build_and_check_size("zyrid-default", "zyrid")
+    build_and_check_size("zyri", "zyri-cli", "zyri")
+    build_and_check_size("zyrid-default", "zyri-daemon", "zyrid")
     build_and_check_size(
         "zyrid-embedded",
+        "zyri-daemon",
         "zyrid",
         ("--no-default-features", "--features", "core-network,wifi,dns-cache"),
     )

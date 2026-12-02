@@ -1,0 +1,334 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
+
+use crate::{
+    Error, ErrorCause, ErrorCode, ErrorContext, ObservedSnapshot, Retryability,
+    engine::{
+        leases::ResourceLeaseManager,
+        planner::{
+            NetworkOperation, Plan, operation_is_satisfied, verify_plan,
+        },
+    },
+};
+
+const ROLLBACK_TIMEOUT: Duration = Duration::from_secs(5);
+static NEXT_TRANSACTION_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Kernel adapter used by the transaction executor.
+pub trait TransactionAdapter {
+    /// Executes one reversible operation before the supplied deadline.
+    fn execute(
+        &self,
+        operation: &NetworkOperation,
+        deadline: Instant,
+    ) -> Result<(), Error>;
+
+    /// Returns a fresh observation after all operations have been applied.
+    fn observe(&self, deadline: Instant) -> Result<ObservedSnapshot, Error>;
+}
+
+/// Job lifecycle callbacks used while the transaction runs.
+pub trait TransactionHooks {
+    /// Records the current transaction stage.
+    fn stage(&self, stage: &str) -> Result<(), Error>;
+
+    /// Returns whether the caller has requested cancellation.
+    fn is_cancelled(&self) -> bool;
+
+    /// Returns the absolute operation deadline.
+    fn deadline(&self) -> Instant;
+
+    /// Returns a stable transaction owner identifier.
+    fn owner(&self) -> u64 {
+        NEXT_TRANSACTION_ID.fetch_add(1, Ordering::AcqRel)
+    }
+}
+
+/// Hooks for direct engine use and tests.
+#[derive(Debug, Clone)]
+pub struct SimpleHooks {
+    deadline: Instant,
+    cancelled: bool,
+    stages: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl SimpleHooks {
+    /// Creates hooks with no cancellation and one absolute deadline.
+    #[must_use]
+    pub fn new(deadline: Instant) -> Self {
+        Self {
+            deadline,
+            cancelled: false,
+            stages: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Cancels an active transaction.
+    pub fn cancel(&mut self) {
+        self.cancelled = true;
+    }
+
+    /// Returns the stages observed by this hook instance.
+    #[must_use]
+    pub fn stages(&self) -> Vec<String> {
+        self.stages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl TransactionHooks for SimpleHooks {
+    fn stage(&self, stage: &str) -> Result<(), Error> {
+        self.stages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(stage.to_owned());
+        Ok(())
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled
+    }
+
+    fn deadline(&self) -> Instant {
+        self.deadline
+    }
+}
+
+/// Successful transaction summary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransactionOutcome {
+    pub operation_count: usize,
+    pub resource_count: usize,
+}
+
+/// Executes, verifies, and commits a plan, rolling back every applied
+/// operation if execution, verification, or commit fails.
+pub fn execute_plan<A, H, C>(
+    plan: &Plan,
+    adapter: &A,
+    leases: &ResourceLeaseManager,
+    hooks: &H,
+    commit: C,
+) -> Result<TransactionOutcome, Error>
+where
+    A: TransactionAdapter + ?Sized,
+    H: TransactionHooks + ?Sized,
+    C: FnOnce() -> Result<(), Error>,
+{
+    hooks.stage("prepare")?;
+    check_active(hooks, "prepare")?;
+
+    let owner = hooks.owner();
+    let mut acquired = Vec::new();
+    let mut applied = Vec::new();
+    let mut operation_count = 0;
+    for resource in &plan.resources {
+        let lease = match leases.try_acquire(resource.lease, owner) {
+            Ok(lease) => lease,
+            Err(error) => {
+                return rollback_after_error(
+                    adapter,
+                    hooks,
+                    &mut applied,
+                    profile_error(resource.profile.as_deref(), error),
+                );
+            }
+        };
+        acquired.push(lease);
+        if let Err(error) = hooks.stage("execute") {
+            return rollback_after_error(adapter, hooks, &mut applied, error);
+        }
+        for planned in &resource.operations {
+            if let Err(error) = check_active(hooks, "execute") {
+                return rollback_after_error(
+                    adapter,
+                    hooks,
+                    &mut applied,
+                    error,
+                );
+            }
+            if let Err(error) =
+                adapter.execute(&planned.operation, hooks.deadline())
+            {
+                let rollback_probe_deadline = Instant::now() + ROLLBACK_TIMEOUT;
+                let error = match adapter.observe(rollback_probe_deadline) {
+                    Ok(observed)
+                        if operation_is_satisfied(
+                            &planned.operation,
+                            &observed,
+                        ) =>
+                    {
+                        applied.push(planned.inverse.clone());
+                        operation_error(
+                            resource.profile.as_deref(),
+                            &planned.operation,
+                            error,
+                        )
+                    }
+                    Ok(_) => operation_error(
+                        resource.profile.as_deref(),
+                        &planned.operation,
+                        error,
+                    ),
+                    Err(observe_error) => Error::new(
+                        ErrorCode::StateCorrupt,
+                        "failed operation outcome could not be verified",
+                        Retryability::AfterExternalChange,
+                    )
+                    .with_context(
+                        ErrorContext::default()
+                            .with_operation("rollback")
+                            .with_profile(
+                                resource
+                                    .profile
+                                    .as_deref()
+                                    .unwrap_or("namespace"),
+                            )
+                            .with_resource_id(planned.operation.resource_id()),
+                    )
+                    .with_cause(ErrorCause::new(format!(
+                        "execute error: {error}; observation error: \
+                         {observe_error}"
+                    ))),
+                };
+                return rollback_after_error(
+                    adapter,
+                    hooks,
+                    &mut applied,
+                    error,
+                );
+            }
+            operation_count += 1;
+            applied.push(planned.inverse.clone());
+        }
+    }
+
+    if let Err(error) = hooks.stage("verify") {
+        return rollback_after_error(adapter, hooks, &mut applied, error);
+    }
+    if let Err(error) = check_active(hooks, "verify") {
+        return rollback_after_error(adapter, hooks, &mut applied, error);
+    }
+    let observed = match adapter.observe(hooks.deadline()) {
+        Ok(observed) => observed,
+        Err(error) => {
+            return rollback_after_error(adapter, hooks, &mut applied, error);
+        }
+    };
+    if let Err(error) = verify_plan(plan, &observed) {
+        return rollback_after_error(adapter, hooks, &mut applied, error);
+    }
+
+    if let Err(error) = hooks.stage("finalize") {
+        return rollback_after_error(adapter, hooks, &mut applied, error);
+    }
+    if let Err(error) = check_active(hooks, "finalize") {
+        return rollback_after_error(adapter, hooks, &mut applied, error);
+    }
+    if let Err(error) = commit() {
+        return rollback_after_error(adapter, hooks, &mut applied, error);
+    }
+
+    drop(acquired);
+    Ok(TransactionOutcome {
+        operation_count,
+        resource_count: plan.resources.len(),
+    })
+}
+
+fn check_active<H: TransactionHooks + ?Sized>(
+    hooks: &H,
+    operation: &str,
+) -> Result<(), Error> {
+    if hooks.is_cancelled() {
+        return Err(Error::new(
+            ErrorCode::Cancelled,
+            "transaction was cancelled",
+            Retryability::Never,
+        )
+        .with_context(ErrorContext::default().with_operation(operation)));
+    }
+    if Instant::now() >= hooks.deadline() {
+        return Err(Error::new(
+            ErrorCode::Timeout,
+            "transaction deadline elapsed",
+            Retryability::AfterDelay,
+        )
+        .with_context(ErrorContext::default().with_operation(operation)));
+    }
+    Ok(())
+}
+
+fn rollback_after_error<A, H>(
+    adapter: &A,
+    hooks: &H,
+    applied: &mut Vec<NetworkOperation>,
+    original: Error,
+) -> Result<TransactionOutcome, Error>
+where
+    A: TransactionAdapter + ?Sized,
+    H: TransactionHooks + ?Sized,
+{
+    let _ = hooks.stage("rollback");
+    let rollback_deadline = Instant::now() + ROLLBACK_TIMEOUT;
+    let mut failures = Vec::new();
+    while let Some(operation) = applied.pop() {
+        if let Err(error) = adapter.execute(&operation, rollback_deadline) {
+            failures.push(error);
+        }
+    }
+    if failures.is_empty() {
+        return Err(original);
+    }
+    let rollback_summary = failures
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ");
+    Err(Error::new(
+        ErrorCode::StateCorrupt,
+        format!(
+            "transaction failed and {rollback_count} rollback operation(s) \
+             also failed: {rollback_summary}",
+            rollback_count = failures.len()
+        ),
+        Retryability::AfterExternalChange,
+    )
+    .with_context(
+        ErrorContext::default()
+            .with_operation("rollback")
+            .with_resource_id("transaction"),
+    )
+    .with_cause(ErrorCause::new(original.to_string())))
+}
+
+fn operation_error(
+    profile: Option<&str>,
+    operation: &NetworkOperation,
+    error: Error,
+) -> Error {
+    error.with_context(
+        ErrorContext::default()
+            .with_operation("execute")
+            .with_profile(profile.unwrap_or("namespace"))
+            .with_resource_id(operation.resource_id()),
+    )
+}
+
+fn profile_error(profile: Option<&str>, error: Error) -> Error {
+    error.with_context(
+        ErrorContext::default()
+            .with_operation("acquire_resource_lease")
+            .with_profile(profile.unwrap_or("namespace")),
+    )
+}
+
+#[cfg(test)]
+#[path = "unit_tests/transaction.rs"]
+mod tests;

@@ -1,0 +1,43 @@
+[package]
+name = "zyri-daemon"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "zyrid"
+path = "lib.rs"
+
+[[bin]]
+name = "zyrid"
+path = "main.rs"
+
+[features]
+default = ["full"]
+full = [
+  "core-network",
+  "wifi",
+  "dns-cache",
+  "ovs",
+  "macsec",
+  "ipsec",
+]
+core-network = ["dep:zyri-netconf", "zyri-netconf/core-network"]
+wifi = ["dep:zyri-netconf", "zyri-netconf/wifi"]
+dns-cache = ["dep:zyri-netconf", "zyri-netconf/dns-cache"]
+ovs = ["dep:zyri-netconf", "zyri-netconf/ovs"]
+macsec = ["dep:zyri-netconf", "zyri-netconf/macsec"]
+ipsec = ["dep:zyri-netconf", "zyri-netconf/ipsec"]
+
+[dependencies]
+libc.workspace = true
+serde.workspace = true
+zyri.workspace = true
+zyri-ipc.workspace = true
+zyri-netconf = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true

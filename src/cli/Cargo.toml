@@ -1,0 +1,17 @@
+[package]
+name = "zyri-cli"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "zyri"
+path = "main.rs"
+
+[dependencies]
+clap.workspace = true
+zyri.workspace = true
+zyri-ipc.workspace = true

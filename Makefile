@@ -1,8 +1,7 @@
 CARGO ?= cargo
 PYTHON ?= python3
 FORMAT_PACKAGES = $(addprefix --package ,\
-  zyri-model zyri-proto zyri-client zyri-engine zyri-linux zyri-wifi \
-  zyri-dns zyri-ovs zyri-macsec zyri-ipsec zyri-testlib zyri zyrid)
+  zyri zyri-ipc zyri-netconf zyri-cli zyri-daemon)
 
 .PHONY: check fmt lint test feature-matrix binary-layout dependencies deny
 
@@ -13,7 +12,7 @@ fmt:
 
 lint:
 	$(CARGO) clippy --workspace --all-targets --all-features -- -D warnings
-	$(CARGO) clippy --package zyrid --no-default-features -- -D warnings
+	$(CARGO) clippy --package zyri-daemon --no-default-features -- -D warnings
 
 test:
 	$(CARGO) test --workspace --all-targets --all-features

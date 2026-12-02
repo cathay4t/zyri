@@ -42,24 +42,19 @@ def check_metadata(data):
         f"workspace binary targets must be exactly {sorted(EXPECTED_BINS)}, got {targets}",
     )
 
-    expected_paths = {
-        "zyri": ROOT / "src" / "zyri" / "main.rs",
-        "zyrid": ROOT / "src" / "zyrid" / "main.rs",
+    expected = {
+        "zyri": ("zyri-cli", ROOT / "src" / "cli" / "main.rs"),
+        "zyrid": ("zyri-daemon", ROOT / "src" / "daemon" / "main.rs"),
     }
     for package_name, bin_name, source in targets:
         require(
-            package_name == bin_name,
+            expected[bin_name][0] == package_name,
             f"binary {bin_name!r} belongs to unexpected package {package_name!r}",
         )
         require(
-            Path(source) == expected_paths[bin_name],
+            Path(source) == expected[bin_name][1],
             f"binary {bin_name!r} has unexpected source {source}",
         )
-
-    require(
-        any(package["name"] == "zyri-testlib" for package in data["packages"]),
-        "zyri-testlib must remain a dev-only workspace crate",
-    )
 
 
 def check_targets(data):
@@ -84,7 +79,7 @@ def check_installation():
                     CARGO,
                     "install",
                     "--path",
-                    str(ROOT / "src" / name),
+                    str(ROOT / "src" / ("cli" if name == "zyri" else "daemon")),
                     "--root",
                     str(install_root),
                     "--debug",

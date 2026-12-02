@@ -1,0 +1,5301 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#[cfg(all(feature = "core-network", feature = "dns-cache"))]
+use std::collections::HashMap;
+#[cfg(all(feature = "dns-cache", not(feature = "core-network")))]
+use std::{collections::BTreeMap, sync::Mutex};
+#[cfg(feature = "core-network")]
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::{IpAddr, Ipv6Addr},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, RwLock},
+};
+
+#[cfg(feature = "dns-cache")]
+use zyri::DnsCacheDesired;
+#[cfg(all(feature = "dns-cache", not(feature = "core-network")))]
+use zyri::LinkSelector;
+#[cfg(feature = "core-network")]
+use zyri::engine::{
+    ActivationTracker, Ipv6KernelState, NetworkOperation, Plan,
+    ResourceLeaseKey, ResourceLeaseManager, SimpleHooks, TransactionAdapter,
+    TransactionHooks, classify_profile, dhcp4_network_key,
+    dhcp4_session_identity, dhcp6_iaid, dhcp6_kernel_state,
+    dhcp6_onlink_prefixes, dhcp6_session_identity, execute_plan, plan_apply,
+    plan_boot_rules, plan_carrier_activation, plan_dhcp4_lease,
+    plan_ipv6_kernel_state, plan_profile_restore, ra_kernel_state,
+    ra_session_identity, resolve_profile,
+};
+use zyri::{
+    DesiredState, DnsCacheStatus, Error, ErrorCode, ObservedSnapshot,
+    ResolverFacts, ResolverStatus, Retryability,
+};
+#[cfg(all(feature = "wifi", feature = "core-network"))]
+use zyri::{
+    Dhcp4Config, WIFI_DEFAULT_ROAM_THRESHOLD_DBM, WifiDesired, WifiProfile,
+    WifiSecurity,
+};
+#[cfg(feature = "core-network")]
+use zyri::{
+    Dhcp6Mode, DhcpLease4, DhcpLease6, ErrorContext, InterfaceKind,
+    InterfaceProfile, IpFamily, LinkId, LinkSelector, LinkUdevState,
+    MAIN_ROUTE_TABLE, ObservedLink, RouterAdvertisementFacts, UdevState,
+};
+#[cfg(feature = "core-network")]
+use zyri_ipc::{
+    BootActivationState, BootActivationStatus, Dhcp4SessionState,
+    Dhcp6SessionState, JobId, RaSessionState,
+};
+use zyri_ipc::{Ipv6Status, JobDetails, PersistenceStatus};
+#[cfg(feature = "dns-cache")]
+use zyri_netconf::dns::{DnsServer, ResolverFile, ResolverSnapshot};
+
+#[cfg(feature = "core-network")]
+use crate::dhcp::{
+    Dhcp4JobKind, Dhcp4JobRequest, Dhcp4Runtime, retry_delay_ms,
+};
+#[cfg(feature = "core-network")]
+use crate::ipv6::{
+    Ipv6JobKind, Ipv6JobRequest, Ipv6Runtime, ManagedDhcp6Session,
+    ipv6_retry_delay_ms,
+};
+#[cfg(all(feature = "wifi", feature = "core-network"))]
+use crate::jobs::WIFI_CONNECT_JOB_STAGES;
+#[cfg(feature = "core-network")]
+use crate::jobs::{APPLY_JOB_STAGES, DHCP4_JOB_STAGES, JobContext};
+#[cfg(feature = "core-network")]
+use crate::persistence::PendingTransaction;
+#[cfg(all(feature = "wifi", feature = "core-network"))]
+use crate::wifi::WifiManager;
+use crate::{
+    jobs::JobManager,
+    observation::ObservationService,
+    persistence::{LoadedConfiguration, PersistenceStore},
+};
+
+#[cfg(feature = "core-network")]
+const RECONCILE_INTERVAL: Duration = Duration::from_millis(100);
+#[cfg(feature = "core-network")]
+const BOOT_JOB_DEADLINE_MS: u64 = 30_000;
+#[cfg(feature = "core-network")]
+const DHCP4_JOB_DEADLINE_MS: u64 = 20_000;
+#[cfg(feature = "core-network")]
+const IPV6_RA_JOB_DEADLINE_MS: u64 = 20_000;
+#[cfg(feature = "core-network")]
+const DHCP6_JOB_DEADLINE_MS: u64 = 20_000;
+#[cfg(feature = "core-network")]
+const IPV6_RA_JOB_STAGES: &[&str] = &[
+    "queued", "prepare", "solicit", "execute", "verify", "dad", "persist",
+    "finalize", "complete",
+];
+#[cfg(feature = "core-network")]
+const DHCP6_JOB_STAGES: &[&str] = &[
+    "queued", "prepare", "discover", "request", "restore", "execute", "verify",
+    "dad", "persist", "finalize", "complete",
+];
+
+#[derive(Debug, Clone, Default)]
+struct CommittedState {
+    revision: u64,
+    desired: Option<DesiredState>,
+}
+
+#[cfg(feature = "core-network")]
+#[derive(Debug, Default)]
+struct BootRuntime {
+    statuses: Vec<BootActivationStatus>,
+    active: BTreeSet<ResourceLeaseKey>,
+    attempted: BTreeSet<(ResourceLeaseKey, u64, u64)>,
+    jobs: BTreeMap<ResourceLeaseKey, JobId>,
+    completed_states: BTreeMap<ResourceLeaseKey, BootActivationState>,
+    errors: BTreeMap<String, Error>,
+    explicitly_applied_revision: Option<u64>,
+}
+
+#[cfg(feature = "core-network")]
+#[derive(Debug, Clone)]
+struct BootResourceMetadata {
+    lease: ResourceLeaseKey,
+    resource_name: String,
+    generation: u64,
+    active_after_success: bool,
+    carrier_ready: bool,
+}
+
+#[cfg(feature = "dns-cache")]
+#[derive(Default)]
+struct DnsRuntime {
+    server: Option<DnsServer>,
+    config: Option<DnsCacheDesired>,
+    error: Option<Error>,
+}
+
+#[cfg(feature = "dns-cache")]
+#[cfg_attr(not(feature = "core-network"), allow(dead_code))]
+struct DnsRollback {
+    changed: bool,
+    old_config: Option<DnsCacheDesired>,
+    old_profiles: BTreeMap<String, LinkSelector>,
+}
+
+#[cfg(feature = "dns-cache")]
+struct CacheEnvironment {
+    profiles: RwLock<BTreeMap<String, LinkSelector>>,
+}
+
+#[cfg(feature = "dns-cache")]
+impl CacheEnvironment {
+    fn new(desired: Option<&DesiredState>) -> Self {
+        let environment = Self {
+            profiles: RwLock::new(BTreeMap::new()),
+        };
+        if let Some(desired) = desired {
+            environment.set_profiles(desired);
+        }
+        environment
+    }
+
+    fn set_profiles(&self, desired: &DesiredState) -> bool {
+        let profiles = desired
+            .profiles
+            .iter()
+            .map(|profile| (profile.id.clone(), profile.selector.clone()))
+            .collect::<BTreeMap<_, _>>();
+        let mut current = self
+            .profiles
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *current == profiles {
+            false
+        } else {
+            *current = profiles;
+            true
+        }
+    }
+
+    fn profiles_snapshot(&self) -> BTreeMap<String, LinkSelector> {
+        self.profiles
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn restore_profiles(&self, profiles: BTreeMap<String, LinkSelector>) {
+        *self
+            .profiles
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = profiles;
+    }
+}
+
+#[cfg(feature = "dns-cache")]
+impl zyri_netconf::dns::DnsEnvironment for CacheEnvironment {
+    fn resolve_interface(
+        &self,
+        profile: &str,
+        observed: Option<&ObservedSnapshot>,
+    ) -> Option<String> {
+        let selector = self
+            .profiles
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(profile)
+            .cloned()?;
+        let observed = observed?;
+        observed
+            .links
+            .iter()
+            .find(|link| {
+                selector.matches(link)
+                    && link.is_ready()
+                    && link.is_l3_authorized()
+            })
+            .map(|link| link.name.clone())
+    }
+
+    fn route_path(
+        &self,
+        address: std::net::IpAddr,
+        interface: Option<&str>,
+        mark: Option<u32>,
+        observed: Option<&ObservedSnapshot>,
+    ) -> Result<zyri_netconf::dns::RoutePath, Error> {
+        #[cfg(feature = "core-network")]
+        {
+            let mut links = HashMap::new();
+            let mut ifindex = None;
+            if let Some(observed) = observed {
+                for link in &observed.links {
+                    links.insert(link.id.ifindex, link.id);
+                    if interface == Some(link.name.as_str()) {
+                        ifindex = Some(link.id.ifindex);
+                    }
+                }
+            }
+            if interface.is_some() && ifindex.is_none() {
+                return Ok(zyri_netconf::dns::RoutePath::Unreachable {
+                    family: zyri::IpFamily::of(address),
+                    reason: format!(
+                        "interface {interface:?} is not present in the \
+                         observed snapshot"
+                    ),
+                });
+            }
+            zyri_netconf::linux::lookup_route_path(
+                address, ifindex, mark, &links,
+            )
+        }
+        #[cfg(not(feature = "core-network"))]
+        {
+            let _ = (interface, mark, observed);
+            Ok(zyri_netconf::dns::RoutePath::Unreachable {
+                family: zyri::IpFamily::of(address),
+                reason: "core-network feature is disabled".to_owned(),
+            })
+        }
+    }
+}
+
+/// Durable committed desired state and network transaction coordinator.
+pub(crate) struct ConfigurationService {
+    state: RwLock<CommittedState>,
+    #[cfg(feature = "core-network")]
+    commit_lock: Mutex<()>,
+    #[cfg(feature = "core-network")]
+    observation: Arc<ObservationService>,
+    persistence: Arc<PersistenceStore>,
+    #[cfg(feature = "core-network")]
+    leases: ResourceLeaseManager,
+    #[cfg(feature = "core-network")]
+    activation: Mutex<ActivationTracker>,
+    #[cfg(feature = "core-network")]
+    executor: zyri_netconf::linux::NetworkExecutor,
+    #[cfg(feature = "core-network")]
+    boot: Mutex<BootRuntime>,
+    #[cfg(feature = "core-network")]
+    dhcp: Mutex<Dhcp4Runtime>,
+    #[cfg(feature = "core-network")]
+    ipv6: Mutex<Ipv6Runtime>,
+    #[cfg(all(feature = "wifi", feature = "core-network"))]
+    wifi: Mutex<WifiManager>,
+    #[cfg(feature = "dns-cache")]
+    resolver: ResolverFile,
+    #[cfg(feature = "dns-cache")]
+    resolver_lock: Mutex<()>,
+    #[cfg(feature = "dns-cache")]
+    resolver_error: Mutex<Option<Error>>,
+    #[cfg(feature = "dns-cache")]
+    dns_environment: Arc<CacheEnvironment>,
+    #[cfg(feature = "dns-cache")]
+    dns: Mutex<DnsRuntime>,
+}
+
+impl ConfigurationService {
+    /// Creates the coordinator around the daemon observation service.
+    pub(crate) fn new(
+        observation: Arc<ObservationService>,
+        persistence: Arc<PersistenceStore>,
+        loaded: Option<LoadedConfiguration>,
+        resolver_path: PathBuf,
+        state_directory: &Path,
+    ) -> Self {
+        #[cfg(not(feature = "dns-cache"))]
+        let _ = (resolver_path, state_directory);
+        #[cfg(not(feature = "core-network"))]
+        let _ = observation;
+        #[cfg(feature = "dns-cache")]
+        let initial_desired =
+            loaded.as_ref().map(|loaded| loaded.desired.clone());
+        let state = loaded.map_or_else(CommittedState::default, |loaded| {
+            CommittedState {
+                revision: loaded.revision,
+                desired: Some(loaded.desired),
+            }
+        });
+        Self {
+            state: RwLock::new(state),
+            #[cfg(feature = "core-network")]
+            commit_lock: Mutex::new(()),
+            #[cfg(feature = "core-network")]
+            observation,
+            persistence,
+            #[cfg(feature = "core-network")]
+            leases: ResourceLeaseManager::new(),
+            #[cfg(feature = "core-network")]
+            activation: Mutex::new(ActivationTracker::new()),
+            #[cfg(feature = "core-network")]
+            executor: zyri_netconf::linux::NetworkExecutor::new(),
+            #[cfg(feature = "core-network")]
+            boot: Mutex::new(BootRuntime::default()),
+            #[cfg(feature = "core-network")]
+            dhcp: Mutex::new(Dhcp4Runtime::default()),
+            #[cfg(feature = "core-network")]
+            ipv6: Mutex::new(Ipv6Runtime::default()),
+            #[cfg(all(feature = "wifi", feature = "core-network"))]
+            wifi: Mutex::new(WifiManager::default()),
+            #[cfg(feature = "dns-cache")]
+            resolver: ResolverFile::new(resolver_path, state_directory),
+            #[cfg(feature = "dns-cache")]
+            resolver_lock: Mutex::new(()),
+            #[cfg(feature = "dns-cache")]
+            resolver_error: Mutex::new(None),
+            #[cfg(feature = "dns-cache")]
+            dns_environment: Arc::new(CacheEnvironment::new(
+                initial_desired.as_ref(),
+            )),
+            #[cfg(feature = "dns-cache")]
+            dns: Mutex::new(DnsRuntime::default()),
+        }
+    }
+
+    /// Returns the current non-secret desired state.
+    pub(crate) fn show(&self) -> (u64, Option<DesiredState>) {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (state.revision, state.desired.clone())
+    }
+
+    /// Returns a stable status summary without secret material.
+    pub(crate) fn summary(&self) -> String {
+        let (revision, desired) = self.show();
+        let summary = match desired {
+            None => "no desired configuration loaded".to_owned(),
+            Some(desired) => format!(
+                "revision {revision}: {} interfaces, {} routes, {} rules",
+                desired.profiles.len(),
+                desired.routes.len(),
+                desired.rules.len()
+            ),
+        };
+        if self.persistence.status().state
+            == zyri_ipc::PersistenceState::Degraded
+        {
+            format!("{summary} (degraded restore)")
+        } else {
+            summary
+        }
+    }
+
+    /// Returns non-secret durable-state health and latest boot status.
+    pub(crate) fn persistence_status(&self) -> PersistenceStatus {
+        let status = self.persistence.status();
+        #[cfg(feature = "core-network")]
+        {
+            let mut status = status;
+            let boot = self
+                .boot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut statuses = boot.statuses.clone();
+            for activation in &mut statuses {
+                let key = activation.link.map(ResourceLeaseKey::Link);
+                if let Some(error) = boot.errors.get(&activation.profile) {
+                    activation.state = BootActivationState::Failed;
+                    activation.error = Some(error.clone());
+                } else if key.is_some_and(|key| boot.active.contains(&key)) {
+                    activation.state = BootActivationState::Applying;
+                } else if let Some(state) =
+                    key.and_then(|key| boot.completed_states.get(&key))
+                {
+                    activation.state = *state;
+                }
+                activation.job_id =
+                    key.and_then(|key| boot.jobs.get(&key).copied());
+            }
+            status.boot_activations = statuses;
+            if !boot.errors.is_empty() {
+                status.state = zyri_ipc::PersistenceState::Degraded;
+                if status.error.is_none() {
+                    status.error = boot.errors.values().next().cloned();
+                }
+            }
+            status
+        }
+        #[cfg(not(feature = "core-network"))]
+        {
+            status
+        }
+    }
+
+    /// Returns the persisted root-only secret sentinel.
+    pub(crate) fn secret_material(&self) -> Result<String, Error> {
+        self.persistence.secret_material()
+    }
+
+    /// Starts the configured DNS cache and writes the initial resolver file.
+    #[cfg(not(feature = "dns-cache"))]
+    pub(crate) fn initialize_dns_cache(&self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /// Starts the configured DNS cache and writes the initial resolver file.
+    #[cfg(feature = "dns-cache")]
+    pub(crate) fn initialize_dns_cache(&self) -> Result<(), Error> {
+        let (_, desired) = self.show();
+        let observed = self.cached_observation();
+        let _rollback =
+            self.prepare_dns(desired.as_ref(), observed.as_ref())?;
+        self.reconcile_resolver()
+    }
+
+    /// Returns the current non-secret resolver-file status.
+    #[cfg(feature = "dns-cache")]
+    pub(crate) fn resolver_status(&self) -> ResolverStatus {
+        ResolverStatus {
+            managed: self.resolver.is_managed(),
+            path: self.resolver.path().display().to_string(),
+            error: self
+                .resolver_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+        }
+    }
+
+    /// Returns non-secret resolver-file status.
+    #[cfg(not(feature = "dns-cache"))]
+    pub(crate) fn resolver_status(&self) -> ResolverStatus {
+        ResolverStatus::default()
+    }
+
+    /// Returns the current non-secret DNS cache status.
+    #[cfg(feature = "dns-cache")]
+    pub(crate) fn dns_status(&self) -> DnsCacheStatus {
+        let (_, desired) = self.show();
+        let configured =
+            desired.as_ref().and_then(|desired| desired.cache.as_ref());
+        let configured_max = configured.map_or(0, |cache| cache.max_entries);
+        let configured_bytes = configured.map_or(0, |cache| cache.max_bytes);
+        let dns = self
+            .dns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(server) = &dns.server {
+            server.status()
+        } else {
+            DnsCacheStatus {
+                max_entries: configured_max,
+                max_bytes: configured_bytes,
+                error: dns.error.clone(),
+                ..DnsCacheStatus::default()
+            }
+        }
+    }
+
+    /// Returns the current non-secret DNS cache status.
+    #[cfg(not(feature = "dns-cache"))]
+    pub(crate) fn dns_status(&self) -> DnsCacheStatus {
+        DnsCacheStatus::default()
+    }
+
+    /// Reads the effective resolver file for the running-state query.
+    #[cfg(feature = "dns-cache")]
+    pub(crate) fn running_dns_resolver(
+        &self,
+    ) -> Option<zyri_ipc::NetworkDnsClient> {
+        let content = std::fs::read_to_string(self.resolver.path()).ok()?;
+        parse_running_dns_resolver(&content)
+    }
+
+    /// Returns no resolver section when resolver support is not compiled in.
+    #[cfg(not(feature = "dns-cache"))]
+    pub(crate) fn running_dns_resolver(
+        &self,
+    ) -> Option<zyri_ipc::NetworkDnsClient> {
+        None
+    }
+
+    #[cfg(feature = "dns-cache")]
+    fn cached_observation(&self) -> Option<ObservedSnapshot> {
+        #[cfg(feature = "core-network")]
+        {
+            self.observation.cached().map(|(snapshot, _)| snapshot)
+        }
+        #[cfg(not(feature = "core-network"))]
+        {
+            None
+        }
+    }
+
+    #[cfg(feature = "dns-cache")]
+    fn prepare_dns(
+        &self,
+        desired: Option<&DesiredState>,
+        observed: Option<&ObservedSnapshot>,
+    ) -> Result<DnsRollback, Error> {
+        let new_config = desired.and_then(|desired| desired.cache.clone());
+        let old_profiles = self.dns_environment.profiles_snapshot();
+        let profiles_changed = match desired {
+            Some(desired) => self.dns_environment.set_profiles(desired),
+            None => self.dns_environment.set_profiles(&DesiredState::empty()),
+        };
+        let mut dns = self
+            .dns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let old_config = dns.config.clone();
+        let restart = dns.config != new_config
+            || dns.server.is_some() != new_config.is_some()
+            || dns.error.is_some();
+        if !restart {
+            return Ok(DnsRollback {
+                changed: profiles_changed,
+                old_config: None,
+                old_profiles,
+            });
+        }
+        if let Some(server) = dns.server.take() {
+            server.shutdown();
+        }
+        if let Some(config) = &new_config {
+            match DnsServer::start(
+                config,
+                Arc::clone(&self.dns_environment)
+                    as Arc<dyn zyri_netconf::dns::DnsEnvironment>,
+                observed.cloned(),
+            ) {
+                Ok(server) => {
+                    dns.server = Some(server);
+                    dns.config = Some(config.clone());
+                    dns.error = None;
+                }
+                Err(error) => {
+                    dns.error = Some(error.clone());
+                    self.dns_environment.restore_profiles(old_profiles.clone());
+                    if let Some(old_config) = &old_config {
+                        match DnsServer::start(
+                            old_config,
+                            Arc::clone(&self.dns_environment)
+                                as Arc<dyn zyri_netconf::dns::DnsEnvironment>,
+                            observed.cloned(),
+                        ) {
+                            Ok(server) => {
+                                dns.server = Some(server);
+                                dns.config = Some(old_config.clone());
+                            }
+                            Err(restore_error) => {
+                                dns.error = Some(restore_error);
+                            }
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+        } else {
+            dns.config = None;
+            dns.error = None;
+        }
+        Ok(DnsRollback {
+            changed: true,
+            old_config,
+            old_profiles,
+        })
+    }
+
+    #[cfg(all(feature = "dns-cache", feature = "core-network"))]
+    fn rollback_dns(&self, rollback: DnsRollback) {
+        if !rollback.changed {
+            return;
+        }
+        let observed = self.cached_observation();
+        let mut dns = self
+            .dns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(server) = dns.server.take() {
+            server.shutdown();
+        }
+        dns.server = None;
+        dns.config = None;
+        self.dns_environment.restore_profiles(rollback.old_profiles);
+        if let Some(old_config) = rollback.old_config {
+            match DnsServer::start(
+                &old_config,
+                Arc::clone(&self.dns_environment)
+                    as Arc<dyn zyri_netconf::dns::DnsEnvironment>,
+                observed,
+            ) {
+                Ok(server) => {
+                    dns.server = Some(server);
+                    dns.config = Some(old_config);
+                }
+                Err(error) => {
+                    dns.error = Some(error);
+                }
+            }
+        }
+    }
+
+    /// Reconciles DNS group paths against a new observed snapshot.
+    #[cfg(all(feature = "dns-cache", feature = "core-network"))]
+    pub(crate) fn reconcile_dns(&self, snapshot: &ObservedSnapshot) {
+        let dns = self
+            .dns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(server) = &dns.server {
+            server.reconcile(Some(snapshot));
+        }
+    }
+
+    /// Reconciles DNS group paths against a new observed snapshot.
+    #[cfg(all(not(feature = "dns-cache"), feature = "core-network"))]
+    pub(crate) fn reconcile_dns(&self, _snapshot: &ObservedSnapshot) {}
+
+    /// Rewrites or restores the resolver file from current facts.
+    #[cfg(feature = "dns-cache")]
+    pub(crate) fn reconcile_resolver(&self) -> Result<(), Error> {
+        let result = self.reconcile_resolver_inner();
+        let mut error = self
+            .resolver_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &result {
+            Ok(()) => *error = None,
+            Err(failure) => *error = Some(failure.clone()),
+        }
+        result
+    }
+
+    /// Rewrites or restores the resolver file from current facts.
+    #[cfg(all(not(feature = "dns-cache"), feature = "core-network"))]
+    pub(crate) fn reconcile_resolver(&self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    #[cfg(feature = "dns-cache")]
+    fn reconcile_resolver_inner(&self) -> Result<(), Error> {
+        let _resolver = self
+            .resolver_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_, desired) = self.show();
+        let Some(desired) = desired else {
+            if self.resolver.is_managed() || self.resolver.has_saved_original()
+            {
+                return self.resolver.restore();
+            }
+            return Ok(());
+        };
+        let Some(resolver) = desired.resolver.as_ref() else {
+            if self.resolver.is_managed() || self.resolver.has_saved_original()
+            {
+                return self.resolver.restore();
+            }
+            return Ok(());
+        };
+        let facts = self.resolver_facts();
+        let cache_bind = if desired
+            .cache
+            .as_ref()
+            .is_some_and(|cache| cache.bind_resolver)
+        {
+            self.dns_resolver_bind_addresses()
+        } else {
+            Vec::new()
+        };
+        let snapshot = ResolverSnapshot::build(resolver, &facts, &cache_bind);
+        self.resolver.apply(&snapshot)?;
+        Ok(())
+    }
+
+    #[cfg(all(feature = "dns-cache", feature = "core-network"))]
+    fn write_resolver_file(&self, desired: &DesiredState) -> Result<(), Error> {
+        let Some(resolver) = desired.resolver.as_ref() else {
+            if self.resolver.is_managed() || self.resolver.has_saved_original()
+            {
+                self.resolver.restore()?;
+            }
+            return Ok(());
+        };
+        let facts = self.resolver_facts();
+        let cache_bind = if desired
+            .cache
+            .as_ref()
+            .is_some_and(|cache| cache.bind_resolver)
+        {
+            self.dns_resolver_bind_addresses()
+        } else {
+            Vec::new()
+        };
+        let snapshot = ResolverSnapshot::build(resolver, &facts, &cache_bind);
+        self.resolver.apply(&snapshot)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "dns-cache")]
+    fn dns_resolver_bind_addresses(&self) -> Vec<std::net::IpAddr> {
+        self.dns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .server
+            .as_ref()
+            .map(DnsServer::resolver_bind_addresses)
+            .unwrap_or_default()
+    }
+
+    /// Stops the DNS cache during daemon shutdown.
+    #[cfg(feature = "dns-cache")]
+    pub(crate) fn shutdown_dns(&self) {
+        let mut dns = self
+            .dns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(server) = dns.server.take() {
+            server.shutdown();
+        }
+        dns.config = None;
+    }
+
+    /// Stops the DNS cache during daemon shutdown.
+    #[cfg(not(feature = "dns-cache"))]
+    pub(crate) fn shutdown_dns(&self) {}
+
+    /// Restores the pre-takeover resolver file during daemon shutdown.
+    #[cfg(feature = "dns-cache")]
+    pub(crate) fn shutdown_resolver(&self) -> Result<(), Error> {
+        let _resolver = self
+            .resolver_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.resolver.is_managed() || self.resolver.has_saved_original() {
+            self.resolver.restore()?;
+        }
+        Ok(())
+    }
+
+    /// Restores the pre-takeover resolver file during daemon shutdown.
+    #[cfg(not(feature = "dns-cache"))]
+    pub(crate) fn shutdown_resolver(&self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /// Validates and enqueues an asynchronous apply transaction.
+    pub(crate) fn start_apply(
+        self: &Arc<Self>,
+        manager: &Arc<JobManager>,
+        configuration: DesiredState,
+        job_deadline_ms: u64,
+    ) -> Result<JobDetails, Error> {
+        configuration.validate()?;
+        #[cfg(not(feature = "dns-cache"))]
+        if configuration.resolver.is_some() || configuration.cache.is_some() {
+            return Err(Error::new(
+                ErrorCode::UnsupportedCapability,
+                "DNS resolver or cache configuration requires the dns-cache \
+                 feature",
+                Retryability::Never,
+            ));
+        }
+        #[cfg(not(feature = "wifi"))]
+        if !configuration.wifi.is_empty() {
+            return Err(Error::new(
+                ErrorCode::UnsupportedCapability,
+                "Wi-Fi configuration requires the wifi feature",
+                Retryability::Never,
+            ));
+        }
+        #[cfg(not(feature = "core-network"))]
+        {
+            let _ = (manager, job_deadline_ms);
+            Err(Error::new(
+                ErrorCode::UnsupportedCapability,
+                "network apply requires the core-network feature",
+                Retryability::Never,
+            ))
+        }
+        #[cfg(feature = "core-network")]
+        {
+            let service = Arc::clone(self);
+            manager.start_job(
+                job_deadline_ms,
+                APPLY_JOB_STAGES,
+                move |context| service.apply(context, &configuration),
+            )
+        }
+    }
+
+    /// Starts the daemon reconciliation thread.
+    #[cfg(feature = "core-network")]
+    pub(crate) fn start_reconciler(
+        self: &Arc<Self>,
+        manager: Arc<JobManager>,
+        stop: Arc<AtomicBool>,
+    ) -> Result<JoinHandle<()>, Error> {
+        let service = Arc::clone(self);
+        thread::Builder::new()
+            .name("zyrid-config-reconciler".to_owned())
+            .spawn(move || {
+                let mut processed_generation = 0;
+                let mut dns_generation = 0;
+                while !stop.load(Ordering::Acquire) {
+                    let mut snapshot = match service
+                        .observation
+                        .wait_for_change(
+                            processed_generation,
+                            RECONCILE_INTERVAL,
+                        ) {
+                        Ok(snapshot) => Some(snapshot),
+                        Err(error) if error.code() == ErrorCode::Timeout => {
+                            service
+                                .observation
+                                .cached()
+                                .map(|(snapshot, _)| snapshot)
+                        }
+                        Err(_) => None,
+                    };
+                    if let Some(snapshot) = snapshot.as_mut() {
+                        let _ = service.reconcile_wifi(snapshot);
+                        service.overlay_wifi(snapshot);
+                        let _ = service
+                            .reconcile_boot_activation(&manager, snapshot);
+                        let _ =
+                            service.reconcile_auto_connect(&manager, snapshot);
+                        let _ = service.reconcile_dhcp(&manager, snapshot);
+                        let _ = service.reconcile_ipv6(&manager, snapshot);
+                        if snapshot.generation > dns_generation {
+                            service.reconcile_dns(snapshot);
+                            dns_generation = snapshot.generation;
+                        }
+                        processed_generation = snapshot.generation;
+                    }
+                    let _ = service.reconcile_resolver();
+                    if snapshot.is_none() {
+                        thread::sleep(RECONCILE_INTERVAL);
+                    }
+                }
+            })
+            .map_err(|error| {
+                Error::from_io("spawn configuration reconciler", &error)
+            })
+    }
+
+    #[cfg(feature = "core-network")]
+    fn apply(
+        self: &Arc<Self>,
+        context: &JobContext,
+        desired: &DesiredState,
+    ) -> Result<(), Error> {
+        context.stage("prepare")?;
+        context.check_active("prepare")?;
+        let observed = self
+            .fresh(context.deadline())
+            .map_err(|error| with_job(error, context.id()))?;
+        let (base_revision, previous) = self.show();
+        let plan = plan_apply(desired, previous.as_ref(), &observed)
+            .map_err(|error| with_job(error, context.id()))?;
+        let transaction_id = context.id().get();
+        let journal_transaction = previous.as_ref() != Some(desired);
+        if journal_transaction {
+            self.persistence
+                .begin_transaction(transaction_id, base_revision, desired)
+                .map_err(|error| with_job(error, context.id()))?;
+        }
+        #[cfg(feature = "dns-cache")]
+        let dns_rollback = match self
+            .prepare_dns(Some(desired), Some(&observed))
+        {
+            Ok(rollback) => rollback,
+            Err(error) => {
+                if journal_transaction {
+                    let _ = self.persistence.finish_transaction(transaction_id);
+                }
+                return Err(with_job(error, context.id()));
+            }
+        };
+        let adapter = HostAdapter {
+            observation: &self.observation,
+            executor: &self.executor,
+        };
+        let hooks = JobHooks { context };
+        let result =
+            execute_plan(&plan, &adapter, &self.leases, &hooks, || {
+                self.commit_apply(base_revision, desired, transaction_id)
+            })
+            .map(|_| ())
+            .map_err(|error| with_job(error, context.id()));
+        #[cfg(feature = "dns-cache")]
+        if result.is_err() {
+            self.rollback_dns(dns_rollback);
+        }
+        if journal_transaction
+            && result
+                .as_ref()
+                .is_err_and(|error| error.code() != ErrorCode::StateCorrupt)
+        {
+            let _ = self.persistence.finish_transaction(transaction_id);
+        }
+        if result.is_ok() {
+            let _ = self.reconcile_wifi_desired(desired, &observed);
+        }
+        result
+    }
+
+    #[cfg(feature = "core-network")]
+    fn commit_apply(
+        &self,
+        base_revision: u64,
+        desired: &DesiredState,
+        transaction_id: u64,
+    ) -> Result<(), Error> {
+        let _commit = self
+            .commit_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        {
+            let state = self
+                .state
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.revision != base_revision {
+                return Err(Error::new(
+                    ErrorCode::Conflict,
+                    format!(
+                        "configuration changed from revision {base_revision} \
+                         to {} while apply was running",
+                        state.revision
+                    ),
+                    Retryability::AfterExternalChange,
+                ));
+            }
+            if state.desired.as_ref() == Some(desired) {
+                return Ok(());
+            }
+        }
+        #[cfg(feature = "dns-cache")]
+        let _resolver = self
+            .resolver_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(feature = "dns-cache")]
+        self.write_resolver_file(desired)?;
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.revision != base_revision {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                format!(
+                    "configuration changed from revision {base_revision} to \
+                     {} while apply was running",
+                    state.revision
+                ),
+                Retryability::AfterExternalChange,
+            ));
+        }
+        if state.desired.as_ref() == Some(desired) {
+            return Ok(());
+        }
+        let revision = state.revision.checked_add(1).ok_or_else(|| {
+            Error::new(
+                ErrorCode::StateCorrupt,
+                "configuration revision space is exhausted",
+                Retryability::Never,
+            )
+        })?;
+        let previous = state.desired.as_ref().map(|desired| {
+            LoadedConfiguration::new(state.revision, desired.clone())
+        });
+        let current = LoadedConfiguration::new(revision, desired.clone());
+        self.persistence.commit(previous.as_ref(), &current)?;
+        state.revision = revision;
+        state.desired = Some(desired.clone());
+        drop(state);
+        #[cfg(feature = "dns-cache")]
+        self.dns_environment.set_profiles(desired);
+        let _ = self.persistence.finish_transaction(transaction_id);
+        let mut boot = self
+            .boot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        boot.statuses.clear();
+        boot.attempted.retain(|(_, attempted_revision, _)| {
+            *attempted_revision == revision
+        });
+        boot.jobs.clear();
+        boot.completed_states.clear();
+        boot.errors.clear();
+        boot.explicitly_applied_revision = Some(revision);
+        Ok(())
+    }
+
+    #[cfg(feature = "core-network")]
+    fn fresh(&self, deadline: Instant) -> Result<ObservedSnapshot, Error> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Error::new(
+                ErrorCode::Timeout,
+                "apply transaction has no remaining observation deadline",
+                Retryability::AfterDelay,
+            ));
+        }
+        let (mut snapshot, _) = self.observation.fresh(remaining)?;
+        self.overlay_wifi(&mut snapshot);
+        Ok(snapshot)
+    }
+
+    #[cfg(all(feature = "wifi", feature = "core-network"))]
+    pub(crate) fn reconcile_wifi(
+        &self,
+        snapshot: &ObservedSnapshot,
+    ) -> Result<(), Error> {
+        let (_, desired) = self.show();
+        let Some(desired) = desired else {
+            let mut wifi = self
+                .wifi
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            wifi.shutdown();
+            return Ok(());
+        };
+        self.wifi
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reconcile(&desired, snapshot)
+    }
+
+    #[cfg(all(feature = "wifi", feature = "core-network"))]
+    pub(crate) fn overlay_wifi(&self, snapshot: &mut ObservedSnapshot) {
+        self.wifi
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .overlay(snapshot);
+    }
+
+    #[cfg(all(feature = "wifi", feature = "core-network"))]
+    pub(crate) fn wifi_status(
+        &self,
+        snapshot: Option<&ObservedSnapshot>,
+    ) -> zyri_ipc::WifiStatus {
+        let Some(snapshot) = snapshot else {
+            return zyri_ipc::WifiStatus::default();
+        };
+        let (_, desired) = self.show();
+        let Some(desired) = desired else {
+            return zyri_ipc::WifiStatus::default();
+        };
+        self.wifi
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .status(&desired, snapshot, |profile, link| {
+                self.wifi_l3_status(profile, link, snapshot)
+            })
+    }
+
+    /// Enables or disables all Wi-Fi activity without changing saved state.
+    #[cfg(all(feature = "wifi", feature = "core-network"))]
+    pub(crate) fn wifi_control(
+        &self,
+        enabled: bool,
+        snapshot: &ObservedSnapshot,
+    ) -> Result<(), Error> {
+        let (_, desired) = self.show();
+        let desired = desired.unwrap_or_default();
+        self.wifi
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .control(enabled, &desired, snapshot)
+    }
+
+    /// Returns whether global Wi-Fi activity is enabled.
+    #[cfg(all(feature = "wifi", feature = "core-network"))]
+    pub(crate) fn wifi_enabled(&self) -> bool {
+        self.wifi
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_enabled()
+    }
+
+    /// Returns false when Wi-Fi support is not compiled in.
+    #[cfg(not(all(feature = "wifi", feature = "core-network")))]
+    #[allow(dead_code)]
+    pub(crate) fn wifi_enabled(&self) -> bool {
+        false
+    }
+
+    /// Returns an unsupported error when Wi-Fi support is not compiled in.
+    #[cfg(not(all(feature = "wifi", feature = "core-network")))]
+    pub(crate) fn wifi_control(
+        &self,
+        _enabled: bool,
+        _snapshot: &ObservedSnapshot,
+    ) -> Result<(), Error> {
+        Err(Error::new(
+            ErrorCode::UnsupportedCapability,
+            "Wi-Fi control requires the wifi and core-network features",
+            Retryability::Never,
+        ))
+    }
+
+    /// Starts one Wi-Fi connect transaction that persists the network on
+    /// success and rolls back the previous configuration on failure.
+    #[cfg(all(feature = "wifi", feature = "core-network"))]
+    pub(crate) fn start_wifi_connect(
+        self: &Arc<Self>,
+        manager: &Arc<JobManager>,
+        ssid: String,
+        password: Option<String>,
+        hidden: bool,
+        job_deadline_ms: u64,
+        snapshot: &ObservedSnapshot,
+    ) -> Result<JobDetails, Error> {
+        let (_, previous) = self.show();
+        let mut desired = previous.clone().unwrap_or_default();
+        let profile = prepare_wifi_connect(
+            &mut desired,
+            snapshot,
+            &ssid,
+            password,
+            hidden,
+        )?;
+        desired.validate()?;
+        let service = Arc::clone(self);
+        manager.start_job(
+            job_deadline_ms,
+            WIFI_CONNECT_JOB_STAGES,
+            move |context| {
+                service.apply(context, &desired)?;
+                context.stage("connect")?;
+                if let Err(error) =
+                    service.wait_wifi_connected(context, &profile, &ssid)
+                {
+                    let rollback = previous.unwrap_or_default();
+                    let _ = service.apply(context, &rollback);
+                    return Err(error);
+                }
+                Ok(())
+            },
+        )
+    }
+
+    #[cfg(not(all(feature = "wifi", feature = "core-network")))]
+    pub(crate) fn start_wifi_connect(
+        self: &Arc<Self>,
+        _manager: &Arc<JobManager>,
+        _ssid: String,
+        _password: Option<String>,
+        _hidden: bool,
+        _job_deadline_ms: u64,
+        _snapshot: &ObservedSnapshot,
+    ) -> Result<JobDetails, Error> {
+        Err(Error::new(
+            ErrorCode::UnsupportedCapability,
+            "Wi-Fi connect requires the wifi and core-network features",
+            Retryability::Never,
+        ))
+    }
+
+    #[cfg(all(feature = "wifi", feature = "core-network"))]
+    fn wait_wifi_connected(
+        &self,
+        context: &JobContext,
+        profile: &str,
+        ssid: &str,
+    ) -> Result<(), Error> {
+        loop {
+            context.check_active("wifi_connect")?;
+            let (associated, error) = {
+                let wifi = self
+                    .wifi
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (
+                    wifi.associated_ssid(profile, ssid),
+                    wifi.connection_error(profile),
+                )
+            };
+            if associated {
+                return Ok(());
+            }
+            if let Some(error) = error {
+                return Err(error);
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    #[cfg(all(feature = "wifi", feature = "core-network"))]
+    fn reconcile_wifi_desired(
+        &self,
+        desired: &DesiredState,
+        snapshot: &ObservedSnapshot,
+    ) -> Result<(), Error> {
+        self.wifi
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reconcile(desired, snapshot)
+    }
+
+    #[cfg(all(feature = "core-network", not(feature = "wifi")))]
+    fn reconcile_wifi_desired(
+        &self,
+        _desired: &DesiredState,
+        _snapshot: &ObservedSnapshot,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+
+    #[cfg(all(feature = "core-network", not(feature = "wifi")))]
+    pub(crate) fn reconcile_wifi(
+        &self,
+        _snapshot: &ObservedSnapshot,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+
+    #[cfg(not(all(feature = "wifi", feature = "core-network")))]
+    pub(crate) fn overlay_wifi(&self, _snapshot: &mut ObservedSnapshot) {}
+
+    #[cfg(not(all(feature = "wifi", feature = "core-network")))]
+    pub(crate) fn shutdown_wifi(&self) {}
+
+    #[cfg(not(all(feature = "wifi", feature = "core-network")))]
+    pub(crate) fn wifi_status(
+        &self,
+        _snapshot: Option<&ObservedSnapshot>,
+    ) -> zyri_ipc::WifiStatus {
+        zyri_ipc::WifiStatus::default()
+    }
+
+    #[cfg(all(feature = "wifi", feature = "core-network"))]
+    fn wifi_l3_status(
+        &self,
+        profile: &InterfaceProfile,
+        link: &ObservedLink,
+        snapshot: &ObservedSnapshot,
+    ) -> (bool, Option<Error>) {
+        let static_ready = profile.addresses.iter().all(|expected| {
+            snapshot.addresses.iter().any(|observed| {
+                observed.link == link.id
+                    && observed.address == expected.address
+                    && observed.prefix_len == expected.prefix_len
+            })
+        });
+        if !static_ready {
+            return (false, None);
+        }
+        if profile.dhcp4.is_none() {
+            return (true, None);
+        }
+        let runtime = self
+            .dhcp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(session) = runtime.sessions.get(&profile.id) else {
+            return (false, None);
+        };
+        if matches!(
+            session.state,
+            zyri_ipc::Dhcp4SessionState::Failed
+                | zyri_ipc::Dhcp4SessionState::RetryWait
+        ) && let Some(error) = session.error.clone()
+        {
+            return (false, Some(error));
+        }
+        let Some(lease) = session.lease.as_ref() else {
+            return (false, None);
+        };
+        let address_present = snapshot.addresses.iter().any(|observed| {
+            observed.link == link.id
+                && observed.address == lease.address.address
+                && observed.prefix_len == lease.address.prefix_len
+        });
+        (address_present, None)
+    }
+
+    #[cfg(all(feature = "wifi", feature = "core-network"))]
+    pub(crate) fn shutdown_wifi(&self) {
+        self.wifi
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .shutdown();
+    }
+
+    /// Reconciles kernel state left behind by an interrupted apply.
+    #[cfg(feature = "core-network")]
+    pub(crate) fn recover_pending_transactions(&self) -> Result<(), Error> {
+        let pending = self.persistence.pending_transactions()?;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let (revision, desired) = self.show();
+        let current = desired.clone().unwrap_or_else(DesiredState::empty);
+        for transaction in pending {
+            if desired.as_ref() == Some(&transaction.target) {
+                self.finish_pending_transaction(&transaction)?;
+                continue;
+            }
+            let observed =
+                self.fresh(Instant::now() + Duration::from_secs(5))?;
+            let plan = match plan_apply(
+                &current,
+                Some(&transaction.target),
+                &observed,
+            ) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    if self.persistence.policy()
+                        == zyri_ipc::RestorePolicy::FailClosed
+                    {
+                        return Err(error);
+                    }
+                    self.persistence.mark_recovery_error(error);
+                    continue;
+                }
+            };
+            let mut failed = None;
+            for resource in plan.resources {
+                let resource_plan = Plan {
+                    resources: vec![resource],
+                };
+                let hooks =
+                    SimpleHooks::new(Instant::now() + Duration::from_secs(5));
+                if let Err(error) = execute_plan(
+                    &resource_plan,
+                    &HostAdapter {
+                        observation: &self.observation,
+                        executor: &self.executor,
+                    },
+                    &self.leases,
+                    &hooks,
+                    || self.commit_activation(revision),
+                ) {
+                    failed = Some(error);
+                    break;
+                }
+            }
+            if let Some(error) = failed {
+                if self.persistence.policy()
+                    == zyri_ipc::RestorePolicy::FailClosed
+                {
+                    return Err(error);
+                }
+                self.persistence.mark_recovery_error(error);
+                continue;
+            }
+            self.finish_pending_transaction(&transaction)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "core-network")]
+    fn finish_pending_transaction(
+        &self,
+        transaction: &PendingTransaction,
+    ) -> Result<(), Error> {
+        match self.persistence.finish_recovered_transaction(transaction) {
+            Ok(()) => Ok(()),
+            Err(error)
+                if self.persistence.policy()
+                    == zyri_ipc::RestorePolicy::Degraded =>
+            {
+                self.persistence.mark_recovery_error(error);
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(feature = "core-network")]
+    pub(crate) fn reconcile_boot_activation(
+        self: &Arc<Self>,
+        manager: &Arc<JobManager>,
+        snapshot: &ObservedSnapshot,
+    ) -> Result<(), Error> {
+        let (revision, desired) = self.show();
+        let Some(desired) = desired else {
+            return Ok(());
+        };
+        let explicitly_applied = self
+            .boot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .explicitly_applied_revision
+            == Some(revision);
+        let mut statuses = Vec::with_capacity(desired.profiles.len());
+        let mut active_rule_profiles = BTreeSet::new();
+        for profile in &desired.profiles {
+            let readiness = classify_profile(profile, snapshot);
+            if readiness.state == zyri::engine::ProfileBootState::Ready {
+                let carrier = readiness.link.is_some_and(|link| {
+                    snapshot
+                        .links
+                        .iter()
+                        .find(|observed| observed.id == link)
+                        .is_some_and(|observed| observed.carrier)
+                });
+                if !profile.auto_connect || carrier {
+                    active_rule_profiles.insert(profile.id.clone());
+                }
+                let active_after_success = !profile.auto_connect || carrier;
+                if !explicitly_applied {
+                    match plan_profile_restore(&desired, snapshot, &profile.id)
+                    {
+                        Ok(plan) => {
+                            for resource in plan.resources {
+                                let lease = resource.lease;
+                                if let Err(error) = self.start_boot_resource(
+                                    manager,
+                                    revision,
+                                    Plan {
+                                        resources: vec![resource],
+                                    },
+                                    BootResourceMetadata {
+                                        lease,
+                                        resource_name: profile.id.clone(),
+                                        generation: 0,
+                                        active_after_success,
+                                        carrier_ready: carrier,
+                                    },
+                                ) {
+                                    self.record_boot_error(
+                                        profile.id.clone(),
+                                        error,
+                                    );
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            self.record_boot_error(profile.id.clone(), error);
+                        }
+                    }
+                }
+            }
+            statuses.push(boot_status(
+                profile,
+                readiness.state,
+                readiness.link,
+                readiness.link_name,
+            ));
+        }
+        let rules_generation = boot_rules_generation(&active_rule_profiles);
+
+        if !explicitly_applied {
+            match plan_boot_rules(&desired, snapshot, &active_rule_profiles) {
+                Ok(plan) => {
+                    if plan.resources.is_empty() {
+                        self.boot
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .errors
+                            .remove("routing rules");
+                    }
+                    for resource in plan.resources {
+                        let lease = resource.lease;
+                        if let Err(error) = self.start_boot_resource(
+                            manager,
+                            revision,
+                            Plan {
+                                resources: vec![resource],
+                            },
+                            BootResourceMetadata {
+                                lease,
+                                resource_name: "routing rules".to_owned(),
+                                generation: rules_generation,
+                                active_after_success: false,
+                                carrier_ready: false,
+                            },
+                        ) {
+                            self.record_boot_error(
+                                "routing rules".to_owned(),
+                                error,
+                            );
+                        }
+                    }
+                }
+                Err(error) => {
+                    self.record_boot_error("routing rules".to_owned(), error);
+                }
+            }
+        }
+
+        let mut boot = self
+            .boot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for status in &statuses {
+            if status.state != BootActivationState::Ready {
+                boot.errors.remove(&status.profile);
+            }
+        }
+        if explicitly_applied {
+            for status in &statuses {
+                if let Some(link) = status.link
+                    && status.state == BootActivationState::Ready
+                {
+                    boot.attempted.insert((
+                        ResourceLeaseKey::Link(link),
+                        revision,
+                        0,
+                    ));
+                }
+            }
+            boot.attempted.insert((
+                ResourceLeaseKey::NamespaceRules(snapshot.network_namespace),
+                revision,
+                rules_generation,
+            ));
+            boot.explicitly_applied_revision = None;
+        }
+        for status in &mut statuses {
+            let key = status.link.map(ResourceLeaseKey::Link);
+            if let Some(error) = boot.errors.get(&status.profile) {
+                status.state = BootActivationState::Failed;
+                status.error = Some(error.clone());
+            } else if key.is_some_and(|key| boot.active.contains(&key)) {
+                status.state = BootActivationState::Applying;
+            } else if status.state == BootActivationState::Ready
+                && desired
+                    .profile(&status.profile)
+                    .is_some_and(|profile| profile.auto_connect)
+                && !status.link.is_some_and(|link| {
+                    snapshot
+                        .links
+                        .iter()
+                        .find(|observed| observed.id == link)
+                        .is_some_and(|observed| observed.carrier)
+                })
+            {
+                status.state = BootActivationState::WaitingCarrier;
+            } else if key.is_some_and(|key| boot.jobs.contains_key(&key)) {
+                status.state = BootActivationState::Active;
+            }
+            status.job_id = key.and_then(|key| boot.jobs.get(&key).copied());
+        }
+        boot.statuses = statuses;
+        Ok(())
+    }
+
+    #[cfg(feature = "core-network")]
+    fn start_boot_resource(
+        self: &Arc<Self>,
+        manager: &Arc<JobManager>,
+        revision: u64,
+        plan: Plan,
+        metadata: BootResourceMetadata,
+    ) -> Result<(), Error> {
+        let resource = plan.resources.first().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Internal,
+                "boot restore received an empty resource plan",
+                Retryability::Never,
+            )
+        })?;
+        let lease = resource.lease;
+        let metadata = BootResourceMetadata { lease, ..metadata };
+        {
+            let mut boot = self
+                .boot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if boot.active.contains(&lease)
+                || boot.attempted.contains(&(
+                    lease,
+                    revision,
+                    metadata.generation,
+                ))
+            {
+                return Ok(());
+            }
+            boot.active.insert(lease);
+            boot.attempted
+                .insert((lease, revision, metadata.generation));
+        }
+        let service = Arc::clone(self);
+        let finish_metadata = metadata.clone();
+        let result = manager.start_job(
+            BOOT_JOB_DEADLINE_MS,
+            APPLY_JOB_STAGES,
+            move |context| {
+                let result =
+                    service.restore_boot_resource(context, &plan, revision);
+                service.finish_boot_resource(
+                    finish_metadata,
+                    revision,
+                    result.as_ref().err().cloned(),
+                );
+                result
+            },
+        );
+        match result {
+            Ok(job) => {
+                self.boot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .jobs
+                    .insert(metadata.lease, job.id);
+                Ok(())
+            }
+            Err(error) => {
+                let mut boot = self
+                    .boot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                boot.active.remove(&metadata.lease);
+                boot.attempted.remove(&(
+                    metadata.lease,
+                    revision,
+                    metadata.generation,
+                ));
+                Err(error)
+            }
+        }
+    }
+
+    #[cfg(feature = "core-network")]
+    fn restore_boot_resource(
+        &self,
+        context: &JobContext,
+        plan: &Plan,
+        revision: u64,
+    ) -> Result<(), Error> {
+        let adapter = HostAdapter {
+            observation: &self.observation,
+            executor: &self.executor,
+        };
+        let hooks = JobHooks { context };
+        execute_plan(plan, &adapter, &self.leases, &hooks, || {
+            self.commit_activation(revision)
+        })
+        .map(|_| ())
+        .map_err(|error| with_job(error, context.id()))
+    }
+
+    #[cfg(feature = "core-network")]
+    fn finish_boot_resource(
+        &self,
+        metadata: BootResourceMetadata,
+        revision: u64,
+        error: Option<Error>,
+    ) {
+        let mut boot = self
+            .boot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        boot.active.remove(&metadata.lease);
+        let current_revision = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .revision;
+        if current_revision != revision {
+            boot.attempted.remove(&(
+                metadata.lease,
+                revision,
+                metadata.generation,
+            ));
+            return;
+        }
+        let succeeded = error.is_none();
+        if let Some(error) = error {
+            boot.errors.insert(metadata.resource_name.clone(), error);
+            boot.attempted.remove(&(
+                metadata.lease,
+                revision,
+                metadata.generation,
+            ));
+        } else {
+            boot.errors.remove(&metadata.resource_name);
+            boot.completed_states.insert(
+                metadata.lease,
+                if metadata.active_after_success {
+                    BootActivationState::Active
+                } else {
+                    BootActivationState::WaitingCarrier
+                },
+            );
+        }
+        drop(boot);
+        if succeeded
+            && metadata.carrier_ready
+            && let ResourceLeaseKey::Link(link) = metadata.lease
+        {
+            self.activation
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .mark_attempted(link, revision);
+        }
+    }
+
+    #[cfg(feature = "core-network")]
+    fn record_boot_error(&self, resource_name: String, error: Error) {
+        self.boot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .errors
+            .insert(resource_name, error);
+    }
+
+    #[cfg(feature = "core-network")]
+    fn reconcile_auto_connect(
+        self: &Arc<Self>,
+        manager: &Arc<JobManager>,
+        snapshot: &ObservedSnapshot,
+    ) -> Result<(), Error> {
+        let (revision, desired) = self.show();
+        let Some(desired) = desired else {
+            return Ok(());
+        };
+        let mut activation = self
+            .activation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let active_boot = self
+            .boot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active
+            .clone();
+        let pending = activation
+            .pending(&desired, snapshot, revision)
+            .into_iter()
+            .filter(|candidate| {
+                !active_boot.contains(&ResourceLeaseKey::Link(candidate.link))
+            })
+            .collect::<Vec<_>>();
+        for candidate in pending {
+            if self
+                .start_activation(
+                    manager,
+                    desired.clone(),
+                    revision,
+                    candidate.link,
+                )
+                .is_ok()
+            {
+                activation.mark_attempted(candidate.link, revision);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "core-network")]
+    fn start_activation(
+        self: &Arc<Self>,
+        manager: &Arc<JobManager>,
+        desired: DesiredState,
+        revision: u64,
+        link: LinkId,
+    ) -> Result<JobDetails, Error> {
+        let service = Arc::clone(self);
+        manager.start_job(30_000, APPLY_JOB_STAGES, move |context| {
+            service.activate_carrier(context, &desired, revision, link)
+        })
+    }
+
+    #[cfg(feature = "core-network")]
+    fn activate_carrier(
+        self: &Arc<Self>,
+        context: &JobContext,
+        desired: &DesiredState,
+        revision: u64,
+        link: LinkId,
+    ) -> Result<(), Error> {
+        context.stage("prepare")?;
+        context.check_active("prepare")?;
+        let observed = self
+            .fresh(context.deadline())
+            .map_err(|error| with_job(error, context.id()))?;
+        let plan =
+            plan_carrier_activation(desired, Some(desired), &observed, link)
+                .map_err(|error| with_job(error, context.id()))?;
+        let Some(plan) = plan else {
+            self.activation
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear_attempted(link, revision);
+            return Ok(());
+        };
+        let adapter = HostAdapter {
+            observation: &self.observation,
+            executor: &self.executor,
+        };
+        let hooks = JobHooks { context };
+        execute_plan(&plan, &adapter, &self.leases, &hooks, || {
+            self.commit_activation(revision)
+        })
+        .map(|_| ())
+        .map_err(|error| with_job(error, context.id()))
+    }
+
+    #[cfg(feature = "core-network")]
+    fn commit_activation(&self, revision: u64) -> Result<(), Error> {
+        let _commit = self
+            .commit_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.revision != revision {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                format!(
+                    "saved configuration changed from revision {revision} to \
+                     {} during carrier activation",
+                    state.revision
+                ),
+                Retryability::AfterExternalChange,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns the current DHCPv4 session state.
+    #[cfg(feature = "core-network")]
+    pub(crate) fn dhcp_status(&self) -> zyri_ipc::Dhcp4Status {
+        self.dhcp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .status()
+    }
+
+    /// Returns the current DHCPv4 session state.
+    #[cfg(not(feature = "core-network"))]
+    pub(crate) fn dhcp_status(&self) -> zyri_ipc::Dhcp4Status {
+        zyri_ipc::Dhcp4Status::default()
+    }
+
+    #[cfg(feature = "core-network")]
+    pub(crate) fn load_dhcp4_leases(&self) -> Result<(), Error> {
+        let loaded = self
+            .dhcp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .loaded;
+        if loaded {
+            return Ok(());
+        }
+        if let Some(error) = self
+            .dhcp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .load_error
+            .clone()
+        {
+            return Err(error);
+        }
+        let leases = match self.persistence.load_dhcp4_leases() {
+            Ok(leases) => leases,
+            Err(error) => {
+                let mut runtime = self
+                    .dhcp
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if self.persistence.policy()
+                    == zyri_ipc::RestorePolicy::FailClosed
+                {
+                    runtime.load_error = Some(error.clone());
+                } else {
+                    runtime.loaded = true;
+                    runtime.persisted.clear();
+                }
+                return Err(error);
+            }
+        };
+        let mut runtime = self
+            .dhcp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !runtime.loaded {
+            runtime.persisted = leases
+                .into_iter()
+                .map(|lease| (lease.profile.clone(), lease))
+                .collect();
+            runtime.loaded = true;
+        }
+        Ok(())
+    }
+
+    /// Returns the current IPv6 autoconfiguration state.
+    #[cfg(feature = "core-network")]
+    pub(crate) fn ipv6_status(&self) -> Ipv6Status {
+        self.ipv6
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .status()
+    }
+
+    /// Returns the current IPv6 autoconfiguration state.
+    #[cfg(not(feature = "core-network"))]
+    pub(crate) fn ipv6_status(&self) -> Ipv6Status {
+        Ipv6Status::default()
+    }
+
+    /// Returns provider-neutral resolver facts from every dynamic source.
+    #[cfg(feature = "core-network")]
+    pub(crate) fn resolver_facts(&self) -> ResolverFacts {
+        let now = unix_time_ms();
+        let (_, desired) = self.show();
+        let dhcp4 = self
+            .dhcp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .status()
+            .sessions
+            .into_iter()
+            .filter_map(|session| session.lease)
+            .filter(|lease| {
+                desired.as_ref().is_none_or(|desired| {
+                    desired
+                        .profile(&lease.profile)
+                        .is_some_and(|profile| profile.dhcp4.is_some())
+                })
+            })
+            .collect::<Vec<_>>();
+        let ipv6 = self
+            .ipv6
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dhcp6 = ipv6
+            .dhcp6_leases()
+            .into_iter()
+            .filter(|lease| {
+                desired.as_ref().is_none_or(|desired| {
+                    desired.profile(&lease.profile).is_some_and(|profile| {
+                        profile.ipv6.as_ref().is_some_and(|config| {
+                            config.dhcp6 != Dhcp6Mode::Off
+                        })
+                    })
+                })
+            })
+            .collect::<Vec<_>>();
+        let ra = ipv6
+            .ra_facts()
+            .into_iter()
+            .filter(|facts| {
+                desired.as_ref().is_none_or(|desired| {
+                    desired.profile(&facts.profile).is_some_and(|profile| {
+                        profile.ipv6.as_ref().is_some_and(|config| config.ra)
+                    })
+                })
+            })
+            .collect::<Vec<_>>();
+        ResolverFacts::aggregate(&dhcp4, &dhcp6, &ra, now)
+    }
+
+    /// Returns provider-neutral resolver facts from every dynamic source.
+    #[cfg(not(feature = "core-network"))]
+    pub(crate) fn resolver_facts(&self) -> ResolverFacts {
+        ResolverFacts::default()
+    }
+
+    #[cfg(feature = "core-network")]
+    pub(crate) fn load_dhcp6_leases(&self) -> Result<(), Error> {
+        let loaded = self
+            .ipv6
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .loaded;
+        if loaded {
+            return Ok(());
+        }
+        if let Some(error) = self
+            .ipv6
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .load_error
+            .clone()
+        {
+            return Err(error);
+        }
+        let leases = match self.persistence.load_dhcp6_leases() {
+            Ok(leases) => leases,
+            Err(error) => {
+                let mut runtime = self
+                    .ipv6
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if self.persistence.policy()
+                    == zyri_ipc::RestorePolicy::FailClosed
+                {
+                    runtime.load_error = Some(error.clone());
+                } else {
+                    runtime.loaded = true;
+                    runtime.persisted.clear();
+                }
+                return Err(error);
+            }
+        };
+        let mut runtime = self
+            .ipv6
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !runtime.loaded {
+            runtime.persisted = leases
+                .into_iter()
+                .map(|lease| (lease.profile.clone(), lease))
+                .collect();
+            runtime.loaded = true;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "core-network")]
+    fn reconcile_dhcp(
+        self: &Arc<Self>,
+        manager: &Arc<JobManager>,
+        snapshot: &ObservedSnapshot,
+    ) -> Result<(), Error> {
+        self.load_dhcp4_leases()?;
+        let (_, desired) = self.show();
+        let now = unix_time_ms();
+        let profiles = desired
+            .as_ref()
+            .map(|desired| {
+                desired
+                    .profiles
+                    .iter()
+                    .filter(|profile| profile.dhcp4.is_some())
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let enabled = profiles
+            .iter()
+            .map(|profile| profile.id.clone())
+            .collect::<BTreeSet<_>>();
+        let mut actions = Vec::new();
+        let mut persist_cleanup = false;
+
+        {
+            let mut runtime = self
+                .dhcp
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if runtime.shutting_down {
+                return Ok(());
+            }
+
+            for profile in &profiles {
+                let link = match resolve_profile(profile, snapshot) {
+                    Ok(link) => link,
+                    Err(error) => {
+                        if let Some(session) =
+                            runtime.sessions.get_mut(&profile.id)
+                        {
+                            session.error = Some(error);
+                            if session.lease.is_none() {
+                                session.state = Dhcp4SessionState::RetryWait;
+                            }
+                        }
+                        continue;
+                    }
+                };
+                let identity = match dhcp4_session_identity(profile, link) {
+                    Ok(identity) => identity,
+                    Err(error) => {
+                        let session =
+                            runtime.sessions.get(&profile.id).cloned();
+                        if let Some(session) =
+                            runtime.sessions.get_mut(&profile.id)
+                        {
+                            session.error = Some(error);
+                            if session.lease.is_none() {
+                                session.state = Dhcp4SessionState::RetryWait;
+                            }
+                        }
+                        if let Some(session) = session {
+                            let lease = session
+                                .lease
+                                .clone()
+                                .or_else(|| session.obsolete_lease.clone());
+                            if session.state != Dhcp4SessionState::Releasing {
+                                runtime.invalidate_profile(&profile.id);
+                            }
+                            if let Some(lease) = lease {
+                                if runtime
+                                    .active_for_profile(&profile.id)
+                                    .is_none()
+                                {
+                                    let session = runtime
+                                        .sessions
+                                        .get(&profile.id)
+                                        .expect("DHCP cleanup session exists")
+                                        .clone();
+                                    let token = runtime.begin_job(&profile.id);
+                                    actions.push(Dhcp4Action {
+                                        token,
+                                        request: Dhcp4JobRequest {
+                                            identity: session.identity,
+                                            generation: session.generation,
+                                            kind: Dhcp4JobKind::Cleanup,
+                                            link: link.clone(),
+                                            previous: None,
+                                            cleanup: Some(lease),
+                                            restore: None,
+                                        },
+                                    });
+                                }
+                            } else if let Some(session) =
+                                runtime.sessions.get_mut(&profile.id)
+                            {
+                                session.state = Dhcp4SessionState::RetryWait;
+                            }
+                        }
+                        continue;
+                    }
+                };
+                if !link.carrier {
+                    if let Some(session) = runtime.sessions.get_mut(&profile.id)
+                        && session.lease.is_none()
+                    {
+                        session.state = Dhcp4SessionState::RetryWait;
+                    }
+                    runtime.select(identity);
+                    continue;
+                }
+
+                let selection = runtime.select(identity.clone());
+                if runtime.active_for_profile(&profile.id).is_some() {
+                    continue;
+                }
+                let saved = restored_saved_dhcp4_lease(
+                    &runtime, &identity, link.id, now,
+                );
+                let expired_saved = expired_saved_dhcp4_lease(
+                    &runtime, &identity, link.id, now,
+                );
+
+                let action = {
+                    let session = runtime
+                        .sessions
+                        .get_mut(&profile.id)
+                        .expect("selected DHCPv4 session exists");
+                    let inherited = session.lease.clone();
+                    let cleanup_inherited = inherited
+                        .clone()
+                        .or_else(|| session.obsolete_lease.clone());
+                    let terminal_failure = session.state
+                        == Dhcp4SessionState::Failed
+                        && session.next_retry_at_unix_ms.is_none()
+                        && cleanup_inherited
+                            .as_ref()
+                            .is_none_or(|lease| !lease.is_expired_at(now));
+                    if selection.changed {
+                        if let Some(lease) = expired_saved {
+                            session.state = Dhcp4SessionState::Releasing;
+                            Some((
+                                Dhcp4JobKind::Cleanup,
+                                None,
+                                Some(lease),
+                                None,
+                            ))
+                        } else if let Some(lease) = cleanup_inherited
+                            .as_ref()
+                            .filter(|lease| lease.link != identity.link)
+                            .cloned()
+                        {
+                            session.state = Dhcp4SessionState::Releasing;
+                            Some((
+                                Dhcp4JobKind::Cleanup,
+                                None,
+                                Some(lease),
+                                None,
+                            ))
+                        } else if saved.is_some() && inherited.is_none() {
+                            session.state = Dhcp4SessionState::Restoring;
+                            session.restore_attempted = true;
+                            Some((
+                                Dhcp4JobKind::Restore,
+                                None,
+                                cleanup_inherited,
+                                saved,
+                            ))
+                        } else {
+                            session.state = Dhcp4SessionState::Discovering;
+                            Some((
+                                Dhcp4JobKind::Acquire,
+                                None,
+                                cleanup_inherited,
+                                None,
+                            ))
+                        }
+                    } else if terminal_failure {
+                        None
+                    } else if let Some(lease) = inherited {
+                        if lease.is_expired_at(now) {
+                            session.state = Dhcp4SessionState::Expiring;
+                            Some((
+                                Dhcp4JobKind::Expire,
+                                None,
+                                Some(lease),
+                                None,
+                            ))
+                        } else if session
+                            .next_retry_at_unix_ms
+                            .is_some_and(|retry| now < retry)
+                        {
+                            None
+                        } else if dhcp4_lease_needs_replan(
+                            profile, &lease, snapshot,
+                        ) {
+                            session.state = Dhcp4SessionState::Renewing;
+                            Some((
+                                Dhcp4JobKind::Replan,
+                                Some(lease.clone()),
+                                Some(lease),
+                                None,
+                            ))
+                        } else if now >= lease.rebind_at_unix_ms {
+                            session.state = Dhcp4SessionState::Rebinding;
+                            Some((
+                                Dhcp4JobKind::Rebind,
+                                Some(lease.clone()),
+                                Some(lease),
+                                None,
+                            ))
+                        } else if now >= lease.renew_at_unix_ms {
+                            session.state = Dhcp4SessionState::Renewing;
+                            Some((
+                                Dhcp4JobKind::Renew,
+                                Some(lease.clone()),
+                                Some(lease),
+                                None,
+                            ))
+                        } else {
+                            None
+                        }
+                    } else if session.restore_attempted {
+                        if session
+                            .next_retry_at_unix_ms
+                            .is_some_and(|retry| now < retry)
+                        {
+                            None
+                        } else {
+                            session.state = Dhcp4SessionState::Discovering;
+                            Some((
+                                Dhcp4JobKind::Acquire,
+                                None,
+                                session.obsolete_lease.clone(),
+                                None,
+                            ))
+                        }
+                    } else if let Some(saved) = saved {
+                        session.state = Dhcp4SessionState::Restoring;
+                        session.restore_attempted = true;
+                        Some((
+                            Dhcp4JobKind::Restore,
+                            None,
+                            session.obsolete_lease.clone(),
+                            Some(saved),
+                        ))
+                    } else if session
+                        .next_retry_at_unix_ms
+                        .is_none_or(|retry| now >= retry)
+                    {
+                        session.state = Dhcp4SessionState::Discovering;
+                        Some((
+                            Dhcp4JobKind::Acquire,
+                            None,
+                            session.obsolete_lease.clone(),
+                            None,
+                        ))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((kind, previous, cleanup, restore)) = action {
+                    let token = runtime.begin_job(&profile.id);
+                    actions.push(Dhcp4Action {
+                        token,
+                        request: Dhcp4JobRequest {
+                            identity: identity.clone(),
+                            generation: selection.generation,
+                            kind,
+                            link: link.clone(),
+                            previous,
+                            cleanup,
+                            restore,
+                        },
+                    });
+                }
+            }
+
+            let retired = runtime
+                .sessions
+                .keys()
+                .filter(|profile| !enabled.contains(*profile))
+                .cloned()
+                .collect::<Vec<_>>();
+            for profile in retired {
+                if runtime.active_for_profile(&profile).is_some() {
+                    continue;
+                }
+                let Some(session) = runtime.sessions.get(&profile).cloned()
+                else {
+                    continue;
+                };
+                if let Some(lease) = session
+                    .lease
+                    .clone()
+                    .or_else(|| session.obsolete_lease.clone())
+                {
+                    let identity = session.identity.clone();
+                    let link = snapshot
+                        .links
+                        .iter()
+                        .find(|link| link.id == session.identity.link)
+                        .cloned()
+                        .unwrap_or_else(|| session_link_placeholder(&session));
+                    let release = dhcp4_network_key(&link)
+                        .is_ok_and(|key| key == session.identity.network_key);
+                    let token = runtime.begin_job(&profile);
+                    actions.push(Dhcp4Action {
+                        token,
+                        request: Dhcp4JobRequest {
+                            identity,
+                            generation: session.generation,
+                            kind: if release {
+                                Dhcp4JobKind::Release
+                            } else {
+                                Dhcp4JobKind::Cleanup
+                            },
+                            link,
+                            previous: None,
+                            cleanup: Some(lease),
+                            restore: None,
+                        },
+                    });
+                } else {
+                    runtime.retire_profile(&profile);
+                    persist_cleanup = true;
+                }
+            }
+
+            let orphaned = runtime
+                .persisted
+                .keys()
+                .filter(|profile| {
+                    !enabled.contains(*profile)
+                        && !runtime.sessions.contains_key(*profile)
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            for profile in orphaned {
+                let Some(lease) = runtime.persisted.get(&profile).cloned()
+                else {
+                    continue;
+                };
+                let current_link = snapshot.links.iter().find(|link| {
+                    dhcp4_network_key(link)
+                        .is_ok_and(|key| key == lease.network_key)
+                });
+                let link = current_link
+                    .cloned()
+                    .unwrap_or_else(|| link_placeholder(&lease));
+                let identity = zyri::engine::Dhcp4SessionIdentity {
+                    profile: profile.clone(),
+                    link: link.id,
+                    network_key: lease.network_key.clone(),
+                    profile_generation: lease.profile_generation,
+                };
+                let generation = runtime.select(identity.clone()).generation;
+                if let Some(session) = runtime.sessions.get_mut(&profile) {
+                    session.obsolete_lease = Some(lease.clone());
+                    session.state = Dhcp4SessionState::Releasing;
+                }
+                let token = runtime.begin_job(&profile);
+                actions.push(Dhcp4Action {
+                    token,
+                    request: Dhcp4JobRequest {
+                        identity,
+                        generation,
+                        kind: if current_link.is_some() {
+                            Dhcp4JobKind::Release
+                        } else {
+                            Dhcp4JobKind::Cleanup
+                        },
+                        link,
+                        previous: None,
+                        cleanup: Some(lease),
+                        restore: None,
+                    },
+                });
+            }
+        }
+
+        for action in actions {
+            if let Err(error) = self.start_dhcp4_job(manager, action.clone()) {
+                self.finish_dhcp4_job(
+                    action.token,
+                    &action.request,
+                    Some(error),
+                );
+            }
+        }
+        if persist_cleanup {
+            let leases = self
+                .dhcp
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .persisted
+                .values()
+                .cloned()
+                .collect::<Vec<_>>();
+            self.persistence.commit_dhcp4_leases(&leases)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "core-network")]
+    fn find_dad_failed(
+        &self,
+        context: &JobContext,
+        link: LinkId,
+        addresses: &[zyri::AddressId],
+    ) -> Option<zyri::AddressId> {
+        let deadline = context
+            .deadline()
+            .min(Instant::now() + Duration::from_secs(2));
+        let observed = self.fresh(deadline).ok()?;
+        addresses.iter().find_map(|id| {
+            observed
+                .addresses
+                .iter()
+                .any(|address| {
+                    address.id.link == link
+                        && address.address == id.address
+                        && address.prefix_len == id.prefix_len
+                        && address.is_dad_failed()
+                })
+                .then(|| id.clone())
+        })
+    }
+
+    #[cfg(feature = "core-network")]
+    fn reconcile_ipv6(
+        self: &Arc<Self>,
+        manager: &Arc<JobManager>,
+        snapshot: &ObservedSnapshot,
+    ) -> Result<(), Error> {
+        self.load_dhcp6_leases()?;
+        let (_, desired) = self.show();
+        let profiles = desired
+            .as_ref()
+            .map(|desired| desired.profiles.clone())
+            .unwrap_or_default();
+        let now = unix_time_ms();
+        let mut actions = Vec::new();
+        let mut persist_cleanup = false;
+        let mut enabled_ra = BTreeSet::new();
+        let mut enabled_dhcp6 = BTreeSet::new();
+
+        {
+            let mut runtime = self
+                .ipv6
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if runtime.shutting_down {
+                return Ok(());
+            }
+            for profile in &profiles {
+                let Some(config) = profile.ipv6.as_ref() else {
+                    continue;
+                };
+                if config.ra {
+                    enabled_ra.insert(profile.id.clone());
+                }
+                if config.dhcp6 != Dhcp6Mode::Off {
+                    enabled_dhcp6.insert(profile.id.clone());
+                }
+                let link = match resolve_profile(profile, snapshot) {
+                    Ok(link) => link,
+                    Err(error) => {
+                        if config.ra
+                            && let Some(session) =
+                                runtime.ra_sessions.get_mut(&profile.id)
+                        {
+                            session.error = Some(error.clone());
+                            if session.facts.is_none() {
+                                session.state = RaSessionState::RetryWait;
+                            }
+                        }
+                        if config.dhcp6 != Dhcp6Mode::Off
+                            && let Some(session) =
+                                runtime.dhcp6_sessions.get_mut(&profile.id)
+                        {
+                            session.error = Some(error.clone());
+                            if session.lease.is_none() {
+                                session.state = Dhcp6SessionState::RetryWait;
+                            }
+                        }
+                        continue;
+                    }
+                };
+                if config.ra {
+                    reconcile_ra_session(
+                        &mut runtime,
+                        profile,
+                        link,
+                        now,
+                        &mut actions,
+                    );
+                }
+                if config.dhcp6 != Dhcp6Mode::Off {
+                    reconcile_dhcp6_session(
+                        &mut runtime,
+                        profile,
+                        link,
+                        now,
+                        &mut actions,
+                    );
+                }
+            }
+
+            let retired_ra = runtime
+                .ra_sessions
+                .keys()
+                .filter(|profile| !enabled_ra.contains(*profile))
+                .cloned()
+                .collect::<Vec<_>>();
+            for profile in retired_ra {
+                if runtime.active_for_profile(&profile).is_some() {
+                    continue;
+                }
+                let Some(session) = runtime.ra_sessions.get(&profile).cloned()
+                else {
+                    continue;
+                };
+                let previous = session
+                    .kernel
+                    .clone()
+                    .or_else(|| session.obsolete_kernel.clone());
+                let Some(previous) = previous else {
+                    runtime.retire_ra_profile(&profile);
+                    continue;
+                };
+                let link = snapshot
+                    .links
+                    .iter()
+                    .find(|link| link.id == previous.link)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        link_placeholder_for(
+                            previous.link,
+                            &session.identity.network_key,
+                        )
+                    });
+                let token = runtime.begin_job(&profile);
+                actions.push(Ipv6JobRequest {
+                    token,
+                    identity: session.identity.clone(),
+                    generation: session.generation,
+                    kind: Ipv6JobKind::RaCleanup,
+                    link,
+                    facts: None,
+                    previous_kernel: Some(previous),
+                    previous_lease: None,
+                    cleanup_lease: None,
+                    restore_lease: None,
+                });
+            }
+
+            let retired_dhcp6 = runtime
+                .dhcp6_sessions
+                .keys()
+                .filter(|profile| !enabled_dhcp6.contains(*profile))
+                .cloned()
+                .collect::<Vec<_>>();
+            for profile in retired_dhcp6 {
+                if runtime.active_for_profile(&profile).is_some() {
+                    continue;
+                }
+                let Some(session) =
+                    runtime.dhcp6_sessions.get(&profile).cloned()
+                else {
+                    continue;
+                };
+                let lease = session
+                    .lease
+                    .clone()
+                    .or_else(|| session.obsolete_lease.clone());
+                let previous_kernel = session
+                    .kernel
+                    .clone()
+                    .or_else(|| session.obsolete_kernel.clone());
+                if lease.is_none() && previous_kernel.is_none() {
+                    runtime.retire_dhcp6_profile(&profile);
+                    persist_cleanup = true;
+                    continue;
+                }
+                let link = snapshot
+                    .links
+                    .iter()
+                    .find(|link| link.id == session.identity.link)
+                    .cloned()
+                    .unwrap_or_else(|| session_link_placeholder6(&session));
+                let release = dhcp4_network_key(&link)
+                    .is_ok_and(|key| key == session.identity.network_key);
+                let token = runtime.begin_job(&profile);
+                actions.push(Ipv6JobRequest {
+                    token,
+                    identity: session.identity.clone(),
+                    generation: session.generation,
+                    kind: if release && lease.is_some() {
+                        Ipv6JobKind::Dhcp6Release
+                    } else {
+                        Ipv6JobKind::Dhcp6Cleanup
+                    },
+                    link,
+                    facts: None,
+                    previous_kernel,
+                    previous_lease: None,
+                    cleanup_lease: lease,
+                    restore_lease: None,
+                });
+            }
+
+            let orphaned = runtime
+                .persisted
+                .keys()
+                .filter(|profile| {
+                    !enabled_dhcp6.contains(*profile)
+                        && !runtime.dhcp6_sessions.contains_key(*profile)
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            for profile in orphaned {
+                let Some(lease) = runtime.persisted.get(&profile).cloned()
+                else {
+                    continue;
+                };
+                let current_link = snapshot.links.iter().find(|link| {
+                    dhcp4_network_key(link)
+                        .is_ok_and(|key| key == lease.network_key)
+                });
+                let link = current_link
+                    .cloned()
+                    .unwrap_or_else(|| link_placeholder6(&lease));
+                let identity = zyri::engine::Ipv6SessionIdentity {
+                    profile: profile.clone(),
+                    link: link.id,
+                    network_key: lease.network_key.clone(),
+                    profile_generation: lease.profile_generation,
+                };
+                let generation =
+                    runtime.select_dhcp6(identity.clone()).generation;
+                if let Some(session) = runtime.dhcp6_sessions.get_mut(&profile)
+                {
+                    session.obsolete_lease = Some(lease.clone());
+                    session.state = Dhcp6SessionState::Releasing;
+                }
+                let token = runtime.begin_job(&profile);
+                actions.push(Ipv6JobRequest {
+                    token,
+                    identity,
+                    generation,
+                    kind: if current_link.is_some() {
+                        Ipv6JobKind::Dhcp6Release
+                    } else {
+                        Ipv6JobKind::Dhcp6Cleanup
+                    },
+                    link,
+                    facts: None,
+                    previous_kernel: None,
+                    previous_lease: None,
+                    cleanup_lease: Some(lease),
+                    restore_lease: None,
+                });
+            }
+        }
+
+        for action in actions {
+            if let Err(error) = self.start_ipv6_job(manager, action.clone()) {
+                self.finish_ipv6_job(action.token, &action, Some(error));
+            }
+        }
+        if persist_cleanup {
+            let leases = self
+                .ipv6
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .persisted
+                .values()
+                .cloned()
+                .collect::<Vec<_>>();
+            self.persistence.commit_dhcp6_leases(&leases)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "core-network")]
+    fn start_ipv6_job(
+        self: &Arc<Self>,
+        manager: &Arc<JobManager>,
+        request: Ipv6JobRequest,
+    ) -> Result<(), Error> {
+        let service = Arc::clone(self);
+        let token = request.token;
+        let finish_request = request.clone();
+        let deadline = if request.kind.is_ra() {
+            IPV6_RA_JOB_DEADLINE_MS
+        } else {
+            DHCP6_JOB_DEADLINE_MS
+        };
+        let stages = if request.kind.is_ra() {
+            IPV6_RA_JOB_STAGES
+        } else {
+            DHCP6_JOB_STAGES
+        };
+        let job = manager.start_job(deadline, stages, move |context| {
+            let result = service.run_ipv6_job(context, &request);
+            service.finish_ipv6_job(
+                token,
+                &finish_request,
+                result.as_ref().err().cloned(),
+            );
+            result
+        })?;
+        self.ipv6
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .attach_job_id(token, job.id);
+        Ok(())
+    }
+
+    #[cfg(feature = "core-network")]
+    fn run_ipv6_job(
+        self: &Arc<Self>,
+        context: &JobContext,
+        request: &Ipv6JobRequest,
+    ) -> Result<(), Error> {
+        match request.kind {
+            Ipv6JobKind::RaSolicit
+            | Ipv6JobKind::RaApply
+            | Ipv6JobKind::RaCleanup => self.run_ra_job(context, request),
+            _ => self.run_dhcp6_job(context, request),
+        }
+    }
+
+    #[cfg(feature = "core-network")]
+    fn run_ra_job(
+        self: &Arc<Self>,
+        context: &JobContext,
+        request: &Ipv6JobRequest,
+    ) -> Result<(), Error> {
+        context.stage("prepare")?;
+        context.check_active("prepare")?;
+        let observed = self
+            .fresh(context.deadline())
+            .map_err(|error| with_job(error, context.id()))?;
+        if !self.ipv6_request_is_current(request)
+            || (!request.kind.is_ra()
+                || !self.ipv6_request_matches_current(request, &observed))
+        {
+            return Err(Error::new(
+                ErrorCode::Cancelled,
+                format!(
+                    "router-discovery session {} generation {} was retired",
+                    request.identity.profile, request.generation
+                ),
+                Retryability::Never,
+            ));
+        }
+        if request.kind == Ipv6JobKind::RaCleanup {
+            let (_, desired) = self.show();
+            let profile = desired
+                .as_ref()
+                .and_then(|desired| desired.profile(&request.identity.profile))
+                .cloned()
+                .unwrap_or_else(|| cleanup_profile(&request.identity.profile));
+            let previous = request.previous_kernel.as_ref();
+            let plan =
+                plan_ipv6_kernel_state(&profile, previous, None, &observed)
+                    .map_err(|error| with_job(error, context.id()))?;
+            let adapter = HostAdapter {
+                observation: &self.observation,
+                executor: &self.executor,
+            };
+            let hooks = JobHooks { context };
+            return execute_plan(&plan, &adapter, &self.leases, &hooks, || {
+                self.commit_ra_state(request, None, None, None)
+            })
+            .map(|_| ())
+            .map_err(|error| with_job(error, context.id()));
+        }
+        let (_, desired) = self.show();
+        let profile = desired
+            .as_ref()
+            .and_then(|desired| desired.profile(&request.identity.profile))
+            .cloned()
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Cancelled,
+                    "router-discovery profile was removed",
+                    Retryability::Never,
+                )
+            })?;
+        let live_link = observed
+            .links
+            .iter()
+            .find(|link| link.id == request.identity.link)
+            .cloned()
+            .or_else(|| {
+                (request.kind == Ipv6JobKind::RaCleanup)
+                    .then(|| request.link.clone())
+            })
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::DependencyUnavailable,
+                    "router-discovery link disappeared",
+                    Retryability::AfterDelay,
+                )
+            })?;
+        let previous_facts = self
+            .ipv6
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ra_sessions
+            .get(&request.identity.profile)
+            .and_then(|session| session.facts.clone());
+        let dad_retry = self
+            .ipv6
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ra_sessions
+            .get(&request.identity.profile)
+            .map_or(0, |session| session.dad_retry);
+        let mut merged = if request.kind == Ipv6JobKind::RaApply {
+            request.facts.clone()
+        } else {
+            previous_facts
+        }
+        .unwrap_or_else(|| {
+            RouterAdvertisementFacts::empty(
+                &request.identity.profile,
+                request.identity.link,
+                &request.identity.network_key,
+                request.identity.profile_generation,
+                unix_time_ms(),
+            )
+        });
+        let mut received_advertisement = request.kind == Ipv6JobKind::RaApply;
+        if request.kind == Ipv6JobKind::RaSolicit {
+            zyri_netconf::linux::Ipv6Host::new()
+                .disable_kernel_autoconf(&live_link)
+                .map_err(|error| with_job(error, context.id()))?;
+            let source = link_local_address(&observed, live_link.id)
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::DependencyUnavailable,
+                        "link has no usable IPv6 link-local address",
+                        Retryability::AfterDelay,
+                    )
+                })?;
+            context.stage("solicit")?;
+            let advertisements = zyri_netconf::linux::RaClient::new()
+                .solicit(
+                    zyri_netconf::linux::RaSolicitRequest {
+                        profile: &profile.id,
+                        link: &live_link,
+                        network_key: &request.identity.network_key,
+                        profile_generation: request.identity.profile_generation,
+                        source: Some(source),
+                    },
+                    context.deadline(),
+                    || context.is_cancelled(),
+                )
+                .map_err(|error| with_job(error, context.id()))?;
+            let now = unix_time_ms();
+            let mut changed = false;
+            for advertisement in advertisements {
+                received_advertisement = true;
+                changed |= merged
+                    .merge(advertisement, now)
+                    .map_err(|error| with_job(error, context.id()))?;
+            }
+            changed |= merged.prune(now);
+            if !changed
+                && merged.routers.is_empty()
+                && merged.prefixes.is_empty()
+            {
+                return Err(Error::new(
+                    ErrorCode::DependencyUnavailable,
+                    "no router advertisements were received",
+                    Retryability::AfterDelay,
+                ));
+            }
+        } else {
+            merged.prune(unix_time_ms());
+        }
+        let now = unix_time_ms();
+        let next_kernel = ra_kernel_state(
+            &profile,
+            &live_link,
+            Some(&merged),
+            dad_retry,
+            now,
+        );
+        let previous_kernel = request.previous_kernel.clone().or_else(|| {
+            self.ipv6
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .ra_sessions
+                .get(&request.identity.profile)
+                .and_then(|session| session.kernel.clone())
+        });
+        let plan = plan_ipv6_kernel_state(
+            &profile,
+            previous_kernel.as_ref(),
+            Some(&next_kernel),
+            &observed,
+        )
+        .map_err(|error| with_job(error, context.id()))?;
+        let next_solicit = if request.kind == Ipv6JobKind::RaSolicit
+            && !received_advertisement
+        {
+            now.saturating_add(5_000)
+        } else {
+            ra_next_solicit(&merged, now)
+        };
+        let adapter = HostAdapter {
+            observation: &self.observation,
+            executor: &self.executor,
+        };
+        let hooks = JobHooks { context };
+        let merged_for_commit = merged.clone();
+        let kernel_for_commit = next_kernel.clone();
+        execute_plan(&plan, &adapter, &self.leases, &hooks, || {
+            self.commit_ra_state(
+                request,
+                Some(merged_for_commit),
+                Some(kernel_for_commit),
+                Some(next_solicit),
+            )
+        })
+        .map_err(|error| with_job(error, context.id()))?;
+        let addresses = next_kernel
+            .addresses
+            .iter()
+            .map(|address| address.id.clone())
+            .collect::<Vec<_>>();
+        self.wait_dad(context, live_link.id, &addresses)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "core-network")]
+    fn run_dhcp6_job(
+        self: &Arc<Self>,
+        context: &JobContext,
+        request: &Ipv6JobRequest,
+    ) -> Result<(), Error> {
+        context.stage("prepare")?;
+        context.check_active("prepare")?;
+        let observed = self
+            .fresh(context.deadline())
+            .map_err(|error| with_job(error, context.id()))?;
+        if !self.ipv6_request_is_current(request)
+            || !self.ipv6_request_matches_current(request, &observed)
+        {
+            return Err(Error::new(
+                ErrorCode::Cancelled,
+                format!(
+                    "DHCPv6 session {} generation {} was retired",
+                    request.identity.profile, request.generation
+                ),
+                Retryability::Never,
+            ));
+        }
+        let (_, desired) = self.show();
+        let profile = desired
+            .as_ref()
+            .and_then(|desired| desired.profile(&request.identity.profile))
+            .cloned()
+            .unwrap_or_else(|| cleanup_profile(&request.identity.profile));
+        let live_link = observed
+            .links
+            .iter()
+            .find(|link| link.id == request.identity.link)
+            .cloned();
+        if request.restore_lease.is_none()
+            && matches!(
+                request.kind,
+                Ipv6JobKind::Dhcp6Acquire
+                    | Ipv6JobKind::Dhcp6Renew
+                    | Ipv6JobKind::Dhcp6Rebind
+            )
+            && live_link.is_none()
+        {
+            return Err(Error::new(
+                ErrorCode::DependencyUnavailable,
+                "DHCPv6 link disappeared before its worker ran",
+                Retryability::AfterDelay,
+            ));
+        }
+        let next_lease = match request.kind {
+            Ipv6JobKind::Dhcp6Restore => {
+                context.stage("restore")?;
+                request.restore_lease.clone()
+            }
+            Ipv6JobKind::Dhcp6Acquire
+            | Ipv6JobKind::Dhcp6Renew
+            | Ipv6JobKind::Dhcp6Rebind => {
+                context.stage(
+                    if request.kind == Ipv6JobKind::Dhcp6Acquire {
+                        "discover"
+                    } else {
+                        "request"
+                    },
+                )?;
+                let link = live_link.as_ref().ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::DependencyUnavailable,
+                        "DHCPv6 link disappeared before exchange",
+                        Retryability::AfterDelay,
+                    )
+                })?;
+                let config = profile.ipv6.as_ref().ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Cancelled,
+                        "DHCPv6 was disabled before exchange",
+                        Retryability::Never,
+                    )
+                })?;
+                let ra_facts = self
+                    .ipv6
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .ra_sessions
+                    .get(&profile.id)
+                    .and_then(|session| session.facts.clone());
+                let onlink =
+                    dhcp6_onlink_prefixes(ra_facts.as_ref(), unix_time_ms());
+                let previous = request.previous_lease.as_ref();
+                let dad_retry = self
+                    .ipv6
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .dhcp6_sessions
+                    .get(&profile.id)
+                    .map_or(0, |session| session.dad_retry);
+                Some(
+                    zyri_netconf::linux::Dhcp6Client::new()
+                        .exchange(
+                            zyri_netconf::linux::Dhcp6ExchangeRequest {
+                                profile: &profile.id,
+                                link,
+                                network_key: &request.identity.network_key,
+                                profile_generation: request
+                                    .identity
+                                    .profile_generation,
+                                iaid: previous.map_or_else(
+                                    || {
+                                        dhcp6_iaid(
+                                            &profile.id,
+                                            &request.identity.network_key,
+                                            dad_retry,
+                                        )
+                                    },
+                                    |lease| lease.iaid,
+                                ),
+                                stateless: config.dhcp6 == Dhcp6Mode::Stateless,
+                                request_prefix_delegation: config
+                                    .request_prefix_delegation,
+                                onlink_prefixes: &onlink,
+                                previous,
+                            },
+                            context.deadline(),
+                            || context.is_cancelled(),
+                        )
+                        .map_err(|error| with_job(error, context.id()))?,
+                )
+            }
+            Ipv6JobKind::Dhcp6Replan => {
+                request.previous_lease.clone().map(|mut lease| {
+                    let now = unix_time_ms();
+                    lease
+                        .addresses
+                        .retain(|address| address.valid_until_unix_ms > now);
+                    lease
+                })
+            }
+            Ipv6JobKind::Dhcp6Expire
+            | Ipv6JobKind::Dhcp6Release
+            | Ipv6JobKind::Dhcp6Cleanup => {
+                if request.kind == Ipv6JobKind::Dhcp6Release {
+                    context.stage("request")?;
+                    if let Some(link) = live_link.as_ref()
+                        && let Some(lease) = request.cleanup_lease.as_ref()
+                        && dhcp4_network_key(link)
+                            .is_ok_and(|key| key == lease.network_key)
+                    {
+                        let _ = zyri_netconf::linux::Dhcp6Client::new()
+                            .release(link, lease, context.deadline(), || {
+                                context.is_cancelled()
+                            });
+                    }
+                }
+                None
+            }
+            Ipv6JobKind::RaSolicit
+            | Ipv6JobKind::RaApply
+            | Ipv6JobKind::RaCleanup => unreachable!(),
+        };
+        let next_lease = next_lease.map(|lease| {
+            if lease.link == request.identity.link {
+                lease
+            } else {
+                lease.with_link(request.identity.link)
+            }
+        });
+        if !self.ipv6_request_is_current(request) {
+            return Err(Error::new(
+                ErrorCode::Cancelled,
+                "DHCPv6 worker result belongs to an obsolete session",
+                Retryability::Never,
+            ));
+        }
+        let observed = self
+            .fresh(context.deadline())
+            .map_err(|error| with_job(error, context.id()))?;
+        if !self.ipv6_request_matches_current(request, &observed) {
+            return Err(Error::new(
+                ErrorCode::Cancelled,
+                "DHCPv6 worker result no longer matches current intent",
+                Retryability::Never,
+            ));
+        }
+        let next_kernel = next_lease
+            .as_ref()
+            .map(|lease| dhcp6_kernel_state(&profile, lease, unix_time_ms()));
+        let operation_link = next_lease
+            .as_ref()
+            .map(|lease| lease.link)
+            .or_else(|| request.cleanup_lease.as_ref().map(|lease| lease.link))
+            .unwrap_or(request.identity.link);
+        let operation_live =
+            observed.links.iter().any(|link| link.id == operation_link);
+        if !operation_live && next_lease.is_none() {
+            context.stage("persist")?;
+            return self.commit_dhcp6_state(request, None, None);
+        }
+        let plan = plan_ipv6_kernel_state(
+            &profile,
+            request.previous_kernel.as_ref(),
+            next_kernel.as_ref(),
+            &observed,
+        )
+        .map_err(|error| with_job(error, context.id()))?;
+        let adapter = HostAdapter {
+            observation: &self.observation,
+            executor: &self.executor,
+        };
+        let hooks = JobHooks { context };
+        let previous_persisted =
+            self.persist_pending_dhcp6_lease(request, next_lease.as_ref())?;
+        let lease_for_commit = next_lease.clone();
+        let kernel_for_commit = next_kernel.clone();
+        let result =
+            execute_plan(&plan, &adapter, &self.leases, &hooks, || {
+                context.stage("persist")?;
+                self.commit_dhcp6_state(
+                    request,
+                    lease_for_commit.clone(),
+                    kernel_for_commit.clone(),
+                )
+            });
+        if let Err(error) = result {
+            if let Err(restore_error) = self.restore_persisted_dhcp6_lease(
+                &request.identity.profile,
+                previous_persisted,
+            ) {
+                return Err(Error::new(
+                    ErrorCode::StateCorrupt,
+                    "DHCPv6 transaction failed and its pending lease snapshot \
+                     could not be restored",
+                    Retryability::AfterExternalChange,
+                )
+                .with_cause(zyri::ErrorCause::new(format!(
+                    "transaction error: {error}; persistence restore error: \
+                     {restore_error}"
+                ))));
+            }
+            return Err(with_job(error, context.id()));
+        }
+        let addresses = next_kernel
+            .as_ref()
+            .map(|state| {
+                state
+                    .addresses
+                    .iter()
+                    .map(|address| address.id.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if let Err(error) = self.wait_dad(context, operation_link, &addresses) {
+            if let (Some(link), Some(lease)) =
+                (live_link.as_ref(), next_lease.as_ref())
+                && let Some(address) =
+                    self.find_dad_failed(context, operation_link, &addresses)
+                && let std::net::IpAddr::V6(address) = address.address
+            {
+                let _ = zyri_netconf::linux::Dhcp6Client::new().decline(
+                    link,
+                    lease,
+                    address,
+                    context.deadline(),
+                    || context.is_cancelled(),
+                );
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "core-network")]
+    fn ipv6_request_is_current(&self, request: &Ipv6JobRequest) -> bool {
+        let runtime = self
+            .ipv6
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if request.kind.is_ra() {
+            runtime
+                .ra_tracker
+                .accepts(&request.identity, request.generation)
+        } else {
+            runtime
+                .dhcp6_tracker
+                .accepts(&request.identity, request.generation)
+        }
+    }
+
+    #[cfg(feature = "core-network")]
+    fn ipv6_request_matches_current(
+        &self,
+        request: &Ipv6JobRequest,
+        observed: &ObservedSnapshot,
+    ) -> bool {
+        if matches!(
+            request.kind,
+            Ipv6JobKind::Dhcp6Expire
+                | Ipv6JobKind::Dhcp6Release
+                | Ipv6JobKind::Dhcp6Cleanup
+                | Ipv6JobKind::RaCleanup
+        ) {
+            return true;
+        }
+        let (_, desired) = self.show();
+        let Some(profile) = desired
+            .as_ref()
+            .and_then(|desired| desired.profile(&request.identity.profile))
+        else {
+            return false;
+        };
+        let Some(link) = observed
+            .links
+            .iter()
+            .find(|link| link.id == request.identity.link)
+        else {
+            return false;
+        };
+        if request.kind.is_ra() {
+            ra_session_identity(profile, link)
+                .is_ok_and(|identity| identity == request.identity)
+        } else {
+            dhcp6_session_identity(profile, link)
+                .is_ok_and(|identity| identity == request.identity)
+        }
+    }
+
+    #[cfg(feature = "core-network")]
+    fn commit_ra_state(
+        &self,
+        request: &Ipv6JobRequest,
+        facts: Option<RouterAdvertisementFacts>,
+        kernel: Option<Ipv6KernelState>,
+        next_solicit_at_unix_ms: Option<u64>,
+    ) -> Result<(), Error> {
+        let mut runtime = self
+            .ipv6
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !runtime
+            .ra_tracker
+            .accepts(&request.identity, request.generation)
+        {
+            return Err(Error::new(
+                ErrorCode::Cancelled,
+                "refusing to commit an obsolete router-discovery result",
+                Retryability::Never,
+            ));
+        }
+        let Some(session) =
+            runtime.ra_sessions.get_mut(&request.identity.profile)
+        else {
+            return Ok(());
+        };
+        if session.generation != request.generation {
+            return Ok(());
+        }
+        session.facts = facts;
+        session.kernel = kernel;
+        session.obsolete_kernel = None;
+        session.error = None;
+        session.next_solicit_at_unix_ms = next_solicit_at_unix_ms;
+        session.state = if session.facts.is_none() {
+            RaSessionState::Released
+        } else if session
+            .facts
+            .as_ref()
+            .is_some_and(|facts| facts.has_active_router(unix_time_ms()))
+        {
+            RaSessionState::Bound
+        } else {
+            RaSessionState::RetryWait
+        };
+        Ok(())
+    }
+
+    #[cfg(feature = "core-network")]
+    fn commit_dhcp6_state(
+        &self,
+        request: &Ipv6JobRequest,
+        lease: Option<DhcpLease6>,
+        kernel: Option<Ipv6KernelState>,
+    ) -> Result<(), Error> {
+        let mut runtime = self
+            .ipv6
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !runtime
+            .dhcp6_tracker
+            .accepts(&request.identity, request.generation)
+        {
+            return Err(Error::new(
+                ErrorCode::Cancelled,
+                "refusing to commit an obsolete DHCPv6 result",
+                Retryability::Never,
+            ));
+        }
+        let current_observed = self.observation.cached();
+        if let Some((observed, _)) = &current_observed
+            && !self.ipv6_request_matches_current(request, observed)
+        {
+            return Err(Error::new(
+                ErrorCode::Cancelled,
+                "refusing to commit a DHCPv6 result for stale intent",
+                Retryability::Never,
+            ));
+        }
+        let mut leases = runtime.persisted.clone();
+        if let Some(lease) = lease.as_ref() {
+            leases.insert(lease.profile.clone(), lease.clone());
+        } else {
+            leases.remove(&request.identity.profile);
+        }
+        let lease_values = leases.values().cloned().collect::<Vec<_>>();
+        self.persistence.commit_dhcp6_leases(&lease_values)?;
+        runtime.persisted = leases;
+        if let Some(session) =
+            runtime.dhcp6_sessions.get_mut(&request.identity.profile)
+            && session.generation == request.generation
+        {
+            session.lease = lease;
+            session.kernel = kernel;
+            session.obsolete_lease = None;
+            session.obsolete_kernel = None;
+            session.state = if session.lease.is_some() {
+                Dhcp6SessionState::Bound
+            } else {
+                Dhcp6SessionState::Released
+            };
+            session.error = None;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "core-network")]
+    fn persist_pending_dhcp6_lease(
+        &self,
+        request: &Ipv6JobRequest,
+        lease: Option<&DhcpLease6>,
+    ) -> Result<Option<DhcpLease6>, Error> {
+        let Some(lease) = lease else {
+            return Ok(None);
+        };
+        let mut runtime = self
+            .ipv6
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !runtime
+            .dhcp6_tracker
+            .accepts(&request.identity, request.generation)
+        {
+            return Err(Error::new(
+                ErrorCode::Cancelled,
+                "refusing to persist an obsolete DHCPv6 result",
+                Retryability::Never,
+            ));
+        }
+        let previous = runtime.persisted.get(&lease.profile).cloned();
+        let mut leases = runtime.persisted.clone();
+        leases.insert(lease.profile.clone(), lease.clone());
+        self.persistence.commit_dhcp6_leases(
+            &leases.values().cloned().collect::<Vec<_>>(),
+        )?;
+        runtime.persisted = leases;
+        Ok(previous)
+    }
+
+    #[cfg(feature = "core-network")]
+    fn restore_persisted_dhcp6_lease(
+        &self,
+        profile: &str,
+        lease: Option<DhcpLease6>,
+    ) -> Result<(), Error> {
+        let mut runtime = self
+            .ipv6
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut leases = runtime.persisted.clone();
+        if let Some(lease) = lease {
+            leases.insert(profile.to_owned(), lease);
+        } else {
+            leases.remove(profile);
+        }
+        self.persistence.commit_dhcp6_leases(
+            &leases.values().cloned().collect::<Vec<_>>(),
+        )?;
+        runtime.persisted = leases;
+        Ok(())
+    }
+
+    #[cfg(feature = "core-network")]
+    fn finish_ipv6_job(
+        &self,
+        token: u64,
+        request: &Ipv6JobRequest,
+        error: Option<Error>,
+    ) {
+        let mut runtime = self
+            .ipv6
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        runtime.finish_job(token);
+        let now = unix_time_ms();
+        if request.kind.is_ra() {
+            let Some(session) =
+                runtime.ra_sessions.get_mut(&request.identity.profile)
+            else {
+                return;
+            };
+            if session.generation != request.generation {
+                return;
+            }
+            if let Some(error) = error {
+                if error.cause().and_then(zyri::ErrorCause::code)
+                    == Some("ipv6.dad_failed")
+                {
+                    session.dad_retry = session.dad_retry.saturating_add(1);
+                }
+                let retryability = error.retryability();
+                session.attempts = session.attempts.saturating_add(1);
+                session.state = if retryability == Retryability::Never {
+                    RaSessionState::Failed
+                } else {
+                    RaSessionState::RetryWait
+                };
+                session.next_solicit_at_unix_ms =
+                    (retryability != Retryability::Never).then(|| {
+                        now.saturating_add(ipv6_retry_delay_ms(
+                            session.attempts,
+                        ))
+                    });
+                session.error = Some(error);
+                return;
+            }
+            session.attempts = 0;
+            session.error = None;
+            session.state = if session
+                .facts
+                .as_ref()
+                .is_some_and(|facts| facts.has_active_router(now))
+            {
+                RaSessionState::Bound
+            } else if session.facts.is_some() {
+                RaSessionState::RetryWait
+            } else {
+                RaSessionState::Released
+            };
+            return;
+        }
+        let Some(session) =
+            runtime.dhcp6_sessions.get_mut(&request.identity.profile)
+        else {
+            return;
+        };
+        if session.generation != request.generation {
+            return;
+        }
+        if let Some(error) = error {
+            if error.cause().and_then(zyri::ErrorCause::code)
+                == Some("ipv6.dad_failed")
+            {
+                session.dad_retry = session.dad_retry.saturating_add(1);
+                session.obsolete_lease = session.lease.take();
+                session.restore_attempted = true;
+            }
+            let retryability = error.retryability();
+            session.attempts = session.attempts.saturating_add(1);
+            session.state = if retryability == Retryability::Never {
+                Dhcp6SessionState::Failed
+            } else {
+                Dhcp6SessionState::RetryWait
+            };
+            session.next_retry_at_unix_ms =
+                (retryability != Retryability::Never).then(|| {
+                    now.saturating_add(ipv6_retry_delay_ms(session.attempts))
+                });
+            session.error = Some(error);
+            if request.kind == Ipv6JobKind::Dhcp6Restore {
+                session.restore_attempted = true;
+            }
+            return;
+        }
+        session.attempts = 0;
+        session.next_retry_at_unix_ms = None;
+        session.error = None;
+        session.state = match request.kind {
+            Ipv6JobKind::Dhcp6Restore
+            | Ipv6JobKind::Dhcp6Acquire
+            | Ipv6JobKind::Dhcp6Renew
+            | Ipv6JobKind::Dhcp6Rebind => Dhcp6SessionState::Bound,
+            Ipv6JobKind::Dhcp6Expire
+            | Ipv6JobKind::Dhcp6Release
+            | Ipv6JobKind::Dhcp6Cleanup => Dhcp6SessionState::Released,
+            Ipv6JobKind::Dhcp6Replan => Dhcp6SessionState::Bound,
+            _ => session.state,
+        };
+    }
+
+    #[cfg(feature = "core-network")]
+    fn wait_dad(
+        &self,
+        context: &JobContext,
+        link: LinkId,
+        addresses: &[zyri::AddressId],
+    ) -> Result<(), Error> {
+        if addresses.is_empty() {
+            return Ok(());
+        }
+        let started = Instant::now();
+        loop {
+            context.check_active("dad")?;
+            let deadline = context
+                .deadline()
+                .min(Instant::now() + Duration::from_secs(5));
+            let observed = self
+                .fresh(deadline)
+                .map_err(|error| with_job(error, context.id()))?;
+            let mut tentative = false;
+            for id in addresses {
+                match observed.addresses.iter().find(|address| {
+                    address.id.link == link
+                        && address.address == id.address
+                        && address.prefix_len == id.prefix_len
+                }) {
+                    Some(address) if address.is_dad_failed() => {
+                        return Err(Error::new(
+                            ErrorCode::Conflict,
+                            format!(
+                                "duplicate IPv6 address {} detected on link {}",
+                                id.address, link
+                            ),
+                            Retryability::AfterExternalChange,
+                        )
+                        .with_cause(
+                            zyri::ErrorCause::new(
+                                "duplicate address detection failed",
+                            )
+                            .with_code("ipv6.dad_failed"),
+                        ));
+                    }
+                    Some(address) if address.is_tentative() => tentative = true,
+                    Some(_) => {}
+                    None if started.elapsed() > Duration::from_millis(500) => {
+                        return Err(Error::new(
+                            ErrorCode::DependencyUnavailable,
+                            format!(
+                                "IPv6 address {} disappeared during duplicate \
+                                 address detection",
+                                id.address
+                            ),
+                            Retryability::AfterDelay,
+                        ));
+                    }
+                    None => tentative = true,
+                }
+            }
+            if !tentative {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    #[cfg(feature = "core-network")]
+    fn start_dhcp4_job(
+        self: &Arc<Self>,
+        manager: &Arc<JobManager>,
+        action: Dhcp4Action,
+    ) -> Result<(), Error> {
+        let service = Arc::clone(self);
+        let request = action.request.clone();
+        let token = action.token;
+        let job = manager.start_job(
+            DHCP4_JOB_DEADLINE_MS,
+            DHCP4_JOB_STAGES,
+            move |context| {
+                let result = service.run_dhcp4_job(context, &request);
+                service.finish_dhcp4_job(
+                    token,
+                    &request,
+                    result.as_ref().err().cloned(),
+                );
+                result
+            },
+        )?;
+        self.dhcp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .attach_job_id(token, job.id);
+        Ok(())
+    }
+
+    #[cfg(feature = "core-network")]
+    fn run_dhcp4_job(
+        self: &Arc<Self>,
+        context: &JobContext,
+        request: &Dhcp4JobRequest,
+    ) -> Result<(), Error> {
+        context.stage("prepare")?;
+        context.check_active("prepare")?;
+        let observed = self
+            .fresh(context.deadline())
+            .map_err(|error| with_job(error, context.id()))?;
+        if !self.dhcp_generation_is_current(request)
+            || !self.dhcp_request_matches_current(request, &observed)
+        {
+            return Err(Error::new(
+                ErrorCode::Cancelled,
+                format!(
+                    "DHCPv4 session {} generation {} was retired",
+                    request.identity.profile, request.generation
+                ),
+                Retryability::Never,
+            ));
+        }
+        let (_, desired) = self.show();
+        let profile = desired
+            .as_ref()
+            .and_then(|desired| desired.profile(&request.identity.profile))
+            .cloned()
+            .unwrap_or_else(|| cleanup_profile(&request.identity.profile));
+        let live_link = observed
+            .links
+            .iter()
+            .find(|link| link.id == request.identity.link)
+            .cloned();
+        if request.restore.is_none()
+            && matches!(
+                request.kind,
+                Dhcp4JobKind::Acquire
+                    | Dhcp4JobKind::Renew
+                    | Dhcp4JobKind::Rebind
+                    | Dhcp4JobKind::Replan
+            )
+            && live_link.is_none()
+        {
+            return Err(Error::new(
+                ErrorCode::DependencyUnavailable,
+                format!(
+                    "DHCPv4 link {} disappeared before its worker ran",
+                    request.identity.link
+                ),
+                Retryability::AfterDelay,
+            ));
+        }
+        if request.kind == Dhcp4JobKind::Acquire
+            && let Some(lease) = request.cleanup.as_ref()
+            && lease.link == request.identity.link
+            && lease.network_key != request.identity.network_key
+        {
+            let cleanup =
+                plan_dhcp4_lease(&profile, Some(lease), None, &observed)
+                    .map_err(|error| with_job(error, context.id()))?;
+            let adapter = HostAdapter {
+                observation: &self.observation,
+                executor: &self.executor,
+            };
+            let hooks = JobHooks { context };
+            execute_plan(&cleanup, &adapter, &self.leases, &hooks, || {
+                context.stage("persist")?;
+                self.commit_dhcp4_state(request, None)
+            })
+            .map_err(|error| with_job(error, context.id()))?;
+        }
+        if matches!(request.kind, Dhcp4JobKind::Renew | Dhcp4JobKind::Rebind)
+            && let Some(lease) = request.cleanup.as_ref()
+        {
+            let repair =
+                plan_dhcp4_lease(&profile, Some(lease), Some(lease), &observed)
+                    .map_err(|error| with_job(error, context.id()))?;
+            let adapter = HostAdapter {
+                observation: &self.observation,
+                executor: &self.executor,
+            };
+            let hooks = JobHooks { context };
+            execute_plan(&repair, &adapter, &self.leases, &hooks, || {
+                context.stage("persist")?;
+                self.commit_dhcp4_state(request, Some(lease))
+            })
+            .map_err(|error| with_job(error, context.id()))?;
+        }
+
+        let next = match request.kind {
+            Dhcp4JobKind::Restore => {
+                context.stage("restore")?;
+                request.restore.clone()
+            }
+            Dhcp4JobKind::Acquire => {
+                context.stage("discover")?;
+                Some(self.exchange_dhcp4(context, request)?)
+            }
+            Dhcp4JobKind::Renew | Dhcp4JobKind::Rebind => {
+                context.stage(if request.kind == Dhcp4JobKind::Renew {
+                    "discover"
+                } else {
+                    "request"
+                })?;
+                Some(self.exchange_dhcp4(context, request)?)
+            }
+            Dhcp4JobKind::Replan => {
+                context.stage("replan")?;
+                request.previous.clone()
+            }
+            Dhcp4JobKind::Expire
+            | Dhcp4JobKind::Release
+            | Dhcp4JobKind::Cleanup => {
+                if request.kind == Dhcp4JobKind::Release {
+                    context.stage("request")?;
+                    let link = live_link.as_ref().ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::DependencyUnavailable,
+                            "cannot release a DHCPv4 lease on an absent link",
+                            Retryability::AfterDelay,
+                        )
+                    })?;
+                    if let Some(lease) = request.cleanup.as_ref()
+                        && dhcp4_network_key(link)
+                            .is_ok_and(|key| key == lease.network_key)
+                    {
+                        let _ = zyri_netconf::linux::Dhcp4Client::new()
+                            .release(link, lease, context.deadline(), || {
+                                context.is_cancelled()
+                            });
+                    }
+                }
+                None
+            }
+        };
+        let next = next.map(|lease| {
+            if lease.link == request.identity.link {
+                lease
+            } else {
+                lease.with_link(request.identity.link)
+            }
+        });
+        if !self.dhcp_generation_is_current(request) {
+            return Err(Error::new(
+                ErrorCode::Cancelled,
+                "DHCPv4 worker result belongs to an obsolete session",
+                Retryability::Never,
+            ));
+        }
+        let observed = self
+            .fresh(context.deadline())
+            .map_err(|error| with_job(error, context.id()))?;
+        if !self.dhcp_request_matches_current(request, &observed) {
+            return Err(Error::new(
+                ErrorCode::Cancelled,
+                "DHCPv4 worker result no longer matches current intent",
+                Retryability::Never,
+            ));
+        }
+        let operation_link = next
+            .as_ref()
+            .map(|lease| lease.link)
+            .or_else(|| request.cleanup.as_ref().map(|lease| lease.link))
+            .unwrap_or(request.identity.link);
+        let operation_live =
+            observed.links.iter().any(|link| link.id == operation_link);
+        if !operation_live && next.is_none() {
+            context.stage("persist")?;
+            return self.commit_dhcp4_state(request, None);
+        }
+        let previous = request
+            .cleanup
+            .as_ref()
+            .filter(|lease| lease.link == operation_link)
+            .cloned();
+        let plan = plan_dhcp4_lease(
+            &profile,
+            previous.as_ref(),
+            next.as_ref(),
+            &observed,
+        )
+        .map_err(|error| with_job(error, context.id()))?;
+        let adapter = HostAdapter {
+            observation: &self.observation,
+            executor: &self.executor,
+        };
+        let hooks = JobHooks { context };
+        let previous_persisted =
+            self.persist_pending_dhcp_lease(request, next.as_ref())?;
+        let result =
+            execute_plan(&plan, &adapter, &self.leases, &hooks, || {
+                context.stage("persist")?;
+                self.commit_dhcp4_state(request, next.as_ref())
+            });
+        match result {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                if let Err(restore_error) = self.restore_persisted_dhcp_lease(
+                    &request.identity.profile,
+                    previous_persisted,
+                ) {
+                    return Err(Error::new(
+                        ErrorCode::StateCorrupt,
+                        "DHCPv4 transaction failed and its pending lease \
+                         snapshot could not be restored",
+                        Retryability::AfterExternalChange,
+                    )
+                    .with_cause(zyri::ErrorCause::new(format!(
+                        "transaction error: {error}; persistence restore \
+                         error: {restore_error}"
+                    ))));
+                }
+                Err(with_job(error, context.id()))
+            }
+        }
+    }
+
+    #[cfg(feature = "core-network")]
+    fn exchange_dhcp4(
+        &self,
+        context: &JobContext,
+        request: &Dhcp4JobRequest,
+    ) -> Result<DhcpLease4, Error> {
+        let (_, desired) = self.show();
+        let profile = desired
+            .as_ref()
+            .and_then(|desired| desired.profile(&request.identity.profile))
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Cancelled,
+                    "DHCPv4 profile was removed before exchange",
+                    Retryability::Never,
+                )
+            })?;
+        let config = profile.dhcp4.as_ref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Cancelled,
+                "DHCPv4 was disabled before exchange",
+                Retryability::Never,
+            )
+        })?;
+        zyri_netconf::linux::Dhcp4Client::new().exchange(
+            zyri_netconf::linux::Dhcp4ExchangeRequest {
+                profile: &profile.id,
+                link: &request.link,
+                config,
+                network_key: &request.identity.network_key,
+                profile_generation: request.identity.profile_generation,
+                previous: request.previous.as_ref(),
+            },
+            context.deadline(),
+            || context.is_cancelled(),
+        )
+    }
+
+    #[cfg(feature = "core-network")]
+    fn dhcp_generation_is_current(&self, request: &Dhcp4JobRequest) -> bool {
+        self.dhcp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tracker
+            .accepts(&request.identity, request.generation)
+    }
+
+    #[cfg(feature = "core-network")]
+    fn dhcp_request_matches_current(
+        &self,
+        request: &Dhcp4JobRequest,
+        observed: &ObservedSnapshot,
+    ) -> bool {
+        if matches!(
+            request.kind,
+            Dhcp4JobKind::Expire
+                | Dhcp4JobKind::Release
+                | Dhcp4JobKind::Cleanup
+        ) {
+            return true;
+        }
+        let (_, desired) = self.show();
+        let Some(profile) = desired
+            .as_ref()
+            .and_then(|desired| desired.profile(&request.identity.profile))
+        else {
+            return false;
+        };
+        let Some(link) = observed
+            .links
+            .iter()
+            .find(|link| link.id == request.identity.link)
+        else {
+            return false;
+        };
+        dhcp4_session_identity(profile, link)
+            .is_ok_and(|identity| identity == request.identity)
+    }
+
+    #[cfg(feature = "core-network")]
+    fn commit_dhcp4_state(
+        &self,
+        request: &Dhcp4JobRequest,
+        lease: Option<&DhcpLease4>,
+    ) -> Result<(), Error> {
+        let mut runtime = self
+            .dhcp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !runtime
+            .tracker
+            .accepts(&request.identity, request.generation)
+        {
+            return Err(Error::new(
+                ErrorCode::Cancelled,
+                "refusing to commit an obsolete DHCPv4 result",
+                Retryability::Never,
+            ));
+        }
+        let current_observed = self.observation.cached();
+        if let Some((observed, _)) = &current_observed
+            && !self.dhcp_request_matches_current(request, observed)
+        {
+            return Err(Error::new(
+                ErrorCode::Cancelled,
+                "refusing to commit a DHCPv4 result for stale intent",
+                Retryability::Never,
+            ));
+        }
+        if current_observed.is_none()
+            && !matches!(
+                request.kind,
+                Dhcp4JobKind::Expire
+                    | Dhcp4JobKind::Release
+                    | Dhcp4JobKind::Cleanup
+            )
+        {
+            return Err(Error::new(
+                ErrorCode::DependencyUnavailable,
+                "cannot confirm current DHCPv4 intent without observation",
+                Retryability::AfterDelay,
+            ));
+        }
+        let mut leases = runtime.persisted.clone();
+        if let Some(lease) = lease {
+            leases.insert(lease.profile.clone(), lease.clone());
+        } else {
+            leases.remove(&request.identity.profile);
+        }
+        let lease_values = leases.values().cloned().collect::<Vec<_>>();
+        self.persistence.commit_dhcp4_leases(&lease_values)?;
+        runtime.persisted = leases;
+        if let Some(session) =
+            runtime.sessions.get_mut(&request.identity.profile)
+            && session.generation == request.generation
+        {
+            session.lease = lease.cloned();
+            session.obsolete_lease = None;
+            session.state = if lease.is_some() {
+                Dhcp4SessionState::Bound
+            } else {
+                Dhcp4SessionState::Released
+            };
+            session.error = None;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "core-network")]
+    fn persist_pending_dhcp_lease(
+        &self,
+        request: &Dhcp4JobRequest,
+        lease: Option<&DhcpLease4>,
+    ) -> Result<Option<DhcpLease4>, Error> {
+        let Some(lease) = lease else {
+            return Ok(None);
+        };
+        let mut runtime = self
+            .dhcp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !runtime
+            .tracker
+            .accepts(&request.identity, request.generation)
+        {
+            return Err(Error::new(
+                ErrorCode::Cancelled,
+                "refusing to persist an obsolete DHCPv4 result",
+                Retryability::Never,
+            ));
+        }
+        let previous = runtime.persisted.get(&lease.profile).cloned();
+        let mut leases = runtime.persisted.clone();
+        leases.insert(lease.profile.clone(), lease.clone());
+        self.persistence.commit_dhcp4_leases(
+            &leases.values().cloned().collect::<Vec<_>>(),
+        )?;
+        runtime.persisted = leases;
+        Ok(previous)
+    }
+
+    #[cfg(feature = "core-network")]
+    fn restore_persisted_dhcp_lease(
+        &self,
+        profile: &str,
+        lease: Option<DhcpLease4>,
+    ) -> Result<(), Error> {
+        let mut runtime = self
+            .dhcp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut leases = runtime.persisted.clone();
+        if let Some(lease) = lease {
+            leases.insert(profile.to_owned(), lease);
+        } else {
+            leases.remove(profile);
+        }
+        self.persistence.commit_dhcp4_leases(
+            &leases.values().cloned().collect::<Vec<_>>(),
+        )?;
+        runtime.persisted = leases;
+        Ok(())
+    }
+
+    #[cfg(feature = "core-network")]
+    fn finish_dhcp4_job(
+        &self,
+        token: u64,
+        request: &Dhcp4JobRequest,
+        error: Option<Error>,
+    ) {
+        let mut runtime = self
+            .dhcp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        runtime.finish_job(token);
+        let Some(session) = runtime.sessions.get_mut(&request.identity.profile)
+        else {
+            return;
+        };
+        if session.generation != request.generation {
+            return;
+        }
+        if let Some(error) = error {
+            let retryability = error.retryability();
+            session.attempts = session.attempts.saturating_add(1);
+            session.state = if retryability == Retryability::Never {
+                Dhcp4SessionState::Failed
+            } else {
+                Dhcp4SessionState::RetryWait
+            };
+            session.next_retry_at_unix_ms =
+                (retryability != Retryability::Never).then(|| {
+                    unix_time_ms()
+                        .saturating_add(retry_delay_ms(session.attempts))
+                });
+            session.error = Some(error);
+            if request.kind == Dhcp4JobKind::Restore {
+                session.restore_attempted = true;
+            }
+            return;
+        }
+        session.attempts = 0;
+        session.next_retry_at_unix_ms = None;
+        session.error = None;
+        session.state = match request.kind {
+            Dhcp4JobKind::Acquire
+            | Dhcp4JobKind::Restore
+            | Dhcp4JobKind::Renew
+            | Dhcp4JobKind::Rebind
+            | Dhcp4JobKind::Replan => Dhcp4SessionState::Bound,
+            Dhcp4JobKind::Expire
+            | Dhcp4JobKind::Release
+            | Dhcp4JobKind::Cleanup => Dhcp4SessionState::Released,
+        };
+    }
+
+    /// Releases active DHCPv4 leases and withdraws their kernel state before
+    /// daemon shutdown.
+    #[cfg(feature = "core-network")]
+    pub(crate) fn shutdown_dhcp4(
+        &self,
+        manager: &JobManager,
+    ) -> Result<(), Error> {
+        let (leases, jobs) = {
+            let mut runtime = self
+                .dhcp
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            runtime.shutting_down = true;
+            for session in runtime.sessions.values_mut() {
+                if session.lease.is_some() {
+                    session.state = Dhcp4SessionState::Releasing;
+                }
+            }
+            let leases = runtime
+                .sessions
+                .values()
+                .filter_map(|session| {
+                    session
+                        .lease
+                        .clone()
+                        .or_else(|| session.obsolete_lease.clone())
+                })
+                .collect::<Vec<_>>();
+            let jobs = runtime
+                .active
+                .values()
+                .filter_map(|job| job.job_id)
+                .collect::<Vec<_>>();
+            (leases, jobs)
+        };
+        for job in jobs {
+            let _ = manager.cancel(job);
+            if let Err(error) = manager.wait_worker(job, Duration::from_secs(2))
+                && error.code() != ErrorCode::NotFound
+            {
+                return Err(error);
+            }
+        }
+
+        let mut first_error = None;
+        for lease in leases {
+            let observed =
+                match self.fresh(Instant::now() + Duration::from_secs(5)) {
+                    Ok(observed) => observed,
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                        continue;
+                    }
+                };
+            let current_link =
+                observed.links.iter().find(|link| link.id == lease.link);
+            if let Some(link) = current_link
+                && dhcp4_network_key(link)
+                    .is_ok_and(|key| key == lease.network_key)
+            {
+                let _ = zyri_netconf::linux::Dhcp4Client::new().release(
+                    link,
+                    &lease,
+                    Instant::now() + Duration::from_secs(2),
+                    || false,
+                );
+            }
+            if current_link.is_none() {
+                if let Err(error) =
+                    self.commit_shutdown_dhcp_cleanup(&lease.profile)
+                {
+                    first_error.get_or_insert(error);
+                }
+                continue;
+            }
+            let (_, desired) = self.show();
+            let profile = desired
+                .as_ref()
+                .and_then(|desired| desired.profile(&lease.profile))
+                .cloned()
+                .unwrap_or_else(|| cleanup_profile(&lease.profile));
+            let plan =
+                match plan_dhcp4_lease(&profile, Some(&lease), None, &observed)
+                {
+                    Ok(plan) => plan,
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                        continue;
+                    }
+                };
+            let hooks =
+                SimpleHooks::new(Instant::now() + Duration::from_secs(5));
+            if let Err(error) = execute_plan(
+                &plan,
+                &HostAdapter {
+                    observation: &self.observation,
+                    executor: &self.executor,
+                },
+                &self.leases,
+                &hooks,
+                || self.commit_shutdown_dhcp_cleanup(&lease.profile),
+            ) {
+                first_error.get_or_insert(error);
+            }
+        }
+        if let Some(error) = first_error {
+            Err(error)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Releases IPv6 leases and withdraws dynamic IPv6 state before daemon
+    /// shutdown.
+    #[cfg(feature = "core-network")]
+    pub(crate) fn shutdown_ipv6(
+        &self,
+        manager: &JobManager,
+    ) -> Result<(), Error> {
+        let (leases, kernels, jobs) = {
+            let mut runtime = self
+                .ipv6
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            runtime.shutting_down = true;
+            for session in runtime.ra_sessions.values_mut() {
+                session.state = RaSessionState::Released;
+                session.facts = None;
+            }
+            for session in runtime.dhcp6_sessions.values_mut() {
+                if session.lease.is_some() {
+                    session.state = Dhcp6SessionState::Releasing;
+                }
+            }
+            let leases = runtime
+                .dhcp6_sessions
+                .values()
+                .filter_map(|session| {
+                    session
+                        .lease
+                        .clone()
+                        .or_else(|| session.obsolete_lease.clone())
+                })
+                .collect::<Vec<_>>();
+            let kernels = runtime
+                .ra_sessions
+                .values()
+                .filter_map(|session| {
+                    session
+                        .kernel
+                        .clone()
+                        .or_else(|| session.obsolete_kernel.clone())
+                })
+                .chain(runtime.dhcp6_sessions.values().filter_map(|session| {
+                    session
+                        .kernel
+                        .clone()
+                        .or_else(|| session.obsolete_kernel.clone())
+                }))
+                .collect::<Vec<_>>();
+            let jobs = runtime
+                .active
+                .values()
+                .filter_map(|job| job.job_id)
+                .collect::<Vec<_>>();
+            (leases, kernels, jobs)
+        };
+        for job in jobs {
+            let _ = manager.cancel(job);
+            if let Err(error) = manager.wait_worker(job, Duration::from_secs(2))
+                && error.code() != ErrorCode::NotFound
+            {
+                return Err(error);
+            }
+        }
+        let mut first_error = None;
+        for lease in leases {
+            let observed =
+                match self.fresh(Instant::now() + Duration::from_secs(5)) {
+                    Ok(observed) => observed,
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                        continue;
+                    }
+                };
+            let current_link =
+                observed.links.iter().find(|link| link.id == lease.link);
+            if let Some(link) = current_link
+                && dhcp4_network_key(link)
+                    .is_ok_and(|key| key == lease.network_key)
+            {
+                let _ = zyri_netconf::linux::Dhcp6Client::new().release(
+                    link,
+                    &lease,
+                    Instant::now() + Duration::from_secs(2),
+                    || false,
+                );
+            }
+        }
+        for kernel in kernels {
+            let observed =
+                match self.fresh(Instant::now() + Duration::from_secs(5)) {
+                    Ok(observed) => observed,
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                        continue;
+                    }
+                };
+            if observed.links.iter().all(|link| link.id != kernel.link) {
+                continue;
+            }
+            let (_, desired) = self.show();
+            let profile = desired
+                .as_ref()
+                .and_then(|desired| desired.profile(&kernel.profile))
+                .cloned()
+                .unwrap_or_else(|| cleanup_profile(&kernel.profile));
+            let plan = match plan_ipv6_kernel_state(
+                &profile,
+                Some(&kernel),
+                None,
+                &observed,
+            ) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    continue;
+                }
+            };
+            let hooks =
+                SimpleHooks::new(Instant::now() + Duration::from_secs(5));
+            if let Err(error) = execute_plan(
+                &plan,
+                &HostAdapter {
+                    observation: &self.observation,
+                    executor: &self.executor,
+                },
+                &self.leases,
+                &hooks,
+                || self.commit_shutdown_ipv6_cleanup(&kernel.profile),
+            ) {
+                first_error.get_or_insert(error);
+            }
+        }
+        if let Err(error) = self.commit_shutdown_ipv6_cleanup("") {
+            first_error.get_or_insert(error);
+        }
+        if let Some(error) = first_error {
+            Err(error)
+        } else {
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "core-network")]
+    fn commit_shutdown_ipv6_cleanup(&self, profile: &str) -> Result<(), Error> {
+        let mut runtime = self
+            .ipv6
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !profile.is_empty() {
+            if let Some(session) = runtime.ra_sessions.get_mut(profile) {
+                session.kernel = None;
+                session.obsolete_kernel = None;
+                session.facts = None;
+                session.state = RaSessionState::Released;
+            }
+            if let Some(session) = runtime.dhcp6_sessions.get_mut(profile) {
+                session.kernel = None;
+                session.obsolete_kernel = None;
+                session.lease = None;
+                session.obsolete_lease = None;
+                session.state = Dhcp6SessionState::Released;
+            }
+        }
+        runtime.persisted.clear();
+        self.persistence.commit_dhcp6_leases(&[])
+    }
+
+    #[cfg(feature = "core-network")]
+    fn commit_shutdown_dhcp_cleanup(&self, profile: &str) -> Result<(), Error> {
+        let mut runtime = self
+            .dhcp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut leases = runtime.persisted.clone();
+        leases.remove(profile);
+        let values = leases.values().cloned().collect::<Vec<_>>();
+        self.persistence.commit_dhcp4_leases(&values)?;
+        runtime.persisted = leases;
+        if let Some(session) = runtime.sessions.get_mut(profile) {
+            session.lease = None;
+            session.obsolete_lease = None;
+            session.state = Dhcp4SessionState::Released;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "core-network")]
+#[derive(Debug, Clone)]
+struct Dhcp4Action {
+    token: u64,
+    request: Dhcp4JobRequest,
+}
+
+#[cfg(feature = "core-network")]
+fn boot_rules_generation(profiles: &BTreeSet<String>) -> u64 {
+    let mut generation = 0xcbf2_9ce4_8422_2325_u64;
+    for profile in profiles {
+        for byte in profile.bytes() {
+            generation ^= u64::from(byte);
+            generation = generation.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        generation ^= 0xff;
+        generation = generation.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    generation
+}
+
+#[cfg(feature = "core-network")]
+fn reconcile_ra_session(
+    runtime: &mut Ipv6Runtime,
+    profile: &InterfaceProfile,
+    link: &ObservedLink,
+    now_unix_ms: u64,
+    actions: &mut Vec<Ipv6JobRequest>,
+) {
+    let identity = match ra_session_identity(profile, link) {
+        Ok(identity) => identity,
+        Err(error) => {
+            if let Some(session) = runtime.ra_sessions.get_mut(&profile.id) {
+                session.error = Some(error);
+                if session.facts.is_none() {
+                    session.state = RaSessionState::RetryWait;
+                }
+            }
+            return;
+        }
+    };
+    runtime.select_ra(identity.clone());
+    if runtime.active_for_profile(&profile.id).is_some() {
+        return;
+    }
+    let Some(session) = runtime.ra_sessions.get(&profile.id).cloned() else {
+        return;
+    };
+    let obsolete = session.obsolete_kernel.clone();
+    let previous_kernel = session.kernel.clone();
+    if let Some(obsolete) = obsolete {
+        let cleanup_link = if link.id == obsolete.link {
+            link.clone()
+        } else {
+            link_placeholder_for(obsolete.link, &identity.network_key)
+        };
+        let token = runtime.begin_job(&profile.id);
+        actions.push(Ipv6JobRequest {
+            token,
+            identity,
+            generation: session.generation,
+            kind: Ipv6JobKind::RaCleanup,
+            link: cleanup_link,
+            facts: None,
+            previous_kernel: Some(obsolete),
+            previous_lease: None,
+            cleanup_lease: None,
+            restore_lease: None,
+        });
+        return;
+    }
+    let mut facts = session.facts.clone();
+    let mut pruned = false;
+    if let Some(facts) = facts.as_mut() {
+        pruned = facts.prune(now_unix_ms);
+    }
+    if let Some(current) = runtime.ra_sessions.get_mut(&profile.id) {
+        current.facts = facts.clone();
+        if pruned && current.state == RaSessionState::Bound {
+            current.state = RaSessionState::Applying;
+        }
+    }
+    if pruned {
+        let token = runtime.begin_job(&profile.id);
+        actions.push(Ipv6JobRequest {
+            token,
+            identity,
+            generation: session.generation,
+            kind: Ipv6JobKind::RaApply,
+            link: link.clone(),
+            facts,
+            previous_kernel,
+            previous_lease: None,
+            cleanup_lease: None,
+            restore_lease: None,
+        });
+        return;
+    }
+    if !link.carrier {
+        if let Some(current) = runtime.ra_sessions.get_mut(&profile.id)
+            && current.facts.is_none()
+        {
+            current.state = RaSessionState::RetryWait;
+        }
+        return;
+    }
+    let due = session
+        .next_solicit_at_unix_ms
+        .is_none_or(|next| now_unix_ms >= next);
+    if !due {
+        return;
+    }
+    let token = runtime.begin_job(&profile.id);
+    if let Some(current) = runtime.ra_sessions.get_mut(&profile.id) {
+        current.state = RaSessionState::Soliciting;
+    }
+    actions.push(Ipv6JobRequest {
+        token,
+        identity,
+        generation: session.generation,
+        kind: Ipv6JobKind::RaSolicit,
+        link: link.clone(),
+        facts: None,
+        previous_kernel,
+        previous_lease: None,
+        cleanup_lease: None,
+        restore_lease: None,
+    });
+}
+
+#[cfg(feature = "core-network")]
+fn reconcile_dhcp6_session(
+    runtime: &mut Ipv6Runtime,
+    profile: &InterfaceProfile,
+    link: &ObservedLink,
+    now_unix_ms: u64,
+    actions: &mut Vec<Ipv6JobRequest>,
+) {
+    let identity = match dhcp6_session_identity(profile, link) {
+        Ok(identity) => identity,
+        Err(error) => {
+            let session = runtime.dhcp6_sessions.get(&profile.id).cloned();
+            if let Some(current) = runtime.dhcp6_sessions.get_mut(&profile.id) {
+                current.error = Some(error);
+                if current.lease.is_none() {
+                    current.state = Dhcp6SessionState::RetryWait;
+                }
+            }
+            if let Some(session) = session
+                && session.state != Dhcp6SessionState::Releasing
+            {
+                runtime.invalidate_dhcp6(&profile.id);
+            }
+            return;
+        }
+    };
+    let selection = runtime.select_dhcp6(identity.clone());
+    if runtime.active_for_profile(&profile.id).is_some() {
+        return;
+    }
+    let Some(session) = runtime.dhcp6_sessions.get(&profile.id).cloned() else {
+        return;
+    };
+    let saved =
+        restored_saved_dhcp6_lease(runtime, &identity, link.id, now_unix_ms);
+    let expired_saved =
+        expired_saved_dhcp6_lease(runtime, &identity, link.id, now_unix_ms);
+    let cleanup_kernel = session
+        .obsolete_kernel
+        .clone()
+        .or_else(|| session.kernel.clone());
+    let cleanup_lease = session
+        .obsolete_lease
+        .clone()
+        .or_else(|| session.lease.clone());
+    if let Some(kernel) = session.obsolete_kernel.clone()
+        && kernel.link != identity.link
+    {
+        let cleanup_link =
+            link_placeholder_for(kernel.link, &identity.network_key);
+        let token = runtime.begin_job(&profile.id);
+        actions.push(Ipv6JobRequest {
+            token,
+            identity,
+            generation: session.generation,
+            kind: Ipv6JobKind::Dhcp6Cleanup,
+            link: cleanup_link,
+            facts: None,
+            previous_kernel: Some(kernel),
+            previous_lease: None,
+            cleanup_lease,
+            restore_lease: None,
+        });
+        return;
+    }
+    if !link.carrier {
+        if let Some(current) = runtime.dhcp6_sessions.get_mut(&profile.id)
+            && current.lease.is_none()
+        {
+            current.state = Dhcp6SessionState::RetryWait;
+        }
+        return;
+    }
+    let terminal_failure = session.state == Dhcp6SessionState::Failed
+        && session.next_retry_at_unix_ms.is_none()
+        && cleanup_lease
+            .as_ref()
+            .is_none_or(|lease| !lease.is_expired_at(now_unix_ms));
+    let mut action = None;
+    if selection.changed {
+        if let Some(lease) = expired_saved {
+            action = Some((Ipv6JobKind::Dhcp6Cleanup, None, Some(lease)));
+        } else if saved.is_some() && session.lease.is_none() {
+            action = Some((Ipv6JobKind::Dhcp6Restore, None, saved.clone()));
+        } else {
+            action = Some((Ipv6JobKind::Dhcp6Acquire, None, None));
+        }
+    } else if terminal_failure {
+        return;
+    } else if let Some(lease) = session.lease.clone() {
+        if lease.is_expired_at(now_unix_ms) {
+            action = Some((Ipv6JobKind::Dhcp6Expire, None, Some(lease)));
+        } else if lease
+            .addresses
+            .iter()
+            .any(|address| address.valid_until_unix_ms <= now_unix_ms)
+        {
+            action = Some((
+                Ipv6JobKind::Dhcp6Replan,
+                Some(lease.clone()),
+                Some(lease),
+            ));
+        } else if session
+            .next_retry_at_unix_ms
+            .is_some_and(|retry| now_unix_ms < retry)
+        {
+            return;
+        } else if now_unix_ms >= lease.rebind_at_unix_ms {
+            action = Some((
+                Ipv6JobKind::Dhcp6Rebind,
+                Some(lease.clone()),
+                Some(lease),
+            ));
+        } else if now_unix_ms >= lease.renew_at_unix_ms {
+            action = Some((
+                Ipv6JobKind::Dhcp6Renew,
+                Some(lease.clone()),
+                Some(lease),
+            ));
+        }
+    } else if session.restore_attempted {
+        if session
+            .next_retry_at_unix_ms
+            .is_some_and(|retry| now_unix_ms < retry)
+        {
+            return;
+        }
+        action = Some((Ipv6JobKind::Dhcp6Acquire, None, None));
+    } else if let Some(saved) = saved {
+        action = Some((Ipv6JobKind::Dhcp6Restore, None, Some(saved)));
+    } else if session
+        .next_retry_at_unix_ms
+        .is_none_or(|retry| now_unix_ms >= retry)
+    {
+        action = Some((Ipv6JobKind::Dhcp6Acquire, None, None));
+    }
+    let Some((kind, previous_lease, restore_lease)) = action else {
+        return;
+    };
+    let token = runtime.begin_job(&profile.id);
+    if let Some(current) = runtime.dhcp6_sessions.get_mut(&profile.id) {
+        current.state = match kind {
+            Ipv6JobKind::Dhcp6Restore => Dhcp6SessionState::Restoring,
+            Ipv6JobKind::Dhcp6Acquire => Dhcp6SessionState::Soliciting,
+            Ipv6JobKind::Dhcp6Renew => Dhcp6SessionState::Renewing,
+            Ipv6JobKind::Dhcp6Rebind => Dhcp6SessionState::Rebinding,
+            Ipv6JobKind::Dhcp6Expire | Ipv6JobKind::Dhcp6Replan => {
+                Dhcp6SessionState::Expiring
+            }
+            _ => Dhcp6SessionState::Releasing,
+        };
+        if kind == Ipv6JobKind::Dhcp6Restore {
+            current.restore_attempted = true;
+        }
+    }
+    actions.push(Ipv6JobRequest {
+        token,
+        identity,
+        generation: session.generation,
+        kind,
+        link: link.clone(),
+        facts: None,
+        previous_kernel: cleanup_kernel,
+        previous_lease,
+        cleanup_lease,
+        restore_lease,
+    });
+}
+
+#[cfg(feature = "core-network")]
+fn restored_saved_dhcp6_lease(
+    runtime: &Ipv6Runtime,
+    identity: &zyri::engine::Ipv6SessionIdentity,
+    link: LinkId,
+    now_unix_ms: u64,
+) -> Option<DhcpLease6> {
+    runtime
+        .persisted
+        .get(&identity.profile)
+        .filter(|lease| {
+            lease.profile_generation == identity.profile_generation
+                && lease.network_key == identity.network_key
+                && !lease.is_expired_at(now_unix_ms)
+        })
+        .cloned()
+        .map(|lease| lease.with_link(link))
+}
+
+#[cfg(feature = "core-network")]
+fn expired_saved_dhcp6_lease(
+    runtime: &Ipv6Runtime,
+    identity: &zyri::engine::Ipv6SessionIdentity,
+    link: LinkId,
+    now_unix_ms: u64,
+) -> Option<DhcpLease6> {
+    runtime
+        .persisted
+        .get(&identity.profile)
+        .filter(|lease| {
+            lease.profile_generation == identity.profile_generation
+                && lease.network_key == identity.network_key
+                && lease.is_expired_at(now_unix_ms)
+        })
+        .cloned()
+        .map(|lease| lease.with_link(link))
+}
+
+#[cfg(feature = "core-network")]
+fn session_link_placeholder6(session: &ManagedDhcp6Session) -> ObservedLink {
+    link_placeholder_for(session.identity.link, &session.identity.network_key)
+}
+
+#[cfg(feature = "core-network")]
+fn link_placeholder6(lease: &DhcpLease6) -> ObservedLink {
+    link_placeholder_for(lease.link, &lease.network_key)
+}
+
+#[cfg(feature = "core-network")]
+fn link_local_address(
+    observed: &ObservedSnapshot,
+    link: LinkId,
+) -> Option<Ipv6Addr> {
+    let mut addresses = observed
+        .addresses
+        .iter()
+        .filter(|address| {
+            address.id.link == link
+                && !address.is_tentative()
+                && !address.is_dad_failed()
+                && address.family == zyri::IpFamily::Ipv6
+                && match address.address {
+                    std::net::IpAddr::V6(address) => {
+                        address.segments()[0] & 0xffc0 == 0xfe80
+                    }
+                    std::net::IpAddr::V4(_) => false,
+                }
+                && address.valid_lifetime_seconds != Some(0)
+        })
+        .filter_map(|address| match address.address {
+            std::net::IpAddr::V6(address) => Some(address),
+            std::net::IpAddr::V4(_) => None,
+        })
+        .collect::<Vec<_>>();
+    addresses.sort();
+    addresses.into_iter().next()
+}
+
+#[cfg(feature = "core-network")]
+fn ra_next_solicit(facts: &RouterAdvertisementFacts, now_unix_ms: u64) -> u64 {
+    let deadline = facts
+        .routers
+        .iter()
+        .map(|router| router.expires_at_unix_ms)
+        .chain(
+            facts
+                .prefixes
+                .iter()
+                .filter(|prefix| prefix.autonomous)
+                .map(|prefix| prefix.valid_until_unix_ms),
+        )
+        .chain(
+            facts
+                .dns_servers
+                .iter()
+                .map(|server| server.expires_at_unix_ms),
+        )
+        .chain(
+            facts
+                .search_domains
+                .iter()
+                .map(|domain| domain.expires_at_unix_ms),
+        )
+        .chain(facts.mtu.as_ref().map(|mtu| mtu.expires_at_unix_ms))
+        .filter(|deadline| *deadline > now_unix_ms)
+        .min();
+    let delay = deadline
+        .map(|deadline| (deadline - now_unix_ms) / 2)
+        .unwrap_or(5_000)
+        .clamp(1_000, 60_000);
+    now_unix_ms.saturating_add(delay)
+}
+
+#[cfg(feature = "core-network")]
+fn dhcp4_lease_needs_replan(
+    profile: &InterfaceProfile,
+    lease: &DhcpLease4,
+    observed: &ObservedSnapshot,
+) -> bool {
+    let Some(link) = observed.links.iter().find(|link| link.id == lease.link)
+    else {
+        return true;
+    };
+    let address_present = observed.addresses.iter().any(|address| {
+        address.id.link == lease.link
+            && address.address == lease.address.address
+            && address.prefix_len == lease.address.prefix_len
+            && address.valid_lifetime_seconds != Some(0)
+    });
+    if !address_present {
+        return true;
+    }
+    if profile.mtu.is_none()
+        && let Some(mtu) = lease.mtu
+        && link.mtu != Some(mtu)
+    {
+        return true;
+    }
+    lease.routes.iter().any(|route| {
+        !observed.routes.iter().any(|observed| {
+            observed.id.network_namespace == lease.link.network_namespace
+                && observed.id.family == IpFamily::Ipv4
+                && observed.output_link == Some(lease.link)
+                && observed.destination == route.destination
+                && observed.gateway == route.gateway.map(IpAddr::V4)
+                && observed.id.table == MAIN_ROUTE_TABLE
+                && observed.id.priority == Some(lease.route_metric)
+                && observed.kind == "unicast"
+                && observed.protocol == "dhcp"
+        })
+    })
+}
+
+#[cfg(feature = "core-network")]
+fn restored_saved_dhcp4_lease(
+    runtime: &Dhcp4Runtime,
+    identity: &zyri::engine::Dhcp4SessionIdentity,
+    link: LinkId,
+    now_unix_ms: u64,
+) -> Option<DhcpLease4> {
+    runtime
+        .persisted
+        .get(&identity.profile)
+        .filter(|lease| {
+            lease.profile_generation == identity.profile_generation
+                && lease.network_key == identity.network_key
+                && !lease.is_expired_at(now_unix_ms)
+        })
+        .cloned()
+        .map(|lease| lease.with_link(link))
+}
+
+#[cfg(feature = "core-network")]
+fn expired_saved_dhcp4_lease(
+    runtime: &Dhcp4Runtime,
+    identity: &zyri::engine::Dhcp4SessionIdentity,
+    link: LinkId,
+    now_unix_ms: u64,
+) -> Option<DhcpLease4> {
+    runtime
+        .persisted
+        .get(&identity.profile)
+        .filter(|lease| {
+            lease.profile_generation == identity.profile_generation
+                && lease.network_key == identity.network_key
+                && lease.is_expired_at(now_unix_ms)
+        })
+        .cloned()
+        .map(|lease| lease.with_link(link))
+}
+
+#[cfg(feature = "core-network")]
+fn cleanup_profile(profile: &str) -> InterfaceProfile {
+    InterfaceProfile {
+        id: profile.to_owned(),
+        selector: LinkSelector::Name(profile.chars().take(15).collect()),
+        kind: InterfaceKind::Ethernet,
+        up: true,
+        auto_connect: false,
+        mtu: None,
+        mac_address: None,
+        addresses: Vec::new(),
+        dhcp4: None,
+        ipv6: None,
+    }
+}
+
+#[cfg(feature = "core-network")]
+fn session_link_placeholder(
+    session: &crate::dhcp::ManagedDhcp4Session,
+) -> ObservedLink {
+    link_placeholder_for(session.identity.link, &session.identity.network_key)
+}
+
+#[cfg(feature = "core-network")]
+fn link_placeholder(lease: &DhcpLease4) -> ObservedLink {
+    link_placeholder_for(lease.link, &lease.network_key)
+}
+
+#[cfg(feature = "core-network")]
+fn link_placeholder_for(link: LinkId, network_key: &str) -> ObservedLink {
+    ObservedLink {
+        id: link,
+        name: format!("if{}", link.ifindex),
+        alternative_names: Vec::new(),
+        kind: None,
+        mtu: None,
+        hardware_address: None,
+        permanent_mac: None,
+        sysfs_path: None,
+        admin_up: false,
+        carrier: false,
+        running: false,
+        oper_state: "UNKNOWN".to_owned(),
+        udev: LinkUdevState {
+            state: UdevState::Unavailable,
+            identity: None,
+            initialized_usec: None,
+        },
+        wifi_phy: None,
+        address_network_key: Some(network_key.to_owned()),
+        phy_authorized: true,
+    }
+}
+
+#[cfg(feature = "core-network")]
+fn unix_time_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+#[cfg(feature = "core-network")]
+fn boot_status(
+    profile: &zyri::InterfaceProfile,
+    state: zyri::engine::ProfileBootState,
+    link: Option<LinkId>,
+    link_name: Option<String>,
+) -> BootActivationStatus {
+    let state = match state {
+        zyri::engine::ProfileBootState::Absent => BootActivationState::Absent,
+        zyri::engine::ProfileBootState::KernelSeen => {
+            BootActivationState::KernelSeen
+        }
+        zyri::engine::ProfileBootState::UdevPending => {
+            BootActivationState::UdevPending
+        }
+        zyri::engine::ProfileBootState::UdevUnavailable => {
+            BootActivationState::UdevUnavailable
+        }
+        zyri::engine::ProfileBootState::Ambiguous => {
+            BootActivationState::Ambiguous
+        }
+        zyri::engine::ProfileBootState::Ready => BootActivationState::Ready,
+    };
+    BootActivationStatus {
+        profile: profile.id.clone(),
+        state,
+        link,
+        link_name,
+        job_id: None,
+        error: None,
+    }
+}
+
+#[cfg(feature = "core-network")]
+struct HostAdapter<'a> {
+    observation: &'a ObservationService,
+    executor: &'a zyri_netconf::linux::NetworkExecutor,
+}
+
+#[cfg(feature = "core-network")]
+impl TransactionAdapter for HostAdapter<'_> {
+    fn execute(
+        &self,
+        operation: &NetworkOperation,
+        deadline: Instant,
+    ) -> Result<(), Error> {
+        if let Some(expected) = operation.link() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(Error::new(
+                    ErrorCode::Timeout,
+                    "link identity validation has no remaining deadline",
+                    Retryability::AfterDelay,
+                ));
+            }
+            let snapshot = self.observation.fresh(remaining)?.0;
+            if !snapshot.links.iter().any(|link| link.id == expected) {
+                return Err(Error::new(
+                    ErrorCode::Conflict,
+                    format!(
+                        "target link incarnation {expected} disappeared \
+                         before mutation"
+                    ),
+                    Retryability::AfterExternalChange,
+                )
+                .with_context(
+                    ErrorContext::default()
+                        .with_operation("validate_link_incarnation")
+                        .with_resource_id(expected.to_string()),
+                ));
+            }
+        }
+        self.executor.execute(operation, deadline)
+    }
+
+    fn observe(&self, deadline: Instant) -> Result<ObservedSnapshot, Error> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Error::new(
+                ErrorCode::Timeout,
+                "verification has no remaining deadline",
+                Retryability::AfterDelay,
+            ));
+        }
+        let (snapshot, _) = self.observation.fresh(remaining)?;
+        Ok(snapshot)
+    }
+}
+
+#[cfg(feature = "core-network")]
+struct JobHooks<'a> {
+    context: &'a JobContext,
+}
+
+#[cfg(feature = "core-network")]
+impl TransactionHooks for JobHooks<'_> {
+    fn stage(&self, stage: &str) -> Result<(), Error> {
+        self.context.stage(stage)
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.context.is_cancelled()
+    }
+
+    fn deadline(&self) -> Instant {
+        self.context.deadline()
+    }
+
+    fn owner(&self) -> u64 {
+        self.context.id().get()
+    }
+}
+
+#[cfg(feature = "core-network")]
+fn with_job(error: Error, job_id: JobId) -> Error {
+    let source = error.context();
+    let mut context = ErrorContext::default();
+    if let Some(value) = source.operation() {
+        context = context.with_operation(value);
+    } else {
+        context = context.with_operation("apply_transaction");
+    }
+    if let Some(value) = source.interface() {
+        context = context.with_interface(value);
+    }
+    if let Some(value) = source.profile() {
+        context = context.with_profile(value);
+    }
+    if let Some(value) = source.resource_id() {
+        context = context.with_resource_id(value);
+    }
+    if let Some(value) = source.transaction_id() {
+        context = context.with_transaction_id(value);
+    }
+    error.with_context(context.with_job_id(job_id.to_string()))
+}
+
+#[cfg(all(feature = "wifi", feature = "core-network"))]
+fn prepare_wifi_connect(
+    desired: &mut DesiredState,
+    snapshot: &ObservedSnapshot,
+    ssid: &str,
+    password: Option<String>,
+    hidden: bool,
+) -> Result<String, Error> {
+    let existing_profile = desired
+        .profiles
+        .iter()
+        .find(|profile| {
+            profile.kind == InterfaceKind::Wifi
+                && snapshot.links.iter().any(|link| {
+                    link.wifi_phy.is_some() && profile.selector.matches(link)
+                })
+        })
+        .map(|profile| profile.id.clone());
+    let target_link = snapshot
+        .links
+        .iter()
+        .find(|link| link.wifi_phy.is_some())
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::NotFound,
+                "no Wi-Fi interface is present",
+                Retryability::AfterExternalChange,
+            )
+        })?;
+
+    let profile_id = if let Some(profile_id) = existing_profile {
+        profile_id
+    } else {
+        let mut suffix = 1_u32;
+        let mut profile_id = ssid.to_owned();
+        while desired.profile(&profile_id).is_some() {
+            profile_id = format!("wifi-{ssid}-{suffix}");
+            suffix = suffix.saturating_add(1);
+        }
+        let selector = target_link
+            .permanent_mac
+            .as_deref()
+            .or(target_link.hardware_address.as_deref())
+            .filter(|value| !value.is_empty())
+            .map_or_else(
+                || LinkSelector::Name(target_link.name.clone()),
+                |value| LinkSelector::PermanentMac(value.to_owned()),
+            );
+        desired.profiles.push(InterfaceProfile {
+            id: profile_id.clone(),
+            selector,
+            kind: InterfaceKind::Wifi,
+            up: true,
+            auto_connect: true,
+            mtu: None,
+            mac_address: None,
+            addresses: Vec::new(),
+            dhcp4: Some(Dhcp4Config::default()),
+            ipv6: None,
+        });
+        profile_id
+    };
+
+    let profile = desired
+        .profiles
+        .iter_mut()
+        .find(|profile| profile.id == profile_id)
+        .expect("Wi-Fi profile was created or found");
+    profile.up = true;
+    profile.auto_connect = true;
+    if profile.addresses.is_empty() && profile.dhcp4.is_none() {
+        profile.dhcp4 = Some(Dhcp4Config::default());
+    }
+
+    let wifi = if let Some(wifi) = desired
+        .wifi
+        .iter_mut()
+        .find(|wifi| wifi.profile == profile_id)
+    {
+        wifi
+    } else {
+        desired.wifi.push(WifiDesired {
+            profile: profile_id.clone(),
+            enabled: true,
+            networks: Vec::new(),
+        });
+        desired
+            .wifi
+            .last_mut()
+            .expect("Wi-Fi desired state was appended")
+    };
+    wifi.enabled = true;
+    let priority = wifi
+        .networks
+        .iter()
+        .filter(|network| network.ssid != ssid)
+        .map(|network| network.priority)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    wifi.networks.retain(|network| network.ssid != ssid);
+    wifi.networks.push(WifiProfile {
+        ssid: ssid.to_owned(),
+        security: if password.is_some() {
+            WifiSecurity::Wpa2Psk
+        } else {
+            WifiSecurity::Open
+        },
+        password,
+        priority,
+        bssid: None,
+        hidden,
+        roaming: true,
+        roaming_threshold_dbm: WIFI_DEFAULT_ROAM_THRESHOLD_DBM,
+    });
+    Ok(profile_id)
+}
+
+#[cfg(feature = "dns-cache")]
+fn parse_running_dns_resolver(
+    content: &str,
+) -> Option<zyri_ipc::NetworkDnsClient> {
+    let mut servers = Vec::new();
+    let mut search = Vec::new();
+    let mut options = Vec::new();
+    for line in content.lines() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        let Some((keyword, values)) = line.split_once(char::is_whitespace)
+        else {
+            continue;
+        };
+        let values = values
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        if values.is_empty() {
+            continue;
+        }
+        match keyword {
+            "nameserver" | "server" => servers.extend(values),
+            "search" | "domain" => search.extend(values),
+            "options" => options.extend(values),
+            _ => {}
+        }
+    }
+    if servers.is_empty() && search.is_empty() && options.is_empty() {
+        None
+    } else {
+        Some(zyri_ipc::NetworkDnsClient {
+            server: (!servers.is_empty()).then_some(servers),
+            search: (!search.is_empty()).then_some(search),
+            options: (!options.is_empty()).then_some(options),
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "unit_tests/configuration.rs"]
+mod tests;

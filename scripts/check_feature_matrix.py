@@ -21,12 +21,12 @@ FEATURES = [
     "ipsec",
 ]
 FEATURE_DEPENDENCIES = {
-    "core-network": ["dep:zyri-engine", "dep:zyri-linux"],
-    "wifi": ["dep:zyri-wifi"],
-    "dns-cache": ["dep:zyri-dns", "zyri-linux?/dns-cache"],
-    "ovs": ["dep:zyri-ovs"],
-    "macsec": ["dep:zyri-macsec"],
-    "ipsec": ["dep:zyri-ipsec"],
+    "core-network": ["dep:zyri-netconf", "zyri-netconf/core-network"],
+    "wifi": ["dep:zyri-netconf", "zyri-netconf/wifi"],
+    "dns-cache": ["dep:zyri-netconf", "zyri-netconf/dns-cache"],
+    "ovs": ["dep:zyri-netconf", "zyri-netconf/ovs"],
+    "macsec": ["dep:zyri-netconf", "zyri-netconf/macsec"],
+    "ipsec": ["dep:zyri-netconf", "zyri-netconf/ipsec"],
 }
 EXPECTED_FEATURE_KEYS = frozenset((*FEATURES, "default", "full"))
 PACKAGE_VERSION = "0.1.0"
@@ -58,7 +58,7 @@ def require(condition, message):
 
 def validate_contract():
     data = metadata()
-    daemon = package(data, "zyrid")
+    daemon = package(data, "zyri-daemon")
     validate_features(daemon["features"])
 
 
@@ -84,7 +84,7 @@ def validate_features(features):
 
 
 def validate_builds():
-    base = [CARGO, "build", "--quiet", "--package", "zyrid"]
+    base = [CARGO, "build", "--quiet", "--package", "zyri-daemon"]
     run(*base)
     run(*base, "--no-default-features")
     run(*base, "--all-features")
@@ -103,7 +103,7 @@ def validate_builds():
         "build",
         "--quiet",
         "--package",
-        "zyri",
+        "zyri-cli",
         "--no-default-features",
     )
 
@@ -118,7 +118,7 @@ def validate_runtime_contracts():
         "run",
         "--quiet",
         "--package",
-        "zyrid",
+        "zyri-daemon",
         "--",
         "--version",
     )
@@ -137,7 +137,7 @@ def validate_runtime_contracts():
         "run",
         "--quiet",
         "--package",
-        "zyrid",
+        "zyri-daemon",
         "--no-default-features",
         "--",
         "--version",
@@ -156,7 +156,7 @@ def validate_runtime_contracts():
         "run",
         "--quiet",
         "--package",
-        "zyrid",
+        "zyri-daemon",
         "--no-default-features",
         "--features",
         "core-network,wifi,dns-cache",
@@ -177,7 +177,7 @@ def validate_runtime_contracts():
         "run",
         "--quiet",
         "--package",
-        "zyri",
+        "zyri-cli",
         "--",
         "--version",
     )
@@ -242,7 +242,7 @@ def validate_end_to_end_commands(data):
         "build",
         "--quiet",
         "--package",
-        "zyrid",
+        "zyri-daemon",
     )
     target = Path(data["target_directory"]) / "debug"
     daemon_binary = target / "zyrid"

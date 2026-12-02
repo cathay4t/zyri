@@ -311,28 +311,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
 
 [[package]]
-name = "futures"
-version = "0.3.34"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a31d2a3fbaaeb2af2368bbdd904aa8e812d3c04a1ee10d3171f52d556e5d0a3"
-dependencies = [
- "futures-channel",
- "futures-core",
- "futures-executor",
- "futures-io",
- "futures-sink",
- "futures-task",
- "futures-util",
-]
-
-[[package]]
 name = "futures-channel"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b1f9e3d69d39e4862ffed03ed071a76f9a13ba1d9109d355b0f0aa6b15e393c4"
 dependencies = [
  "futures-core",
- "futures-sink",
 ]
 
 [[package]]
@@ -340,23 +324,6 @@ name = "futures-core"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92d699e522242e69e3003b94ecc1f960f3a5e015aa7c5d7486e65ad01dd94f5e"
-
-[[package]]
-name = "futures-executor"
-version = "0.3.34"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "031b47cf1a3c6cc8bc2fc76cd437f521619387907d469316e7c0bc278f1f5432"
-dependencies = [
- "futures-core",
- "futures-task",
- "futures-util",
-]
-
-[[package]]
-name = "futures-io"
-version = "0.3.34"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "53c0fa8157de1303bfffdaa1cc2a673bfffb60102f76b0ef4441659124373fed"
 
 [[package]]
 name = "futures-macro"
@@ -393,13 +360,10 @@ version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d50a92467f8ba5dd6e3ee5d4bd04d73ab2e4e1c44474a0674821dfce14b79bc"
 dependencies = [
- "futures-channel",
  "futures-core",
- "futures-io",
  "futures-macro",
  "futures-sink",
  "futures-task",
- "memchr",
  "pin-project-lite",
  "slab",
 ]
@@ -1466,15 +1430,15 @@ name = "wl-nl80211"
 version = "0.9.0"
 dependencies = [
  "bitflags",
- "futures",
+ "futures-channel",
+ "futures-core",
+ "futures-util",
  "genetlink",
- "libc",
  "log",
  "netlink-packet-core",
  "netlink-packet-generic",
  "netlink-proto",
  "netlink-sys",
- "tokio",
  "zerocopy",
 ]
 
@@ -1526,129 +1490,58 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 name = "zyri"
 version = "0.1.0"
 dependencies = [
- "clap",
- "zyri-client",
- "zyri-model",
- "zyri-proto",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
-name = "zyri-client"
+name = "zyri-cli"
 version = "0.1.0"
 dependencies = [
- "zyri-model",
- "zyri-proto",
+ "clap",
+ "zyri",
+ "zyri-ipc",
 ]
 
 [[package]]
-name = "zyri-dns"
+name = "zyri-daemon"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "serde",
+ "serde_json",
+ "zyri",
+ "zyri-ipc",
+ "zyri-netconf",
+]
+
+[[package]]
+name = "zyri-ipc"
+version = "0.1.0"
+dependencies = [
  "rmsd_yaml",
  "serde",
- "socket2",
- "zyri-model",
+ "serde_json",
+ "zyri",
 ]
 
 [[package]]
-name = "zyri-engine"
-version = "0.1.0"
-dependencies = [
- "zyri-model",
- "zyri-proto",
-]
-
-[[package]]
-name = "zyri-ipsec"
-version = "0.1.0"
-dependencies = [
- "zyri-model",
-]
-
-[[package]]
-name = "zyri-linux"
+name = "zyri-netconf"
 version = "0.1.0"
 dependencies = [
  "futures-channel",
  "futures-util",
  "libc",
  "nix",
+ "rmsd_yaml",
  "rstest",
  "rtnetlink",
- "serde_json",
+ "serde",
+ "shuli-ap",
+ "shuli-wifi",
  "socket2",
  "tokio",
  "udev",
- "zyri-dns",
- "zyri-engine",
- "zyri-model",
-]
-
-[[package]]
-name = "zyri-macsec"
-version = "0.1.0"
-dependencies = [
- "zyri-model",
-]
-
-[[package]]
-name = "zyri-model"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "zyri-ovs"
-version = "0.1.0"
-dependencies = [
- "zyri-model",
-]
-
-[[package]]
-name = "zyri-proto"
-version = "0.1.0"
-dependencies = [
- "rmsd_yaml",
- "serde",
- "serde_json",
- "zyri-model",
-]
-
-[[package]]
-name = "zyri-testlib"
-version = "0.1.0"
-dependencies = [
- "serde_json",
-]
-
-[[package]]
-name = "zyri-wifi"
-version = "0.1.0"
-dependencies = [
- "shuli-ap",
- "shuli-wifi",
- "tokio",
- "zyri-model",
- "zyri-proto",
-]
-
-[[package]]
-name = "zyrid"
-version = "0.1.0"
-dependencies = [
- "libc",
- "serde",
- "zyri-client",
- "zyri-dns",
- "zyri-engine",
- "zyri-ipsec",
- "zyri-linux",
- "zyri-macsec",
- "zyri-model",
- "zyri-ovs",
- "zyri-proto",
- "zyri-wifi",
+ "zyri",
+ "zyri-ipc",
 ]

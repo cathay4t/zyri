@@ -63,9 +63,8 @@ class ArchitecturePolicyTests(unittest.TestCase):
     def test_forbidden_cli_transitives_are_rejected(self):
         packages = self.packages(
             {
-                "zyri-client",
-                "zyri-model",
-                "zyri-proto",
+                "zyri-ipc",
+                "zyri-netconf",
                 "rtnetlink",
                 "shuli-wifi",
                 "tokio",
@@ -74,7 +73,7 @@ class ArchitecturePolicyTests(unittest.TestCase):
 
         self.assertEqual(
             forbidden_cli_packages(packages),
-            ["rtnetlink", "shuli-wifi", "tokio"],
+            ["rtnetlink", "shuli-wifi", "tokio", "zyri-netconf"],
         )
         with self.assertRaises(SystemExit):
             check_architecture(
@@ -84,21 +83,21 @@ class ArchitecturePolicyTests(unittest.TestCase):
             )
 
     def test_missing_default_daemon_feature_is_rejected(self):
-        daemon = self.daemon_packages() - {("zyri-ipsec", "1.0.0")}
+        daemon = self.daemon_packages() - {("zyri-netconf", "1.0.0")}
 
         with self.assertRaises(SystemExit):
             check_architecture(
-                self.packages({"zyri-client"}),
+                self.packages({"zyri"}),
                 daemon,
                 self.embedded_packages(),
             )
 
-    def test_unexpected_embedded_feature_is_rejected(self):
-        embedded = self.embedded_packages() | {("zyri-ovs", "1.0.0")}
+    def test_missing_embedded_dependency_is_rejected(self):
+        embedded = self.embedded_packages() - {("zyri-netconf", "1.0.0")}
 
         with self.assertRaises(SystemExit):
             check_architecture(
-                self.packages({"zyri-client"}),
+                self.packages({"zyri"}),
                 self.daemon_packages(),
                 embedded,
             )
@@ -110,7 +109,7 @@ class ArchitecturePolicyTests(unittest.TestCase):
             enforce_package_budget("synthetic", 11, 10)
 
     def test_unexpected_cli_dependency_is_rejected(self):
-        packages = self.packages({"zyri-client", "unreviewed-crate"})
+        packages = self.packages({"zyri", "unreviewed-crate"})
 
         self.assertEqual(unexpected_cli_packages(packages), ["unreviewed-crate"])
         with self.assertRaises(SystemExit):
@@ -127,9 +126,8 @@ class ArchitecturePolicyTests(unittest.TestCase):
                 "memchr",
                 "serde_json",
                 "zmij",
-                "zyri-client",
-                "zyri-model",
-                "zyri-proto",
+                "zyri",
+                "zyri-ipc",
             }
         )
 
@@ -151,7 +149,7 @@ class ArchitecturePolicyTests(unittest.TestCase):
             "check_dependency_budgets.subprocess.check_output",
             return_value="",
         ) as check_output:
-            production_packages("zyri")
+            production_packages("zyri-cli")
 
         command = check_output.call_args.args[0]
         edge_index = command.index("--edges")

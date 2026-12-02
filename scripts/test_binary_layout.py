@@ -23,16 +23,15 @@ def valid_metadata():
     return {
         "packages": [
             package(
+                "zyri-cli",
                 "zyri",
-                "zyri",
-                ROOT / "src" / "zyri" / "main.rs",
+                ROOT / "src" / "cli" / "main.rs",
             ),
             package(
+                "zyri-daemon",
                 "zyrid",
-                "zyrid",
-                ROOT / "src" / "zyrid" / "main.rs",
+                ROOT / "src" / "daemon" / "main.rs",
             ),
-            package("zyri-testlib"),
         ]
     }
 
@@ -59,7 +58,7 @@ class BinaryLayoutTests(unittest.TestCase):
         data["packages"][0] = package(
             "wrong-package",
             "zyri",
-            ROOT / "src" / "zyri" / "main.rs",
+            ROOT / "src" / "cli" / "main.rs",
         )
 
         with self.assertRaises(SystemExit):
