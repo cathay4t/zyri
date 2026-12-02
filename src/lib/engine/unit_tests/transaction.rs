@@ -11,9 +11,9 @@ use std::{
 
 use super::{SimpleHooks, TransactionAdapter, TransactionHooks, execute_plan};
 use crate::{
-    DesiredState, Error, ErrorCode, InterfaceKind, InterfaceProfile, IpFamily,
-    IpPrefix, LinkId, LinkIncarnation, LinkSelector, LinkUdevState,
-    NetworkNamespaceId, ObservedAddress, ObservedLink, ObservedRoute,
+    Error, ErrorCode, InterfaceKind, InterfaceProfile, IpFamily, IpPrefix,
+    LinkId, LinkIncarnation, LinkSelector, LinkUdevState, NetworkNamespaceId,
+    NetworkState, ObservedAddress, ObservedLink, ObservedRoute,
     ObservedSnapshot, Retryability, RouteId, StaticRoute, UdevState,
     engine::{
         leases::ResourceLeaseManager,
@@ -91,7 +91,7 @@ fn profile(index: u32) -> InterfaceProfile {
     }
 }
 
-fn desired(indices: &[u32]) -> DesiredState {
+fn desired(indices: &[u32]) -> NetworkState {
     let profiles = indices.iter().copied().map(profile).collect();
     let routes = indices
         .iter()
@@ -104,8 +104,8 @@ fn desired(indices: &[u32]) -> DesiredState {
             metric: None,
         })
         .collect();
-    DesiredState {
-        version: crate::DESIRED_STATE_VERSION,
+    NetworkState {
+        version: crate::NETWORK_STATE_VERSION,
         wifi: Vec::new(),
         profiles,
         routes,

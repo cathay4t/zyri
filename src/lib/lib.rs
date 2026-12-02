@@ -3,22 +3,17 @@
 #![forbid(unsafe_code)]
 //! Shared network state, errors, and pure planning for Zyri.
 
-mod desired;
 mod dhcp;
 mod dns;
 mod error;
 mod ipv6;
+mod network_state;
 mod observed;
 mod resolver;
 mod wifi;
 
 pub mod engine;
 
-pub use desired::{
-    DESIRED_STATE_VERSION, DesiredState, InterfaceKind, InterfaceProfile,
-    MAIN_ROUTE_TABLE, StaticRoute, StaticRule, format_mac_address,
-    parse_mac_address,
-};
 pub use dhcp::{
     DHCP4_DEFAULT_ROUTE_METRIC, Dhcp4Config, Dhcp4Route, DhcpLease4,
     dhcp4_route_table,
@@ -39,6 +34,11 @@ pub use ipv6::{
     IPV6_RA_DEFAULT_ROUTE_METRIC, Ipv6Config, RaDnsServer, RaMtu, RaPreference,
     RaPrefix, RaRoute, RaRouter, RaSearchDomain, RouterAdvertisementFacts,
     ipv6_route_table,
+};
+pub use network_state::{
+    InterfaceKind, InterfaceProfile, MAIN_ROUTE_TABLE, NETWORK_STATE_VERSION,
+    NetworkState, StaticRoute, StaticRule, format_mac_address,
+    parse_mac_address,
 };
 pub use observed::{
     AddressId, IFA_F_DADFAILED, IFA_F_TENTATIVE, IpFamily, IpPrefix, LinkId,

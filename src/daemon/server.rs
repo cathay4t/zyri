@@ -721,7 +721,7 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
                     }
                 };
                 configuration.overlay_wifi(&mut observed);
-                match network_state.to_desired(Some(&observed)) {
+                match network_state.to_network_state(Some(&observed)) {
                     Ok(desired) => configuration
                         .start_apply(manager, desired, job_deadline_ms)
                         .map(|job| ReplyPayload::Job { job }),
@@ -921,7 +921,7 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
 
 fn visible_configuration(
     root: bool,
-    configuration: Option<zyri::DesiredState>,
+    configuration: Option<zyri::NetworkState>,
 ) -> Option<zyri_ipc::NetworkState> {
     configuration.map(|configuration| {
         let configuration = if root {
@@ -929,7 +929,7 @@ fn visible_configuration(
         } else {
             configuration.redacted()
         };
-        zyri_ipc::NetworkState::from_desired(&configuration)
+        zyri_ipc::NetworkState::from_network_state(&configuration)
     })
 }
 

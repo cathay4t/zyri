@@ -8,9 +8,9 @@ use super::{
     plan_profile_restore, verify_plan,
 };
 use crate::{
-    DESIRED_STATE_VERSION, DesiredState, Dhcp4Config, Dhcp4Route, DhcpLease4,
-    InterfaceKind, InterfaceProfile, IpPrefix, LinkId, LinkIncarnation,
-    LinkSelector, LinkUdevState, NetworkNamespaceId, ObservedAddress,
+    Dhcp4Config, Dhcp4Route, DhcpLease4, InterfaceKind, InterfaceProfile,
+    IpPrefix, LinkId, LinkIncarnation, LinkSelector, LinkUdevState,
+    NETWORK_STATE_VERSION, NetworkNamespaceId, NetworkState, ObservedAddress,
     ObservedLink, ObservedRoute, ObservedRule, ObservedSnapshot, RouteId,
     RuleId, StaticRoute, StaticRule, UdevState, WifiDesired,
     WifiPhyObservation, WifiProfile, WifiSecurity,
@@ -70,9 +70,9 @@ fn address() -> IpPrefix {
         .expect("address")
 }
 
-fn desired() -> DesiredState {
-    DesiredState {
-        version: DESIRED_STATE_VERSION,
+fn desired() -> NetworkState {
+    NetworkState {
+        version: NETWORK_STATE_VERSION,
         wifi: Vec::new(),
         profiles: vec![InterfaceProfile {
             id: "lan".to_owned(),
@@ -269,7 +269,7 @@ fn carrier_down_defers_l3_but_plans_link_up() {
 }
 
 #[test]
-fn carrier_down_still_cleans_up_l3_resources_removed_from_desired() {
+fn carrier_down_still_cleans_up_l3_resources_removed_from_network_state() {
     let previous = desired();
     let mut desired = previous.clone();
     desired.profiles[0].addresses.clear();
@@ -474,7 +474,7 @@ fn removed_profile_plans_managed_address_and_route_cleanup() {
         lifetime_seconds: None,
     });
 
-    let plan = plan_apply(&DesiredState::empty(), Some(&previous), &observed)
+    let plan = plan_apply(&NetworkState::empty(), Some(&previous), &observed)
         .expect("cleanup plan");
     assert!(plan.resources.iter().any(|resource| {
         resource.operations.iter().any(|operation| {
@@ -836,7 +836,7 @@ fn dhcp_replacement_swaps_the_default_route() {
     )));
 }
 
-fn missing_selector(name: &str) -> DesiredState {
+fn missing_selector(name: &str) -> NetworkState {
     let mut state = desired();
     state.profiles[0].selector = LinkSelector::Name(name.to_owned());
     state

@@ -6,11 +6,12 @@ use std::{collections::BTreeMap, net::IpAddr};
 
 use serde::{Deserialize, Serialize};
 use zyri::{
-    DesiredState, Dhcp4Config, Dhcp6Mode, DnsCacheDesired, DnsGroupDesired,
+    Dhcp4Config, Dhcp6Mode, DnsCacheDesired, DnsGroupDesired,
     DnsUpstreamDesired, InterfaceKind, InterfaceProfile, IpFamily, Ipv6Config,
-    LinkId, LinkSelector, ObservedAddress, ObservedLink, ObservedRoute,
-    ObservedSnapshot, ResolverDesired, StaticRoute, StaticRule, WifiDesired,
-    WifiLinkState, WifiProfile, WifiSecurity,
+    LinkId, LinkSelector, NetworkState as ZyriNetworkState, ObservedAddress,
+    ObservedLink, ObservedRoute, ObservedSnapshot, ResolverDesired,
+    StaticRoute, StaticRule, WifiDesired, WifiLinkState, WifiProfile,
+    WifiSecurity,
 };
 
 use crate::{Error, ErrorCode, Retryability, WifiStatus};
@@ -664,7 +665,7 @@ fn profile_identity(
     }
 }
 
-fn ipv4_from_desired(profile: &InterfaceProfile) -> NetworkIpv4 {
+fn ipv4_from_network_state(profile: &InterfaceProfile) -> NetworkIpv4 {
     let addresses = profile
         .addresses
         .iter()
@@ -687,7 +688,7 @@ fn ipv4_from_desired(profile: &InterfaceProfile) -> NetworkIpv4 {
     }
 }
 
-fn ipv6_from_desired(profile: &InterfaceProfile) -> NetworkIpv6 {
+fn ipv6_from_network_state(profile: &InterfaceProfile) -> NetworkIpv6 {
     let addresses = profile
         .addresses
         .iter()
@@ -715,7 +716,7 @@ fn ip_addr_from_prefix(prefix: &zyri::IpPrefix) -> NetworkIpAddr {
     }
 }
 
-fn route_from_desired(route: &StaticRoute) -> NetworkRoute {
+fn route_from_network_state(route: &StaticRoute) -> NetworkRoute {
     NetworkRoute {
         state: None,
         destination: Some(route.destination.map_or_else(
@@ -734,7 +735,7 @@ fn route_from_desired(route: &StaticRoute) -> NetworkRoute {
     }
 }
 
-fn rule_from_desired(rule: &StaticRule) -> NetworkRouteRule {
+fn rule_from_network_state(rule: &StaticRule) -> NetworkRouteRule {
     NetworkRouteRule {
         state: None,
         family: Some(match rule.family {
@@ -755,7 +756,7 @@ fn rule_from_desired(rule: &StaticRule) -> NetworkRouteRule {
     }
 }
 
-fn dns_from_desired(resolver: &ResolverDesired) -> NetworkDnsClient {
+fn dns_from_network_state(resolver: &ResolverDesired) -> NetworkDnsClient {
     NetworkDnsClient {
         server: (!resolver.servers.is_empty()).then(|| {
             resolver.servers.iter().map(ToString::to_string).collect()
@@ -767,7 +768,7 @@ fn dns_from_desired(resolver: &ResolverDesired) -> NetworkDnsClient {
     }
 }
 
-fn dns_cache_from_desired(cache: &DnsCacheDesired) -> NetworkDnsCache {
+fn dns_cache_from_network_state(cache: &DnsCacheDesired) -> NetworkDnsCache {
     let mut fallback = NetworkDnsFallback::default();
     let mut groups = Vec::new();
     for group in &cache.groups {
@@ -833,17 +834,17 @@ pub fn network_state_to_yaml(state: &NetworkState) -> Result<String, Error> {
 impl NetworkState {
     /// Converts the public nipart-style state into Zyri's internal desired
     /// representation.
-    pub fn to_desired(
+    pub fn to_network_state(
         &self,
         snapshot: Option<&ObservedSnapshot>,
-    ) -> Result<DesiredState, Error> {
+    ) -> Result<ZyriNetworkState, Error> {
         if self.version != NETWORK_STATE_VERSION {
             return Err(invalid(format!(
                 "network state version {} is unsupported; expected {}",
                 self.version, NETWORK_STATE_VERSION
             )));
         }
-        let mut desired = DesiredState::empty();
+        let mut desired = ZyriNetworkState::empty();
         let mut profiles = BTreeMap::<String, InterfaceProfile>::new();
         let mut wifi_by_profile = BTreeMap::<String, WifiDesired>::new();
 
@@ -970,7 +971,7 @@ impl NetworkState {
     /// Converts Zyri's internal durable desired state into the public
     /// nipart-style state.
     #[must_use]
-    pub fn from_desired(desired: &DesiredState) -> Self {
+    pub fn from_network_state(desired: &ZyriNetworkState) -> Self {
         let mut interfaces = Vec::new();
         let wifi = desired
             .wifi
@@ -1003,8 +1004,8 @@ impl NetworkState {
                 mtu: profile.mtu.map(u64::from),
                 mac_address: mac,
                 permanent_mac_address: None,
-                ipv4: Some(ipv4_from_desired(profile)),
-                ipv6: Some(ipv6_from_desired(profile)),
+                ipv4: Some(ipv4_from_network_state(profile)),
+                ipv6: Some(ipv6_from_network_state(profile)),
                 wifi: None,
             });
             if let Some(wifi) = wifi.get(profile.id.as_str()) {
@@ -1067,12 +1068,12 @@ impl NetworkState {
         let routes = desired
             .routes
             .iter()
-            .map(route_from_desired)
+            .map(route_from_network_state)
             .collect::<Vec<_>>();
         let rules = desired
             .rules
             .iter()
-            .map(rule_from_desired)
+            .map(rule_from_network_state)
             .collect::<Vec<_>>();
         let route_rules = (!rules.is_empty()).then_some(NetworkRouteRules {
             config: Some(rules),
@@ -1081,8 +1082,8 @@ impl NetworkState {
             || desired.cache.is_some())
         .then(|| NetworkDnsResolver {
             running: None,
-            config: desired.resolver.as_ref().map(dns_from_desired),
-            cache: desired.cache.as_ref().map(dns_cache_from_desired),
+            config: desired.resolver.as_ref().map(dns_from_network_state),
+            cache: desired.cache.as_ref().map(dns_cache_from_network_state),
         });
         Self {
             version: NETWORK_STATE_VERSION,

@@ -9,6 +9,7 @@ mod activation;
 pub mod dhcp;
 pub mod ipv6;
 pub mod leases;
+mod merged;
 pub mod planner;
 pub mod session;
 pub mod transaction;
@@ -27,6 +28,7 @@ pub use ipv6::{
     ra_session_identity, slaac_address,
 };
 pub use leases::{ResourceLease, ResourceLeaseKey, ResourceLeaseManager};
+pub use merged::MergedNetworkState;
 pub use planner::{
     ManagedAddress, ManagedRoute, ManagedRouteProtocol, ManagedRule,
     NetworkExpectation, NetworkOperation, Plan, PlannedOperation,

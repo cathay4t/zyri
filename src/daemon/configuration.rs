@@ -26,18 +26,14 @@ use zyri::DnsCacheDesired;
 use zyri::LinkSelector;
 #[cfg(feature = "core-network")]
 use zyri::engine::{
-    ActivationTracker, Ipv6KernelState, NetworkOperation, Plan,
-    ResourceLeaseKey, ResourceLeaseManager, SimpleHooks, TransactionAdapter,
-    TransactionHooks, classify_profile, dhcp4_network_key,
+    ActivationTracker, Ipv6KernelState, MergedNetworkState, NetworkOperation,
+    Plan, ResourceLeaseKey, ResourceLeaseManager, SimpleHooks,
+    TransactionAdapter, TransactionHooks, classify_profile, dhcp4_network_key,
     dhcp4_session_identity, dhcp6_iaid, dhcp6_kernel_state,
     dhcp6_onlink_prefixes, dhcp6_session_identity, execute_plan, plan_apply,
     plan_boot_rules, plan_carrier_activation, plan_dhcp4_lease,
     plan_ipv6_kernel_state, plan_profile_restore, ra_kernel_state,
     ra_session_identity, resolve_profile,
-};
-use zyri::{
-    DesiredState, DnsCacheStatus, Error, ErrorCode, ObservedSnapshot,
-    ResolverFacts, ResolverStatus, Retryability,
 };
 #[cfg(all(feature = "wifi", feature = "core-network"))]
 use zyri::{
@@ -49,6 +45,10 @@ use zyri::{
     Dhcp6Mode, DhcpLease4, DhcpLease6, ErrorContext, InterfaceKind,
     InterfaceProfile, IpFamily, LinkId, LinkSelector, LinkUdevState,
     MAIN_ROUTE_TABLE, ObservedLink, RouterAdvertisementFacts, UdevState,
+};
+use zyri::{
+    DnsCacheStatus, Error, ErrorCode, NetworkState, ObservedSnapshot,
+    ResolverFacts, ResolverStatus, Retryability,
 };
 #[cfg(feature = "core-network")]
 use zyri_ipc::{
@@ -106,7 +106,7 @@ const DHCP6_JOB_STAGES: &[&str] = &[
 #[derive(Debug, Clone, Default)]
 struct CommittedState {
     revision: u64,
-    desired: Option<DesiredState>,
+    desired: Option<NetworkState>,
 }
 
 #[cfg(feature = "core-network")]
@@ -154,7 +154,7 @@ struct CacheEnvironment {
 
 #[cfg(feature = "dns-cache")]
 impl CacheEnvironment {
-    fn new(desired: Option<&DesiredState>) -> Self {
+    fn new(desired: Option<&NetworkState>) -> Self {
         let environment = Self {
             profiles: RwLock::new(BTreeMap::new()),
         };
@@ -164,7 +164,7 @@ impl CacheEnvironment {
         environment
     }
 
-    fn set_profiles(&self, desired: &DesiredState) -> bool {
+    fn set_profiles(&self, desired: &NetworkState) -> bool {
         let profiles = desired
             .profiles
             .iter()
@@ -358,7 +358,7 @@ impl ConfigurationService {
     }
 
     /// Returns the current non-secret desired state.
-    pub(crate) fn show(&self) -> (u64, Option<DesiredState>) {
+    pub(crate) fn show(&self) -> (u64, Option<NetworkState>) {
         let state = self
             .state
             .read()
@@ -531,14 +531,14 @@ impl ConfigurationService {
     #[cfg(feature = "dns-cache")]
     fn prepare_dns(
         &self,
-        desired: Option<&DesiredState>,
+        desired: Option<&NetworkState>,
         observed: Option<&ObservedSnapshot>,
     ) -> Result<DnsRollback, Error> {
         let new_config = desired.and_then(|desired| desired.cache.clone());
         let old_profiles = self.dns_environment.profiles_snapshot();
         let profiles_changed = match desired {
             Some(desired) => self.dns_environment.set_profiles(desired),
-            None => self.dns_environment.set_profiles(&DesiredState::empty()),
+            None => self.dns_environment.set_profiles(&NetworkState::empty()),
         };
         let mut dns = self
             .dns
@@ -711,7 +711,7 @@ impl ConfigurationService {
     }
 
     #[cfg(all(feature = "dns-cache", feature = "core-network"))]
-    fn write_resolver_file(&self, desired: &DesiredState) -> Result<(), Error> {
+    fn write_resolver_file(&self, desired: &NetworkState) -> Result<(), Error> {
         let Some(resolver) = desired.resolver.as_ref() else {
             if self.resolver.is_managed() || self.resolver.has_saved_original()
             {
@@ -785,7 +785,7 @@ impl ConfigurationService {
     pub(crate) fn start_apply(
         self: &Arc<Self>,
         manager: &Arc<JobManager>,
-        configuration: DesiredState,
+        configuration: NetworkState,
         job_deadline_ms: u64,
     ) -> Result<JobDetails, Error> {
         configuration.validate()?;
@@ -885,7 +885,7 @@ impl ConfigurationService {
     fn apply(
         self: &Arc<Self>,
         context: &JobContext,
-        desired: &DesiredState,
+        desired: &NetworkState,
     ) -> Result<(), Error> {
         context.stage("prepare")?;
         context.check_active("prepare")?;
@@ -893,7 +893,14 @@ impl ConfigurationService {
             .fresh(context.deadline())
             .map_err(|error| with_job(error, context.id()))?;
         let (base_revision, previous) = self.show();
-        let plan = plan_apply(desired, previous.as_ref(), &observed)
+        let merged = MergedNetworkState::new(
+            desired.clone(),
+            previous.clone(),
+            observed.clone(),
+        )
+        .map_err(|error| with_job(error, context.id()))?;
+        let plan = merged
+            .plan()
             .map_err(|error| with_job(error, context.id()))?;
         let transaction_id = context.id().get();
         let journal_transaction = previous.as_ref() != Some(desired);
@@ -946,7 +953,7 @@ impl ConfigurationService {
     fn commit_apply(
         &self,
         base_revision: u64,
-        desired: &DesiredState,
+        desired: &NetworkState,
         transaction_id: u64,
     ) -> Result<(), Error> {
         let _commit = self
@@ -1229,7 +1236,7 @@ impl ConfigurationService {
     #[cfg(all(feature = "wifi", feature = "core-network"))]
     fn reconcile_wifi_desired(
         &self,
-        desired: &DesiredState,
+        desired: &NetworkState,
         snapshot: &ObservedSnapshot,
     ) -> Result<(), Error> {
         self.wifi
@@ -1241,7 +1248,7 @@ impl ConfigurationService {
     #[cfg(all(feature = "core-network", not(feature = "wifi")))]
     fn reconcile_wifi_desired(
         &self,
-        _desired: &DesiredState,
+        _desired: &NetworkState,
         _snapshot: &ObservedSnapshot,
     ) -> Result<(), Error> {
         Ok(())
@@ -1331,7 +1338,7 @@ impl ConfigurationService {
             return Ok(());
         }
         let (revision, desired) = self.show();
-        let current = desired.clone().unwrap_or_else(DesiredState::empty);
+        let current = desired.clone().unwrap_or_else(NetworkState::empty);
         for transaction in pending {
             if desired.as_ref() == Some(&transaction.target) {
                 self.finish_pending_transaction(&transaction)?;
@@ -1785,7 +1792,7 @@ impl ConfigurationService {
     fn start_activation(
         self: &Arc<Self>,
         manager: &Arc<JobManager>,
-        desired: DesiredState,
+        desired: NetworkState,
         revision: u64,
         link: LinkId,
     ) -> Result<JobDetails, Error> {
@@ -1799,7 +1806,7 @@ impl ConfigurationService {
     fn activate_carrier(
         self: &Arc<Self>,
         context: &JobContext,
-        desired: &DesiredState,
+        desired: &NetworkState,
         revision: u64,
         link: LinkId,
     ) -> Result<(), Error> {
@@ -5142,7 +5149,7 @@ fn with_job(error: Error, job_id: JobId) -> Error {
 
 #[cfg(all(feature = "wifi", feature = "core-network"))]
 fn prepare_wifi_connect(
-    desired: &mut DesiredState,
+    desired: &mut NetworkState,
     snapshot: &ObservedSnapshot,
     ssid: &str,
     password: Option<String>,

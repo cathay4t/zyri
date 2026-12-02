@@ -13,13 +13,13 @@ use std::{
     thread,
 };
 
-use zyri::{DESIRED_STATE_VERSION, DesiredState, ErrorCode};
 #[cfg(feature = "core-network")]
 use zyri::{
     Dhcp4Route, DhcpLease4, InterfaceKind, InterfaceProfile, IpPrefix, LinkId,
     LinkIncarnation, LinkSelector, NetworkNamespaceId, WifiDesired,
     WifiProfile, WifiSecurity,
 };
+use zyri::{ErrorCode, NETWORK_STATE_VERSION, NetworkState};
 use zyri_ipc::{PersistenceSource, PersistenceState, RestorePolicy};
 
 #[cfg(feature = "core-network")]
@@ -44,7 +44,7 @@ fn test_directory() -> PathBuf {
 }
 
 fn loaded(revision: u64) -> LoadedConfiguration {
-    LoadedConfiguration::new(revision, DesiredState::empty())
+    LoadedConfiguration::new(revision, NetworkState::empty())
 }
 
 fn secret_file(directory: &Path) -> PathBuf {
@@ -77,9 +77,9 @@ fn open_with_config(
 }
 
 #[cfg(feature = "core-network")]
-fn wifi_desired() -> DesiredState {
-    DesiredState {
-        version: DESIRED_STATE_VERSION,
+fn wifi_desired() -> NetworkState {
+    NetworkState {
+        version: NETWORK_STATE_VERSION,
         profiles: vec![InterfaceProfile {
             id: "wlan".to_owned(),
             selector: LinkSelector::Name("wlan0".to_owned()),
@@ -508,7 +508,7 @@ fn pending_transaction_round_trips_and_is_removed_after_finish() {
     let directory = test_directory();
     let (store, _) = open(&directory, RestorePolicy::Degraded);
     store
-        .begin_transaction(9, 0, &DesiredState::empty())
+        .begin_transaction(9, 0, &NetworkState::empty())
         .expect("begin transaction");
     let pending = store.pending_transactions().expect("pending transactions");
     assert_eq!(pending.len(), 1);
@@ -525,10 +525,10 @@ fn restarted_job_ids_do_not_overwrite_older_pending_transactions() {
     let directory = test_directory();
     let (store, _) = open(&directory, RestorePolicy::Degraded);
     store
-        .begin_transaction(9, 0, &DesiredState::empty())
+        .begin_transaction(9, 0, &NetworkState::empty())
         .expect("begin older transaction");
     store
-        .begin_transaction(9, 1, &DesiredState::empty())
+        .begin_transaction(9, 1, &NetworkState::empty())
         .expect("begin newer transaction");
     store
         .finish_transaction(9)

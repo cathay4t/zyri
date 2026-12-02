@@ -12,12 +12,12 @@ use std::{
 };
 
 use zyri::{
-    DESIRED_STATE_VERSION, DesiredState, InterfaceKind, InterfaceProfile,
-    IpFamily, IpPrefix, LinkSelector, StaticRoute, StaticRule,
+    InterfaceKind, InterfaceProfile, IpFamily, IpPrefix, LinkSelector,
+    NETWORK_STATE_VERSION, NetworkState, StaticRoute, StaticRule,
 };
 use zyri_ipc::{
-    Client, Command, JobId, JobState, NetworkState, PersistenceSource,
-    ReplyPayload, RestorePolicy,
+    Client, Command, JobId, JobState, NetworkState as NipartNetworkState,
+    PersistenceSource, ReplyPayload, RestorePolicy,
 };
 use zyrid::{Daemon, DaemonConfig};
 
@@ -83,7 +83,10 @@ fn apply_is_transactional_and_idempotent() {
         panic!("unexpected configuration reply");
     };
     assert_eq!(revision, 1);
-    assert_eq!(shown, Box::new(NetworkState::from_desired(&desired)));
+    assert_eq!(
+        shown,
+        Box::new(NipartNetworkState::from_network_state(&desired))
+    );
 
     let repeated = start_apply(&mut client, desired.clone());
     let repeated = wait_for_job(&mut client, repeated);
@@ -157,14 +160,17 @@ fn apply_is_transactional_and_idempotent() {
         panic!("restarted daemon did not load configured state");
     };
     assert_eq!(revision, 1);
-    assert_eq!(restored, Box::new(NetworkState::from_desired(&desired)));
+    assert_eq!(
+        restored,
+        Box::new(NipartNetworkState::from_network_state(&desired))
+    );
     wait_for_restored_state(&mut client);
     assert!(
         !state_directory.join("pending/transaction-99.yml").exists(),
         "completed recovery journal was not removed"
     );
 
-    let empty = DesiredState::empty();
+    let empty = NetworkState::empty();
     let cleanup = start_apply(&mut client, empty.clone());
     let cleanup = wait_for_job(&mut client, cleanup);
     assert_eq!(
@@ -260,14 +266,14 @@ fn add_stale_transaction_state() {
     );
 }
 
-fn write_pending_transaction(state_directory: &Path, target: &DesiredState) {
+fn write_pending_transaction(state_directory: &Path, target: &NetworkState) {
     let path = state_directory.join("pending/transaction-99.yml");
     #[derive(serde::Serialize)]
     struct Pending<'a> {
         format_version: u16,
         transaction_id: u64,
         base_revision: u64,
-        target: &'a DesiredState,
+        target: &'a NetworkState,
     }
     let pending = Pending {
         format_version: 1,
@@ -323,21 +329,21 @@ fn wait_for_restored_state(client: &mut Client) {
     }
 }
 
-fn missing_configuration() -> DesiredState {
+fn missing_configuration() -> NetworkState {
     let mut desired = configuration();
     desired.profiles[0].selector = LinkSelector::Name("m04missing".to_owned());
     desired
 }
 
-fn configuration() -> DesiredState {
+fn configuration() -> NetworkState {
     let address =
         IpPrefix::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)), 32)
             .expect("address");
     let destination =
         IpPrefix::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 0)), 24)
             .expect("destination");
-    DesiredState {
-        version: DESIRED_STATE_VERSION,
+    NetworkState {
+        version: NETWORK_STATE_VERSION,
         wifi: Vec::new(),
         profiles: vec![InterfaceProfile {
             id: "loopback".to_owned(),
@@ -376,13 +382,13 @@ fn configuration() -> DesiredState {
     }
 }
 
-fn start_apply(client: &mut Client, configuration: DesiredState) -> JobId {
+fn start_apply(client: &mut Client, configuration: NetworkState) -> JobId {
     match execute(
         client,
         Command::Apply {
-            configuration: zyri_ipc::to_yaml(&NetworkState::from_desired(
-                &configuration,
-            ))
+            configuration: zyri_ipc::to_yaml(
+                &NipartNetworkState::from_network_state(&configuration),
+            )
             .expect("configuration YAML"),
             job_deadline_ms: 30_000,
         },

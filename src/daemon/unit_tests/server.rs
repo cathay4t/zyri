@@ -7,8 +7,9 @@ use std::{
 };
 
 use zyri::{
-    DESIRED_STATE_VERSION, DesiredState, ErrorCode, InterfaceKind,
-    InterfaceProfile, LinkSelector, WifiDesired, WifiProfile, WifiSecurity,
+    ErrorCode, InterfaceKind, InterfaceProfile, LinkSelector,
+    NETWORK_STATE_VERSION, NetworkState, WifiDesired, WifiProfile,
+    WifiSecurity,
 };
 
 use super::{
@@ -20,8 +21,8 @@ static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[test]
 fn non_root_show_config_redacts_wifi_passphrases() {
-    let desired = DesiredState {
-        version: DESIRED_STATE_VERSION,
+    let desired = NetworkState {
+        version: NETWORK_STATE_VERSION,
         profiles: vec![InterfaceProfile {
             id: "wlan".to_owned(),
             selector: LinkSelector::Name("wlan0".to_owned()),

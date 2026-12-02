@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    DesiredState, InterfaceKind, LinkId, ObservedSnapshot,
+    InterfaceKind, LinkId, NetworkState, ObservedSnapshot,
     engine::planner::resolve_profile,
 };
 
@@ -36,7 +36,7 @@ impl ActivationTracker {
     #[must_use]
     pub fn pending(
         &self,
-        desired: &DesiredState,
+        desired: &NetworkState,
         observed: &ObservedSnapshot,
         config_revision: u64,
     ) -> Vec<ActivationCandidate> {

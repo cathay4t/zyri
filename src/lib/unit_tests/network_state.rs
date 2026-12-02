@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use serde_json::json;
 
 use super::{
-    DesiredState, InterfaceKind, InterfaceProfile, StaticRoute, StaticRule,
+    InterfaceKind, InterfaceProfile, NetworkState, StaticRoute, StaticRule,
     format_mac_address, parse_mac_address,
 };
 use crate::{
@@ -14,8 +14,8 @@ use crate::{
 };
 
 #[test]
-fn desired_state_defaults_to_current_version_and_main_table() {
-    let state: DesiredState = serde_json::from_value(json!({
+fn network_state_defaults_to_current_version_and_main_table() {
+    let state: NetworkState = serde_json::from_value(json!({
         "routes": [{
             "profile": "lan",
             "destination": {
@@ -26,7 +26,7 @@ fn desired_state_defaults_to_current_version_and_main_table() {
     }))
     .expect("deserialize desired state");
 
-    assert_eq!(state.version, super::DESIRED_STATE_VERSION);
+    assert_eq!(state.version, super::NETWORK_STATE_VERSION);
     assert_eq!(state.routes[0].table, 254);
 }
 
@@ -65,9 +65,9 @@ fn profile() -> InterfaceProfile {
     }
 }
 
-fn valid_state() -> DesiredState {
-    DesiredState {
-        version: super::DESIRED_STATE_VERSION,
+fn valid_state() -> NetworkState {
+    NetworkState {
+        version: super::NETWORK_STATE_VERSION,
         profiles: vec![profile()],
         wifi: Vec::new(),
         routes: vec![StaticRoute {
@@ -99,13 +99,13 @@ fn valid_state() -> DesiredState {
 }
 
 #[test]
-fn full_desired_state_validation_accepts_complete_configuration() {
+fn full_network_state_validation_accepts_complete_configuration() {
     let state = valid_state();
     state.validate().expect("valid desired state");
 }
 
 #[test]
-fn wifi_desired_references_wifi_profiles_and_redacts_passphrases() {
+fn wifi_state_references_profiles_and_redacts_passphrases() {
     let mut state = valid_state();
     state.profiles[0].kind = InterfaceKind::Wifi;
     state.profiles[0].dhcp4 = Some(Dhcp4Config::default());
@@ -154,7 +154,7 @@ fn unknown_configuration_fields_are_rejected() {
     let mut value =
         serde_json::to_value(valid_state()).expect("serialize state");
     value["profiles"][0]["dhcp"] = serde_json::Value::Bool(true);
-    serde_json::from_value::<DesiredState>(value)
+    serde_json::from_value::<NetworkState>(value)
         .expect_err("unsupported DHCP field must be rejected");
 }
 

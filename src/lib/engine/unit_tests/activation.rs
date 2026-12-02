@@ -2,9 +2,9 @@
 
 use super::ActivationTracker;
 use crate::{
-    DESIRED_STATE_VERSION, DesiredState, InterfaceKind, InterfaceProfile,
-    IpPrefix, LinkId, LinkIncarnation, LinkSelector, LinkUdevState,
-    NetworkNamespaceId, ObservedLink, ObservedSnapshot, UdevState, WifiDesired,
+    InterfaceKind, InterfaceProfile, IpPrefix, LinkId, LinkIncarnation,
+    LinkSelector, LinkUdevState, NETWORK_STATE_VERSION, NetworkNamespaceId,
+    NetworkState, ObservedLink, ObservedSnapshot, UdevState, WifiDesired,
     WifiPhyObservation, WifiProfile, WifiSecurity,
 };
 
@@ -37,9 +37,9 @@ fn link(incarnation: u64, carrier: bool) -> ObservedLink {
     }
 }
 
-fn desired() -> DesiredState {
-    DesiredState {
-        version: DESIRED_STATE_VERSION,
+fn desired() -> NetworkState {
+    NetworkState {
+        version: NETWORK_STATE_VERSION,
         wifi: Vec::new(),
         profiles: vec![InterfaceProfile {
             id: "lan".to_owned(),

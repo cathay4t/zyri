@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use zyri::{
-    DESIRED_STATE_VERSION, DesiredState, InterfaceKind, InterfaceProfile,
-    LinkId, LinkIncarnation, LinkSelector, LinkUdevState, NetworkNamespaceId,
+    InterfaceKind, InterfaceProfile, LinkId, LinkIncarnation, LinkSelector,
+    LinkUdevState, NETWORK_STATE_VERSION, NetworkNamespaceId, NetworkState,
     ObservationCounts, ObservedLink, ObservedSnapshot, UdevState, WifiDesired,
     WifiLinkState, WifiPhyObservation, WifiProfile, WifiSecurity,
 };
 
-use super::configs_from_desired;
+use super::configs_from_network_state;
 
 fn profile() -> InterfaceProfile {
     InterfaceProfile {
@@ -24,9 +24,9 @@ fn profile() -> InterfaceProfile {
     }
 }
 
-fn desired() -> DesiredState {
-    DesiredState {
-        version: DESIRED_STATE_VERSION,
+fn desired() -> NetworkState {
+    NetworkState {
+        version: NETWORK_STATE_VERSION,
         profiles: vec![profile()],
         wifi: vec![WifiDesired {
             profile: "wlan".to_owned(),
@@ -128,7 +128,7 @@ fn missing_phy_is_reported_without_secret_material() {
 
 #[test]
 fn desired_wifi_maps_to_one_worker_config_per_interface() {
-    let configs = configs_from_desired(&desired(), &snapshot());
+    let configs = configs_from_network_state(&desired(), &snapshot());
     assert_eq!(configs.len(), 1);
     assert_eq!(configs[0].profile, "wlan");
     assert_eq!(configs[0].interface, "wlan0");
@@ -140,18 +140,18 @@ fn desired_wifi_maps_to_one_worker_config_per_interface() {
 fn down_profile_or_disabled_wifi_stays_attached_but_disabled() {
     let mut desired = desired();
     desired.profiles[0].up = false;
-    let configs = configs_from_desired(&desired, &snapshot());
+    let configs = configs_from_network_state(&desired, &snapshot());
     assert!(!configs[0].enabled);
 
     desired.profiles[0].up = true;
     desired.wifi[0].enabled = false;
-    let configs = configs_from_desired(&desired, &snapshot());
+    let configs = configs_from_network_state(&desired, &snapshot());
     assert!(!configs[0].enabled);
 }
 
 #[test]
 fn unrelated_profiles_do_not_change_wifi_configs() {
-    let configs = configs_from_desired(&desired(), &snapshot());
+    let configs = configs_from_network_state(&desired(), &snapshot());
     let mut unrelated = desired();
     unrelated.profiles.push(InterfaceProfile {
         id: "lan".to_owned(),
@@ -165,5 +165,5 @@ fn unrelated_profiles_do_not_change_wifi_configs() {
         dhcp4: None,
         ipv6: None,
     });
-    assert_eq!(configs, configs_from_desired(&unrelated, &snapshot()));
+    assert_eq!(configs, configs_from_network_state(&unrelated, &snapshot()));
 }

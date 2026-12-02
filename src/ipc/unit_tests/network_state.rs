@@ -3,9 +3,9 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 use zyri::{
-    AddressId, DESIRED_STATE_VERSION, DesiredState, InterfaceKind,
-    InterfaceProfile, IpFamily, IpPrefix, LinkId, LinkIncarnation,
-    LinkSelector, LinkUdevState, NetworkNamespaceId, ObservationCounts,
+    AddressId, InterfaceKind, InterfaceProfile, IpFamily, IpPrefix, LinkId,
+    LinkIncarnation, LinkSelector, LinkUdevState, NETWORK_STATE_VERSION,
+    NetworkNamespaceId, NetworkState as ZyriNetworkState, ObservationCounts,
     ObservedAddress, ObservedLink, ObservedRoute, ObservedSnapshot, RouteId,
     StaticRoute, StaticRule, UdevState, WifiDesired, WifiProfile, WifiSecurity,
 };
@@ -98,14 +98,14 @@ fn running_state_uses_nipart_schema_names() {
 }
 
 #[test]
-fn desired_state_round_trips_through_nipart_yaml() {
+fn network_state_round_trips_through_nipart_yaml() {
     let address = IpPrefix::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 24)
         .expect("address");
     let destination =
         IpPrefix::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 0)), 24)
             .expect("destination");
-    let desired = DesiredState {
-        version: DESIRED_STATE_VERSION,
+    let desired = ZyriNetworkState {
+        version: NETWORK_STATE_VERSION,
         profiles: vec![InterfaceProfile {
             id: "loopback".to_owned(),
             selector: LinkSelector::Name("lo".to_owned()),
@@ -142,16 +142,16 @@ fn desired_state_round_trips_through_nipart_yaml() {
         resolver: None,
         cache: None,
     };
-    let state = NetworkState::from_desired(&desired);
+    let state = NetworkState::from_network_state(&desired);
     let yaml = network_state_to_yaml(&state).expect("serialize desired");
     assert!(yaml.contains("routes:\n  config:\n"), "{yaml}");
     assert!(yaml.contains("route-rules:\n  config:\n"), "{yaml}");
     let parsed: NetworkState =
         crate::from_yaml(yaml.as_bytes()).expect("parse desired YAML");
-    let decoded = parsed.to_desired(None).expect("decode desired");
+    let decoded = parsed.to_network_state(None).expect("decode desired");
     assert_eq!(decoded, desired);
 
-    let empty = NetworkState::from_desired(&DesiredState::empty());
+    let empty = NetworkState::from_network_state(&ZyriNetworkState::empty());
     let empty_yaml =
         network_state_to_yaml(&empty).expect("serialize empty state");
     assert!(empty_yaml.contains("version: 1\n"), "{empty_yaml}");
@@ -160,8 +160,8 @@ fn desired_state_round_trips_through_nipart_yaml() {
 
 #[test]
 fn wifi_secrets_round_trip_with_auth_type_and_priority_order() {
-    let desired = DesiredState {
-        version: DESIRED_STATE_VERSION,
+    let desired = ZyriNetworkState {
+        version: NETWORK_STATE_VERSION,
         profiles: vec![InterfaceProfile {
             id: "wlan".to_owned(),
             selector: LinkSelector::Name("wlan0".to_owned()),
@@ -206,7 +206,7 @@ fn wifi_secrets_round_trip_with_auth_type_and_priority_order() {
         cache: None,
     };
 
-    let mut state = NetworkState::from_desired(&desired);
+    let mut state = NetworkState::from_network_state(&desired);
     let secrets = state.extract_secrets();
     let state_yaml = network_state_to_yaml(&state).expect("public YAML");
     let secret_yaml = network_state_to_yaml(&secrets).expect("secret YAML");
@@ -223,7 +223,7 @@ fn wifi_secrets_round_trip_with_auth_type_and_priority_order() {
     parsed
         .merge_secrets(&parsed_secrets)
         .expect("merge secrets");
-    let decoded = parsed.to_desired(None).expect("decode desired");
+    let decoded = parsed.to_network_state(None).expect("decode desired");
     let wifi = &decoded.wifi[0];
     assert_eq!(
         wifi.networks

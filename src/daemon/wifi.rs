@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use zyri::{
-    DesiredState, Error, ErrorCode, ErrorContext, InterfaceKind, LinkSelector,
+    Error, ErrorCode, ErrorContext, InterfaceKind, LinkSelector, NetworkState,
     ObservedLink, ObservedSnapshot, Retryability, WifiLinkState,
     engine::classify_profile,
 };
@@ -34,14 +34,14 @@ impl WifiManager {
     /// PHYs. Only a changed interface list or network policy is forwarded.
     pub(crate) fn reconcile(
         &mut self,
-        desired: &DesiredState,
+        desired: &NetworkState,
         snapshot: &ObservedSnapshot,
     ) -> Result<(), Error> {
         if !self.enabled {
             self.shutdown();
             return Ok(());
         }
-        let configs = configs_from_desired(desired, snapshot);
+        let configs = configs_from_network_state(desired, snapshot);
         if configs == self.configs {
             return Ok(());
         }
@@ -76,7 +76,7 @@ impl WifiManager {
     pub(crate) fn control(
         &mut self,
         enabled: bool,
-        desired: &DesiredState,
+        desired: &NetworkState,
         snapshot: &ObservedSnapshot,
     ) -> Result<(), Error> {
         self.enabled = enabled;
@@ -120,7 +120,7 @@ impl WifiManager {
     /// Returns non-secret Wi-Fi status merged with current layer-3 facts.
     pub(crate) fn status<F>(
         &self,
-        desired: &DesiredState,
+        desired: &NetworkState,
         snapshot: &ObservedSnapshot,
         mut l3_status: F,
     ) -> WifiStatus
@@ -136,7 +136,7 @@ impl WifiManager {
             .as_ref()
             .map(WifiService::runtime)
             .unwrap_or_default();
-        let config = configs_from_desired(desired, snapshot)
+        let config = configs_from_network_state(desired, snapshot)
             .into_iter()
             .map(|config| (config.interface.clone(), config))
             .collect::<BTreeMap<_, _>>();
@@ -228,8 +228,8 @@ impl WifiManager {
 
 /// Builds one Wi-Fi worker config per desired Wi-Fi interface profile.
 #[must_use]
-pub(crate) fn configs_from_desired(
-    desired: &DesiredState,
+pub(crate) fn configs_from_network_state(
+    desired: &NetworkState,
     snapshot: &ObservedSnapshot,
 ) -> Vec<WifiInterfaceConfig> {
     let mut configs = BTreeMap::new();

@@ -15,14 +15,14 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use zyri::{
-    DesiredState, Error, ErrorCause, ErrorCode, ErrorContext, Retryability,
-};
 #[cfg(feature = "core-network")]
 use zyri::{DhcpLease4, DhcpLease6};
+use zyri::{
+    Error, ErrorCause, ErrorCode, ErrorContext, NetworkState, Retryability,
+};
 use zyri_ipc::{
-    NetworkState, PersistenceSource, PersistenceState, PersistenceStatus,
-    RestorePolicy,
+    NetworkState as NipartNetworkState, PersistenceSource, PersistenceState,
+    PersistenceStatus, RestorePolicy,
 };
 
 const STATE_FORMAT_VERSION: u16 = 1;
@@ -57,13 +57,13 @@ thread_local! {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LoadedConfiguration {
     pub revision: u64,
-    pub desired: DesiredState,
+    pub desired: NetworkState,
     secret_file: String,
 }
 
 impl LoadedConfiguration {
     #[cfg_attr(not(feature = "core-network"), allow(dead_code))]
-    pub(crate) fn new(revision: u64, desired: DesiredState) -> Self {
+    pub(crate) fn new(revision: u64, desired: NetworkState) -> Self {
         Self {
             revision,
             desired,
@@ -77,7 +77,7 @@ impl LoadedConfiguration {
 struct ConfigurationSnapshot {
     format_version: u16,
     revision: u64,
-    desired: DesiredState,
+    desired: NetworkState,
     secret_file: String,
 }
 
@@ -110,7 +110,7 @@ struct Dhcp6LeaseSnapshot {
 pub(crate) struct PendingTransaction {
     pub id: u64,
     pub base_revision: u64,
-    pub target: DesiredState,
+    pub target: NetworkState,
     path: PathBuf,
 }
 
@@ -121,7 +121,7 @@ struct PendingTransactionSnapshot {
     format_version: u16,
     transaction_id: u64,
     base_revision: u64,
-    target: DesiredState,
+    target: NetworkState,
 }
 
 /// Versioned non-secret and secret state stored below one private directory.
@@ -418,7 +418,7 @@ impl PersistenceStore {
         &self,
         id: u64,
         base_revision: u64,
-        target: &DesiredState,
+        target: &NetworkState,
     ) -> Result<(), Error> {
         if id == 0 {
             return Err(Error::new(
@@ -1384,9 +1384,9 @@ fn applied_file_mode(path: &Path) -> u32 {
 fn write_applied_pair(
     config_path: &Path,
     secrets_path: &Path,
-    desired: &DesiredState,
+    desired: &NetworkState,
 ) -> Result<(), Error> {
-    let mut state = NetworkState::from_desired(desired);
+    let mut state = NipartNetworkState::from_network_state(desired);
     let secrets = state.extract_secrets();
     let state = yaml_bytes(&state, "applied configuration")?;
     let secrets = yaml_bytes(&secrets, "applied secrets")?;
@@ -1398,7 +1398,7 @@ fn read_applied_pair(
     directory: &Path,
     config_name: &str,
     secrets_name: &str,
-) -> Result<Option<DesiredState>, Error> {
+) -> Result<Option<NetworkState>, Error> {
     let config_path = directory.join(config_name);
     match fs::symlink_metadata(&config_path) {
         Ok(_) => {}
@@ -1415,11 +1415,12 @@ fn read_applied_pair(
             ));
         }
     }
-    let mut state = read_public_yaml_file::<NetworkState>(&config_path)?;
+    let mut state = read_public_yaml_file::<NipartNetworkState>(&config_path)?;
     let secrets_path = directory.join(secrets_name);
     match fs::symlink_metadata(&secrets_path) {
         Ok(_) => {
-            let secrets = read_public_yaml_file::<NetworkState>(&secrets_path)?;
+            let secrets =
+                read_public_yaml_file::<NipartNetworkState>(&secrets_path)?;
             state.merge_secrets(&secrets).map_err(|error| {
                 state_error(format!(
                     "applied secrets {} do not match {}: {error}",
@@ -1436,7 +1437,7 @@ fn read_applied_pair(
             ));
         }
     }
-    let desired = state.to_desired(None)?;
+    let desired = state.to_network_state(None)?;
     desired.validate()?;
     Ok(Some(desired))
 }

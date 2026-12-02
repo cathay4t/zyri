@@ -13,7 +13,7 @@ use crate::{
 };
 
 /// Version of the desired-state document accepted from administrators.
-pub const DESIRED_STATE_VERSION: u16 = 1;
+pub const NETWORK_STATE_VERSION: u16 = 1;
 
 /// Linux route table used when a configuration omits an explicit table.
 pub const MAIN_ROUTE_TABLE: u32 = 254;
@@ -35,8 +35,8 @@ const MAX_LINK_NAME_BYTES: usize = 15;
 /// that Zyri owns.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct DesiredState {
-    #[serde(default = "desired_state_version")]
+pub struct NetworkState {
+    #[serde(default = "network_state_version")]
     pub version: u16,
     #[serde(default)]
     pub profiles: Vec<InterfaceProfile>,
@@ -55,12 +55,12 @@ pub struct DesiredState {
     pub cache: Option<DnsCacheDesired>,
 }
 
-impl DesiredState {
+impl NetworkState {
     /// Creates an empty current-version desired state.
     #[must_use]
     pub const fn empty() -> Self {
         Self {
-            version: DESIRED_STATE_VERSION,
+            version: NETWORK_STATE_VERSION,
             profiles: Vec::new(),
             wifi: Vec::new(),
             routes: Vec::new(),
@@ -78,10 +78,10 @@ impl DesiredState {
 
     /// Performs all validation that does not require kernel observations.
     pub fn validate(&self) -> Result<(), Error> {
-        if self.version != DESIRED_STATE_VERSION {
+        if self.version != NETWORK_STATE_VERSION {
             return Err(invalid(format!(
                 "desired-state version {} is unsupported; expected {}",
-                self.version, DESIRED_STATE_VERSION
+                self.version, NETWORK_STATE_VERSION
             )));
         }
         if self.profiles.len() > MAX_PROFILES {
@@ -215,14 +215,14 @@ impl DesiredState {
     }
 }
 
-impl Default for DesiredState {
+impl Default for NetworkState {
     fn default() -> Self {
         Self::empty()
     }
 }
 
-const fn desired_state_version() -> u16 {
-    DESIRED_STATE_VERSION
+const fn network_state_version() -> u16 {
+    NETWORK_STATE_VERSION
 }
 
 /// Kernel-independent interface kinds implemented by M04.
@@ -705,5 +705,5 @@ fn invalid(message: impl Into<String>) -> Error {
 }
 
 #[cfg(test)]
-#[path = "unit_tests/desired.rs"]
+#[path = "unit_tests/network_state.rs"]
 mod tests;

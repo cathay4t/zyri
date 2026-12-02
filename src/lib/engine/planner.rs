@@ -3,11 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::{
-    AddressId, DesiredState, Dhcp4Route, DhcpLease4, Error, ErrorCode,
-    ErrorContext, InterfaceKind, InterfaceProfile, IpFamily, IpPrefix, LinkId,
-    NetworkNamespaceId, ObservedLink, ObservedRoute, ObservedRule,
-    ObservedSnapshot, Retryability, StaticRoute, StaticRule, UdevState,
-    dhcp4_route_table, engine::leases::ResourceLeaseKey,
+    AddressId, Dhcp4Route, DhcpLease4, Error, ErrorCode, ErrorContext,
+    InterfaceKind, InterfaceProfile, IpFamily, IpPrefix, LinkId,
+    NetworkNamespaceId, NetworkState, ObservedLink, ObservedRoute,
+    ObservedRule, ObservedSnapshot, Retryability, StaticRoute, StaticRule,
+    UdevState, dhcp4_route_table, engine::leases::ResourceLeaseKey,
 };
 
 /// A static route resolved to one live link incarnation.
@@ -325,8 +325,8 @@ impl Plan {
 /// up immediately. Their address, route, and rule work remains inactive until
 /// carrier is observed up.
 pub fn plan_apply(
-    desired: &DesiredState,
-    previous: Option<&DesiredState>,
+    desired: &NetworkState,
+    previous: Option<&NetworkState>,
     observed: &ObservedSnapshot,
 ) -> Result<Plan, Error> {
     desired.validate()?;
@@ -432,8 +432,8 @@ pub fn plan_apply(
 
 /// Plans only the layer-3 activation for one link after carrier comes up.
 pub fn plan_carrier_activation(
-    desired: &DesiredState,
-    previous: Option<&DesiredState>,
+    desired: &NetworkState,
+    previous: Option<&NetworkState>,
     observed: &ObservedSnapshot,
     link: LinkId,
 ) -> Result<Option<Plan>, Error> {
@@ -492,7 +492,7 @@ pub fn plan_carrier_activation(
 /// Each profile is resolved independently so a missing or not-yet-ready link
 /// cannot prevent unrelated profiles from being restored.
 pub fn plan_profile_restore(
-    desired: &DesiredState,
+    desired: &NetworkState,
     observed: &ObservedSnapshot,
     profile_id: &str,
 ) -> Result<Plan, Error> {
@@ -528,7 +528,7 @@ pub fn plan_profile_restore(
 /// Plans global and currently active profile-gated rules as one namespace
 /// resource.
 pub fn plan_boot_rules(
-    desired: &DesiredState,
+    desired: &NetworkState,
     observed: &ObservedSnapshot,
     active_profiles: &BTreeSet<String>,
 ) -> Result<Plan, Error> {
@@ -550,7 +550,7 @@ pub fn plan_boot_rules(
 
 /// Plans global routing rules that are independent of any link readiness.
 pub fn plan_global_rules(
-    desired: &DesiredState,
+    desired: &NetworkState,
     observed: &ObservedSnapshot,
 ) -> Result<Plan, Error> {
     desired.validate()?;
@@ -975,8 +975,8 @@ fn link_l3_ready(profile: &InterfaceProfile, link: &ObservedLink) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 fn plan_profile(
-    desired: &DesiredState,
-    previous: Option<&DesiredState>,
+    desired: &NetworkState,
+    previous: Option<&NetworkState>,
     observed: &ObservedSnapshot,
     profile: &InterfaceProfile,
     link: &ObservedLink,
@@ -1151,8 +1151,8 @@ fn plan_addresses(
 }
 
 fn plan_routes(
-    desired: &DesiredState,
-    previous: Option<&DesiredState>,
+    desired: &NetworkState,
+    previous: Option<&NetworkState>,
     profile: &InterfaceProfile,
     link: &ObservedLink,
     observed: &ObservedSnapshot,
@@ -1254,7 +1254,7 @@ fn plan_routes(
 }
 
 fn plan_all_previous_routes(
-    previous: &DesiredState,
+    previous: &NetworkState,
     profile: &InterfaceProfile,
     link: &ObservedLink,
     observed: &ObservedSnapshot,
@@ -1301,8 +1301,8 @@ fn plan_all_previous_routes(
 }
 
 fn plan_removed_profiles(
-    desired: &DesiredState,
-    previous: Option<&DesiredState>,
+    desired: &NetworkState,
+    previous: Option<&NetworkState>,
     observed: &ObservedSnapshot,
     claimed_links: &BTreeSet<LinkId>,
     groups: &mut BTreeMap<ResourceLeaseKey, ResourcePlan>,
@@ -1339,8 +1339,8 @@ fn plan_removed_profiles(
 }
 
 fn plan_rule_changes(
-    desired: &DesiredState,
-    previous: Option<&DesiredState>,
+    desired: &NetworkState,
+    previous: Option<&NetworkState>,
     observed: &ObservedSnapshot,
     active_profiles: &BTreeSet<&str>,
     include_global: bool,

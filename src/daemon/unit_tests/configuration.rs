@@ -11,12 +11,12 @@ use std::{
 
 #[cfg(feature = "core-network")]
 use zyri::{
-    DESIRED_STATE_VERSION, Dhcp4Config, Dhcp4Route, DhcpLease4, InterfaceKind,
-    InterfaceProfile, IpPrefix, LinkId, LinkIncarnation, LinkSelector,
-    LinkUdevState, NetworkNamespaceId, ObservedLink, ObservedSnapshot,
+    Dhcp4Config, Dhcp4Route, DhcpLease4, InterfaceKind, InterfaceProfile,
+    IpPrefix, LinkId, LinkIncarnation, LinkSelector, LinkUdevState,
+    NETWORK_STATE_VERSION, NetworkNamespaceId, ObservedLink, ObservedSnapshot,
     UdevState,
 };
-use zyri::{DesiredState, ErrorCode};
+use zyri::{ErrorCode, NetworkState};
 
 use crate::{
     configuration::ConfigurationService,
@@ -76,7 +76,7 @@ fn invalid_configuration_is_rejected_before_job_creation() {
     let (persistence, path) = persistence();
     let service = configuration(observation, persistence);
     let manager = Arc::new(JobManager::new(JobManagerConfig::default()));
-    let mut invalid = DesiredState::empty();
+    let mut invalid = NetworkState::empty();
     invalid.version = 99;
     let error = service
         .start_apply(&manager, invalid, 2_000)
@@ -94,7 +94,7 @@ fn apply_is_unsupported_without_core_network() {
     let service = configuration(observation, persistence);
     let manager = Arc::new(JobManager::new(JobManagerConfig::default()));
     let error = service
-        .start_apply(&manager, DesiredState::empty(), 2_000)
+        .start_apply(&manager, NetworkState::empty(), 2_000)
         .expect_err("unsupported");
     assert_eq!(error.code(), ErrorCode::UnsupportedCapability);
     fs::remove_dir_all(path).expect("remove state directory");
@@ -106,7 +106,7 @@ fn carrier_activation_commit_does_not_rewrite_saved_configuration() {
     let observation = Arc::new(ObservationService::start().expect("observer"));
     let (persistence, path) = persistence();
     let service = configuration(observation, persistence);
-    let desired = DesiredState::empty();
+    let desired = NetworkState::empty();
     service
         .commit_apply(0, &desired, 1)
         .expect("initial configuration commit");
@@ -161,8 +161,8 @@ fn absent_and_udev_pending_profiles_are_visible_without_jobs() {
         "zyri-boot-status-{}-{sequence}",
         std::process::id()
     ));
-    let desired = DesiredState {
-        version: DESIRED_STATE_VERSION,
+    let desired = NetworkState {
+        version: NETWORK_STATE_VERSION,
         wifi: Vec::new(),
         profiles: vec![InterfaceProfile {
             id: "lan".to_owned(),
@@ -284,8 +284,8 @@ fn shutdown_releases_persistence_for_an_active_saved_lease() {
     let (persistence, path) = persistence();
     let observation = Arc::new(ObservationService::start().expect("observer"));
     let service = configuration(observation, Arc::clone(&persistence));
-    let desired = DesiredState {
-        version: DESIRED_STATE_VERSION,
+    let desired = NetworkState {
+        version: NETWORK_STATE_VERSION,
         wifi: Vec::new(),
         profiles: vec![InterfaceProfile {
             id: "lan".to_owned(),
@@ -627,7 +627,7 @@ fn wifi_connect_builds_a_valid_persisted_profile() {
         truncated: Vec::new(),
         warnings: Vec::new(),
     };
-    let mut desired = DesiredState::empty();
+    let mut desired = NetworkState::empty();
     let profile = super::prepare_wifi_connect(
         &mut desired,
         &snapshot,
