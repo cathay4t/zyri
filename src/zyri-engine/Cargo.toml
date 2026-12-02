@@ -1,0 +1,16 @@
+[package]
+name = "zyri-engine"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "zyri_engine"
+path = "lib.rs"
+
+[dependencies]
+zyri-model.workspace = true
+zyri-proto.workspace = true

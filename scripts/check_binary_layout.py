@@ -43,8 +43,8 @@ def check_metadata(data):
     )
 
     expected_paths = {
-        "zyri": ROOT / "crates" / "zyri" / "src" / "main.rs",
-        "zyrid": ROOT / "crates" / "zyrid" / "src" / "main.rs",
+        "zyri": ROOT / "src" / "zyri" / "main.rs",
+        "zyrid": ROOT / "src" / "zyrid" / "main.rs",
     }
     for package_name, bin_name, source in targets:
         require(
@@ -84,7 +84,7 @@ def check_installation():
                     CARGO,
                     "install",
                     "--path",
-                    str(ROOT / "crates" / name),
+                    str(ROOT / "src" / name),
                     "--root",
                     str(install_root),
                     "--debug",

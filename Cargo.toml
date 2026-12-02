@@ -1,19 +1,19 @@
 [workspace]
 resolver = "3"
 members = [
-  "crates/zyri-model",
-  "crates/zyri-proto",
-  "crates/zyri-client",
-  "crates/zyri-engine",
-  "crates/zyri-linux",
-  "crates/zyri-wifi",
-  "crates/zyri-dns",
-  "crates/zyri-ovs",
-  "crates/zyri-macsec",
-  "crates/zyri-ipsec",
-  "crates/zyri-testlib",
-  "crates/zyri",
-  "crates/zyrid",
+  "src/zyri-model",
+  "src/zyri-proto",
+  "src/zyri-client",
+  "src/zyri-engine",
+  "src/zyri-linux",
+  "src/zyri-wifi",
+  "src/zyri-dns",
+  "src/zyri-ovs",
+  "src/zyri-macsec",
+  "src/zyri-ipsec",
+  "src/zyri-testlib",
+  "src/zyri",
+  "src/zyrid",
 ]
 
 [workspace.package]
@@ -37,13 +37,13 @@ udev = { version = "0.9.3", features = ["send"] }
 shuli-wifi = { version = "0.3.0", path = "../shuli/src/wifi", default-features = false }
 shuli-ap = { version = "0.3.0", path = "../shuli/src/ap" }
 
-zyri-model = { version = "0.1.0", path = "crates/zyri-model" }
-zyri-proto = { version = "0.1.0", path = "crates/zyri-proto" }
-zyri-client = { version = "0.1.0", path = "crates/zyri-client" }
-zyri-engine = { version = "0.1.0", path = "crates/zyri-engine" }
-zyri-linux = { version = "0.1.0", path = "crates/zyri-linux" }
-zyri-wifi = { version = "0.1.0", path = "crates/zyri-wifi" }
-zyri-dns = { version = "0.1.0", path = "crates/zyri-dns" }
-zyri-ovs = { version = "0.1.0", path = "crates/zyri-ovs" }
-zyri-macsec = { version = "0.1.0", path = "crates/zyri-macsec" }
-zyri-ipsec = { version = "0.1.0", path = "crates/zyri-ipsec" }
+zyri-model = { version = "0.1.0", path = "src/zyri-model" }
+zyri-proto = { version = "0.1.0", path = "src/zyri-proto" }
+zyri-client = { version = "0.1.0", path = "src/zyri-client" }
+zyri-engine = { version = "0.1.0", path = "src/zyri-engine" }
+zyri-linux = { version = "0.1.0", path = "src/zyri-linux" }
+zyri-wifi = { version = "0.1.0", path = "src/zyri-wifi" }
+zyri-dns = { version = "0.1.0", path = "src/zyri-dns" }
+zyri-ovs = { version = "0.1.0", path = "src/zyri-ovs" }
+zyri-macsec = { version = "0.1.0", path = "src/zyri-macsec" }
+zyri-ipsec = { version = "0.1.0", path = "src/zyri-ipsec" }
