@@ -391,6 +391,131 @@ fn shutdown_releases_persistence_for_an_active_saved_lease() {
 
 #[cfg(feature = "core-network")]
 #[test]
+fn missing_dhcp_lease_resources_request_replan() {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use zyri_model::{
+        IpFamily, ObservationCounts, ObservedAddress, ObservedRoute, RouteId,
+    };
+
+    let namespace = NetworkNamespaceId::new(1, 2);
+    let link_id = LinkId::new(namespace, 7, LinkIncarnation::new(8));
+    let profile = InterfaceProfile {
+        id: "lan".to_owned(),
+        selector: LinkSelector::Name("eth0".to_owned()),
+        kind: InterfaceKind::Ethernet,
+        up: true,
+        auto_connect: false,
+        mtu: None,
+        mac_address: None,
+        addresses: Vec::new(),
+        dhcp4: Some(Dhcp4Config::default()),
+        ipv6: None,
+    };
+    let lease = DhcpLease4 {
+        profile: "lan".to_owned(),
+        link: link_id,
+        network_key: "wired:mac:020000000001".to_owned(),
+        profile_generation: 1,
+        address: IpPrefix::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 24)
+            .expect("address"),
+        server: Ipv4Addr::new(192, 0, 2, 1),
+        routes: vec![Dhcp4Route {
+            destination: None,
+            gateway: Some(Ipv4Addr::new(192, 0, 2, 1)),
+        }],
+        dns_servers: Vec::new(),
+        search_domains: Vec::new(),
+        mtu: Some(1400),
+        original_mtu: Some(1500),
+        route_metric: 100,
+        lease_duration_seconds: 3600,
+        renewed_at_unix_ms: 1_000,
+        renew_at_unix_ms: 1_800_000,
+        rebind_at_unix_ms: 3_000_000,
+        expires_at_unix_ms: 3_600_000,
+    };
+    let mut observed = ObservedSnapshot {
+        generation: 1,
+        captured_at_unix_ms: 1,
+        network_namespace: namespace,
+        links: vec![ObservedLink {
+            id: link_id,
+            name: "eth0".to_owned(),
+            alternative_names: Vec::new(),
+            kind: Some("ethernet".to_owned()),
+            mtu: Some(1500),
+            hardware_address: Some("02:00:00:00:00:01".to_owned()),
+            permanent_mac: Some("02:00:00:00:00:01".to_owned()),
+            sysfs_path: None,
+            admin_up: true,
+            carrier: true,
+            running: true,
+            oper_state: "UP".to_owned(),
+            udev: LinkUdevState {
+                state: UdevState::Ready,
+                identity: None,
+                initialized_usec: None,
+            },
+            wifi_phy: None,
+            address_network_key: None,
+            phy_authorized: true,
+        }],
+        addresses: Vec::new(),
+        routes: Vec::new(),
+        rules: Vec::new(),
+        wifi_phys: Vec::new(),
+        counts: ObservationCounts::default(),
+        truncated: Vec::new(),
+        warnings: Vec::new(),
+    };
+    assert!(super::dhcp4_lease_needs_replan(&profile, &lease, &observed));
+
+    observed.addresses.push(ObservedAddress {
+        id: zyri_model::AddressId {
+            link: link_id,
+            address: lease.address.address,
+            prefix_len: lease.address.prefix_len,
+        },
+        link: link_id,
+        family: IpFamily::Ipv4,
+        address: lease.address.address,
+        prefix_len: lease.address.prefix_len,
+        scope: "universe".to_owned(),
+        flags: 0,
+        label: None,
+        preferred_lifetime_seconds: None,
+        valid_lifetime_seconds: None,
+    });
+    assert!(super::dhcp4_lease_needs_replan(&profile, &lease, &observed));
+
+    observed.routes.push(ObservedRoute {
+        id: RouteId {
+            network_namespace: namespace,
+            family: IpFamily::Ipv4,
+            destination: None,
+            table: 254,
+            priority: Some(lease.route_metric),
+        },
+        destination: None,
+        gateway: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+        source: None,
+        output_link: Some(link_id),
+        protocol: "dhcp".to_owned(),
+        scope: "universe".to_owned(),
+        kind: "unicast".to_owned(),
+        flags: 0,
+        lifetime_seconds: None,
+    });
+    assert!(super::dhcp4_lease_needs_replan(&profile, &lease, &observed));
+    observed.links[0].mtu = Some(1400);
+    assert!(!super::dhcp4_lease_needs_replan(
+        &profile, &lease, &observed
+    ));
+}
+
+#[cfg(feature = "core-network")]
+#[test]
 fn saved_lease_restore_matches_durable_identity_and_ignores_expiry() {
     use std::net::{IpAddr, Ipv4Addr};
 

@@ -15,6 +15,9 @@ pub(crate) enum Dhcp4JobKind {
     Acquire,
     Renew,
     Rebind,
+    /// Reapply the current lease's address, routes, and MTU after the kernel
+    /// lost them, without contacting the DHCP server.
+    Replan,
     Expire,
     Release,
     Cleanup,

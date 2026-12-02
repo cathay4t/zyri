@@ -13,5 +13,3 @@
   naming scheme. Reuse nipart code on this, instead of coding from scratch.
 - The saved config should be stored as /etc/zyri/applied.yml and
   /etc/zyri/applied.secrets.yml mimicing what nipart
-- After restore from laptop sleep, the WIFI is connected, but DHCP ip
-  information gone.

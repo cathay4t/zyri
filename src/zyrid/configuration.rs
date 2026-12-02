@@ -7,7 +7,7 @@ use std::{collections::BTreeMap, sync::Mutex};
 #[cfg(feature = "core-network")]
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::Ipv6Addr,
+    net::{IpAddr, Ipv6Addr},
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
@@ -49,8 +49,8 @@ use zyri_model::{
 #[cfg(feature = "core-network")]
 use zyri_model::{
     Dhcp6Mode, DhcpLease4, DhcpLease6, ErrorContext, InterfaceKind,
-    InterfaceProfile, LinkId, LinkSelector, LinkUdevState, ObservedLink,
-    RouterAdvertisementFacts, UdevState,
+    InterfaceProfile, IpFamily, LinkId, LinkSelector, LinkUdevState,
+    MAIN_ROUTE_TABLE, ObservedLink, RouterAdvertisementFacts, UdevState,
 };
 #[cfg(feature = "core-network")]
 use zyri_proto::{
@@ -2238,6 +2238,16 @@ impl ConfigurationService {
                             .is_some_and(|retry| now < retry)
                         {
                             None
+                        } else if dhcp4_lease_needs_replan(
+                            profile, &lease, snapshot,
+                        ) {
+                            session.state = Dhcp4SessionState::Renewing;
+                            Some((
+                                Dhcp4JobKind::Replan,
+                                Some(lease.clone()),
+                                Some(lease),
+                                None,
+                            ))
                         } else if now >= lease.rebind_at_unix_ms {
                             session.state = Dhcp4SessionState::Rebinding;
                             Some((
@@ -3706,6 +3716,7 @@ impl ConfigurationService {
                 Dhcp4JobKind::Acquire
                     | Dhcp4JobKind::Renew
                     | Dhcp4JobKind::Rebind
+                    | Dhcp4JobKind::Replan
             )
             && live_link.is_none()
         {
@@ -3771,6 +3782,10 @@ impl ConfigurationService {
                     "request"
                 })?;
                 Some(self.exchange_dhcp4(context, request)?)
+            }
+            Dhcp4JobKind::Replan => {
+                context.stage("replan")?;
+                request.previous.clone()
             }
             Dhcp4JobKind::Expire
             | Dhcp4JobKind::Release
@@ -4132,7 +4147,8 @@ impl ConfigurationService {
             Dhcp4JobKind::Acquire
             | Dhcp4JobKind::Restore
             | Dhcp4JobKind::Renew
-            | Dhcp4JobKind::Rebind => Dhcp4SessionState::Bound,
+            | Dhcp4JobKind::Rebind
+            | Dhcp4JobKind::Replan => Dhcp4SessionState::Bound,
             Dhcp4JobKind::Expire
             | Dhcp4JobKind::Release
             | Dhcp4JobKind::Cleanup => Dhcp4SessionState::Released,
@@ -4848,6 +4864,46 @@ fn ra_next_solicit(facts: &RouterAdvertisementFacts, now_unix_ms: u64) -> u64 {
         .unwrap_or(5_000)
         .clamp(1_000, 60_000);
     now_unix_ms.saturating_add(delay)
+}
+
+#[cfg(feature = "core-network")]
+fn dhcp4_lease_needs_replan(
+    profile: &InterfaceProfile,
+    lease: &DhcpLease4,
+    observed: &ObservedSnapshot,
+) -> bool {
+    let Some(link) = observed.links.iter().find(|link| link.id == lease.link)
+    else {
+        return true;
+    };
+    let address_present = observed.addresses.iter().any(|address| {
+        address.id.link == lease.link
+            && address.address == lease.address.address
+            && address.prefix_len == lease.address.prefix_len
+            && address.valid_lifetime_seconds != Some(0)
+    });
+    if !address_present {
+        return true;
+    }
+    if profile.mtu.is_none()
+        && let Some(mtu) = lease.mtu
+        && link.mtu != Some(mtu)
+    {
+        return true;
+    }
+    lease.routes.iter().any(|route| {
+        !observed.routes.iter().any(|observed| {
+            observed.id.network_namespace == lease.link.network_namespace
+                && observed.id.family == IpFamily::Ipv4
+                && observed.output_link == Some(lease.link)
+                && observed.destination == route.destination
+                && observed.gateway == route.gateway.map(IpAddr::V4)
+                && observed.id.table == MAIN_ROUTE_TABLE
+                && observed.id.priority == Some(lease.route_metric)
+                && observed.kind == "unicast"
+                && observed.protocol == "dhcp"
+        })
+    })
 }
 
 #[cfg(feature = "core-network")]
