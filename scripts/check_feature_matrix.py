@@ -30,6 +30,32 @@ FEATURE_DEPENDENCIES = {
 }
 EXPECTED_FEATURE_KEYS = frozenset((*FEATURES, "default", "full"))
 PACKAGE_VERSION = "0.1.0"
+FEATURE_ISOLATION = {
+    "none": {
+        "present": {"zyri", "zyri-ipc"},
+        "absent": {
+            "nix",
+            "rtnetlink",
+            "shuli-core",
+            "shuli-wifi",
+            "socket2",
+            "tokio",
+            "udev",
+        },
+    },
+    "core-network": {
+        "present": {"nix", "rtnetlink", "socket2", "tokio", "udev"},
+        "absent": {"shuli-core", "shuli-wifi"},
+    },
+    "wifi": {
+        "present": {"shuli-core", "shuli-wifi", "tokio"},
+        "absent": {"nix", "rtnetlink", "udev"},
+    },
+    "dns-cache": {
+        "present": {"socket2"},
+        "absent": {"rtnetlink", "shuli-core", "shuli-wifi", "udev"},
+    },
+}
 
 
 def run(*args):
@@ -110,6 +136,47 @@ def validate_builds():
 
 def output(*args):
     return subprocess.check_output(args, cwd=ROOT, text=True).strip()
+
+
+def tree_packages(*features):
+    arguments = [
+        CARGO,
+        "tree",
+        "--package",
+        "zyri-daemon",
+        "--edges",
+        "normal",
+        "--no-dedupe",
+        "--prefix",
+        "none",
+        "--no-default-features",
+    ]
+    if features:
+        arguments.extend(["--features", ",".join(features)])
+    output = subprocess.check_output(arguments, cwd=ROOT, text=True)
+    packages = set()
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] != "zyri-daemon":
+            packages.add(parts[0])
+    return packages
+
+
+def validate_feature_isolation():
+    for label, contract in FEATURE_ISOLATION.items():
+        features = [] if label == "none" else [label]
+        packages = tree_packages(*features)
+        missing = contract["present"] - packages
+        require(
+            not missing,
+            f"{label} build is missing expected packages: {sorted(missing)}",
+        )
+        leaked = contract["absent"] & packages
+        require(
+            not leaked,
+            f"{label} build contains disabled feature packages: "
+            f"{sorted(leaked)}",
+        )
 
 
 def validate_runtime_contracts():
@@ -368,6 +435,24 @@ def validate_end_to_end_commands(data):
                 ],
                 "daemon did not report compiled features",
             )
+            require(
+                capabilities["capabilities"]["interface_types"]
+                == ["loopback", "ethernet", "wifi"],
+                "daemon did not report compiled interface types",
+            )
+            profiles = capabilities["capabilities"]["build_profiles"]
+            require(
+                [profile["name"] for profile in profiles]
+                == [
+                    "embedded-minimal",
+                    "embedded-wifi",
+                    "embedded-router",
+                    "laptop",
+                    "server",
+                    "full",
+                ],
+                "daemon did not report the stable build profiles",
+            )
             apply_supported = (
                 "apply" in capabilities["capabilities"]["commands"]
             )
@@ -536,6 +621,7 @@ def main():
     data = metadata()
     validate_contract()
     validate_builds()
+    validate_feature_isolation()
     validate_runtime_contracts()
     validate_end_to_end_commands(data)
     print(

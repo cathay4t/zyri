@@ -795,7 +795,7 @@ execution priority; detailed sections below remain ordered by ID.
 | P0 | M10 | Wi-Fi through shuli | M03, M08, M09 | Complete |
 | P0 | M11 | Resolver-file ownership | M08, M09 | Complete |
 | P0 | M12 | UDP/TCP DNS cache | M11 | Complete |
-| P0 | M16 | Core feature isolation and embedded builds | M08-M12 | Planned |
+| P0 | M16 | Core feature isolation and embedded builds | M08-M12 | Complete |
 | P0 | M17 | Core release hardening and privilege reduction | M16 | Planned |
 | P1 | M06 | Virtual L2 interfaces | M04, M05 | Planned |
 | P1 | M07 | Virtual L3, tunnels, and WireGuard | M06 | Planned |
@@ -2337,6 +2337,48 @@ The complete gate from the `dev` host is:
 
 ```console
 cd /home/fge/Source/zyri
+rustup run stable make check
+```
+
+### M16 - Core Feature Isolation and Embedded Builds (2026-12-02)
+
+Implemented outcomes:
+
+- Added a published capability catalog covering compiled features,
+  configurable interface types, available commands, and stable
+  `embedded-minimal`, `embedded-wifi`, `embedded-router`, `laptop`,
+  `server`, and `full` build profiles.
+- `zyri capabilities` now reports interface types, build profiles, and only
+  the commands available to the connected authorization role and compiled
+  feature set.
+- Added centralized pre-apply capability validation. Configurations that
+  request disabled interface, Wi-Fi, resolver, cache, route, or rule support
+  fail with `unsupported_capability` before a job is created or any runtime
+  state is allocated. Restored durable state is checked at daemon startup.
+- Extended the feature matrix to inspect the production dependency graph for
+  every reduced build. Disabled `core-network`, `wifi`, and `dns-cache`
+  features no longer leak their implementation crates into a selected build.
+- Documented the published profiles and verification commands in
+  `BUILD_PROFILES.md`.
+- Added deterministic tests for feature catalogs, command authorization,
+  build profiles, disabled-feature rejection, DNS capability gating, empty
+  core state, and complete full-build configuration.
+
+Known limitations and deferred work:
+
+- Protocol message variants remain shared across builds so one CLI binary can
+  report a typed `unsupported_capability` from any daemon build. The daemon
+  advertises only the commands and interface types it actually supports.
+- Physical binary symbol inspection is represented by production dependency
+  graph inspection; release binary sizes continue to be checked by
+  `scripts/check_dependency_budgets.py`.
+
+Relevant tests and how to rerun them:
+
+```console
+cd /home/fge/Source/zyri
+cargo test -p zyri-daemon --all-features capabilities
+python3 scripts/check_feature_matrix.py
 rustup run stable make check
 ```
 

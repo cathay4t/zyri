@@ -3,6 +3,7 @@
 //! Foreground `zyrid` control plane and lifecycle support.
 
 mod access;
+mod capabilities;
 mod configuration;
 #[cfg(feature = "core-network")]
 mod dhcp;
@@ -17,6 +18,10 @@ mod wifi;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub use capabilities::{
+    InterfaceCapability, build_profiles, command_capabilities,
+    interface_capabilities, validate_configuration as validate_capabilities,
+};
 pub use jobs::{JobManager, JobManagerConfig, RuntimeEvent};
 pub use server::{DEFAULT_CONFIG_DIRECTORY, Daemon, DaemonConfig};
 #[cfg(feature = "dns-cache")]

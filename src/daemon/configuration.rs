@@ -357,6 +357,18 @@ impl ConfigurationService {
         }
     }
 
+    /// Validates that restored durable state is supported by this build.
+    pub(crate) fn validate_capabilities(&self) -> Result<(), Error> {
+        let (_, desired) = self.show();
+        if let Some(desired) = desired {
+            crate::capabilities::validate_configuration(
+                &desired,
+                &crate::enabled_features(),
+            )?;
+        }
+        Ok(())
+    }
+
     /// Returns the current non-secret desired state.
     pub(crate) fn show(&self) -> (u64, Option<NetworkState>) {
         let state = self
@@ -789,6 +801,10 @@ impl ConfigurationService {
         job_deadline_ms: u64,
     ) -> Result<JobDetails, Error> {
         configuration.validate()?;
+        crate::capabilities::validate_configuration(
+            &configuration,
+            &crate::enabled_features(),
+        )?;
         #[cfg(not(feature = "dns-cache"))]
         if configuration.resolver.is_some() || configuration.cache.is_some() {
             return Err(Error::new(

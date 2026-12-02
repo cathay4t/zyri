@@ -144,6 +144,7 @@ impl Daemon {
             config.resolver_path.clone(),
             &config.state_directory,
         ));
+        configuration.validate_capabilities()?;
         #[cfg(feature = "core-network")]
         configuration.recover_pending_transactions()?;
         #[cfg(feature = "core-network")]
@@ -611,40 +612,24 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
                 }),
             })
         }
-        Command::Capabilities => {
-            let mut commands = vec![
-                "ping".to_owned(),
-                "status".to_owned(),
-                "capabilities".to_owned(),
-                "jobs".to_owned(),
-                "job_status".to_owned(),
-                "wait_for_job".to_owned(),
-                "cancel".to_owned(),
-                "start_control_job".to_owned(),
-                "show_config".to_owned(),
-                "show_running".to_owned(),
-                "wifi_scan".to_owned(),
-                "wifi_control".to_owned(),
-                "wifi_connect".to_owned(),
-                "status_fresh".to_owned(),
-            ];
-            if policy.privileged
-                && policy
-                    .features
-                    .iter()
-                    .any(|feature| feature == "core-network")
-            {
-                commands.push("apply".to_owned());
-            }
-            Ok(ReplyPayload::Capabilities {
-                capabilities: zyri_ipc::Capabilities {
-                    protocol_version: zyri_ipc::PROTOCOL_VERSION,
-                    model_version: zyri_ipc::model_contract_version(),
-                    features: policy.features.to_vec(),
-                    commands,
-                },
-            })
-        }
+        Command::Capabilities => Ok(ReplyPayload::Capabilities {
+            capabilities: zyri_ipc::Capabilities {
+                protocol_version: zyri_ipc::PROTOCOL_VERSION,
+                model_version: zyri_ipc::model_contract_version(),
+                features: policy.features.to_vec(),
+                interface_types: crate::capabilities::interface_capabilities(
+                    policy.features,
+                )
+                .into_iter()
+                .map(|capability| capability.name.to_owned())
+                .collect(),
+                commands: crate::capabilities::command_capabilities(
+                    policy.features,
+                    policy.privileged,
+                ),
+                build_profiles: crate::capabilities::build_profiles(),
+            },
+        }),
         Command::Jobs => Ok(ReplyPayload::Jobs {
             jobs: manager.list(),
         }),
