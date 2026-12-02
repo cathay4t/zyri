@@ -7,7 +7,8 @@ use crate::{
     InterfaceKind, InterfaceProfile, IpFamily, IpPrefix, LinkId,
     NetworkNamespaceId, NetworkState, ObservedLink, ObservedRoute,
     ObservedRule, ObservedSnapshot, Retryability, StaticRoute, StaticRule,
-    UdevState, dhcp4_route_table, engine::leases::ResourceLeaseKey,
+    UdevState, VirtualLinkConfig, dhcp4_route_table,
+    engine::leases::ResourceLeaseKey,
 };
 
 /// A static route resolved to one live link incarnation.
@@ -173,6 +174,16 @@ pub struct ManagedAddress {
     pub valid_lifetime_seconds: Option<u32>,
 }
 
+/// One virtual link resolved to its namespace and kernel name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedVirtualLink {
+    pub network_namespace: NetworkNamespaceId,
+    pub profile: String,
+    pub name: String,
+    pub kind: InterfaceKind,
+    pub config: VirtualLinkConfig,
+}
+
 /// One reversible kernel operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetworkOperation {
@@ -197,6 +208,12 @@ pub enum NetworkOperation {
     RemoveRoute(ManagedRoute),
     AddRule(ManagedRule),
     RemoveRule(ManagedRule),
+    CreateVirtualLink(ManagedVirtualLink),
+    DeleteVirtualLink(ManagedVirtualLink),
+    SetController {
+        port: LinkId,
+        controller: Option<LinkId>,
+    },
 }
 
 impl NetworkOperation {
@@ -213,7 +230,11 @@ impl NetworkOperation {
             Self::AddRoute(route) | Self::RemoveRoute(route) => {
                 Some(route.link)
             }
-            Self::AddRule(_) | Self::RemoveRule(_) => None,
+            Self::SetController { port, .. } => Some(*port),
+            Self::AddRule(_)
+            | Self::RemoveRule(_)
+            | Self::CreateVirtualLink(_)
+            | Self::DeleteVirtualLink(_) => None,
         }
     }
 
@@ -237,6 +258,15 @@ impl NetworkOperation {
                 "{} family {:?} priority {:?} table {}",
                 rule.network_namespace, rule.family, rule.priority, rule.table
             ),
+            Self::CreateVirtualLink(link) | Self::DeleteVirtualLink(link) => {
+                format!("virtual link {}/{}", link.profile, link.name)
+            }
+            Self::SetController { port, controller } => match controller {
+                Some(controller) => {
+                    format!("controller {controller} for port {port}")
+                }
+                None => format!("detach controller from port {port}"),
+            },
         }
     }
 }
@@ -260,12 +290,41 @@ impl PlannedOperation {
 /// Expected state for one managed resource after a successful apply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetworkExpectation {
-    LinkUp { link: LinkId, up: bool },
-    LinkMtu { link: LinkId, mtu: u32 },
-    LinkMac { link: LinkId, address: String },
-    Address { id: AddressId, present: bool },
-    Route { route: ManagedRoute, present: bool },
-    Rule { rule: ManagedRule, present: bool },
+    LinkUp {
+        link: LinkId,
+        up: bool,
+    },
+    LinkMtu {
+        link: LinkId,
+        mtu: u32,
+    },
+    LinkMac {
+        link: LinkId,
+        address: String,
+    },
+    Address {
+        id: AddressId,
+        present: bool,
+    },
+    Route {
+        route: ManagedRoute,
+        present: bool,
+    },
+    Rule {
+        rule: ManagedRule,
+        present: bool,
+    },
+    LinkKind {
+        name: String,
+        kind: InterfaceKind,
+    },
+    LinkAbsent {
+        name: String,
+    },
+    Controller {
+        port: LinkId,
+        controller: Option<LinkId>,
+    },
 }
 
 /// Operations and verification conditions for one independently leased
@@ -867,6 +926,8 @@ pub fn classify_profile(
     };
     let state = if !profile_kind_matches(profile, link) {
         ProfileBootState::Ambiguous
+    } else if !requires_udev_ready(profile) {
+        ProfileBootState::Ready
     } else {
         match link.udev.state {
             UdevState::KernelSeen => ProfileBootState::KernelSeen,
@@ -920,7 +981,7 @@ pub fn resolve_profile<'a>(
             ));
         }
     };
-    if !link.is_ready() {
+    if !link.is_ready() && requires_udev_ready(profile) {
         return Err(Error::new(
             ErrorCode::DependencyUnavailable,
             format!(
@@ -949,6 +1010,13 @@ pub fn resolve_profile<'a>(
     Ok(link)
 }
 
+const fn requires_udev_ready(profile: &InterfaceProfile) -> bool {
+    matches!(
+        profile.kind,
+        InterfaceKind::Loopback | InterfaceKind::Ethernet | InterfaceKind::Wifi
+    )
+}
+
 fn profile_kind_matches(
     profile: &InterfaceProfile,
     link: &ObservedLink,
@@ -963,6 +1031,10 @@ fn profile_kind_matches(
                 && matches!(link.kind.as_deref(), None | Some("ethernet"))
         }
         InterfaceKind::Wifi => link.wifi_phy.is_some(),
+        InterfaceKind::Dummy => link.kind.as_deref() == Some("dummy"),
+        InterfaceKind::Veth => link.kind.as_deref() == Some("veth"),
+        InterfaceKind::Bridge => link.kind.as_deref() == Some("bridge"),
+        InterfaceKind::Bond => link.kind.as_deref() == Some("bond"),
     }
 }
 
@@ -1498,6 +1570,19 @@ fn expectation_matches(
         NetworkExpectation::Address { id, present } => {
             address_present(observed, id) == *present
         }
+        NetworkExpectation::LinkKind { name, kind } => observed
+            .links
+            .iter()
+            .find(|link| link.name == *name)
+            .is_some_and(|link| observed_kind_matches(link, *kind)),
+        NetworkExpectation::LinkAbsent { name } => {
+            !observed.links.iter().any(|link| link.name == *name)
+        }
+        NetworkExpectation::Controller { port, controller } => observed
+            .links
+            .iter()
+            .find(|link| link.id == *port)
+            .is_some_and(|link| link.controller == *controller),
         NetworkExpectation::Route { route, present } => {
             observed.routes.iter().any(|item| route.matches(item)) == *present
         }
@@ -1546,6 +1631,37 @@ pub fn operation_is_satisfied(
         NetworkOperation::RemoveRule(rule) => {
             !observed.rules.iter().any(|item| rule.matches(item))
         }
+        NetworkOperation::CreateVirtualLink(link) => observed
+            .links
+            .iter()
+            .find(|item| item.name == link.name)
+            .is_some_and(|item| observed_kind_matches(item, link.kind)),
+        NetworkOperation::DeleteVirtualLink(link) => {
+            !observed.links.iter().any(|item| item.name == link.name)
+        }
+        NetworkOperation::SetController { port, controller } => observed
+            .links
+            .iter()
+            .find(|item| item.id == *port)
+            .is_some_and(|item| item.controller == *controller),
+    }
+}
+
+fn observed_kind_matches(link: &ObservedLink, kind: InterfaceKind) -> bool {
+    match kind {
+        InterfaceKind::Loopback => {
+            link.name == "lo" || link.kind.as_deref() == Some("loopback")
+        }
+        InterfaceKind::Ethernet => {
+            link.name != "lo"
+                && link.wifi_phy.is_none()
+                && matches!(link.kind.as_deref(), None | Some("ethernet"))
+        }
+        InterfaceKind::Wifi => link.wifi_phy.is_some(),
+        InterfaceKind::Dummy => link.kind.as_deref() == Some("dummy"),
+        InterfaceKind::Veth => link.kind.as_deref() == Some("veth"),
+        InterfaceKind::Bridge => link.kind.as_deref() == Some("bridge"),
+        InterfaceKind::Bond => link.kind.as_deref() == Some("bond"),
     }
 }
 

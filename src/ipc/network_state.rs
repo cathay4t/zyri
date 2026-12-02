@@ -6,12 +6,13 @@ use std::{collections::BTreeMap, net::IpAddr};
 
 use serde::{Deserialize, Serialize};
 use zyri::{
-    Dhcp4Config, Dhcp6Mode, DnsCacheDesired, DnsGroupDesired,
-    DnsUpstreamDesired, InterfaceKind, InterfaceProfile, IpFamily, Ipv6Config,
-    LinkId, LinkSelector, NetworkState as ZyriNetworkState, ObservedAddress,
+    BondMode as ZyriBondMode, BondOptions, BridgeOptions, Dhcp4Config,
+    Dhcp6Mode, DnsCacheDesired, DnsGroupDesired, DnsUpstreamDesired,
+    InterfaceKind, InterfaceProfile, IpFamily, Ipv6Config, LinkId,
+    LinkSelector, NetworkState as ZyriNetworkState, ObservedAddress,
     ObservedLink, ObservedRoute, ObservedSnapshot, ResolverDesired,
-    StaticRoute, StaticRule, WifiDesired, WifiLinkState, WifiProfile,
-    WifiSecurity,
+    StaticRoute, StaticRule, VirtualLinkConfig, VirtualLinkDesired,
+    WifiDesired, WifiLinkState, WifiProfile, WifiSecurity,
 };
 
 use crate::{Error, ErrorCode, Retryability, WifiStatus};
@@ -335,6 +336,114 @@ fn add_wifi_network(
         roaming_threshold_dbm: zyri::WIFI_DEFAULT_ROAM_THRESHOLD_DBM,
     });
     Ok(())
+}
+
+fn bond_mode(mode: NetworkBondMode) -> ZyriBondMode {
+    match mode {
+        NetworkBondMode::BalanceRr => ZyriBondMode::BalanceRr,
+        NetworkBondMode::ActiveBackup => ZyriBondMode::ActiveBackup,
+        NetworkBondMode::BalanceXor => ZyriBondMode::BalanceXor,
+        NetworkBondMode::Broadcast => ZyriBondMode::Broadcast,
+        NetworkBondMode::Lacp => ZyriBondMode::Lacp,
+        NetworkBondMode::BalanceTlb => ZyriBondMode::BalanceTlb,
+        NetworkBondMode::BalanceAlb => ZyriBondMode::BalanceAlb,
+    }
+}
+
+fn ipc_bond_mode(mode: ZyriBondMode) -> NetworkBondMode {
+    match mode {
+        ZyriBondMode::BalanceRr => NetworkBondMode::BalanceRr,
+        ZyriBondMode::ActiveBackup => NetworkBondMode::ActiveBackup,
+        ZyriBondMode::BalanceXor => NetworkBondMode::BalanceXor,
+        ZyriBondMode::Broadcast => NetworkBondMode::Broadcast,
+        ZyriBondMode::Lacp => NetworkBondMode::Lacp,
+        ZyriBondMode::BalanceTlb => NetworkBondMode::BalanceTlb,
+        ZyriBondMode::BalanceAlb => NetworkBondMode::BalanceAlb,
+    }
+}
+
+fn virtual_link<'a>(
+    desired: &'a ZyriNetworkState,
+    profile: &str,
+) -> Option<&'a VirtualLinkConfig> {
+    desired
+        .virtual_links
+        .iter()
+        .find(|link| link.profile == profile)
+        .map(|link| &link.config)
+}
+
+fn network_veth(
+    desired: &ZyriNetworkState,
+    profile: &str,
+) -> Option<NetworkVethConfig> {
+    match virtual_link(desired, profile)? {
+        VirtualLinkConfig::Veth { peer } => {
+            Some(NetworkVethConfig { peer: peer.clone() })
+        }
+        _ => None,
+    }
+}
+
+fn network_bridge(
+    desired: &ZyriNetworkState,
+    profile: &str,
+) -> Option<NetworkBridgeConfig> {
+    let VirtualLinkConfig::Bridge { ports, options } =
+        virtual_link(desired, profile)?
+    else {
+        return None;
+    };
+    Some(NetworkBridgeConfig {
+        ports: Some(
+            ports
+                .iter()
+                .map(|name| NetworkBridgePort { name: name.clone() })
+                .collect(),
+        ),
+        options: Some(NetworkBridgeOptions {
+            stp: Some(NetworkBridgeStpOptions {
+                enabled: Some(options.stp),
+                forward_delay: options.forward_delay,
+                hello_time: options.hello_time,
+                max_age: options.max_age,
+                priority: options.priority,
+            }),
+            vlan_filtering: Some(options.vlan_filtering),
+            vlan_default_pvid: options.vlan_default_pvid,
+            multicast_snooping: Some(options.multicast_snooping),
+        }),
+    })
+}
+
+fn network_bond(
+    desired: &ZyriNetworkState,
+    profile: &str,
+) -> Option<NetworkBondConfig> {
+    let VirtualLinkConfig::Bond {
+        ports,
+        mode,
+        options,
+    } = virtual_link(desired, profile)?
+    else {
+        return None;
+    };
+    Some(NetworkBondConfig {
+        mode: Some(ipc_bond_mode(*mode)),
+        ports: Some(
+            ports
+                .iter()
+                .map(|name| NetworkBondPort { name: name.clone() })
+                .collect(),
+        ),
+        options: Some(NetworkBondOptions {
+            miimon: options.miimon,
+            updelay: options.updelay,
+            downdelay: options.downdelay,
+            min_links: options.min_links,
+            use_carrier: Some(options.use_carrier),
+        }),
+    })
 }
 
 fn profile_aliases(state: &NetworkState) -> BTreeMap<String, String> {
@@ -847,6 +956,7 @@ impl NetworkState {
         let mut desired = ZyriNetworkState::empty();
         let mut profiles = BTreeMap::<String, InterfaceProfile>::new();
         let mut wifi_by_profile = BTreeMap::<String, WifiDesired>::new();
+        let mut desired_virtual_links = Vec::<VirtualLinkDesired>::new();
 
         let ordered_interfaces = self
             .interfaces
@@ -915,10 +1025,99 @@ impl NetworkState {
                     LinkSelector::Name(name.to_owned())
                 }
             };
-            let kind = match interface.iface_type {
-                NetworkInterfaceType::Loopback => InterfaceKind::Loopback,
-                NetworkInterfaceType::WifiPhy => InterfaceKind::Wifi,
-                NetworkInterfaceType::Ethernet => InterfaceKind::Ethernet,
+            let (kind, virtual_config) = match interface.iface_type {
+                NetworkInterfaceType::Loopback => {
+                    (InterfaceKind::Loopback, None)
+                }
+                NetworkInterfaceType::WifiPhy => (InterfaceKind::Wifi, None),
+                NetworkInterfaceType::Ethernet => {
+                    (InterfaceKind::Ethernet, None)
+                }
+                NetworkInterfaceType::Dummy => {
+                    (InterfaceKind::Dummy, Some(VirtualLinkConfig::Dummy))
+                }
+                NetworkInterfaceType::Veth => {
+                    let veth = interface.veth.as_ref().ok_or_else(|| {
+                        invalid(format!(
+                            "veth interface {:?} has no veth section",
+                            interface.name
+                        ))
+                    })?;
+                    (
+                        InterfaceKind::Veth,
+                        Some(VirtualLinkConfig::Veth {
+                            peer: veth.peer.clone(),
+                        }),
+                    )
+                }
+                NetworkInterfaceType::LinuxBridge => {
+                    let bridge = interface.bridge.clone().unwrap_or_default();
+                    let ports = bridge
+                        .ports
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|port| port.name)
+                        .collect();
+                    let options = bridge.options.unwrap_or_default();
+                    let stp = options.stp.unwrap_or_default();
+                    (
+                        InterfaceKind::Bridge,
+                        Some(VirtualLinkConfig::Bridge {
+                            ports,
+                            options: BridgeOptions {
+                                stp: stp.enabled.unwrap_or(false),
+                                forward_delay: stp.forward_delay,
+                                hello_time: stp.hello_time,
+                                max_age: stp.max_age,
+                                priority: stp.priority,
+                                vlan_filtering: options
+                                    .vlan_filtering
+                                    .unwrap_or(false),
+                                vlan_default_pvid: options.vlan_default_pvid,
+                                multicast_snooping: options
+                                    .multicast_snooping
+                                    .unwrap_or(false),
+                            },
+                        }),
+                    )
+                }
+                NetworkInterfaceType::Bond => {
+                    let bond = interface.bond.clone().ok_or_else(|| {
+                        invalid(format!(
+                            "bond interface {:?} has no bond section",
+                            interface.name
+                        ))
+                    })?;
+                    let mode = bond.mode.ok_or_else(|| {
+                        invalid(format!(
+                            "bond interface {:?} has no mode",
+                            interface.name
+                        ))
+                    })?;
+                    let ports = bond
+                        .ports
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|port| port.name)
+                        .collect();
+                    let options = bond.options.unwrap_or_default();
+                    (
+                        InterfaceKind::Bond,
+                        Some(VirtualLinkConfig::Bond {
+                            ports,
+                            mode: bond_mode(mode),
+                            options: BondOptions {
+                                miimon: options.miimon,
+                                updelay: options.updelay,
+                                downdelay: options.downdelay,
+                                min_links: options.min_links,
+                                use_carrier: options
+                                    .use_carrier
+                                    .unwrap_or(false),
+                            },
+                        }),
+                    )
+                }
                 unsupported => {
                     return Err(Error::new(
                         ErrorCode::UnsupportedCapability,
@@ -943,6 +1142,12 @@ impl NetworkState {
                 ipv6: ipv6(interface),
             };
             profiles.insert(profile_id.clone(), profile);
+            if let Some(config) = virtual_config {
+                desired_virtual_links.push(VirtualLinkDesired {
+                    profile: profile_id.clone(),
+                    config,
+                });
+            }
             if interface.iface_type == NetworkInterfaceType::WifiPhy {
                 add_wifi_network(
                     &mut wifi_by_profile,
@@ -955,6 +1160,7 @@ impl NetworkState {
 
         desired.profiles = profiles.into_values().collect();
         desired.wifi = wifi_by_profile.into_values().collect();
+        desired.virtual_links = desired_virtual_links;
         desired.routes = desired_routes(&self.routes, &profile_aliases(self))?;
         desired.rules = desired_rules(self.route_rules.as_ref())?;
         if let Some(dns) = &self.dns_resolver {
@@ -990,6 +1196,10 @@ impl NetworkState {
                     InterfaceKind::Loopback => NetworkInterfaceType::Loopback,
                     InterfaceKind::Ethernet => NetworkInterfaceType::Ethernet,
                     InterfaceKind::Wifi => NetworkInterfaceType::WifiPhy,
+                    InterfaceKind::Dummy => NetworkInterfaceType::Dummy,
+                    InterfaceKind::Veth => NetworkInterfaceType::Veth,
+                    InterfaceKind::Bridge => NetworkInterfaceType::LinuxBridge,
+                    InterfaceKind::Bond => NetworkInterfaceType::Bond,
                 },
                 identifier,
                 state: if profile.up {
@@ -1007,6 +1217,9 @@ impl NetworkState {
                 ipv4: Some(ipv4_from_network_state(profile)),
                 ipv6: Some(ipv6_from_network_state(profile)),
                 wifi: None,
+                veth: network_veth(desired, &profile.id),
+                bridge: network_bridge(desired, &profile.id),
+                bond: network_bond(desired, &profile.id),
             });
             if let Some(wifi) = wifi.get(profile.id.as_str()) {
                 let mut networks = wifi.networks.iter().collect::<Vec<_>>();
@@ -1059,6 +1272,9 @@ impl NetworkState {
                             signal_dbm: None,
                             signal_percent: None,
                         }),
+                        veth: None,
+                        bridge: None,
+                        bond: None,
                     });
                 }
             }
@@ -1326,6 +1542,115 @@ pub struct NetworkInterface {
     pub ipv6: Option<NetworkIpv6>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wifi: Option<NetworkWifiConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub veth: Option<NetworkVethConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge: Option<NetworkBridgeConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bond: Option<NetworkBondConfig>,
+}
+
+/// nipart veth configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct NetworkVethConfig {
+    pub peer: String,
+}
+
+/// nipart Linux bridge configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct NetworkBridgeConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ports: Option<Vec<NetworkBridgePort>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<NetworkBridgeOptions>,
+}
+
+/// nipart bridge port entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct NetworkBridgePort {
+    pub name: String,
+}
+
+/// nipart bridge options used by Zyri.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct NetworkBridgeOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stp: Option<NetworkBridgeStpOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vlan_filtering: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vlan_default_pvid: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multicast_snooping: Option<bool>,
+}
+
+/// nipart bridge STP options used by Zyri.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct NetworkBridgeStpOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward_delay: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hello_time: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_age: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<u16>,
+}
+
+/// nipart bond configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct NetworkBondConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<NetworkBondMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ports: Option<Vec<NetworkBondPort>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<NetworkBondOptions>,
+}
+
+/// nipart bond port entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct NetworkBondPort {
+    pub name: String,
+}
+
+/// nipart bond options used by Zyri.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct NetworkBondOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub miimon: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updelay: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downdelay: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_links: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_carrier: Option<bool>,
+}
+
+/// nipart bond mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NetworkBondMode {
+    BalanceRr,
+    ActiveBackup,
+    BalanceXor,
+    Broadcast,
+    #[serde(rename = "802.3ad")]
+    Lacp,
+    BalanceTlb,
+    BalanceAlb,
 }
 
 /// nipart interface type values emitted by Zyri.
@@ -1689,6 +2014,38 @@ fn interface_from_observed(
         ipv4: Some(ipv4_from_observed(link.id, &snapshot.addresses)),
         ipv6: Some(ipv6_from_observed(link.id, &snapshot.addresses)),
         wifi,
+        veth: None,
+        bridge: (iface_type == NetworkInterfaceType::LinuxBridge).then(|| {
+            NetworkBridgeConfig {
+                ports: Some(
+                    snapshot
+                        .links
+                        .iter()
+                        .filter(|item| item.controller == Some(link.id))
+                        .map(|item| NetworkBridgePort {
+                            name: item.name.clone(),
+                        })
+                        .collect(),
+                ),
+                options: None,
+            }
+        }),
+        bond: (iface_type == NetworkInterfaceType::Bond).then(|| {
+            NetworkBondConfig {
+                mode: None,
+                ports: Some(
+                    snapshot
+                        .links
+                        .iter()
+                        .filter(|item| item.controller == Some(link.id))
+                        .map(|item| NetworkBondPort {
+                            name: item.name.clone(),
+                        })
+                        .collect(),
+                ),
+                options: None,
+            }
+        }),
     }
 }
 

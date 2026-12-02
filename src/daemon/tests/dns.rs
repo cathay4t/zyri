@@ -71,6 +71,7 @@ fn resolver_and_cache_lifecycle() {
         version: NETWORK_STATE_VERSION,
         profiles: vec![loopback_profile()],
         wifi: Vec::new(),
+        virtual_links: Vec::new(),
         routes: Vec::new(),
         rules: Vec::new(),
         resolver: Some(ResolverDesired {

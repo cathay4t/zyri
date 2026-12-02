@@ -45,6 +45,10 @@ static SIGNAL_REQUESTED: AtomicBool = AtomicBool::new(false);
 const ENABLED_FEATURES: &[&str] = &[
     #[cfg(feature = "core-network")]
     "core-network",
+    #[cfg(feature = "virtual-l2")]
+    "virtual-l2",
+    #[cfg(feature = "virtual-l3")]
+    "virtual-l3",
     #[cfg(feature = "wifi")]
     "wifi",
     #[cfg(feature = "dns-cache")]

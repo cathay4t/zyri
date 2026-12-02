@@ -13,7 +13,7 @@ names remain `zyri` and `zyrid` in every profile.
 | `embedded-wifi` | `core-network,wifi` | Wi-Fi station without DNS ownership |
 | `embedded-router` | `core-network,dns-cache` | Wired routing and DNS ownership |
 | `laptop` | `core-network,wifi,dns-cache` | Laptop connectivity |
-| `server` | `core-network,wifi,dns-cache` | General server networking |
+| `server` | `core-network,virtual-l2,virtual-l3,wifi,dns-cache` | General server networking |
 | `full` | all implemented features | Development and release verification |
 
 `zyri capabilities` reports the compiled feature list, configurable

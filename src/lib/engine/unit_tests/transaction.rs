@@ -35,6 +35,7 @@ fn link(index: u32, name: &str) -> ObservedLink {
         name: name.to_owned(),
         alternative_names: Vec::new(),
         kind: Some("ethernet".to_owned()),
+        controller: None,
         mtu: Some(1500),
         hardware_address: Some(format!("02:00:00:00:00:{index:02x}")),
         permanent_mac: Some(format!("02:00:00:00:00:{index:02x}")),
@@ -107,6 +108,7 @@ fn desired(indices: &[u32]) -> NetworkState {
     NetworkState {
         version: crate::NETWORK_STATE_VERSION,
         wifi: Vec::new(),
+        virtual_links: Vec::new(),
         profiles,
         routes,
         rules: Vec::new(),
@@ -314,7 +316,10 @@ fn apply_operation(
         NetworkOperation::SetMtu { .. }
         | NetworkOperation::SetMacAddress { .. }
         | NetworkOperation::AddRule(_)
-        | NetworkOperation::RemoveRule(_) => {}
+        | NetworkOperation::RemoveRule(_)
+        | NetworkOperation::CreateVirtualLink(_)
+        | NetworkOperation::DeleteVirtualLink(_)
+        | NetworkOperation::SetController { .. } => {}
     }
 }
 

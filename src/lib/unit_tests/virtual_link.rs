@@ -1,0 +1,285 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use serde_json::json;
+
+use super::{
+    BondMode, BondOptions, BridgeOptions, InterfaceKind, NetworkState,
+    VirtualLinkConfig, VirtualLinkDesired,
+};
+use crate::{
+    LinkId, LinkIncarnation, LinkSelector, LinkUdevState, NetworkNamespaceId,
+    ObservationCounts, ObservedLink, ObservedSnapshot, UdevState,
+    engine::{
+        NetworkOperation, plan_controller_phase, plan_virtual_link_phase,
+        virtual_link_order,
+    },
+};
+
+fn state(value: serde_json::Value) -> NetworkState {
+    serde_json::from_value(value).expect("valid state")
+}
+
+fn namespace() -> NetworkNamespaceId {
+    NetworkNamespaceId::new(1, 2)
+}
+
+fn observed_link(name: &str, ifindex: u32, kind: &str) -> ObservedLink {
+    ObservedLink {
+        id: LinkId::new(
+            namespace(),
+            ifindex,
+            LinkIncarnation::new(ifindex as u64),
+        ),
+        name: name.to_owned(),
+        alternative_names: Vec::new(),
+        kind: Some(kind.to_owned()),
+        controller: None,
+        mtu: Some(1500),
+        hardware_address: None,
+        permanent_mac: None,
+        sysfs_path: None,
+        admin_up: false,
+        carrier: true,
+        running: false,
+        oper_state: "DOWN".to_owned(),
+        udev: LinkUdevState {
+            state: UdevState::Ready,
+            identity: None,
+            initialized_usec: None,
+        },
+        wifi_phy: None,
+        address_network_key: None,
+        phy_authorized: true,
+    }
+}
+
+fn snapshot(links: Vec<ObservedLink>) -> ObservedSnapshot {
+    ObservedSnapshot {
+        generation: 1,
+        captured_at_unix_ms: 1,
+        network_namespace: namespace(),
+        links,
+        addresses: Vec::new(),
+        routes: Vec::new(),
+        rules: Vec::new(),
+        wifi_phys: Vec::new(),
+        counts: ObservationCounts::default(),
+        truncated: Vec::new(),
+        warnings: Vec::new(),
+    }
+}
+
+fn minimal_bridge_state() -> NetworkState {
+    state(json!({
+        "version": 1,
+        "profiles": [
+            {
+                "id": "br0",
+                "selector": {"kind": "name", "value": "br0"},
+                "kind": "bridge",
+                "up": true
+            },
+            {
+                "id": "port0",
+                "selector": {"kind": "name", "value": "port0"},
+                "kind": "dummy",
+                "up": true
+            }
+        ],
+        "virtual_links": [
+            {
+                "profile": "br0",
+                "type": "bridge",
+                "ports": ["port0"]
+            },
+            {
+                "profile": "port0",
+                "type": "dummy"
+            }
+        ]
+    }))
+}
+
+#[test]
+fn virtual_link_types_validate_and_round_trip() {
+    let state = minimal_bridge_state();
+    state.validate().expect("valid bridge graph");
+    let encoded = serde_json::to_value(&state).expect("serialize");
+    assert_eq!(encoded["virtual_links"][0]["type"], "bridge");
+    assert_eq!(encoded["virtual_links"][0]["ports"][0], "port0");
+
+    let config = VirtualLinkConfig::Bond {
+        ports: vec!["port0".to_owned()],
+        mode: BondMode::ActiveBackup,
+        options: BondOptions {
+            miimon: Some(100),
+            ..BondOptions::default()
+        },
+    };
+    assert_eq!(config.kind(), InterfaceKind::Bond);
+    assert!(!config.requires_recreate(&VirtualLinkConfig::Bond {
+        ports: vec!["port0".to_owned()],
+        mode: BondMode::ActiveBackup,
+        options: BondOptions {
+            miimon: Some(100),
+            ..BondOptions::default()
+        },
+    }));
+}
+
+#[test]
+fn missing_duplicate_and_cyclic_ports_are_rejected_before_mutation() {
+    let mut missing = minimal_bridge_state();
+    missing.virtual_links[0].config = VirtualLinkConfig::Bridge {
+        ports: vec!["missing".to_owned()],
+        options: BridgeOptions::default(),
+    };
+    assert!(missing.validate().is_err());
+
+    let mut duplicate = minimal_bridge_state();
+    duplicate.virtual_links[0].config = VirtualLinkConfig::Bridge {
+        ports: vec!["port0".to_owned(), "port0".to_owned()],
+        options: BridgeOptions::default(),
+    };
+    assert!(duplicate.validate().is_err());
+
+    let cycle = state(json!({
+        "version": 1,
+        "profiles": [
+            {"id": "a", "selector": {"kind": "name", "value": "a"}, "kind": "bridge", "up": true},
+            {"id": "b", "selector": {"kind": "name", "value": "b"}, "kind": "bridge", "up": true}
+        ],
+        "virtual_links": [
+            {"profile": "a", "type": "bridge", "ports": ["b"]},
+            {"profile": "b", "type": "bridge", "ports": ["a"]}
+        ]
+    }));
+    assert!(cycle.validate().is_err());
+
+    let mut wrong_kind = minimal_bridge_state();
+    wrong_kind.virtual_links[1].config = VirtualLinkConfig::Veth {
+        peer: "peer0".to_owned(),
+    };
+    assert!(wrong_kind.validate().is_err());
+}
+
+#[test]
+fn dependency_order_creates_ports_before_controllers() {
+    let state = minimal_bridge_state();
+    let order = virtual_link_order(&state).expect("ordered");
+    assert_eq!(order[0].profile, "port0");
+    assert_eq!(order[1].profile, "br0");
+}
+
+#[test]
+fn link_phase_creates_missing_links_and_deletes_removed_links() {
+    let state = minimal_bridge_state();
+    let plan = plan_virtual_link_phase(&state, None, &snapshot(Vec::new()))
+        .expect("plan create");
+    let operations = plan
+        .resources
+        .iter()
+        .flat_map(|resource| &resource.operations)
+        .map(|planned| &planned.operation)
+        .collect::<Vec<_>>();
+    assert!(matches!(
+        operations[0],
+        NetworkOperation::CreateVirtualLink(link) if link.name == "port0"
+    ));
+    assert!(matches!(
+        operations[1],
+        NetworkOperation::CreateVirtualLink(link) if link.name == "br0"
+    ));
+
+    let mut previous = state.clone();
+    previous.virtual_links[1].config = VirtualLinkConfig::Dummy;
+    let mut observed = snapshot(vec![
+        observed_link("port0", 10, "dummy"),
+        observed_link("br0", 11, "bridge"),
+    ]);
+    observed.links[0].controller = Some(observed.links[1].id);
+    let plan = plan_virtual_link_phase(&state, Some(&previous), &observed)
+        .expect("plan delete unchanged");
+    assert!(plan.is_empty());
+
+    let mut desired = previous.clone();
+    desired.virtual_links[0].config = VirtualLinkConfig::Bridge {
+        ports: Vec::new(),
+        options: BridgeOptions::default(),
+    };
+    desired.virtual_links.pop();
+    desired.profiles.pop();
+    let plan = plan_virtual_link_phase(&desired, Some(&previous), &observed)
+        .expect("plan remove port");
+    assert!(plan.resources.iter().any(|resource| {
+        resource.operations.iter().any(|planned| matches!(
+            &planned.operation,
+            NetworkOperation::DeleteVirtualLink(link) if link.name == "port0"
+        ))
+    }));
+}
+
+#[test]
+fn controller_phase_attaches_moves_and_detaches_ports() {
+    let state = minimal_bridge_state();
+    let port = observed_link("port0", 10, "dummy");
+    let bridge = observed_link("br0", 11, "bridge");
+    let plan = plan_controller_phase(
+        &state,
+        &snapshot(vec![port.clone(), bridge.clone()]),
+    )
+    .expect("plan attach");
+    assert!(matches!(
+        &plan.resources[0].operations[0].operation,
+        NetworkOperation::SetController {
+            port: attached,
+            controller: Some(controller),
+        } if *attached == port.id && *controller == bridge.id
+    ));
+
+    let mut attached_port = port;
+    attached_port.controller = Some(bridge.id);
+    let plan = plan_controller_phase(
+        &state,
+        &snapshot(vec![attached_port.clone(), bridge]),
+    )
+    .expect("plan no-op");
+    assert!(plan.is_empty());
+
+    let mut empty = state;
+    empty.virtual_links[0].config = VirtualLinkConfig::Bridge {
+        ports: Vec::new(),
+        options: BridgeOptions::default(),
+    };
+    let plan = plan_controller_phase(
+        &empty,
+        &snapshot(vec![attached_port, observed_link("br0", 11, "bridge")]),
+    )
+    .expect("plan detach");
+    assert!(matches!(
+        &plan.resources[0].operations[0].operation,
+        NetworkOperation::SetController {
+            controller: None,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn virtual_link_desired_requires_matching_profile_name_selector() {
+    let desired = VirtualLinkDesired {
+        profile: "br0".to_owned(),
+        config: VirtualLinkConfig::Bridge {
+            ports: Vec::new(),
+            options: BridgeOptions::default(),
+        },
+    };
+    let mut state = NetworkState::empty();
+    state.virtual_links.push(desired);
+    assert!(state.validate().is_err());
+
+    let mut state = minimal_bridge_state();
+    state.profiles[0].selector =
+        LinkSelector::PermanentMac("02:00:00:00:00:01".to_owned());
+    assert!(state.validate().is_err());
+}

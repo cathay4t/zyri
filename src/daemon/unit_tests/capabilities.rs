@@ -39,10 +39,23 @@ fn interface_and_command_capabilities_follow_compiled_features() {
             .contains(&"apply".to_owned())
     );
 
-    let wifi = interface_capabilities(&features(&["core-network", "wifi"]));
+    let virtual_l2 =
+        interface_capabilities(&features(&["core-network", "virtual-l2"]));
+    assert_eq!(
+        virtual_l2.iter().map(|item| item.name).collect::<Vec<_>>(),
+        vec!["loopback", "ethernet", "dummy", "veth", "bridge", "bond"]
+    );
+
+    let wifi = interface_capabilities(&features(&[
+        "core-network",
+        "virtual-l2",
+        "wifi",
+    ]));
     assert_eq!(
         wifi.iter().map(|item| item.name).collect::<Vec<_>>(),
-        vec!["loopback", "ethernet", "wifi"]
+        vec![
+            "loopback", "ethernet", "dummy", "veth", "bridge", "bond", "wifi"
+        ]
     );
     let commands =
         command_capabilities(&features(&["core-network", "wifi"]), false);
@@ -78,6 +91,8 @@ fn published_build_profiles_are_stable_and_bounded() {
         profiles[5].features,
         features(&[
             "core-network",
+            "virtual-l2",
+            "virtual-l3",
             "wifi",
             "dns-cache",
             "ovs",

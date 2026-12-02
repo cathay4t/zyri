@@ -70,6 +70,7 @@ fn valid_state() -> NetworkState {
         version: super::NETWORK_STATE_VERSION,
         profiles: vec![profile()],
         wifi: Vec::new(),
+        virtual_links: Vec::new(),
         routes: vec![StaticRoute {
             profile: "lan".to_owned(),
             destination: None,

@@ -163,6 +163,7 @@ fn absent_and_udev_pending_profiles_are_visible_without_jobs() {
     ));
     let desired = NetworkState {
         version: NETWORK_STATE_VERSION,
+        virtual_links: Vec::new(),
         wifi: Vec::new(),
         profiles: vec![InterfaceProfile {
             id: "lan".to_owned(),
@@ -230,6 +231,7 @@ fn absent_and_udev_pending_profiles_are_visible_without_jobs() {
         name: "eth0".to_owned(),
         alternative_names: Vec::new(),
         kind: Some("ethernet".to_owned()),
+        controller: None,
         mtu: Some(1500),
         hardware_address: Some("02:00:00:00:00:01".to_owned()),
         permanent_mac: Some("02:00:00:00:00:01".to_owned()),
@@ -286,6 +288,7 @@ fn shutdown_releases_persistence_for_an_active_saved_lease() {
     let service = configuration(observation, Arc::clone(&persistence));
     let desired = NetworkState {
         version: NETWORK_STATE_VERSION,
+        virtual_links: Vec::new(),
         wifi: Vec::new(),
         profiles: vec![InterfaceProfile {
             id: "lan".to_owned(),
@@ -438,6 +441,7 @@ fn missing_dhcp_lease_resources_request_replan() {
             name: "eth0".to_owned(),
             alternative_names: Vec::new(),
             kind: Some("ethernet".to_owned()),
+            controller: None,
             mtu: Some(1500),
             hardware_address: Some("02:00:00:00:00:01".to_owned()),
             permanent_mac: Some("02:00:00:00:00:01".to_owned()),
@@ -597,6 +601,7 @@ fn wifi_connect_builds_a_valid_persisted_profile() {
             name: "wlan0".to_owned(),
             alternative_names: Vec::new(),
             kind: Some("wifi".to_owned()),
+            controller: None,
             mtu: Some(1500),
             hardware_address: Some("02:00:00:00:00:01".to_owned()),
             permanent_mac: Some("02:00:00:00:00:01".to_owned()),

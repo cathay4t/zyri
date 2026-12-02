@@ -22,6 +22,8 @@ use std::{
 
 #[cfg(feature = "dns-cache")]
 use zyri::DnsCacheDesired;
+#[cfg(feature = "core-network")]
+use zyri::ErrorCause;
 #[cfg(all(feature = "dns-cache", not(feature = "core-network")))]
 use zyri::LinkSelector;
 #[cfg(feature = "core-network")]
@@ -31,9 +33,10 @@ use zyri::engine::{
     TransactionAdapter, TransactionHooks, classify_profile, dhcp4_network_key,
     dhcp4_session_identity, dhcp6_iaid, dhcp6_kernel_state,
     dhcp6_onlink_prefixes, dhcp6_session_identity, execute_plan, plan_apply,
-    plan_boot_rules, plan_carrier_activation, plan_dhcp4_lease,
-    plan_ipv6_kernel_state, plan_profile_restore, ra_kernel_state,
-    ra_session_identity, resolve_profile,
+    plan_boot_rules, plan_carrier_activation, plan_controller_phase,
+    plan_dhcp4_lease, plan_ipv6_kernel_state, plan_profile_restore,
+    plan_virtual_link_phase, ra_kernel_state, ra_session_identity,
+    resolve_profile,
 };
 #[cfg(all(feature = "wifi", feature = "core-network"))]
 use zyri::{
@@ -905,7 +908,7 @@ impl ConfigurationService {
     ) -> Result<(), Error> {
         context.stage("prepare")?;
         context.check_active("prepare")?;
-        let observed = self
+        let mut observed = self
             .fresh(context.deadline())
             .map_err(|error| with_job(error, context.id()))?;
         let (base_revision, previous) = self.show();
@@ -915,15 +918,6 @@ impl ConfigurationService {
             "apply_start",
             &[("job_id", &job_id), ("revision", &base_revision_text)],
         );
-        let merged = MergedNetworkState::new(
-            desired.clone(),
-            previous.clone(),
-            observed.clone(),
-        )
-        .map_err(|error| with_job(error, context.id()))?;
-        let plan = merged
-            .plan()
-            .map_err(|error| with_job(error, context.id()))?;
         let transaction_id = context.id().get();
         let journal_transaction = previous.as_ref() != Some(desired);
         if journal_transaction {
@@ -931,12 +925,103 @@ impl ConfigurationService {
                 .begin_transaction(transaction_id, base_revision, desired)
                 .map_err(|error| with_job(error, context.id()))?;
         }
+        let mut compensation = Vec::new();
+        let link_plan = match plan_virtual_link_phase(
+            desired,
+            previous.as_ref(),
+            &observed,
+        ) {
+            Ok(plan) => plan,
+            Err(error) => {
+                if journal_transaction {
+                    let _ = self.persistence.finish_transaction(transaction_id);
+                }
+                return Err(with_job(error, context.id()));
+            }
+        };
+        if !link_plan.is_empty() {
+            if let Err(error) = self.execute_aux_plan(context, &link_plan) {
+                if journal_transaction {
+                    let _ = self.persistence.finish_transaction(transaction_id);
+                }
+                return Err(with_job(error, context.id()));
+            }
+            compensation.push(link_plan);
+            observed = match self.reobserve_after_link_change(context) {
+                Ok(observed) => observed,
+                Err(error) => {
+                    let _ = self.compensate_plans(context, &compensation);
+                    if journal_transaction {
+                        let _ =
+                            self.persistence.finish_transaction(transaction_id);
+                    }
+                    return Err(with_job(error, context.id()));
+                }
+            };
+        }
+        let controller_plan = match plan_controller_phase(desired, &observed) {
+            Ok(plan) => plan,
+            Err(error) => {
+                let _ = self.compensate_plans(context, &compensation);
+                if journal_transaction {
+                    let _ = self.persistence.finish_transaction(transaction_id);
+                }
+                return Err(with_job(error, context.id()));
+            }
+        };
+        if !controller_plan.is_empty() {
+            if let Err(error) = self.execute_aux_plan(context, &controller_plan)
+            {
+                let _ = self.compensate_plans(context, &compensation);
+                if journal_transaction {
+                    let _ = self.persistence.finish_transaction(transaction_id);
+                }
+                return Err(with_job(error, context.id()));
+            }
+            compensation.push(controller_plan);
+            observed = match self.reobserve_after_link_change(context) {
+                Ok(observed) => observed,
+                Err(error) => {
+                    let _ = self.compensate_plans(context, &compensation);
+                    if journal_transaction {
+                        let _ =
+                            self.persistence.finish_transaction(transaction_id);
+                    }
+                    return Err(with_job(error, context.id()));
+                }
+            };
+        }
+        let merged = match MergedNetworkState::new(
+            desired.clone(),
+            previous.clone(),
+            observed.clone(),
+        ) {
+            Ok(merged) => merged,
+            Err(error) => {
+                let _ = self.compensate_plans(context, &compensation);
+                if journal_transaction {
+                    let _ = self.persistence.finish_transaction(transaction_id);
+                }
+                return Err(with_job(error, context.id()));
+            }
+        };
+        let plan = match merged.plan() {
+            Ok(plan) => plan,
+            Err(error) => {
+                let _ = self.compensate_plans(context, &compensation);
+                if journal_transaction {
+                    let _ = self.persistence.finish_transaction(transaction_id);
+                }
+                return Err(with_job(error, context.id()));
+            }
+        };
         #[cfg(feature = "dns-cache")]
         let dns_rollback = match self
             .prepare_dns(Some(desired), Some(&observed))
         {
             Ok(rollback) => rollback,
             Err(error) => {
+                let _ = self.compensate_plans(context, &compensation);
                 if journal_transaction {
                     let _ = self.persistence.finish_transaction(transaction_id);
                 }
@@ -948,12 +1033,17 @@ impl ConfigurationService {
             executor: &self.executor,
         };
         let hooks = JobHooks { context };
-        let result =
+        let mut result =
             execute_plan(&plan, &adapter, &self.leases, &hooks, || {
                 self.commit_apply(base_revision, desired, transaction_id)
             })
             .map(|_| ())
             .map_err(|error| with_job(error, context.id()));
+        if result.is_err()
+            && let Err(error) = self.compensate_plans(context, &compensation)
+        {
+            result = Err(error);
+        }
         #[cfg(feature = "dns-cache")]
         if result.is_err() {
             self.rollback_dns(dns_rollback);
@@ -987,6 +1077,77 @@ impl ConfigurationService {
             let _ = self.reconcile_wifi_desired(desired, &observed);
         }
         result
+    }
+
+    #[cfg(feature = "core-network")]
+    fn execute_aux_plan(
+        &self,
+        context: &JobContext,
+        plan: &Plan,
+    ) -> Result<(), Error> {
+        let adapter = HostAdapter {
+            observation: &self.observation,
+            executor: &self.executor,
+        };
+        execute_plan(
+            plan,
+            &adapter,
+            &self.leases,
+            &JobContextHooks { context },
+            || Ok(()),
+        )
+        .map(|_| ())
+    }
+
+    #[cfg(feature = "core-network")]
+    fn reobserve_after_link_change(
+        &self,
+        context: &JobContext,
+    ) -> Result<ObservedSnapshot, Error> {
+        context.check_active("verify")?;
+        let mut snapshot = self.fresh(context.deadline())?;
+        self.overlay_wifi(&mut snapshot);
+        Ok(snapshot)
+    }
+
+    #[cfg(feature = "core-network")]
+    fn compensate_plans(
+        &self,
+        context: &JobContext,
+        plans: &[Plan],
+    ) -> Result<(), Error> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut failures = Vec::new();
+        for plan in plans.iter().rev() {
+            for operation in plan.inverse() {
+                if let Err(error) = self.executor.execute(&operation, deadline)
+                {
+                    failures.push(error);
+                }
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::new(
+                ErrorCode::StateCorrupt,
+                "apply failed and virtual-link compensation also failed",
+                Retryability::AfterExternalChange,
+            )
+            .with_context(
+                ErrorContext::default()
+                    .with_operation("rollback")
+                    .with_profile("virtual-links")
+                    .with_job_id(context.id().to_string()),
+            )
+            .with_cause(ErrorCause::new(
+                failures
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            )))
+        }
     }
 
     #[cfg(feature = "core-network")]
@@ -5022,6 +5183,7 @@ fn link_placeholder_for(link: LinkId, network_key: &str) -> ObservedLink {
         name: format!("if{}", link.ifindex),
         alternative_names: Vec::new(),
         kind: None,
+        controller: None,
         mtu: None,
         hardware_address: None,
         permanent_mac: None,
@@ -5136,6 +5298,30 @@ impl TransactionAdapter for HostAdapter<'_> {
         }
         let (snapshot, _) = self.observation.fresh(remaining)?;
         Ok(snapshot)
+    }
+}
+
+#[cfg(feature = "core-network")]
+struct JobContextHooks<'a> {
+    context: &'a JobContext,
+}
+
+#[cfg(feature = "core-network")]
+impl TransactionHooks for JobContextHooks<'_> {
+    fn stage(&self, stage: &str) -> Result<(), Error> {
+        self.context.stage(stage)
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.context.is_cancelled()
+    }
+
+    fn deadline(&self) -> Instant {
+        self.context.deadline()
+    }
+
+    fn owner(&self) -> u64 {
+        self.context.id().get()
     }
 }
 

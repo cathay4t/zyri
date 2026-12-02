@@ -43,6 +43,9 @@ pub struct NetworkState {
     /// Wi-Fi control policy attached to Wi-Fi interface profiles.
     #[serde(default)]
     pub wifi: Vec<WifiDesired>,
+    /// Optional virtual-link configuration keyed by interface profile ID.
+    #[serde(default)]
+    pub virtual_links: Vec<crate::VirtualLinkDesired>,
     #[serde(default)]
     pub routes: Vec<StaticRoute>,
     #[serde(default)]
@@ -63,6 +66,7 @@ impl NetworkState {
             version: NETWORK_STATE_VERSION,
             profiles: Vec::new(),
             wifi: Vec::new(),
+            virtual_links: Vec::new(),
             routes: Vec::new(),
             rules: Vec::new(),
             resolver: None,
@@ -157,6 +161,7 @@ impl NetworkState {
                 )));
             }
         }
+        crate::virtual_link::validate_virtual_links(self)?;
 
         let mut routes = HashSet::new();
         for route in &self.routes {
@@ -246,6 +251,14 @@ pub enum InterfaceKind {
     Ethernet,
     /// Wi-Fi station link whose layer-3 work is gated on association.
     Wifi,
+    /// Linux dummy link.
+    Dummy,
+    /// Local end of a veth pair.
+    Veth,
+    /// Linux bridge controller.
+    Bridge,
+    /// Linux bonding controller.
+    Bond,
 }
 
 /// One logical interface profile.

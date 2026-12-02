@@ -11,7 +11,7 @@ use zyri::{
 };
 
 use super::{NetworkState, network_state_to_yaml};
-use crate::WifiStatus;
+use crate::{NetworkBondMode, NetworkInterfaceType, WifiStatus};
 
 #[test]
 fn running_state_uses_nipart_schema_names() {
@@ -27,6 +27,7 @@ fn running_state_uses_nipart_schema_names() {
             name: "eth0".to_owned(),
             alternative_names: Vec::new(),
             kind: Some("ethernet".to_owned()),
+            controller: None,
             mtu: Some(1500),
             hardware_address: Some("02:00:00:00:00:01".to_owned()),
             permanent_mac: Some("02:00:00:00:00:01".to_owned()),
@@ -119,6 +120,7 @@ fn network_state_round_trips_through_nipart_yaml() {
             ipv6: None,
         }],
         wifi: Vec::new(),
+        virtual_links: Vec::new(),
         routes: vec![StaticRoute {
             profile: "loopback".to_owned(),
             destination: Some(destination),
@@ -174,6 +176,7 @@ fn wifi_secrets_round_trip_with_auth_type_and_priority_order() {
             dhcp4: None,
             ipv6: None,
         }],
+        virtual_links: Vec::new(),
         wifi: vec![WifiDesired {
             profile: "wlan".to_owned(),
             enabled: true,
@@ -238,4 +241,87 @@ fn wifi_secrets_round_trip_with_auth_type_and_priority_order() {
     assert_eq!(wifi.networks[0].bssid.as_deref(), Some("02:00:00:00:00:01"));
     assert_eq!(wifi.networks[1].security, WifiSecurity::Wpa3Psk);
     assert_eq!(wifi.networks[1].password.as_deref(), Some("office secret"));
+}
+
+#[test]
+fn virtual_l2_interfaces_round_trip_through_nipart_schema() {
+    let yaml = r#"
+version: 1
+interfaces:
+- name: br0
+  type: linux-bridge
+  state: up
+  bridge:
+    ports:
+    - name: br-port
+    options:
+      stp:
+        enabled: true
+- name: br-port
+  type: dummy
+  state: up
+- name: bond0
+  type: bond
+  state: up
+  bond:
+    mode: active-backup
+    ports:
+    - name: bond-port
+    options:
+      miimon: 100
+- name: bond-port
+  type: dummy
+  state: up
+- name: veth0
+  type: veth
+  state: up
+  veth:
+    peer: veth1
+"#;
+    let parsed: NetworkState =
+        crate::from_yaml(yaml.as_bytes()).expect("parse");
+    let desired = parsed.to_network_state(None).expect("convert desired");
+    assert_eq!(desired.virtual_links.len(), 5);
+    assert!(desired.virtual_links.iter().any(|link| {
+        matches!(
+            &link.config,
+            zyri::VirtualLinkConfig::Bridge { ports, options }
+                if ports == &vec!["br-port".to_owned()] && options.stp
+        )
+    }));
+    assert!(desired.virtual_links.iter().any(|link| {
+        matches!(
+            &link.config,
+            zyri::VirtualLinkConfig::Bond { ports, mode, options }
+                if ports == &vec!["bond-port".to_owned()]
+                    && *mode == zyri::BondMode::ActiveBackup
+                    && options.miimon == Some(100)
+        )
+    }));
+
+    let public = NetworkState::from_network_state(&desired);
+    let bridge = public
+        .interfaces
+        .iter()
+        .find(|interface| interface.name == "br0")
+        .expect("bridge output");
+    assert_eq!(bridge.iface_type, NetworkInterfaceType::LinuxBridge);
+    assert_eq!(
+        bridge
+            .bridge
+            .as_ref()
+            .and_then(|bridge| bridge.ports.as_ref())
+            .map(|ports| ports[0].name.as_str()),
+        Some("br-port")
+    );
+    let bond = public
+        .interfaces
+        .iter()
+        .find(|interface| interface.name == "bond0")
+        .expect("bond output");
+    assert_eq!(bond.iface_type, NetworkInterfaceType::Bond);
+    assert_eq!(
+        bond.bond.as_ref().and_then(|bond| bond.mode),
+        Some(NetworkBondMode::ActiveBackup)
+    );
 }

@@ -797,7 +797,7 @@ execution priority; detailed sections below remain ordered by ID.
 | P0 | M12 | UDP/TCP DNS cache | M11 | Complete |
 | P0 | M16 | Core feature isolation and embedded builds | M08-M12 | Complete |
 | P0 | M17 | Core release hardening and privilege reduction | M16 | Complete |
-| P1 | M06 | Virtual L2 interfaces | M04, M05 | Planned |
+| P1 | M06 | Virtual L2 interfaces | M04, M05 | Complete |
 | P1 | M07 | Virtual L3, tunnels, and WireGuard | M06 | Planned |
 | P1 | M13 | Open vSwitch | M06, M07 | Planned |
 | P1 | M14 | MACsec and MKA | M07 | Planned |
@@ -2436,6 +2436,63 @@ python3 scripts/soak.py --duration 60
 python3 scripts/check_binary_layout.py
 rustup run stable make check
 ```
+
+### M06 - Virtual L2 Interfaces (2026-12-02)
+
+Implemented outcomes:
+
+- Added dummy, veth, Linux bridge, and bond profiles plus nipart-compatible
+  YAML sections for `veth`, `bridge`, and `bond`.
+- Added virtual-link validation for missing ports, duplicate ownership,
+  self-reference, dependency cycles, invalid names, bond options, and
+  bridge options. Validation runs before any job or kernel mutation.
+- Added topological creation ordering so port links are created before
+  their controllers.
+- Added reversible create, delete, and controller-attach operations to the
+  common planner and rtnetlink executor. Removed profiles delete their
+  virtual links, and removed controller ports are detached.
+- Added `virtual-l2` as an independent build feature. It implies core
+  network support and removes virtual-link schema and execution when
+  disabled.
+- Extended observed links with their current controller identity. Link-kind
+  discovery now uses netlink link info before falling back to sysfs, and
+  link incarnation identity remains stable for virtual links that change
+  MAC addresses as bridge ports are attached.
+- Apply now performs virtual-link creation and controller reconciliation
+  before layer-3 planning, then re-observes and applies the normal
+  transaction. Later-phase failures compensate controller and link changes.
+- Extended status and running-state output to expose bridge and bond ports
+  from the observed controller graph.
+
+Important deviations:
+
+- Virtual-link graph phases use one namespace-level lease because a link
+  that does not exist yet has no `LinkId`. Layer-3 resources remain leased
+  per live link.
+- Bridge and bond option updates are applied by controlled recreation. This
+  keeps rollback deterministic and is the same path used for bond mode and
+  veth peer changes.
+- Supported bond options are `miimon`, `updelay`, `downdelay`,
+  `min_links`, and `use_carrier`. Other kernel bond options remain future
+  work.
+- Virtual links do not wait for udev readiness because Zyri owns their
+  creation. Physical and Wi-Fi links retain the existing udev gate.
+
+Relevant tests and how to rerun them:
+
+```console
+cd /home/fge/Source/zyri
+cargo test -p zyri virtual_link
+cargo test -p zyri-ipc virtual_l2_interfaces_round_trip
+cargo test -p zyri-netconf --test virtual_links_live
+cargo test -p zyri-daemon --test virtual_links
+rustup run stable make check
+```
+
+The live tests create dummy, veth, bridge, and bond interfaces in a private
+network namespace, attach and detach bridge and bond ports, and verify
+removal. The daemon test applies the nipart schema end to end and verifies
+that applying an empty state removes the managed links.
 
 ## First Release Scope
 

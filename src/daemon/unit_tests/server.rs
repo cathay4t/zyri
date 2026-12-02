@@ -23,6 +23,7 @@ static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 fn non_root_show_config_redacts_wifi_passphrases() {
     let desired = NetworkState {
         version: NETWORK_STATE_VERSION,
+        virtual_links: Vec::new(),
         profiles: vec![InterfaceProfile {
             id: "wlan".to_owned(),
             selector: LinkSelector::Name("wlan0".to_owned()),

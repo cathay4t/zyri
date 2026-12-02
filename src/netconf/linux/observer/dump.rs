@@ -14,7 +14,7 @@ use rtnetlink::{
     packet_route::{
         AddressFamily,
         address::{AddressAttribute, AddressMessage, AddressScope},
-        link::{LinkAttribute, LinkFlags, LinkMessage, Prop, State},
+        link::{LinkAttribute, LinkFlags, LinkInfo, LinkMessage, Prop, State},
         route::{
             RouteAddress, RouteAttribute, RouteMessage, RouteScope, RouteType,
             RouteVia,
@@ -198,6 +198,7 @@ async fn read_links(
 ) -> Result<(Vec<ObservedLink>, HashMap<u32, LinkId>), Error> {
     let mut stream = handle.link().get().execute();
     let mut links = Vec::new();
+    let mut controller_indices = Vec::new();
     let mut ids = HashMap::new();
     let mut present = Vec::new();
     while let Some(message) = stream
@@ -234,6 +235,7 @@ async fn read_links(
         let resolved = tracker.resolve(index, &identity);
         let id =
             LinkId::new(shared.network_namespace, index, resolved.incarnation);
+        controller_indices.push(link_controller(&message));
         let udev_probe = udev::probe(&name, udev_available);
         if let Some(message) = udev_probe.warning {
             push_warning(
@@ -248,7 +250,8 @@ async fn read_links(
             id,
             name: name.clone(),
             alternative_names: link_alternative_names(&message),
-            kind: link_kind(&name),
+            kind: link_kind(&name, &message),
+            controller: None,
             mtu: link_mtu(&message),
             hardware_address,
             permanent_mac,
@@ -276,6 +279,9 @@ async fn read_links(
                 "link contains unsupported attributes",
             );
         }
+    }
+    for (link, controller) in links.iter_mut().zip(controller_indices) {
+        link.controller = controller.and_then(|index| ids.get(&index).copied());
     }
     tracker.finish_load(&present);
     Ok((links, ids))
@@ -704,6 +710,16 @@ fn link_carrier(message: &LinkMessage) -> bool {
             .any(|attribute| matches!(attribute, LinkAttribute::Carrier(true)))
 }
 
+fn link_controller(message: &LinkMessage) -> Option<u32> {
+    message.attributes.iter().find_map(|attribute| {
+        if let LinkAttribute::Controller(index) = attribute {
+            Some(*index)
+        } else {
+            None
+        }
+    })
+}
+
 fn link_oper_state(message: &LinkMessage) -> String {
     message
         .attributes
@@ -725,9 +741,8 @@ fn link_identity(
 ) -> String {
     if let Some(path) = sysfs_path {
         format!("sysfs:{path}")
-    } else if let Some(mac) = permanent_mac {
-        format!("mac:{}", mac.to_ascii_lowercase())
     } else {
+        let _ = permanent_mac;
         format!("name:{name}")
     }
 }
@@ -739,7 +754,19 @@ fn sysfs_link_path(name: &str) -> Option<String> {
         .map(|path| path.display().to_string())
 }
 
-fn link_kind(name: &str) -> Option<String> {
+fn link_kind(name: &str, message: &LinkMessage) -> Option<String> {
+    if let Some(kind) = message.attributes.iter().find_map(|attribute| {
+        if let LinkAttribute::LinkInfo(infos) = attribute
+            && let Some(LinkInfo::Kind(kind)) =
+                infos.iter().find(|info| matches!(info, LinkInfo::Kind(_)))
+        {
+            Some(kind.to_string())
+        } else {
+            None
+        }
+    }) {
+        return Some(kind);
+    }
     let uevent = fs::read_to_string(
         Path::new("/sys/class/net").join(name).join("uevent"),
     )

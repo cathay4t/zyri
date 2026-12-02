@@ -18,6 +18,7 @@ fn link(incarnation: u64, carrier: bool) -> ObservedLink {
         name: "eth0".to_owned(),
         alternative_names: Vec::new(),
         kind: Some("ethernet".to_owned()),
+        controller: None,
         mtu: Some(1500),
         hardware_address: Some("02:00:00:00:00:01".to_owned()),
         permanent_mac: Some("02:00:00:00:00:01".to_owned()),
@@ -41,6 +42,7 @@ fn desired() -> NetworkState {
     NetworkState {
         version: NETWORK_STATE_VERSION,
         wifi: Vec::new(),
+        virtual_links: Vec::new(),
         profiles: vec![InterfaceProfile {
             id: "lan".to_owned(),
             selector: LinkSelector::Name("eth0".to_owned()),

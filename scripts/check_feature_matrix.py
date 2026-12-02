@@ -14,6 +14,8 @@ ROOT = Path(__file__).resolve().parent.parent
 CARGO = os.environ.get("CARGO", "cargo")
 FEATURES = [
     "core-network",
+    "virtual-l2",
+    "virtual-l3",
     "wifi",
     "dns-cache",
     "ovs",
@@ -22,6 +24,8 @@ FEATURES = [
 ]
 FEATURE_DEPENDENCIES = {
     "core-network": ["dep:zyri-netconf", "zyri-netconf/core-network"],
+    "virtual-l2": ["core-network", "zyri-netconf/virtual-l2"],
+    "virtual-l3": ["core-network", "zyri-netconf/virtual-l3"],
     "wifi": ["dep:zyri-netconf", "zyri-netconf/wifi"],
     "dns-cache": ["dep:zyri-netconf", "zyri-netconf/dns-cache"],
     "ovs": ["dep:zyri-netconf", "zyri-netconf/ovs"],
@@ -194,7 +198,8 @@ def validate_runtime_contracts():
         == (
             f"zyrid {PACKAGE_VERSION} "
             "(protocol 1, model 1; "
-            "core-network,wifi,dns-cache,ovs,macsec,ipsec)"
+            "core-network,virtual-l2,virtual-l3,wifi,dns-cache,ovs,macsec,"
+            "ipsec)"
         ),
         f"unexpected default zyrid output: {default_daemon!r}",
     )
@@ -427,6 +432,8 @@ def validate_end_to_end_commands(data):
                 capabilities["capabilities"]["features"]
                 == [
                     "core-network",
+                    "virtual-l2",
+                    "virtual-l3",
                     "wifi",
                     "dns-cache",
                     "ovs",
@@ -437,7 +444,20 @@ def validate_end_to_end_commands(data):
             )
             require(
                 capabilities["capabilities"]["interface_types"]
-                == ["loopback", "ethernet", "wifi"],
+                == [
+                    "loopback",
+                    "ethernet",
+                    "dummy",
+                    "veth",
+                    "bridge",
+                    "bond",
+                    "vlan",
+                    "ipvlan",
+                    "vrf",
+                    "vxlan",
+                    "wireguard",
+                    "wifi",
+                ],
                 "daemon did not report compiled interface types",
             )
             profiles = capabilities["capabilities"]["build_profiles"]

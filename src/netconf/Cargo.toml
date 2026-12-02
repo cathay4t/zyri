@@ -23,6 +23,8 @@ core-network = [
   "dep:tokio",
   "dep:udev",
 ]
+virtual-l2 = ["core-network"]
+virtual-l3 = ["core-network"]
 wifi = ["dep:shuli-wifi", "dep:tokio"]
 dns-cache = ["dep:libc", "dep:rmsd_yaml", "dep:serde", "dep:socket2"]
 ovs = []

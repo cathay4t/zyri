@@ -24,13 +24,15 @@ mod wifi_scan;
 
 pub use client::Client;
 pub use network_state::{
-    NETWORK_STATE_VERSION, NetworkAddressFamily, NetworkDnsClient,
-    NetworkDnsResolver, NetworkInterface, NetworkInterfaceState,
-    NetworkInterfaceType, NetworkIpAddr, NetworkIpv4, NetworkIpv6,
-    NetworkLinkState, NetworkRoute, NetworkRouteRule, NetworkRouteRuleAction,
-    NetworkRouteRules, NetworkRouteType, NetworkRoutes, NetworkState,
-    NetworkWifiAuthType, NetworkWifiConfig, NetworkWifiState,
-    network_state_to_yaml, wifi_signal_percent,
+    NETWORK_STATE_VERSION, NetworkAddressFamily, NetworkBondConfig,
+    NetworkBondMode, NetworkBondOptions, NetworkBondPort, NetworkBridgeConfig,
+    NetworkBridgeOptions, NetworkBridgePort, NetworkBridgeStpOptions,
+    NetworkDnsClient, NetworkDnsResolver, NetworkInterface,
+    NetworkInterfaceState, NetworkInterfaceType, NetworkIpAddr, NetworkIpv4,
+    NetworkIpv6, NetworkLinkState, NetworkRoute, NetworkRouteRule,
+    NetworkRouteRuleAction, NetworkRouteRules, NetworkRouteType, NetworkRoutes,
+    NetworkState, NetworkVethConfig, NetworkWifiAuthType, NetworkWifiConfig,
+    NetworkWifiState, network_state_to_yaml, wifi_signal_percent,
 };
 pub use wifi_scan::{
     WifiAuthType, WifiAuthTypeDetailed, WifiScanResult, format_wifi_scan_table,

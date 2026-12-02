@@ -266,6 +266,7 @@ fn observed_link() -> ObservedLink {
         name: CLIENT.to_owned(),
         alternative_names: Vec::new(),
         kind: Some("ethernet".to_owned()),
+        controller: None,
         mtu: Some(1500),
         hardware_address: Some("02:00:00:00:08:01".to_owned()),
         permanent_mac: Some("02:00:00:00:08:01".to_owned()),

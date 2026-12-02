@@ -32,6 +32,50 @@ pub fn interface_capabilities(features: &[String]) -> Vec<InterfaceCapability> {
             feature: "core-network",
         },
     ];
+    if features.iter().any(|feature| feature == "virtual-l2") {
+        capabilities.extend([
+            InterfaceCapability {
+                name: "dummy",
+                feature: "virtual-l2",
+            },
+            InterfaceCapability {
+                name: "veth",
+                feature: "virtual-l2",
+            },
+            InterfaceCapability {
+                name: "bridge",
+                feature: "virtual-l2",
+            },
+            InterfaceCapability {
+                name: "bond",
+                feature: "virtual-l2",
+            },
+        ]);
+    }
+    if features.iter().any(|feature| feature == "virtual-l3") {
+        capabilities.extend([
+            InterfaceCapability {
+                name: "vlan",
+                feature: "virtual-l3",
+            },
+            InterfaceCapability {
+                name: "ipvlan",
+                feature: "virtual-l3",
+            },
+            InterfaceCapability {
+                name: "vrf",
+                feature: "virtual-l3",
+            },
+            InterfaceCapability {
+                name: "vxlan",
+                feature: "virtual-l3",
+            },
+            InterfaceCapability {
+                name: "wireguard",
+                feature: "virtual-l3",
+            },
+        ]);
+    }
     if features.iter().any(|feature| feature == "wifi") {
         capabilities.push(InterfaceCapability {
             name: "wifi",
@@ -49,11 +93,22 @@ pub fn build_profiles() -> Vec<BuildProfile> {
         ("embedded-wifi", &["core-network", "wifi"][..]),
         ("embedded-router", &["core-network", "dns-cache"][..]),
         ("laptop", &["core-network", "wifi", "dns-cache"][..]),
-        ("server", &["core-network", "wifi", "dns-cache"][..]),
+        (
+            "server",
+            &[
+                "core-network",
+                "virtual-l2",
+                "virtual-l3",
+                "wifi",
+                "dns-cache",
+            ][..],
+        ),
         (
             "full",
             &[
                 "core-network",
+                "virtual-l2",
+                "virtual-l3",
                 "wifi",
                 "dns-cache",
                 "ovs",
@@ -157,7 +212,24 @@ pub fn validate_configuration(
                     Some(&profile.id),
                 )?;
             }
+            InterfaceKind::Dummy
+            | InterfaceKind::Veth
+            | InterfaceKind::Bridge
+            | InterfaceKind::Bond => {
+                require(
+                    "virtual-l2",
+                    "virtual L2 interfaces require the virtual-l2 feature",
+                    Some(&profile.id),
+                )?;
+            }
         }
+    }
+    if !desired.virtual_links.is_empty() {
+        require(
+            "virtual-l2",
+            "virtual links require the virtual-l2 feature",
+            None,
+        )?;
     }
     if !desired.wifi.is_empty() {
         require(

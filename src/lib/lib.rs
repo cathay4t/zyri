@@ -10,6 +10,7 @@ mod ipv6;
 mod network_state;
 mod observed;
 mod resolver;
+mod virtual_link;
 mod wifi;
 
 pub mod engine;
@@ -53,6 +54,9 @@ pub use resolver::{
     ResolverSource, ResolverStatus, ipv6_resolver_address,
 };
 use serde::{Deserialize, Serialize};
+pub use virtual_link::{
+    BondMode, BondOptions, BridgeOptions, VirtualLinkConfig, VirtualLinkDesired,
+};
 pub use wifi::{
     REDACTED_WIFI_SECRET, WIFI_DEFAULT_ROAM_THRESHOLD_DBM, WifiDesired,
     WifiLinkState, WifiObserved, WifiProfile, WifiRfkillState, WifiSecurity,

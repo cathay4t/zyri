@@ -80,6 +80,7 @@ fn open_with_config(
 fn wifi_desired() -> NetworkState {
     NetworkState {
         version: NETWORK_STATE_VERSION,
+        virtual_links: Vec::new(),
         profiles: vec![InterfaceProfile {
             id: "wlan".to_owned(),
             selector: LinkSelector::Name("wlan0".to_owned()),

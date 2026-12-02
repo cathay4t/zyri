@@ -15,6 +15,7 @@ fn observed_link() -> ObservedLink {
         name: "eth0".to_owned(),
         alternative_names: vec!["lan0".to_owned()],
         kind: Some("ethernet".to_owned()),
+        controller: None,
         mtu: Some(1500),
         hardware_address: Some("aa:bb:cc:dd:ee:ff".to_owned()),
         permanent_mac: Some("AA-BB-CC-DD-EE-FF".to_owned()),

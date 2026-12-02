@@ -12,8 +12,10 @@ const PACKAGES: [&str; 5] = [
     "zyri-netconf",
 ];
 
-const FEATURES: [&str; 6] = [
+const FEATURES: [&str; 8] = [
     "core-network",
+    "virtual-l2",
+    "virtual-l3",
     "wifi",
     "dns-cache",
     "ovs",
@@ -21,7 +23,7 @@ const FEATURES: [&str; 6] = [
     "ipsec",
 ];
 
-const FEATURE_KEYS: [&str; 8] = [
+const FEATURE_KEYS: [&str; 10] = [
     "core-network",
     "default",
     "dns-cache",
@@ -29,6 +31,8 @@ const FEATURE_KEYS: [&str; 8] = [
     "ipsec",
     "macsec",
     "ovs",
+    "virtual-l2",
+    "virtual-l3",
     "wifi",
 ];
 
@@ -132,6 +136,14 @@ fn daemon_feature_contract_is_complete() {
     assert_eq!(
         daemon["features"]["core-network"],
         json!(["dep:zyri-netconf", "zyri-netconf/core-network"])
+    );
+    assert_eq!(
+        daemon["features"]["virtual-l2"],
+        json!(["core-network", "zyri-netconf/virtual-l2"])
+    );
+    assert_eq!(
+        daemon["features"]["virtual-l3"],
+        json!(["core-network", "zyri-netconf/virtual-l3"])
     );
     assert_eq!(
         daemon["features"]["wifi"],

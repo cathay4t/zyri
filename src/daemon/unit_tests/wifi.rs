@@ -27,6 +27,7 @@ fn profile() -> InterfaceProfile {
 fn desired() -> NetworkState {
     NetworkState {
         version: NETWORK_STATE_VERSION,
+        virtual_links: Vec::new(),
         profiles: vec![profile()],
         wifi: vec![WifiDesired {
             profile: "wlan".to_owned(),
@@ -63,6 +64,7 @@ fn snapshot() -> ObservedSnapshot {
             name: "wlan0".to_owned(),
             alternative_names: Vec::new(),
             kind: Some("wlan".to_owned()),
+            controller: None,
             mtu: Some(1500),
             hardware_address: Some("02:00:00:00:00:01".to_owned()),
             permanent_mac: Some("02:00:00:00:00:01".to_owned()),

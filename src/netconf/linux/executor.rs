@@ -7,8 +7,10 @@ use std::{
     time::Instant,
 };
 
+use futures_util::TryStreamExt;
 use rtnetlink::{
-    AddressMessageBuilder, LinkUnspec, RouteMessageBuilder, new_connection,
+    AddressMessageBuilder, LinkBond, LinkBridge, LinkDummy, LinkUnspec,
+    LinkVeth, RouteMessageBuilder, new_connection,
     packet_route::{
         AddressFamily,
         address::{AddressAttribute, AddressMessage, CacheInfo},
@@ -24,7 +26,7 @@ use zyri::{
     Retryability,
     engine::{
         ManagedAddress, ManagedRoute, ManagedRouteProtocol, ManagedRule,
-        NetworkOperation,
+        ManagedVirtualLink, NetworkOperation,
     },
     parse_mac_address,
 };
@@ -177,6 +179,46 @@ async fn execute_with_handle(
                 .map_err(netlink_error)
                 .or_else(ignore_missing)
         }
+        NetworkOperation::CreateVirtualLink(link) => {
+            let message = virtual_link_message(link)?;
+            handle
+                .link()
+                .add(message)
+                .execute()
+                .await
+                .map_err(netlink_error)
+        }
+        NetworkOperation::DeleteVirtualLink(link) => {
+            let index = match link_index_by_name(handle, &link.name).await {
+                Ok(index) => index,
+                Err(error) if error.code() == ErrorCode::NotFound => {
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+            handle
+                .link()
+                .del_iface(index)
+                .execute()
+                .await
+                .map_err(netlink_error)
+                .or_else(ignore_missing)
+        }
+        NetworkOperation::SetController { port, controller } => {
+            let builder = LinkUnspec::new_with_index(port.ifindex);
+            let message = match controller {
+                Some(controller) => {
+                    builder.controller(controller.ifindex).build()
+                }
+                None => builder.nocontroller().build(),
+            };
+            handle
+                .link()
+                .change(message)
+                .execute()
+                .await
+                .map_err(netlink_error)
+        }
         NetworkOperation::AddRule(rule) => {
             let message = rule_message(rule);
             handle
@@ -196,6 +238,93 @@ async fn execute_with_handle(
                 .map_err(netlink_error)
                 .or_else(ignore_missing)
         }
+    }
+}
+
+fn virtual_link_message(
+    link: &ManagedVirtualLink,
+) -> Result<rtnetlink::packet_route::link::LinkMessage, Error> {
+    use rtnetlink::packet_route::link::{
+        BondMode as KernelBondMode, BridgeStpState,
+    };
+    use zyri::{BondMode, VirtualLinkConfig};
+
+    let message = match &link.config {
+        VirtualLinkConfig::Dummy => LinkDummy::new(&link.name).build(),
+        VirtualLinkConfig::Veth { peer } => {
+            LinkVeth::new(&link.name, peer).build()
+        }
+        VirtualLinkConfig::Bridge { options, .. } => {
+            let mut builder = LinkBridge::new(&link.name)
+                .stp_state(if options.stp {
+                    BridgeStpState::KernelStp
+                } else {
+                    BridgeStpState::Disabled
+                })
+                .vlan_filtering(options.vlan_filtering)
+                .mcast_snooping(options.multicast_snooping);
+            if let Some(value) = options.forward_delay {
+                builder = builder.forward_delay(value);
+            }
+            if let Some(value) = options.hello_time {
+                builder = builder.hello_time(value);
+            }
+            if let Some(value) = options.max_age {
+                builder = builder.max_age(value);
+            }
+            if let Some(value) = options.priority {
+                builder = builder.priority(value);
+            }
+            if let Some(value) = options.vlan_default_pvid {
+                builder = builder.vlan_default_pvid(value);
+            }
+            builder.build()
+        }
+        VirtualLinkConfig::Bond { mode, options, .. } => {
+            let mode = match mode {
+                BondMode::BalanceRr => KernelBondMode::BalanceRr,
+                BondMode::ActiveBackup => KernelBondMode::ActiveBackup,
+                BondMode::BalanceXor => KernelBondMode::BalanceXor,
+                BondMode::Broadcast => KernelBondMode::Broadcast,
+                BondMode::Lacp => KernelBondMode::Ieee8023Ad,
+                BondMode::BalanceTlb => KernelBondMode::BalanceTlb,
+                BondMode::BalanceAlb => KernelBondMode::BalanceAlb,
+            };
+            let mut builder = LinkBond::new(&link.name).mode(mode);
+            if options.use_carrier {
+                builder = builder.use_carrier(true);
+            }
+            if let Some(value) = options.miimon {
+                builder = builder.miimon(value);
+            }
+            if let Some(value) = options.updelay {
+                builder = builder.updelay(value);
+            }
+            if let Some(value) = options.downdelay {
+                builder = builder.downdelay(value);
+            }
+            if let Some(value) = options.min_links {
+                builder = builder.min_links(value);
+            }
+            builder.build()
+        }
+    };
+    Ok(message)
+}
+
+async fn link_index_by_name(
+    handle: &rtnetlink::Handle,
+    name: &str,
+) -> Result<u32, Error> {
+    let mut stream = handle.link().get().match_name(name.to_owned()).execute();
+    match stream.try_next().await {
+        Ok(Some(message)) => Ok(message.header.index),
+        Ok(None) => Err(Error::new(
+            ErrorCode::NotFound,
+            format!("link {name:?} does not exist"),
+            Retryability::Never,
+        )),
+        Err(error) => Err(netlink_error(error)),
     }
 }
 
@@ -364,6 +493,9 @@ fn validate_namespace(operation: &NetworkOperation) -> Result<(), Error> {
         | NetworkOperation::RemoveRoute(route) => route.link.network_namespace,
         NetworkOperation::AddRule(rule)
         | NetworkOperation::RemoveRule(rule) => rule.network_namespace,
+        NetworkOperation::CreateVirtualLink(link)
+        | NetworkOperation::DeleteVirtualLink(link) => link.network_namespace,
+        NetworkOperation::SetController { port, .. } => port.network_namespace,
     };
     let actual = current_namespace()?;
     if expected != actual {

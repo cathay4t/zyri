@@ -322,6 +322,9 @@ pub struct ObservedLink {
     pub name: String,
     pub alternative_names: Vec<String>,
     pub kind: Option<String>,
+    /// Controller link currently owning this port, when one is attached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller: Option<LinkId>,
     pub mtu: Option<u32>,
     pub hardware_address: Option<String>,
     pub permanent_mac: Option<String>,

@@ -344,6 +344,7 @@ fn configuration() -> NetworkState {
             .expect("destination");
     NetworkState {
         version: NETWORK_STATE_VERSION,
+        virtual_links: Vec::new(),
         wifi: Vec::new(),
         profiles: vec![InterfaceProfile {
             id: "loopback".to_owned(),
