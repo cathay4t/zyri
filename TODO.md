@@ -11,5 +11,3 @@
       netlink communication, dhcp, wifi functions.
 - Do not use DesiredState, use nipart `NetworkState` and `MergedNetworkState`
   naming scheme. Reuse nipart code on this, instead of coding from scratch.
-- The saved config should be stored as /etc/zyri/applied.yml and
-  /etc/zyri/applied.secrets.yml mimicing what nipart

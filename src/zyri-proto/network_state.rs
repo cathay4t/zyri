@@ -231,11 +231,19 @@ fn wifi_cfg_profile(
     if let Some(base) =
         wifi.base_iface.as_deref().filter(|value| !value.is_empty())
     {
-        let selector = profiles
-            .get(base)
-            .map(|profile| profile.selector.clone())
-            .unwrap_or_else(|| LinkSelector::Name(base.to_owned()));
-        return Ok((base.to_owned(), selector));
+        if let Some((profile_id, profile)) = profiles.get_key_value(base) {
+            return Ok((profile_id.clone(), profile.selector.clone()));
+        }
+        if let Some(profile) = profiles.values().find(|profile| {
+            profile.id == base
+                || matches!(
+                    &profile.selector,
+                    LinkSelector::Name(name) if name == base
+                )
+        }) {
+            return Ok((profile.id.clone(), profile.selector.clone()));
+        }
+        return Ok((base.to_owned(), LinkSelector::Name(base.to_owned())));
     }
     if let Some((profile_id, profile)) = profiles
         .iter()
@@ -291,7 +299,8 @@ fn add_wifi_network(
                 enabled: true,
                 networks: Vec::new(),
             });
-    desired.enabled = true;
+    desired.enabled |=
+        !matches!(wifi.state, Some(NetworkWifiState::Disconnected));
     let priority = desired
         .networks
         .iter()
@@ -301,13 +310,22 @@ fn add_wifi_network(
         .unwrap_or(0)
         .saturating_add(1);
     desired.networks.retain(|network| network.ssid != wifi.ssid);
+    let security = match wifi.auth_type {
+        Some(NetworkWifiAuthType::Open) => WifiSecurity::Open,
+        Some(NetworkWifiAuthType::Wpa3Psk) => WifiSecurity::Wpa3Psk,
+        Some(NetworkWifiAuthType::Wpa2Psk)
+        | Some(NetworkWifiAuthType::Unknown)
+        | None => {
+            if wifi.password.is_some() {
+                WifiSecurity::Wpa2Psk
+            } else {
+                WifiSecurity::Open
+            }
+        }
+    };
     desired.networks.push(WifiProfile {
         ssid: wifi.ssid.clone(),
-        security: if wifi.password.is_some() {
-            WifiSecurity::Wpa2Psk
-        } else {
-            WifiSecurity::Open
-        },
+        security,
         password: wifi.password.clone(),
         priority,
         bssid: wifi.bssid.clone(),
@@ -959,29 +977,10 @@ impl NetworkState {
             .iter()
             .map(|wifi| (wifi.profile.as_str(), wifi))
             .collect::<BTreeMap<_, _>>();
+        let mut wifi_interfaces = Vec::new();
         for profile in &desired.profiles {
             let (name, kernel_iface_name, profile_name, identifier, mac) =
                 profile_identity(profile);
-            let wifi_desired = wifi.get(profile.id.as_str()).copied();
-            let primary = wifi_desired.and_then(|wifi| {
-                wifi.networks.iter().max_by_key(|network| network.priority)
-            });
-            let wifi_config = primary.map(|network| NetworkWifiConfig {
-                ssid: network.ssid.clone(),
-                state: None,
-                auth_type: None,
-                bssid: network.bssid.as_deref().map(str::to_ascii_uppercase),
-                password: network.password.clone(),
-                hidden: network.hidden,
-                base_iface: (profile.kind == InterfaceKind::Wifi)
-                    .then(|| name.clone()),
-                generation: None,
-                frequency_mhz: None,
-                rx_bitrate_mb: None,
-                tx_bitrate_mb: None,
-                signal_dbm: None,
-                signal_percent: None,
-            });
             interfaces.push(NetworkInterface {
                 name: name.clone(),
                 kernel_iface_name,
@@ -1006,15 +1005,13 @@ impl NetworkState {
                 permanent_mac_address: None,
                 ipv4: Some(ipv4_from_desired(profile)),
                 ipv6: Some(ipv6_from_desired(profile)),
-                wifi: wifi_config,
+                wifi: None,
             });
-            if let Some(wifi) = wifi_desired {
-                for network in wifi
-                    .networks
-                    .iter()
-                    .filter(|network| Some(*network) != primary)
-                {
-                    interfaces.push(NetworkInterface {
+            if let Some(wifi) = wifi.get(profile.id.as_str()) {
+                let mut networks = wifi.networks.iter().collect::<Vec<_>>();
+                networks.sort_by_key(|network| network.priority);
+                for network in networks {
+                    wifi_interfaces.push(NetworkInterface {
                         name: network.ssid.clone(),
                         kernel_iface_name: String::new(),
                         profile_name: None,
@@ -1036,8 +1033,17 @@ impl NetworkState {
                         ipv6: None,
                         wifi: Some(NetworkWifiConfig {
                             ssid: network.ssid.clone(),
-                            state: None,
-                            auth_type: None,
+                            state: (!wifi.enabled)
+                                .then_some(NetworkWifiState::Disconnected),
+                            auth_type: Some(match network.security {
+                                WifiSecurity::Open => NetworkWifiAuthType::Open,
+                                WifiSecurity::Wpa2Psk => {
+                                    NetworkWifiAuthType::Wpa2Psk
+                                }
+                                WifiSecurity::Wpa3Psk => {
+                                    NetworkWifiAuthType::Wpa3Psk
+                                }
+                            }),
                             bssid: network
                                 .bssid
                                 .as_deref()
@@ -1057,6 +1063,7 @@ impl NetworkState {
             }
         }
         interfaces.sort_by(|left, right| left.name.cmp(&right.name));
+        interfaces.extend(wifi_interfaces);
         let routes = desired
             .routes
             .iter()
@@ -1088,6 +1095,92 @@ impl NetworkState {
             dns_resolver,
             interfaces,
         }
+    }
+
+    /// Removes Wi-Fi passwords from this state and returns a state containing
+    /// only the removed secret material and the interface identity needed to
+    /// merge it back.
+    pub fn extract_secrets(&mut self) -> Self {
+        let mut secrets = Self::empty();
+        secrets.version = self.version;
+        for interface in &mut self.interfaces {
+            if interface
+                .wifi
+                .as_ref()
+                .and_then(|wifi| wifi.password.as_ref())
+                .is_none()
+            {
+                continue;
+            }
+            let mut secret_interface = interface.clone();
+            secret_interface.identifier = None;
+            secret_interface.auto_connect = None;
+            secret_interface.link_state = None;
+            secret_interface.mtu = None;
+            secret_interface.mac_address = None;
+            secret_interface.permanent_mac_address = None;
+            secret_interface.ipv4 = None;
+            secret_interface.ipv6 = None;
+            let password = interface
+                .wifi
+                .as_mut()
+                .and_then(|wifi| wifi.password.take())
+                .expect("checked Wi-Fi password");
+            let secret_wifi = secret_interface
+                .wifi
+                .as_mut()
+                .expect("checked Wi-Fi configuration");
+            secret_wifi.password = Some(password);
+            secrets.interfaces.push(secret_interface);
+        }
+        secrets
+    }
+
+    /// Merges passwords from a state previously produced by
+    /// [`Self::extract_secrets`].
+    pub fn merge_secrets(&mut self, secrets: &Self) -> Result<(), Error> {
+        for secret_interface in &secrets.interfaces {
+            let Some(secret_wifi) = secret_interface.wifi.as_ref() else {
+                continue;
+            };
+            let Some(password) = secret_wifi.password.clone() else {
+                continue;
+            };
+            let exact = self.interfaces.iter().position(|interface| {
+                interface.name == secret_interface.name
+                    && interface.kernel_iface_name
+                        == secret_interface.kernel_iface_name
+                    && interface.profile_name == secret_interface.profile_name
+                    && interface.iface_type == secret_interface.iface_type
+            });
+            let index = exact.or_else(|| {
+                self.interfaces.iter().position(|interface| {
+                    interface.name == secret_interface.name
+                        && interface.iface_type == secret_interface.iface_type
+                })
+            });
+            let Some(index) = index else {
+                return Err(invalid(format!(
+                    "secret state references unknown interface {:?}",
+                    secret_interface.name
+                )));
+            };
+            let interface = &mut self.interfaces[index];
+            let Some(wifi) = interface.wifi.as_mut() else {
+                return Err(invalid(format!(
+                    "secret state references non-Wi-Fi interface {:?}",
+                    secret_interface.name
+                )));
+            };
+            if !secret_wifi.ssid.is_empty() && wifi.ssid != secret_wifi.ssid {
+                return Err(invalid(format!(
+                    "secret state SSID {:?} does not match interface {:?}",
+                    secret_wifi.ssid, secret_interface.name
+                )));
+            }
+            wifi.password = Some(password);
+        }
+        Ok(())
     }
 }
 

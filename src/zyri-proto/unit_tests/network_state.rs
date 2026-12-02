@@ -7,7 +7,7 @@ use zyri_model::{
     InterfaceProfile, IpFamily, IpPrefix, LinkId, LinkIncarnation,
     LinkSelector, LinkUdevState, NetworkNamespaceId, ObservationCounts,
     ObservedAddress, ObservedLink, ObservedRoute, ObservedSnapshot, RouteId,
-    StaticRoute, StaticRule, UdevState,
+    StaticRoute, StaticRule, UdevState, WifiDesired, WifiProfile, WifiSecurity,
 };
 
 use super::{NetworkState, network_state_to_yaml};
@@ -156,4 +156,86 @@ fn desired_state_round_trips_through_nipart_yaml() {
         network_state_to_yaml(&empty).expect("serialize empty state");
     assert!(empty_yaml.contains("version: 1\n"), "{empty_yaml}");
     assert!(empty_yaml.contains("interfaces: []\n"), "{empty_yaml}");
+}
+
+#[test]
+fn wifi_secrets_round_trip_with_auth_type_and_priority_order() {
+    let desired = DesiredState {
+        version: DESIRED_STATE_VERSION,
+        profiles: vec![InterfaceProfile {
+            id: "wlan".to_owned(),
+            selector: LinkSelector::Name("wlan0".to_owned()),
+            kind: InterfaceKind::Wifi,
+            up: true,
+            auto_connect: true,
+            mtu: None,
+            mac_address: None,
+            addresses: Vec::new(),
+            dhcp4: None,
+            ipv6: None,
+        }],
+        wifi: vec![WifiDesired {
+            profile: "wlan".to_owned(),
+            enabled: true,
+            networks: vec![
+                WifiProfile {
+                    ssid: "Office".to_owned(),
+                    security: WifiSecurity::Wpa3Psk,
+                    password: Some("office secret".to_owned()),
+                    priority: 20,
+                    bssid: None,
+                    hidden: false,
+                    roaming: true,
+                    roaming_threshold_dbm: -70,
+                },
+                WifiProfile {
+                    ssid: "Home".to_owned(),
+                    security: WifiSecurity::Wpa2Psk,
+                    password: Some("home secret".to_owned()),
+                    priority: 10,
+                    bssid: Some("02:00:00:00:00:01".to_owned()),
+                    hidden: true,
+                    roaming: true,
+                    roaming_threshold_dbm: -70,
+                },
+            ],
+        }],
+        routes: Vec::new(),
+        rules: Vec::new(),
+        resolver: None,
+        cache: None,
+    };
+
+    let mut state = NetworkState::from_desired(&desired);
+    let secrets = state.extract_secrets();
+    let state_yaml = network_state_to_yaml(&state).expect("public YAML");
+    let secret_yaml = network_state_to_yaml(&secrets).expect("secret YAML");
+    assert!(!state_yaml.contains("home secret"), "{state_yaml}");
+    assert!(!state_yaml.contains("office secret"), "{state_yaml}");
+    assert!(secret_yaml.contains("home secret"), "{secret_yaml}");
+    assert!(secret_yaml.contains("office secret"), "{secret_yaml}");
+
+    let mut parsed = crate::from_yaml::<NetworkState>(state_yaml.as_bytes())
+        .expect("parse public YAML");
+    let parsed_secrets =
+        crate::from_yaml::<NetworkState>(secret_yaml.as_bytes())
+            .expect("parse secret YAML");
+    parsed
+        .merge_secrets(&parsed_secrets)
+        .expect("merge secrets");
+    let decoded = parsed.to_desired(None).expect("decode desired");
+    let wifi = &decoded.wifi[0];
+    assert_eq!(
+        wifi.networks
+            .iter()
+            .map(|network| network.ssid.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Home", "Office"]
+    );
+    assert_eq!(wifi.networks[0].security, WifiSecurity::Wpa2Psk);
+    assert_eq!(wifi.networks[0].password.as_deref(), Some("home secret"));
+    assert!(wifi.networks[0].hidden);
+    assert_eq!(wifi.networks[0].bssid.as_deref(), Some("02:00:00:00:00:01"));
+    assert_eq!(wifi.networks[1].security, WifiSecurity::Wpa3Psk);
+    assert_eq!(wifi.networks[1].password.as_deref(), Some("office secret"));
 }

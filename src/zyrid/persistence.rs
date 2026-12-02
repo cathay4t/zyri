@@ -21,13 +21,20 @@ use zyri_model::{
 #[cfg(feature = "core-network")]
 use zyri_model::{DhcpLease4, DhcpLease6};
 use zyri_proto::{
-    PersistenceSource, PersistenceState, PersistenceStatus, RestorePolicy,
+    NetworkState, PersistenceSource, PersistenceState, PersistenceStatus,
+    RestorePolicy,
 };
 
 const STATE_FORMAT_VERSION: u16 = 1;
 const MAX_STATE_FILE_BYTES: u64 = 1024 * 1024;
 const CURRENT_CONFIG_FILE: &str = "configuration.yml";
 const LAST_GOOD_CONFIG_FILE: &str = "configuration.last-good.yml";
+const APPLIED_CONFIG_FILE: &str = "applied.yml";
+const APPLIED_SECRETS_FILE: &str = "applied.secrets.yml";
+const APPLIED_LAST_GOOD_CONFIG_FILE: &str = "applied.last-good.yml";
+const APPLIED_LAST_GOOD_SECRETS_FILE: &str = "applied.last-good.secrets.yml";
+
+type AppliedFileBackup = Vec<(PathBuf, Option<Vec<u8>>)>;
 const SECRET_DIRECTORY: &str = "secrets";
 #[cfg(feature = "core-network")]
 const DHCP_LEASES_FILE: &str = "dhcp4-leases.yml";
@@ -120,6 +127,7 @@ struct PendingTransactionSnapshot {
 /// Versioned non-secret and secret state stored below one private directory.
 pub(crate) struct PersistenceStore {
     directory: PathBuf,
+    config_directory: Option<PathBuf>,
     policy: RestorePolicy,
     secret: Mutex<Option<String>>,
     status: Mutex<PersistenceStatus>,
@@ -132,6 +140,7 @@ impl std::fmt::Debug for PersistenceStore {
         formatter
             .debug_struct("PersistenceStore")
             .field("directory", &self.directory)
+            .field("config_directory", &self.config_directory)
             .field("policy", &self.policy)
             .field("secret", &"[redacted]")
             .field("status", &self.status())
@@ -141,11 +150,25 @@ impl std::fmt::Debug for PersistenceStore {
 
 impl PersistenceStore {
     /// Opens durable state using the configured recovery policy.
+    #[cfg(test)]
     pub(crate) fn open(
         directory: PathBuf,
         policy: RestorePolicy,
     ) -> Result<(Arc<Self>, Option<LoadedConfiguration>), Error> {
+        Self::open_with_config_directory(directory, None, policy)
+    }
+
+    /// Opens durable state and writes nipart-compatible `applied.yml` files
+    /// into the optional configuration directory.
+    pub(crate) fn open_with_config_directory(
+        directory: PathBuf,
+        config_directory: Option<PathBuf>,
+        policy: RestorePolicy,
+    ) -> Result<(Arc<Self>, Option<LoadedConfiguration>), Error> {
         prepare_state_directory(&directory)?;
+        if let Some(config_directory) = &config_directory {
+            prepare_config_directory(config_directory)?;
+        }
         prepare_state_directory(&directory.join(SECRET_DIRECTORY))?;
         #[cfg(feature = "core-network")]
         prepare_state_directory(&directory.join(PENDING_DIRECTORY))?;
@@ -153,6 +176,7 @@ impl PersistenceStore {
         status.quarantined_files = existing_quarantines(&directory)?;
         let store = Arc::new(Self {
             directory,
+            config_directory,
             policy,
             secret: Mutex::new(None),
             status: Mutex::new(status),
@@ -184,59 +208,92 @@ impl PersistenceStore {
             ));
         }
         current.desired.validate()?;
-        let secret = self.secret_material()?;
-        let mut current = current.clone();
-        current.secret_file =
-            write_secret_snapshot(&self.directory, "current", &secret, |_| {
-                Ok(())
-            })?;
-        let mut previous_snapshot = previous.cloned();
-        if let Some(previous) = previous_snapshot.as_mut() {
-            previous.secret_file = write_secret_snapshot(
+        let applied_backup = self.capture_applied_files()?;
+        if let Err(error) = self.write_applied_configuration(previous, current)
+        {
+            return Err(self.restore_applied_after_error(
+                applied_backup.as_ref(),
+                error,
+                "write applied configuration",
+            ));
+        }
+
+        let result = (|| -> Result<(), Error> {
+            let secret = self.secret_material()?;
+            let mut current = current.clone();
+            current.secret_file = write_secret_snapshot(
                 &self.directory,
-                "last-good",
+                "current",
                 &secret,
                 |_| Ok(()),
             )?;
-            write_configuration_snapshot(
-                &self.directory,
-                LAST_GOOD_CONFIG_FILE,
-                previous,
-                |_| Ok(()),
-            )?;
-        }
-        if let Err(error) = write_configuration_snapshot(
-            &self.directory,
-            CURRENT_CONFIG_FILE,
-            &current,
-            current_commit_checkpoint,
-        ) {
-            let restored = if let Some(previous) = previous_snapshot.as_ref() {
+            let mut previous_snapshot = previous.cloned();
+            if let Some(previous) = previous_snapshot.as_mut() {
+                previous.secret_file = write_secret_snapshot(
+                    &self.directory,
+                    "last-good",
+                    &secret,
+                    |_| Ok(()),
+                )?;
                 write_configuration_snapshot(
                     &self.directory,
-                    CURRENT_CONFIG_FILE,
+                    LAST_GOOD_CONFIG_FILE,
                     previous,
                     |_| Ok(()),
-                )
-            } else {
-                remove_file_and_sync(
-                    &self.directory.join(CURRENT_CONFIG_FILE),
-                    &self.directory,
-                )
-            };
-            if let Err(restore_error) = restored {
-                return Err(Error::new(
+                )?;
+            }
+            if let Err(error) = write_configuration_snapshot(
+                &self.directory,
+                CURRENT_CONFIG_FILE,
+                &current,
+                current_commit_checkpoint,
+            ) {
+                let restored =
+                    if let Some(previous) = previous_snapshot.as_ref() {
+                        write_configuration_snapshot(
+                            &self.directory,
+                            CURRENT_CONFIG_FILE,
+                            previous,
+                            |_| Ok(()),
+                        )
+                    } else {
+                        remove_file_and_sync(
+                            &self.directory.join(CURRENT_CONFIG_FILE),
+                            &self.directory,
+                        )
+                    };
+                if let Err(restore_error) = restored {
+                    return Err(Error::new(
+                        ErrorCode::StateCorrupt,
+                        "configuration commit failed and the previous durable \
+                         snapshot could not be restored",
+                        Retryability::AfterExternalChange,
+                    )
+                    .with_cause(ErrorCause::new(format!(
+                        "commit error: {error}; restore error: {restore_error}"
+                    ))));
+                }
+                return Err(error);
+            }
+            Ok(())
+        })();
+
+        if let Err(error) = result {
+            return match self.restore_applied_files(applied_backup.as_ref()) {
+                Ok(()) => Err(error),
+                Err(restore_error) => Err(Error::new(
                     ErrorCode::StateCorrupt,
-                    "configuration commit failed and the previous durable \
-                     snapshot could not be restored",
+                    "configuration commit failed and the previous applied \
+                     files could not be restored",
                     Retryability::AfterExternalChange,
                 )
                 .with_cause(ErrorCause::new(format!(
-                    "commit error: {error}; restore error: {restore_error}"
-                ))));
-            }
-            return Err(error);
+                    "commit error: {error}; applied restore error: \
+                     {restore_error}"
+                )))),
+            };
         }
+
         let mut status = self.status();
         status.source = PersistenceSource::Primary;
         status.state = PersistenceState::Loaded;
@@ -245,6 +302,113 @@ impl PersistenceStore {
             .status
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = status;
+        Ok(())
+    }
+
+    fn capture_applied_files(
+        &self,
+    ) -> Result<Option<AppliedFileBackup>, Error> {
+        let Some(directory) = &self.config_directory else {
+            return Ok(None);
+        };
+        let mut files = Vec::new();
+        for name in [
+            APPLIED_CONFIG_FILE,
+            APPLIED_SECRETS_FILE,
+            APPLIED_LAST_GOOD_CONFIG_FILE,
+            APPLIED_LAST_GOOD_SECRETS_FILE,
+        ] {
+            let path = directory.join(name);
+            let bytes = match fs::symlink_metadata(&path) {
+                Ok(metadata) => {
+                    if !metadata.file_type().is_file()
+                        || metadata.len() > MAX_STATE_FILE_BYTES
+                    {
+                        return Err(state_error(format!(
+                            "applied state path {} is not a bounded regular \
+                             file",
+                            path.display()
+                        )));
+                    }
+                    Some(fs::read(&path).map_err(|error| {
+                        Error::from_io(
+                            format!("read applied state {}", path.display()),
+                            &error,
+                        )
+                    })?)
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    return Err(Error::from_io(
+                        format!("inspect applied state {}", path.display()),
+                        &error,
+                    ));
+                }
+            };
+            files.push((path, bytes));
+        }
+        Ok(Some(files))
+    }
+
+    fn restore_applied_files(
+        &self,
+        backup: Option<&AppliedFileBackup>,
+    ) -> Result<(), Error> {
+        let Some(files) = backup else {
+            return Ok(());
+        };
+        for (path, bytes) in files {
+            if let Some(bytes) = bytes {
+                write_public_file(path, bytes, applied_file_mode(path))?;
+            } else if let Some(parent) = path.parent() {
+                remove_file_and_sync(path, parent)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_applied_after_error(
+        &self,
+        backup: Option<&AppliedFileBackup>,
+        error: Error,
+        operation: &str,
+    ) -> Error {
+        match self.restore_applied_files(backup) {
+            Ok(()) => error,
+            Err(restore_error) => Error::new(
+                ErrorCode::StateCorrupt,
+                format!(
+                    "{operation} failed and its previous files could not be \
+                     restored"
+                ),
+                Retryability::AfterExternalChange,
+            )
+            .with_cause(ErrorCause::new(format!(
+                "commit error: {error}; applied restore error: {restore_error}"
+            ))),
+        }
+    }
+
+    fn write_applied_configuration(
+        &self,
+        previous: Option<&LoadedConfiguration>,
+        current: &LoadedConfiguration,
+    ) -> Result<(), Error> {
+        let Some(directory) = &self.config_directory else {
+            return Ok(());
+        };
+        write_applied_pair(
+            &directory.join(APPLIED_CONFIG_FILE),
+            &directory.join(APPLIED_SECRETS_FILE),
+            &current.desired,
+        )?;
+        if let Some(previous) = previous {
+            write_applied_pair(
+                &directory.join(APPLIED_LAST_GOOD_CONFIG_FILE),
+                &directory.join(APPLIED_LAST_GOOD_SECRETS_FILE),
+                &previous.desired,
+            )?;
+        }
         Ok(())
     }
 
@@ -591,6 +755,9 @@ impl PersistenceStore {
     }
 
     fn load(&self) -> Result<Option<LoadedConfiguration>, Error> {
+        if let Some(loaded) = self.load_applied()? {
+            return Ok(Some(loaded));
+        }
         let primary = self.load_pair(CURRENT_CONFIG_FILE, true)?;
         if let Some(loaded) = primary {
             self.set_loaded_status(
@@ -653,6 +820,185 @@ impl PersistenceStore {
             Some(Box::new(recovery_error)),
         );
         Ok(Some(loaded))
+    }
+
+    fn load_applied(&self) -> Result<Option<LoadedConfiguration>, Error> {
+        let Some(directory) = &self.config_directory else {
+            return Ok(None);
+        };
+        let primary_path = directory.join(APPLIED_CONFIG_FILE);
+        match fs::symlink_metadata(&primary_path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(error) => {
+                return Err(Error::from_io(
+                    format!(
+                        "inspect applied configuration {}",
+                        primary_path.display()
+                    ),
+                    &error,
+                ));
+            }
+        }
+
+        let (revision, revision_error) =
+            match self.wrapper_revision(CURRENT_CONFIG_FILE) {
+                Ok(Some(revision)) => (revision, None),
+                Ok(None) => (0, None),
+                Err(error) if self.policy == RestorePolicy::FailClosed => {
+                    return Err(error);
+                }
+                Err(error) => (0, Some(error)),
+            };
+
+        match read_applied_pair(
+            directory,
+            APPLIED_CONFIG_FILE,
+            APPLIED_SECRETS_FILE,
+        ) {
+            Ok(Some(desired)) => {
+                let loaded = LoadedConfiguration::new(revision, desired);
+                self.set_loaded_status(
+                    PersistenceSource::Primary,
+                    PersistenceState::Loaded,
+                    revision_error.is_some(),
+                    revision_error.map(Box::new),
+                );
+                Ok(Some(loaded))
+            }
+            Ok(None) => Ok(None),
+            Err(primary_error) => {
+                if self.policy == RestorePolicy::FailClosed {
+                    return Err(primary_error);
+                }
+                let recovery = read_applied_pair(
+                    directory,
+                    APPLIED_LAST_GOOD_CONFIG_FILE,
+                    APPLIED_LAST_GOOD_SECRETS_FILE,
+                );
+                match recovery {
+                    Ok(Some(desired)) => {
+                        let revision = self
+                            .wrapper_revision(LAST_GOOD_CONFIG_FILE)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_else(|| revision.saturating_sub(1));
+                        let promotion_error =
+                            self.promote_applied_last_good(directory).err();
+                        let error =
+                            promotion_error.map_or(
+                                primary_error.clone(),
+                                |promotion_error| {
+                                    Error::new(
+                                        primary_error.code(),
+                                        primary_error.message(),
+                                        primary_error.retryability(),
+                                    )
+                                    .with_cause(ErrorCause::new(format!(
+                                        "last-known-good applied state \
+                                         recovered, but promotion failed: \
+                                         {promotion_error}"
+                                    )))
+                                },
+                            );
+                        let loaded =
+                            LoadedConfiguration::new(revision, desired);
+                        self.set_loaded_status(
+                            PersistenceSource::LastKnownGood,
+                            PersistenceState::Recovered,
+                            true,
+                            Some(Box::new(error)),
+                        );
+                        Ok(Some(loaded))
+                    }
+                    Ok(None) => {
+                        self.set_loaded_status(
+                            PersistenceSource::None,
+                            PersistenceState::Degraded,
+                            true,
+                            Some(Box::new(primary_error)),
+                        );
+                        Ok(None)
+                    }
+                    Err(last_good_error) => {
+                        self.set_loaded_status(
+                            PersistenceSource::None,
+                            PersistenceState::Degraded,
+                            true,
+                            Some(Box::new(
+                                Error::new(
+                                    primary_error.code(),
+                                    primary_error.message(),
+                                    primary_error.retryability(),
+                                )
+                                .with_cause(
+                                    ErrorCause::new(format!(
+                                        "last-known-good applied state error: \
+                                         {last_good_error}"
+                                    )),
+                                ),
+                            )),
+                        );
+                        Ok(None)
+                    }
+                }
+            }
+        }
+    }
+
+    fn wrapper_revision(
+        &self,
+        configuration_name: &str,
+    ) -> Result<Option<u64>, Error> {
+        let path = self.directory.join(configuration_name);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(error) => {
+                return Err(Error::from_io(
+                    format!(
+                        "inspect configuration metadata {}",
+                        path.display()
+                    ),
+                    &error,
+                ));
+            }
+        }
+        let snapshot: ConfigurationSnapshot = read_yaml_file(&path)?;
+        Ok(Some(snapshot.revision))
+    }
+
+    fn promote_applied_last_good(&self, directory: &Path) -> Result<(), Error> {
+        let configuration = fs::read(
+            directory.join(APPLIED_LAST_GOOD_CONFIG_FILE),
+        )
+        .map_err(|error| {
+            Error::from_io("read last-good applied configuration", &error)
+        })?;
+        let config_path = directory.join(APPLIED_CONFIG_FILE);
+        write_public_file(&config_path, &configuration, 0o644)?;
+        let secrets_path = directory.join(APPLIED_LAST_GOOD_SECRETS_FILE);
+        match fs::read(&secrets_path) {
+            Ok(secrets) => write_public_file(
+                &directory.join(APPLIED_SECRETS_FILE),
+                &secrets,
+                0o600,
+            ),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let target = directory.join(APPLIED_SECRETS_FILE);
+                match remove_file_and_sync(&target, directory) {
+                    Ok(()) => Ok(()),
+                    Err(error) => Err(error),
+                }
+            }
+            Err(error) => {
+                Err(Error::from_io("read last-good applied secrets", &error))
+            }
+        }
     }
 
     #[cfg(feature = "core-network")]
@@ -932,6 +1278,208 @@ fn validate_private_directory(path: &Path) -> Result<(), Error> {
                 .with_operation("validate_state_directory")
                 .with_resource_id(path.display().to_string()),
         ));
+    }
+    Ok(())
+}
+
+fn prepare_config_directory(path: &Path) -> Result<(), Error> {
+    let existed = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_dir() => true,
+        Ok(_) => {
+            return Err(Error::new(
+                ErrorCode::PermissionDenied,
+                format!(
+                    "configuration path {} is not a directory",
+                    path.display()
+                ),
+                Retryability::Never,
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(Error::from_io(
+                format!("inspect configuration directory {}", path.display()),
+                &error,
+            ));
+        }
+    };
+    if !existed {
+        fs::create_dir_all(path).map_err(|error| {
+            Error::from_io(
+                format!("create configuration directory {}", path.display()),
+                &error,
+            )
+        })?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).map_err(
+            |error| {
+                Error::from_io(
+                    format!(
+                        "set configuration directory permissions {}",
+                        path.display()
+                    ),
+                    &error,
+                )
+            },
+        )?;
+        return Ok(());
+    }
+    let metadata = fs::symlink_metadata(path).map_err(|error| {
+        Error::from_io(
+            format!("inspect configuration directory {}", path.display()),
+            &error,
+        )
+    })?;
+    if metadata.uid() != effective_uid()
+        || metadata.permissions().mode() & 0o022 != 0
+    {
+        return Err(Error::new(
+            ErrorCode::PermissionDenied,
+            format!(
+                "configuration directory {} must be owned by UID {} and not \
+                 writable by group or other users",
+                path.display(),
+                effective_uid()
+            ),
+            Retryability::Never,
+        ));
+    }
+    Ok(())
+}
+
+fn write_public_file(
+    path: &Path,
+    contents: &[u8],
+    mode: u32,
+) -> Result<(), Error> {
+    write_atomic(path, contents, &mut |_| Ok(()))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(
+        |error| {
+            Error::from_io(
+                format!("set applied state permissions {}", path.display()),
+                &error,
+            )
+        },
+    )?;
+    File::open(path)
+        .and_then(|file| file.sync_all())
+        .map_err(|error| {
+            Error::from_io(
+                format!("fsync applied state {}", path.display()),
+                &error,
+            )
+        })
+}
+
+fn applied_file_mode(path: &Path) -> u32 {
+    if path
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().ends_with(".secrets.yml"))
+    {
+        0o600
+    } else {
+        0o644
+    }
+}
+
+fn write_applied_pair(
+    config_path: &Path,
+    secrets_path: &Path,
+    desired: &DesiredState,
+) -> Result<(), Error> {
+    let mut state = NetworkState::from_desired(desired);
+    let secrets = state.extract_secrets();
+    let state = yaml_bytes(&state, "applied configuration")?;
+    let secrets = yaml_bytes(&secrets, "applied secrets")?;
+    write_public_file(config_path, &state, 0o644)?;
+    write_public_file(secrets_path, &secrets, 0o600)
+}
+
+fn read_applied_pair(
+    directory: &Path,
+    config_name: &str,
+    secrets_name: &str,
+) -> Result<Option<DesiredState>, Error> {
+    let config_path = directory.join(config_name);
+    match fs::symlink_metadata(&config_path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(Error::from_io(
+                format!(
+                    "inspect applied configuration {}",
+                    config_path.display()
+                ),
+                &error,
+            ));
+        }
+    }
+    let mut state = read_public_yaml_file::<NetworkState>(&config_path)?;
+    let secrets_path = directory.join(secrets_name);
+    match fs::symlink_metadata(&secrets_path) {
+        Ok(_) => {
+            let secrets = read_public_yaml_file::<NetworkState>(&secrets_path)?;
+            state.merge_secrets(&secrets).map_err(|error| {
+                state_error(format!(
+                    "applied secrets {} do not match {}: {error}",
+                    secrets_path.display(),
+                    config_path.display()
+                ))
+            })?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(Error::from_io(
+                format!("inspect applied secrets {}", secrets_path.display()),
+                &error,
+            ));
+        }
+    }
+    let desired = state.to_desired(None)?;
+    desired.validate()?;
+    Ok(Some(desired))
+}
+
+fn read_public_yaml_file<T>(path: &Path) -> Result<T, Error>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    validate_public_file(path)?;
+    let bytes = fs::read(path).map_err(|error| {
+        Error::from_io(format!("read applied state {}", path.display()), &error)
+    })?;
+    zyri_proto::from_yaml(&bytes).map_err(|error| {
+        state_error(format!(
+            "applied state {} is not valid YAML: {error}",
+            path.display()
+        ))
+    })
+}
+
+fn validate_public_file(path: &Path) -> Result<(), Error> {
+    let metadata = fs::symlink_metadata(path).map_err(|error| {
+        Error::from_io(
+            format!("inspect applied state {}", path.display()),
+            &error,
+        )
+    })?;
+    if !metadata.file_type().is_file()
+        || metadata.uid() != effective_uid()
+        || metadata.permissions().mode() & 0o022 != 0
+    {
+        return Err(state_error(format!(
+            "applied state {} must be a regular file owned by effective UID \
+             {} and not writable by group or other users",
+            path.display(),
+            effective_uid()
+        )));
+    }
+    if metadata.len() > MAX_STATE_FILE_BYTES {
+        return Err(state_error(format!(
+            "applied state {} exceeds the {MAX_STATE_FILE_BYTES}-byte limit",
+            path.display()
+        )));
     }
     Ok(())
 }

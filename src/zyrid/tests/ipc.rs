@@ -75,6 +75,7 @@ impl RunningDaemon {
             DaemonConfig {
                 socket_path: socket.clone(),
                 state_directory,
+                config_directory: None,
                 resolver_path: directory.path.join("resolv.conf"),
                 restore_policy: zyri_proto::RestorePolicy::Degraded,
                 job_workers: 2,
@@ -360,6 +361,7 @@ fn sigterm_stops_foreground_daemon_and_removes_socket() {
     let directory = TestDirectory::new();
     let socket = directory.socket();
     let state_directory = directory.path.join("state");
+    let config_directory = directory.path.join("config");
     let binary = env!("CARGO_BIN_EXE_zyrid");
     let mut child = ProcessCommand::new(binary)
         .args([
@@ -367,6 +369,8 @@ fn sigterm_stops_foreground_daemon_and_removes_socket() {
             socket.to_str().expect("UTF-8 socket"),
             "--state-dir",
             state_directory.to_str().expect("UTF-8 state directory"),
+            "--config-dir",
+            config_directory.to_str().expect("UTF-8 config directory"),
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())

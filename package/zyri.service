@@ -7,13 +7,14 @@ StartLimitBurst=5
 
 [Service]
 Type=exec
-ExecStart=/usr/bin/zyrid --state-dir /var/lib/zyri --socket /run/zyri/zyri.sock
+ExecStart=/usr/bin/zyrid --state-dir /var/lib/zyri --config-dir /etc/zyri --socket /run/zyri/zyri.sock
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=30s
 
 RuntimeDirectory=zyri
 RuntimeDirectoryMode=0755
+ConfigurationDirectory=zyri
 StateDirectory=zyri
 StateDirectoryMode=0700
 

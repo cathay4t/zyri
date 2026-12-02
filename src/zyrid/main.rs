@@ -21,6 +21,9 @@ fn run() -> Result<(), zyri_model::Error> {
         .unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET_PATH));
     let defaults = DaemonConfig::default();
     let mut state_directory = defaults.state_directory.clone();
+    // SAFETY: geteuid has no preconditions and does not access memory.
+    let mut config_directory = (unsafe { libc::geteuid() } == 0)
+        .then(|| PathBuf::from(zyrid::DEFAULT_CONFIG_DIRECTORY));
     let mut restore_policy = defaults.restore_policy;
     let mut args = std::env::args_os().skip(1);
     while let Some(argument) = args.next() {
@@ -32,8 +35,9 @@ fn run() -> Result<(), zyri_model::Error> {
             Some("--help") | Some("-h") => {
                 println!(
                     "Usage: zyrid [--socket PATH] [--state-dir PATH] \
-                     [--restore-policy degraded|fail-closed]\n\nRun the Zyri \
-                     control daemon in the foreground."
+                     [--config-dir PATH] [--restore-policy \
+                     degraded|fail-closed]\n\nRun the Zyri control daemon in \
+                     the foreground."
                 );
                 return Ok(());
             }
@@ -50,6 +54,14 @@ fn run() -> Result<(), zyri_model::Error> {
                     ));
                 };
                 state_directory = PathBuf::from(path);
+            }
+            Some("--config-dir") => {
+                let Some(path) = args.next() else {
+                    return Err(invalid_argument(
+                        "--config-dir requires a path",
+                    ));
+                };
+                config_directory = Some(PathBuf::from(path));
             }
             Some("--restore-policy") => {
                 let Some(value) = args.next() else {
@@ -82,6 +94,7 @@ fn run() -> Result<(), zyri_model::Error> {
         DaemonConfig {
             socket_path: socket_path.clone(),
             state_directory,
+            config_directory,
             restore_policy,
             ..DaemonConfig::default()
         },

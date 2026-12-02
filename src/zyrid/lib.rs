@@ -18,7 +18,7 @@ mod wifi;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use jobs::{JobManager, JobManagerConfig, RuntimeEvent};
-pub use server::{Daemon, DaemonConfig};
+pub use server::{DEFAULT_CONFIG_DIRECTORY, Daemon, DaemonConfig};
 #[cfg(feature = "dns-cache")]
 use zyri_dns as _;
 #[cfg(feature = "ipsec")]

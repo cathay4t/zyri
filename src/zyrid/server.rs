@@ -40,6 +40,9 @@ const FRAME_READ_POLL_INTERVAL: Duration =
     Duration::from_millis(FRAME_READ_POLL_INTERVAL_MS);
 const MAX_CLIENTS: usize = 64;
 
+/// Default directory for nipart-compatible applied configuration files.
+pub const DEFAULT_CONFIG_DIRECTORY: &str = "/etc/zyri";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SocketIdentity {
     device: u64,
@@ -65,6 +68,9 @@ impl SocketIdentity {
 pub struct DaemonConfig {
     pub socket_path: PathBuf,
     pub state_directory: PathBuf,
+    /// When set, durable intent is mirrored to `applied.yml` and
+    /// `applied.secrets.yml` in this directory.
+    pub config_directory: Option<PathBuf>,
     pub resolver_path: PathBuf,
     pub restore_policy: RestorePolicy,
     pub job_workers: usize,
@@ -78,6 +84,7 @@ impl Default for DaemonConfig {
         Self {
             socket_path: PathBuf::from(DEFAULT_SOCKET_PATH),
             state_directory: PathBuf::from("/var/lib/zyri"),
+            config_directory: None,
             resolver_path: PathBuf::from("/etc/resolv.conf"),
             restore_policy: RestorePolicy::Degraded,
             job_workers: JobManagerConfig::default().worker_count,
@@ -123,10 +130,12 @@ impl Daemon {
             queue_capacity: config.job_queue_capacity,
             event_capacity: config.event_capacity,
         })?);
-        let (persistence, loaded) = PersistenceStore::open(
-            config.state_directory.clone(),
-            config.restore_policy,
-        )?;
+        let (persistence, loaded) =
+            PersistenceStore::open_with_config_directory(
+                config.state_directory.clone(),
+                config.config_directory.clone(),
+                config.restore_policy,
+            )?;
         let observation = Arc::new(ObservationService::start()?);
         let configuration = Arc::new(ConfigurationService::new(
             Arc::clone(&observation),

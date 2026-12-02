@@ -13,19 +13,21 @@ use std::{
     thread,
 };
 
-use zyri_model::{DesiredState, ErrorCode};
+use zyri_model::{DESIRED_STATE_VERSION, DesiredState, ErrorCode};
 #[cfg(feature = "core-network")]
 use zyri_model::{
-    Dhcp4Route, DhcpLease4, IpPrefix, LinkId, LinkIncarnation,
-    NetworkNamespaceId,
+    Dhcp4Route, DhcpLease4, InterfaceKind, InterfaceProfile, IpPrefix, LinkId,
+    LinkIncarnation, LinkSelector, NetworkNamespaceId, WifiDesired,
+    WifiProfile, WifiSecurity,
 };
 use zyri_proto::{PersistenceSource, PersistenceState, RestorePolicy};
 
 #[cfg(feature = "core-network")]
 use super::DHCP_LEASES_FILE;
 use super::{
-    AtomicWriteStage, CURRENT_CONFIG_FILE, LAST_GOOD_CONFIG_FILE,
-    LoadedConfiguration, PersistenceStore, SECRET_DIRECTORY, write_atomic,
+    APPLIED_CONFIG_FILE, APPLIED_SECRETS_FILE, AtomicWriteStage,
+    CURRENT_CONFIG_FILE, LAST_GOOD_CONFIG_FILE, LoadedConfiguration,
+    PersistenceStore, SECRET_DIRECTORY, write_atomic,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -60,6 +62,133 @@ fn open(
 ) -> (Arc<PersistenceStore>, Option<LoadedConfiguration>) {
     PersistenceStore::open(path.to_path_buf(), policy)
         .expect("open persistence store")
+}
+
+fn open_with_config(
+    state_path: &Path,
+    config_path: &Path,
+) -> (Arc<PersistenceStore>, Option<LoadedConfiguration>) {
+    PersistenceStore::open_with_config_directory(
+        state_path.to_path_buf(),
+        Some(config_path.to_path_buf()),
+        RestorePolicy::Degraded,
+    )
+    .expect("open persistence store with applied configuration")
+}
+
+#[cfg(feature = "core-network")]
+fn wifi_desired() -> DesiredState {
+    DesiredState {
+        version: DESIRED_STATE_VERSION,
+        profiles: vec![InterfaceProfile {
+            id: "wlan".to_owned(),
+            selector: LinkSelector::Name("wlan0".to_owned()),
+            kind: InterfaceKind::Wifi,
+            up: true,
+            auto_connect: true,
+            mtu: None,
+            mac_address: None,
+            addresses: Vec::new(),
+            dhcp4: None,
+            ipv6: None,
+        }],
+        wifi: vec![WifiDesired {
+            profile: "wlan".to_owned(),
+            enabled: true,
+            networks: vec![WifiProfile {
+                ssid: "Home".to_owned(),
+                security: WifiSecurity::Wpa3Psk,
+                password: Some("correct horse".to_owned()),
+                priority: 1,
+                bssid: None,
+                hidden: false,
+                roaming: true,
+                roaming_threshold_dbm: -70,
+            }],
+        }],
+        routes: Vec::new(),
+        rules: Vec::new(),
+        resolver: None,
+        cache: None,
+    }
+}
+
+#[cfg(feature = "core-network")]
+#[test]
+fn applied_yaml_round_trips_with_secrets_in_separate_file() {
+    let state_directory = test_directory();
+    let config_directory = state_directory.join("config");
+    let (store, loaded) = open_with_config(&state_directory, &config_directory);
+    assert!(loaded.is_none());
+    let desired = wifi_desired();
+    store
+        .commit(None, &LoadedConfiguration::new(1, desired.clone()))
+        .expect("commit applied configuration");
+    drop(store);
+
+    let applied_path = config_directory.join(APPLIED_CONFIG_FILE);
+    let secrets_path = config_directory.join(APPLIED_SECRETS_FILE);
+    let applied = fs::read_to_string(&applied_path).expect("applied YAML");
+    let secrets = fs::read_to_string(&secrets_path).expect("secret YAML");
+    assert!(
+        applied.contains(
+            "type: wifi-phy
+"
+        ),
+        "{applied}"
+    );
+    assert!(
+        applied.contains(
+            "auth-type: WPA3-PSK
+"
+        ),
+        "{applied}"
+    );
+    assert!(!applied.contains("correct horse"), "{applied}");
+    assert!(secrets.contains("correct horse"), "{secrets}");
+    assert_eq!(
+        fs::metadata(&applied_path)
+            .expect("applied metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
+    );
+    assert_eq!(
+        fs::metadata(&secrets_path)
+            .expect("secret metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    let (_, reopened) = open_with_config(&state_directory, &config_directory);
+    let reopened = reopened.expect("applied configuration");
+    assert_eq!(reopened.revision, 1);
+    assert_eq!(reopened.desired, desired);
+    fs::remove_dir_all(state_directory).expect("remove test directory");
+}
+
+#[cfg(feature = "core-network")]
+#[test]
+fn applied_files_load_without_legacy_metadata() {
+    let state_directory = test_directory();
+    let config_directory = test_directory();
+    let desired = wifi_desired();
+    super::write_applied_pair(
+        &config_directory.join(APPLIED_CONFIG_FILE),
+        &config_directory.join(APPLIED_SECRETS_FILE),
+        &desired,
+    )
+    .expect("write applied pair");
+
+    let (_, loaded) = open_with_config(&state_directory, &config_directory);
+    let loaded = loaded.expect("applied configuration");
+    assert_eq!(loaded.revision, 0);
+    assert_eq!(loaded.desired, desired);
+    fs::remove_dir_all(state_directory).expect("remove state directory");
+    fs::remove_dir_all(config_directory).expect("remove config directory");
 }
 
 #[test]
