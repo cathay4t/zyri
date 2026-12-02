@@ -3,7 +3,7 @@
 
 import unittest
 
-from check_binary_layout import ROOT, check_metadata
+from check_binary_layout import ROOT, check_metadata, check_service_unit
 
 
 def package(name, target_name=None, source=None):
@@ -63,6 +63,26 @@ class BinaryLayoutTests(unittest.TestCase):
 
         with self.assertRaises(SystemExit):
             check_metadata(data)
+
+
+class ServiceUnitTests(unittest.TestCase):
+    def test_hardened_notify_unit_is_accepted(self):
+        settings = check_service_unit()
+        self.assertEqual(settings["Type"], "notify")
+
+    def test_udev_settle_dependency_is_rejected(self):
+        text = (
+            ROOT / "package" / "zyri.service"
+        ).read_text() + "After=systemd-udev-settle.service\n"
+        with self.assertRaises(SystemExit):
+            check_service_unit(text)
+
+    def test_helper_executable_is_rejected(self):
+        text = (
+            ROOT / "package" / "zyri.service"
+        ).read_text() + "ExecStart=/usr/bin/zyri-helper\n"
+        with self.assertRaises(SystemExit):
+            check_service_unit(text)
 
 
 if __name__ == "__main__":

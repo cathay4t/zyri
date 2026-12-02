@@ -11,6 +11,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parent.parent
 CARGO = os.environ.get("CARGO", "cargo")
 EXPECTED_BINS = {"zyri", "zyrid"}
+SERVICE_UNIT = ROOT / "package" / "zyri.service"
 
 
 def require(condition, message):
@@ -57,6 +58,69 @@ def check_metadata(data):
         )
 
 
+def check_service_unit(text=None):
+    if text is None:
+        text = SERVICE_UNIT.read_text()
+    lines = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    settings = {}
+    for line in lines:
+        key, separator, value = line.partition("=")
+        if not separator:
+            continue
+        settings[key] = value
+    require(
+        settings.get("Type") == "notify",
+        "zyri.service must use Type=notify readiness",
+    )
+    require(
+        settings.get("NotifyAccess") == "main",
+        "zyri.service must accept readiness from the main daemon",
+    )
+    require(
+        settings.get("After") == "network-pre.target systemd-udevd.service",
+        "zyri.service has incorrect startup ordering",
+    )
+    require(
+        settings.get("Before") == "network.target",
+        "zyri.service must start before network.target",
+    )
+    require(
+        "systemd-udev-settle.service" not in text,
+        "zyri.service must not depend on systemd-udev-settle.service",
+    )
+    require(
+        settings.get("CapabilityBoundingSet")
+        == "CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE",
+        "zyri.service has an unexpected capability set",
+    )
+    exec_start = settings.get("ExecStart", "")
+    require(
+        exec_start.startswith("/usr/bin/zyrid "),
+        "zyri.service must start only /usr/bin/zyrid",
+    )
+    require(
+        all(
+            not line.startswith("Exec")
+            or line.startswith("ExecStart=")
+            for line in lines
+        ),
+        "zyri.service must not define helper executables",
+    )
+    for directive in [
+        "NoNewPrivileges=yes",
+        "ProtectSystem=strict",
+        "PrivateTmp=yes",
+        "RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6 AF_PACKET",
+        "MemoryDenyWriteExecute=yes",
+    ]:
+        require(directive in lines, f"zyri.service is missing {directive}")
+    return settings
+
+
 def check_targets(data):
     subprocess.run(
         [CARGO, "build", "--workspace", "--bins", "--quiet"],
@@ -101,7 +165,11 @@ def main():
     check_metadata(data)
     check_targets(data)
     check_installation()
-    print("binary layout: exactly zyri and zyrid are present and installable")
+    check_service_unit()
+    print(
+        "binary layout: exactly zyri and zyrid are present and installable; "
+        "service hardening and readiness contract passed"
+    )
 
 
 if __name__ == "__main__":

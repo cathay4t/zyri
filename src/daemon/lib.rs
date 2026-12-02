@@ -10,6 +10,8 @@ mod dhcp;
 #[cfg(feature = "core-network")]
 mod ipv6;
 mod jobs;
+pub(crate) mod logging;
+mod notify;
 mod observation;
 mod persistence;
 mod server;
@@ -23,6 +25,7 @@ pub use capabilities::{
     interface_capabilities, validate_configuration as validate_capabilities,
 };
 pub use jobs::{JobManager, JobManagerConfig, RuntimeEvent};
+pub use notify::{notify_ready, notify_stopping};
 pub use server::{DEFAULT_CONFIG_DIRECTORY, Daemon, DaemonConfig};
 #[cfg(feature = "dns-cache")]
 pub use zyri_netconf::dns as dns_backend;

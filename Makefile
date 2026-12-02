@@ -1,9 +1,10 @@
 CARGO ?= cargo
 PYTHON ?= python3
+SOAK_SECONDS ?= 60
 FORMAT_PACKAGES = $(addprefix --package ,\
   zyri zyri-ipc zyri-netconf zyri-cli zyri-daemon)
 
-.PHONY: check fmt lint test feature-matrix binary-layout dependencies deny
+.PHONY: check fmt lint test feature-matrix binary-layout dependencies deny benchmark soak packaging
 
 check: fmt lint test feature-matrix binary-layout dependencies deny
 
@@ -29,3 +30,11 @@ dependencies:
 
 deny:
 	$(CARGO) deny --all-features check bans licenses sources
+
+benchmark:
+	$(PYTHON) scripts/benchmark.py
+
+soak:
+	$(PYTHON) scripts/soak.py --duration $(SOAK_SECONDS) --apply
+
+packaging: binary-layout

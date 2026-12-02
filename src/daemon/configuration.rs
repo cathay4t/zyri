@@ -909,6 +909,12 @@ impl ConfigurationService {
             .fresh(context.deadline())
             .map_err(|error| with_job(error, context.id()))?;
         let (base_revision, previous) = self.show();
+        let job_id = context.id().to_string();
+        let base_revision_text = base_revision.to_string();
+        crate::logging::event(
+            "apply_start",
+            &[("job_id", &job_id), ("revision", &base_revision_text)],
+        );
         let merged = MergedNetworkState::new(
             desired.clone(),
             previous.clone(),
@@ -958,6 +964,24 @@ impl ConfigurationService {
                 .is_err_and(|error| error.code() != ErrorCode::StateCorrupt)
         {
             let _ = self.persistence.finish_transaction(transaction_id);
+        }
+        match &result {
+            Ok(()) => {
+                let committed_revision = self.show().0.to_string();
+                crate::logging::event(
+                    "apply_commit",
+                    &[("job_id", &job_id), ("revision", &committed_revision)],
+                );
+            }
+            Err(error) => crate::logging::event(
+                "apply_failed",
+                &[
+                    ("job_id", &job_id),
+                    ("revision", &base_revision_text),
+                    ("error_code", error.code().as_str()),
+                    ("error", &error.to_string()),
+                ],
+            ),
         }
         if result.is_ok() {
             let _ = self.reconcile_wifi_desired(desired, &observed);

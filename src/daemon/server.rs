@@ -243,6 +243,18 @@ impl Daemon {
 
     /// Runs the blocking foreground lifecycle until the stop flag is set.
     pub fn run(self) -> Result<(), Error> {
+        let features = self.features.join(",");
+        crate::logging::event(
+            "daemon_start",
+            &[
+                ("socket", &self.config.socket_path.display().to_string()),
+                ("features", &features),
+                (
+                    "state_directory",
+                    &self.config.state_directory.display().to_string(),
+                ),
+            ],
+        );
         #[cfg(feature = "core-network")]
         if let Some((mut snapshot, _)) = self.observation.cached() {
             let _ = self.configuration.reconcile_wifi(&snapshot);
@@ -333,6 +345,7 @@ impl Daemon {
         self.configuration.shutdown_wifi();
         self.configuration.shutdown_dns();
         self.configuration.shutdown_resolver()?;
+        crate::logging::event("daemon_stop", &[("features", &features)]);
         Ok(())
     }
 }

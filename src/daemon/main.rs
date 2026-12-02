@@ -105,7 +105,10 @@ fn run() -> Result<(), zyri::Error> {
         zyrid::version_summary(),
         socket_path.display()
     );
-    daemon.run()
+    zyrid::notify_ready()?;
+    let result = daemon.run();
+    zyrid::notify_stopping();
+    result
 }
 
 fn invalid_argument(message: impl Into<String>) -> zyri::Error {

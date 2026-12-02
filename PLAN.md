@@ -796,7 +796,7 @@ execution priority; detailed sections below remain ordered by ID.
 | P0 | M11 | Resolver-file ownership | M08, M09 | Complete |
 | P0 | M12 | UDP/TCP DNS cache | M11 | Complete |
 | P0 | M16 | Core feature isolation and embedded builds | M08-M12 | Complete |
-| P0 | M17 | Core release hardening and privilege reduction | M16 | Planned |
+| P0 | M17 | Core release hardening and privilege reduction | M16 | Complete |
 | P1 | M06 | Virtual L2 interfaces | M04, M05 | Planned |
 | P1 | M07 | Virtual L3, tunnels, and WireGuard | M06 | Planned |
 | P1 | M13 | Open vSwitch | M06, M07 | Planned |
@@ -2379,6 +2379,61 @@ Relevant tests and how to rerun them:
 cd /home/fge/Source/zyri
 cargo test -p zyri-daemon --all-features capabilities
 python3 scripts/check_feature_matrix.py
+rustup run stable make check
+```
+
+### M17 - Core Release Hardening and Privilege Reduction (2026-12-02)
+
+Implemented outcomes:
+
+- Added a dependency-free `sd_notify` path. `zyrid` sends `READY=1` only after
+  the control socket, feature workers, and initial observed snapshot are
+  installed, and sends `STOPPING=1` during graceful shutdown.
+- Updated `package/zyri.service` to `Type=notify`, with the required
+  `After` and `Before` ordering, no `systemd-udev-settle.service`, restart
+  policy, bounded start/stop timeouts, and the minimum capability set
+  `CAP_NET_ADMIN`, `CAP_NET_RAW`, and `CAP_NET_BIND_SERVICE`.
+- Added structured key-value lifecycle and transaction logs. Apply records
+  carry `job_id`, configuration revision, and typed error codes without
+  exposing secrets.
+- Added a daemon hardening integration test for readiness notification,
+  forced-termination restart, stale-socket recovery, typed permission denial,
+  structured logs, and clean shutdown. Existing pending-transaction and
+  interrupted-apply tests continue to cover crash recovery.
+- Added `scripts/benchmark.py` for cold start, status latency, idle RSS and
+  thread count, optional apply latency, and shutdown time.
+- Added `scripts/soak.py` for bounded status/apply churn with peak resource
+  reporting, suitable for multi-hour deployment runs.
+- Extended packaging checks to inspect the systemd unit, reject helper
+  executables, and verify readiness, ordering, sandboxing, and capability
+  directives.
+- Added `OPERATIONS.md` and `RELEASE_NOTES.md` with deployment, privilege,
+  logging, benchmark, soak, and crash-recovery guidance.
+
+Measured on the `dev` host during this milestone:
+
+- Cold start to control readiness: about 27 ms.
+- Status latency: about 19-21 ms per CLI round trip.
+- Idle daemon: about 8.7 MB RSS and 6 threads.
+- Graceful shutdown: about 214 ms.
+
+Known limitations and deferred work:
+
+- The multi-hour soak is an operator-run script rather than part of
+  `make check`; the checked gate runs a short smoke variant of the same
+  workload.
+- systemd journal integration is covered by structured stderr records and
+  service-unit inspection. The full release gate remains the source of truth
+  for restart and capability behavior.
+
+Relevant tests and how to rerun them:
+
+```console
+cd /home/fge/Source/zyri
+cargo test -p zyri-daemon --all-features --test hardening
+python3 scripts/benchmark.py
+python3 scripts/soak.py --duration 60
+python3 scripts/check_binary_layout.py
 rustup run stable make check
 ```
 
