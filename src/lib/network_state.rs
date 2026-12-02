@@ -274,6 +274,9 @@ pub enum InterfaceKind {
     /// WireGuard interface.
     #[serde(rename = "wireguard")]
     WireGuard,
+    /// Open vSwitch bridge.
+    #[serde(rename = "ovs-bridge")]
+    OvsBridge,
 }
 
 /// One logical interface profile.

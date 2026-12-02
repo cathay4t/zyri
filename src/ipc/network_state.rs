@@ -518,6 +518,75 @@ fn network_wireguard(
     })
 }
 
+fn network_ovs_bridge(
+    desired: &ZyriNetworkState,
+    profile: &str,
+) -> Option<NetworkBridgeConfig> {
+    let VirtualLinkConfig::OvsBridge {
+        ports,
+        external_ids,
+        fail_mode,
+        datapath_type,
+    } = virtual_link(desired, profile)?
+    else {
+        return None;
+    };
+    Some(NetworkBridgeConfig {
+        ports: Some(
+            ports
+                .iter()
+                .map(|port| NetworkBridgePort {
+                    name: port.name.clone(),
+                    vlan: port.vlan.as_ref().map(|vlan| NetworkOvsVlan {
+                        tag: vlan.tag,
+                        mode: vlan.mode.map(|mode| match mode {
+                            zyri::OvsVlanMode::Trunk => "trunk".to_owned(),
+                            zyri::OvsVlanMode::Access => "access".to_owned(),
+                            zyri::OvsVlanMode::NativeTagged => {
+                                "native-tagged".to_owned()
+                            }
+                            zyri::OvsVlanMode::NativeUntagged => {
+                                "native-untagged".to_owned()
+                            }
+                        }),
+                        trunks: vlan.trunks.clone(),
+                    }),
+                    link_aggregation: port.bond.as_ref().map(|bond| {
+                        NetworkOvsBond {
+                            mode: Some(bond.mode.clone()),
+                            ports: bond
+                                .ports
+                                .iter()
+                                .map(|name| NetworkBridgePort {
+                                    name: name.clone(),
+                                    vlan: None,
+                                    link_aggregation: None,
+                                    external_ids: None,
+                                })
+                                .collect(),
+                            updelay: bond.updelay,
+                            downdelay: bond.downdelay,
+                        }
+                    }),
+                    external_ids: if port.external_ids.is_empty() {
+                        None
+                    } else {
+                        Some(port.external_ids.clone())
+                    },
+                })
+                .collect(),
+        ),
+        options: None,
+        external_ids: if external_ids.is_empty() {
+            None
+        } else {
+            Some(external_ids.clone())
+        },
+        fail_mode: fail_mode.clone(),
+        datapath_type: datapath_type.clone(),
+    })
+}
+
 fn network_bridge(
     desired: &ZyriNetworkState,
     profile: &str,
@@ -531,7 +600,12 @@ fn network_bridge(
         ports: Some(
             ports
                 .iter()
-                .map(|name| NetworkBridgePort { name: name.clone() })
+                .map(|name| NetworkBridgePort {
+                    name: name.clone(),
+                    vlan: None,
+                    link_aggregation: None,
+                    external_ids: None,
+                })
                 .collect(),
         ),
         options: Some(NetworkBridgeOptions {
@@ -546,6 +620,9 @@ fn network_bridge(
             vlan_default_pvid: options.vlan_default_pvid,
             multicast_snooping: Some(options.multicast_snooping),
         }),
+        external_ids: None,
+        fail_mode: None,
+        datapath_type: None,
     })
 }
 
@@ -1386,6 +1463,58 @@ impl NetworkState {
                         }),
                     )
                 }
+                NetworkInterfaceType::OvsBridge => {
+                    let bridge = interface.bridge.clone().unwrap_or_default();
+                    let mut ports = Vec::new();
+                    for port in bridge.ports.unwrap_or_default() {
+                        let bond =
+                            port.link_aggregation.map(|bond| zyri::OvsBond {
+                                mode: bond.mode.unwrap_or_else(|| {
+                                    "balance-slb".to_owned()
+                                }),
+                                ports: bond
+                                    .ports
+                                    .into_iter()
+                                    .map(|member| member.name)
+                                    .collect(),
+                                updelay: bond.updelay,
+                                downdelay: bond.downdelay,
+                            });
+                        let vlan = port.vlan.map(|vlan| zyri::OvsVlan {
+                            tag: vlan.tag,
+                            mode: vlan.mode.as_deref().map(|mode| match mode {
+                                "trunk" => zyri::OvsVlanMode::Trunk,
+                                "access" => zyri::OvsVlanMode::Access,
+                                "native-tagged" => {
+                                    zyri::OvsVlanMode::NativeTagged
+                                }
+                                "native-untagged" => {
+                                    zyri::OvsVlanMode::NativeUntagged
+                                }
+                                _ => zyri::OvsVlanMode::Access,
+                            }),
+                            trunks: vlan.trunks,
+                        });
+                        ports.push(zyri::OvsPort {
+                            name: port.name.clone(),
+                            interface: Some(port.name),
+                            vlan,
+                            external_ids: port.external_ids.unwrap_or_default(),
+                            bond,
+                        });
+                    }
+                    (
+                        InterfaceKind::OvsBridge,
+                        Some(VirtualLinkConfig::OvsBridge {
+                            ports,
+                            external_ids: bridge
+                                .external_ids
+                                .unwrap_or_default(),
+                            fail_mode: bridge.fail_mode,
+                            datapath_type: bridge.datapath_type,
+                        }),
+                    )
+                }
                 unsupported => {
                     return Err(Error::new(
                         ErrorCode::UnsupportedCapability,
@@ -1477,6 +1606,7 @@ impl NetworkState {
                     InterfaceKind::Vrf => NetworkInterfaceType::Vrf,
                     InterfaceKind::Vxlan => NetworkInterfaceType::Vxlan,
                     InterfaceKind::WireGuard => NetworkInterfaceType::Wireguard,
+                    InterfaceKind::OvsBridge => NetworkInterfaceType::OvsBridge,
                 },
                 identifier,
                 state: if profile.up {
@@ -1495,7 +1625,11 @@ impl NetworkState {
                 ipv6: Some(ipv6_from_network_state(profile)),
                 wifi: None,
                 veth: network_veth(desired, &profile.id),
-                bridge: network_bridge(desired, &profile.id),
+                bridge: if profile.kind == InterfaceKind::OvsBridge {
+                    network_ovs_bridge(desired, &profile.id)
+                } else {
+                    network_bridge(desired, &profile.id)
+                },
                 bond: network_bond(desired, &profile.id),
                 vlan: network_vlan(desired, &profile.id),
                 ipvlan: network_ipvlan(desired, &profile.id),
@@ -2008,6 +2142,12 @@ pub struct NetworkBridgeConfig {
     pub ports: Option<Vec<NetworkBridgePort>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<NetworkBridgeOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_ids: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fail_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub datapath_type: Option<String>,
 }
 
 /// nipart bridge port entry.
@@ -2015,6 +2155,38 @@ pub struct NetworkBridgeConfig {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkBridgePort {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vlan: Option<NetworkOvsVlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_aggregation: Option<NetworkOvsBond>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_ids: Option<BTreeMap<String, String>>,
+}
+
+/// nipart OVS port VLAN policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct NetworkOvsVlan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub trunks: Vec<u16>,
+}
+
+/// nipart OVS port bond policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct NetworkOvsBond {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub ports: Vec<NetworkBridgePort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updelay: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downdelay: Option<u32>,
 }
 
 /// nipart bridge options used by Zyri.
@@ -2109,6 +2281,8 @@ pub enum NetworkInterfaceType {
     Loopback,
     #[serde(rename = "macsec")]
     MacSec,
+    #[serde(rename = "ovs-bridge")]
+    OvsBridge,
     Tun,
     Veth,
     Vlan,
@@ -2407,6 +2581,9 @@ fn interface_from_observed(
             Some("veth") => NetworkInterfaceType::Veth,
             Some("vlan") => NetworkInterfaceType::Vlan,
             Some("vrf") => NetworkInterfaceType::Vrf,
+            Some("openvswitch") | Some("ovs") => {
+                NetworkInterfaceType::OvsBridge
+            }
             Some("vxlan") => NetworkInterfaceType::Vxlan,
             Some("wireguard") => NetworkInterfaceType::Wireguard,
             _ => NetworkInterfaceType::Ethernet,
@@ -2458,20 +2635,28 @@ fn interface_from_observed(
         ipv6: Some(ipv6_from_observed(link.id, &snapshot.addresses)),
         wifi,
         veth: None,
-        bridge: (iface_type == NetworkInterfaceType::LinuxBridge).then(|| {
-            NetworkBridgeConfig {
-                ports: Some(
-                    snapshot
-                        .links
-                        .iter()
-                        .filter(|item| item.controller == Some(link.id))
-                        .map(|item| NetworkBridgePort {
-                            name: item.name.clone(),
-                        })
-                        .collect(),
-                ),
-                options: None,
-            }
+        bridge: (matches!(
+            iface_type,
+            NetworkInterfaceType::LinuxBridge | NetworkInterfaceType::OvsBridge
+        ))
+        .then(|| NetworkBridgeConfig {
+            ports: Some(
+                snapshot
+                    .links
+                    .iter()
+                    .filter(|item| item.controller == Some(link.id))
+                    .map(|item| NetworkBridgePort {
+                        name: item.name.clone(),
+                        vlan: None,
+                        link_aggregation: None,
+                        external_ids: None,
+                    })
+                    .collect(),
+            ),
+            options: None,
+            external_ids: None,
+            fail_mode: None,
+            datapath_type: None,
         }),
         bond: (iface_type == NetworkInterfaceType::Bond).then(|| {
             NetworkBondConfig {

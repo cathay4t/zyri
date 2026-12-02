@@ -76,6 +76,12 @@ pub fn interface_capabilities(features: &[String]) -> Vec<InterfaceCapability> {
             },
         ]);
     }
+    if features.iter().any(|feature| feature == "ovs") {
+        capabilities.push(InterfaceCapability {
+            name: "ovs_bridge",
+            feature: "ovs",
+        });
+    }
     if features.iter().any(|feature| feature == "wifi") {
         capabilities.push(InterfaceCapability {
             name: "wifi",
@@ -231,6 +237,13 @@ pub fn validate_configuration(
                     "virtual-l3",
                     "virtual L3 and tunnel interfaces require the virtual-l3 \
                      feature",
+                    Some(&profile.id),
+                )?;
+            }
+            InterfaceKind::OvsBridge => {
+                require(
+                    "ovs",
+                    "Open vSwitch bridges require the ovs feature",
                     Some(&profile.id),
                 )?;
             }

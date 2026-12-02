@@ -1049,6 +1049,10 @@ fn profile_kind_matches(
         InterfaceKind::Vrf => link.kind.as_deref() == Some("vrf"),
         InterfaceKind::Vxlan => link.kind.as_deref() == Some("vxlan"),
         InterfaceKind::WireGuard => link.kind.as_deref() == Some("wireguard"),
+        InterfaceKind::OvsBridge => matches!(
+            link.kind.as_deref(),
+            Some("openvswitch" | "ovs" | "ovs_bridge")
+        ),
     }
 }
 
@@ -1682,6 +1686,10 @@ fn observed_kind_matches(link: &ObservedLink, kind: InterfaceKind) -> bool {
         InterfaceKind::Vrf => link.kind.as_deref() == Some("vrf"),
         InterfaceKind::Vxlan => link.kind.as_deref() == Some("vxlan"),
         InterfaceKind::WireGuard => link.kind.as_deref() == Some("wireguard"),
+        InterfaceKind::OvsBridge => matches!(
+            link.kind.as_deref(),
+            Some("openvswitch" | "ovs" | "ovs_bridge")
+        ),
     }
 }
 

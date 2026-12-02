@@ -617,6 +617,7 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
                     dhcp: configuration.dhcp_status(),
                     ipv6: configuration.ipv6_status(),
                     wifi,
+                    ovs: configuration.ovs_status(),
                     resolver: configuration.resolver_facts(),
                     resolver_file: configuration.resolver_status(),
                     dns_cache: configuration.dns_status(),

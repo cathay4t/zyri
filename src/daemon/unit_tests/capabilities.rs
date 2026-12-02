@@ -43,7 +43,7 @@ fn interface_and_command_capabilities_follow_compiled_features() {
         interface_capabilities(&features(&["core-network", "virtual-l2"]));
     assert_eq!(
         virtual_l2.iter().map(|item| item.name).collect::<Vec<_>>(),
-        vec!["loopback", "ethernet", "dummy", "veth", "bridge", "bond"]
+        vec!["loopback", "ethernet", "dummy", "veth", "bridge", "bond",]
     );
 
     let wifi = interface_capabilities(&features(&[

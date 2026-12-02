@@ -456,6 +456,7 @@ def validate_end_to_end_commands(data):
                     "vrf",
                     "vxlan",
                     "wireguard",
+                    "ovs_bridge",
                     "wifi",
                 ],
                 "daemon did not report compiled interface types",

@@ -484,6 +484,50 @@ impl ConfigurationService {
         ResolverStatus::default()
     }
 
+    /// Returns current Open vSwitch bridge and port status.
+    #[cfg(feature = "ovs")]
+    pub(crate) fn ovs_status(&self) -> zyri_ipc::OvsStatus {
+        match zyri_netconf::ovs::OvsClient::connect(std::path::Path::new(
+            zyri_netconf::ovs::DEFAULT_OVSDB_SOCKET,
+        )) {
+            Ok(mut client) => match client.bridges() {
+                Ok(bridges) => zyri_ipc::OvsStatus {
+                    bridges: bridges
+                        .into_iter()
+                        .map(|bridge| zyri_ipc::OvsBridgeStatus {
+                            name: bridge.name,
+                            ports: bridge
+                                .ports
+                                .into_iter()
+                                .map(|port| zyri_ipc::OvsPortStatus {
+                                    name: port.name,
+                                    interfaces: port.interfaces,
+                                    external_ids: port.external_ids,
+                                })
+                                .collect(),
+                            external_ids: bridge.external_ids,
+                        })
+                        .collect(),
+                    error: None,
+                },
+                Err(error) => zyri_ipc::OvsStatus {
+                    bridges: Vec::new(),
+                    error: Some(error),
+                },
+            },
+            Err(error) => zyri_ipc::OvsStatus {
+                bridges: Vec::new(),
+                error: Some(error),
+            },
+        }
+    }
+
+    /// Returns empty OVS status when the feature is disabled.
+    #[cfg(not(feature = "ovs"))]
+    pub(crate) fn ovs_status(&self) -> zyri_ipc::OvsStatus {
+        zyri_ipc::OvsStatus::default()
+    }
+
     /// Returns the current non-secret DNS cache status.
     #[cfg(feature = "dns-cache")]
     pub(crate) fn dns_status(&self) -> DnsCacheStatus {

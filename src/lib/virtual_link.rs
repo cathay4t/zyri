@@ -72,6 +72,75 @@ pub enum VirtualLinkConfig {
         #[serde(default)]
         peers: Vec<WireguardPeer>,
     },
+    /// An Open vSwitch bridge and its ports.
+    #[serde(rename = "ovs-bridge")]
+    OvsBridge {
+        #[serde(default)]
+        ports: Vec<OvsPort>,
+        #[serde(default)]
+        external_ids: std::collections::BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fail_mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        datapath_type: Option<String>,
+    },
+}
+
+/// One Open vSwitch port.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct OvsPort {
+    /// OVS port name.
+    pub name: String,
+    /// Kernel profile carrying this OVS port. Defaults to `name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vlan: Option<OvsVlan>,
+    #[serde(default)]
+    pub external_ids: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bond: Option<OvsBond>,
+}
+
+/// OVS port VLAN policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OvsVlan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<OvsVlanMode>,
+    #[serde(default)]
+    pub trunks: Vec<u16>,
+}
+
+/// OVS VLAN mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OvsVlanMode {
+    Trunk,
+    Access,
+    NativeTagged,
+    NativeUntagged,
+}
+
+/// OVS port bond policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OvsBond {
+    #[serde(default = "default_ovs_bond_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub ports: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updelay: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downdelay: Option<u32>,
+}
+
+fn default_ovs_bond_mode() -> String {
+    "balance-slb".to_owned()
 }
 
 const fn default_vxlan_port() -> u16 {
@@ -186,6 +255,7 @@ impl VirtualLinkConfig {
             Self::Vrf { .. } => InterfaceKind::Vrf,
             Self::Vxlan { .. } => InterfaceKind::Vxlan,
             Self::WireGuard { .. } => InterfaceKind::WireGuard,
+            Self::OvsBridge { .. } => InterfaceKind::OvsBridge,
         }
     }
 
@@ -201,7 +271,8 @@ impl VirtualLinkConfig {
             | Self::Bridge { .. }
             | Self::Bond { .. }
             | Self::Vrf { .. }
-            | Self::WireGuard { .. } => None,
+            | Self::WireGuard { .. }
+            | Self::OvsBridge { .. } => None,
         }
     }
 
@@ -235,8 +306,35 @@ impl VirtualLinkConfig {
             | Self::IpVlan { .. }
             | Self::Vrf { .. }
             | Self::Vxlan { .. }
-            | Self::WireGuard { .. } => &[],
+            | Self::WireGuard { .. }
+            | Self::OvsBridge { .. } => &[],
         }
+    }
+
+    /// Returns profiles that must exist before this link can be created.
+    #[must_use]
+    pub fn dependencies(&self) -> Vec<&str> {
+        let mut dependencies = Vec::new();
+        if let Some(parent) = self.parent() {
+            dependencies.push(parent);
+        }
+        match self {
+            Self::Bridge { ports, .. } | Self::Bond { ports, .. } => {
+                dependencies.extend(ports.iter().map(String::as_str));
+            }
+            Self::OvsBridge { ports, .. } => {
+                for port in ports {
+                    dependencies
+                        .push(port.interface.as_deref().unwrap_or(&port.name));
+                    if let Some(bond) = &port.bond {
+                        dependencies
+                            .extend(bond.ports.iter().map(String::as_str));
+                    }
+                }
+            }
+            _ => {}
+        }
+        dependencies
     }
 
     /// Returns whether the configuration must be recreated to change.
@@ -400,6 +498,74 @@ impl VirtualLinkDesired {
                         "VXLAN local and remote addresses use different \
                          families",
                     ));
+                }
+            }
+            VirtualLinkConfig::OvsBridge {
+                ports,
+                external_ids,
+                fail_mode,
+                datapath_type,
+                ..
+            } => {
+                if ports.len() > 128 {
+                    return Err(invalid("OVS bridge has too many ports"));
+                }
+                let mut names = HashSet::new();
+                for port in ports {
+                    if port.name.is_empty()
+                        || port.name.chars().any(char::is_control)
+                    {
+                        return Err(invalid(
+                            "OVS port name must not be empty or contain \
+                             control characters",
+                        ));
+                    }
+                    if !names.insert(port.name.as_str()) {
+                        return Err(invalid(format!(
+                            "OVS bridge has duplicate port {:?}",
+                            port.name
+                        )));
+                    }
+                    if let Some(vlan) = &port.vlan {
+                        if vlan.tag == Some(0) {
+                            return Err(invalid(
+                                "OVS VLAN tag must be greater than zero",
+                            ));
+                        }
+                        if vlan.trunks.len() > 4094 {
+                            return Err(invalid(
+                                "OVS VLAN trunk list is too long",
+                            ));
+                        }
+                    }
+                    if let Some(bond) = &port.bond
+                        && bond.ports.is_empty()
+                    {
+                        return Err(invalid(format!(
+                            "OVS bond port {:?} has no member interfaces",
+                            port.name
+                        )));
+                    }
+                }
+                for key in external_ids.keys().chain(
+                    ports.iter().flat_map(|port| port.external_ids.keys()),
+                ) {
+                    if key.is_empty() || key.chars().any(char::is_control) {
+                        return Err(invalid(
+                            "OVS external-id keys must not be empty or \
+                             contain control characters",
+                        ));
+                    }
+                }
+                if fail_mode.as_deref().is_some_and(|mode| {
+                    !matches!(mode, "secure" | "standalone")
+                }) {
+                    return Err(invalid(
+                        "OVS fail mode must be secure or standalone",
+                    ));
+                }
+                if datapath_type.as_deref().is_some_and(str::is_empty) {
+                    return Err(invalid("OVS datapath type must not be empty"));
                 }
             }
             VirtualLinkConfig::WireGuard {
@@ -589,6 +755,12 @@ pub(crate) fn validate_virtual_links(
                 | InterfaceKind::Veth
                 | InterfaceKind::Bridge
                 | InterfaceKind::Bond
+                | InterfaceKind::Vlan
+                | InterfaceKind::IpVlan
+                | InterfaceKind::Vrf
+                | InterfaceKind::Vxlan
+                | InterfaceKind::WireGuard
+                | InterfaceKind::OvsBridge
         );
         if virtual_kind && !seen.contains(profile.id.as_str()) {
             return Err(invalid(format!(

@@ -1572,6 +1572,7 @@ dependencies = [
  "rstest",
  "rtnetlink",
  "serde",
+ "serde_json",
  "shuli-ap",
  "shuli-wifi",
  "socket2",

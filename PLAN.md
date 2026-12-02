@@ -799,7 +799,7 @@ execution priority; detailed sections below remain ordered by ID.
 | P0 | M17 | Core release hardening and privilege reduction | M16 | Complete |
 | P1 | M06 | Virtual L2 interfaces | M04, M05 | Complete |
 | P1 | M07 | Virtual L3, tunnels, and WireGuard | M06 | Complete |
-| P1 | M13 | Open vSwitch | M06, M07 | Planned |
+| P1 | M13 | Open vSwitch | M06, M07 | Complete |
 | P1 | M14 | MACsec and MKA | M07 | Planned |
 | P1 | M15 | IPsec and XFRM | M04, M07 | Planned |
 
@@ -2547,6 +2547,45 @@ The live netconf test creates every M07 link type, applies a WireGuard peer,
 queries the kernel configuration through `nl-wireguard`, and removes the
 graph. The daemon test applies the same graph through the public YAML API
 and verifies removal.
+
+### M13 - Open vSwitch (2026-12-02)
+
+Implemented outcomes:
+
+- Replaced the OVS boundary stub with a synchronous OVSDB JSON-RPC client
+  using the OVSDB Unix socket. Requests are bounded, replies are typed, and
+  missing `ovsdb-server` connections return `dependency_unavailable`.
+- Added OVS bridge and inline port configuration for ports, bond members,
+  VLAN tag/mode/trunk policy, external IDs, fail mode, and datapath type.
+- Bridge creation uses one OVSDB transaction containing all Bridge, Port,
+  Interface, and Open_vSwitch root-table mutations, including the bridge
+  internal port. Bridge deletion queries owned rows and removes them through
+  one transaction.
+- Added OVS status queries and IPC status reporting. The running-state
+  output maps OVS interfaces into the existing nipart-style interface model.
+- Added `ovs` capability reporting and feature isolation. The OVS client and
+  its serde dependency are absent from builds without the `ovs` feature.
+- Added deterministic OVSDB framing and transaction-error tests plus a live
+  root test that creates a bridge and port, queries it, and removes it.
+
+Known limitations and deferred work:
+
+- The OVSDB client currently queries Bridge, Port, and Interface rows through
+  separate selects; applying a bridge is a single transaction.
+- OVS datapath-specific options beyond the supported bridge and port fields
+  remain deferred.
+- OVS integration requires an already running `ovsdb-server`; Zyri does not
+  start or supervise it.
+
+Relevant tests and how to rerun them:
+
+```console
+cd /home/fge/Source/zyri
+cargo test -p zyri-netconf --all-features ovs:: -- --nocapture
+cargo test -p zyri-netconf --all-features --test ovs_live -- --nocapture
+cargo test -p zyri-daemon --all-features --test ovs -- --nocapture
+rustup run stable make check
+```
 
 ## First Release Scope
 

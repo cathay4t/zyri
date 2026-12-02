@@ -181,6 +181,24 @@ async fn execute_with_handle(
                 .or_else(ignore_missing)
         }
         NetworkOperation::CreateVirtualLink(link) => {
+            if matches!(link.config, zyri::VirtualLinkConfig::OvsBridge { .. })
+            {
+                #[cfg(feature = "ovs")]
+                {
+                    let mut client = crate::ovs::OvsClient::connect(
+                        std::path::Path::new(crate::ovs::DEFAULT_OVSDB_SOCKET),
+                    )?;
+                    return client.create_bridge(link);
+                }
+                #[cfg(not(feature = "ovs"))]
+                {
+                    return Err(Error::new(
+                        ErrorCode::UnsupportedCapability,
+                        "Open vSwitch requires the ovs feature",
+                        Retryability::Never,
+                    ));
+                }
+            }
             let message = virtual_link_message(handle, link).await?;
             handle
                 .link()
@@ -190,6 +208,24 @@ async fn execute_with_handle(
                 .map_err(netlink_error)
         }
         NetworkOperation::DeleteVirtualLink(link) => {
+            if matches!(link.config, zyri::VirtualLinkConfig::OvsBridge { .. })
+            {
+                #[cfg(feature = "ovs")]
+                {
+                    let mut client = crate::ovs::OvsClient::connect(
+                        std::path::Path::new(crate::ovs::DEFAULT_OVSDB_SOCKET),
+                    )?;
+                    return client.delete_bridge(&link.name);
+                }
+                #[cfg(not(feature = "ovs"))]
+                {
+                    return Err(Error::new(
+                        ErrorCode::UnsupportedCapability,
+                        "Open vSwitch requires the ovs feature",
+                        Retryability::Never,
+                    ));
+                }
+            }
             let index = match link_index_by_name(handle, &link.name).await {
                 Ok(index) => index,
                 Err(error) if error.code() == ErrorCode::NotFound => {
@@ -371,6 +407,13 @@ async fn virtual_link_message(
         }
         VirtualLinkConfig::WireGuard { .. } => {
             LinkWireguard::new(&link.name).build()
+        }
+        VirtualLinkConfig::OvsBridge { .. } => {
+            return Err(Error::new(
+                ErrorCode::Internal,
+                "OVS bridge must be created through OVSDB",
+                Retryability::Never,
+            ));
         }
     };
     Ok(message)

@@ -268,14 +268,9 @@ fn visit_link<'a>(
             link.profile
         )));
     }
-    if let Some(parent) = link.config.parent()
-        && let Some(parent_link) = links.get(parent)
-    {
-        visit_link(parent_link, links, visiting, visited, ordered)?;
-    }
-    for port in link.config.ports() {
-        if let Some(port_link) = links.get(port.as_str()) {
-            visit_link(port_link, links, visiting, visited, ordered)?;
+    for dependency in link.config.dependencies() {
+        if let Some(dependency_link) = links.get(dependency) {
+            visit_link(dependency_link, links, visiting, visited, ordered)?;
         }
     }
     visiting.remove(&link.profile);
@@ -351,6 +346,10 @@ fn observed_kind_matches(link: &ObservedLink, kind: InterfaceKind) -> bool {
         InterfaceKind::Vrf => link.kind.as_deref() == Some("vrf"),
         InterfaceKind::Vxlan => link.kind.as_deref() == Some("vxlan"),
         InterfaceKind::WireGuard => link.kind.as_deref() == Some("wireguard"),
+        InterfaceKind::OvsBridge => matches!(
+            link.kind.as_deref(),
+            Some("openvswitch" | "ovs" | "ovs_bridge")
+        ),
     }
 }
 
