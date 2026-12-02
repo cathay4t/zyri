@@ -1579,6 +1579,7 @@ dependencies = [
 name = "zyri-proto"
 version = "0.1.0"
 dependencies = [
+ "rmsd_yaml",
  "serde",
  "serde_json",
  "zyri-model",
@@ -1599,6 +1600,7 @@ dependencies = [
  "shuli-wifi",
  "tokio",
  "zyri-model",
+ "zyri-proto",
 ]
 
 [[package]]

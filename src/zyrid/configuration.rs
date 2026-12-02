@@ -39,6 +39,11 @@ use zyri_model::{
     DesiredState, DnsCacheStatus, Error, ErrorCode, ObservedSnapshot,
     ResolverFacts, ResolverStatus, Retryability,
 };
+#[cfg(all(feature = "wifi", feature = "core-network"))]
+use zyri_model::{
+    Dhcp4Config, WIFI_DEFAULT_ROAM_THRESHOLD_DBM, WifiDesired, WifiProfile,
+    WifiSecurity,
+};
 #[cfg(feature = "core-network")]
 use zyri_model::{
     Dhcp6Mode, DhcpLease4, DhcpLease6, ErrorContext, InterfaceKind,
@@ -61,6 +66,8 @@ use crate::ipv6::{
     Ipv6JobKind, Ipv6JobRequest, Ipv6Runtime, ManagedDhcp6Session,
     ipv6_retry_delay_ms,
 };
+#[cfg(all(feature = "wifi", feature = "core-network"))]
+use crate::jobs::WIFI_CONNECT_JOB_STAGES;
 #[cfg(feature = "core-network")]
 use crate::jobs::{APPLY_JOB_STAGES, DHCP4_JOB_STAGES, JobContext};
 #[cfg(feature = "core-network")]
@@ -486,6 +493,23 @@ impl ConfigurationService {
     #[cfg(not(feature = "dns-cache"))]
     pub(crate) fn dns_status(&self) -> DnsCacheStatus {
         DnsCacheStatus::default()
+    }
+
+    /// Reads the effective resolver file for the running-state query.
+    #[cfg(feature = "dns-cache")]
+    pub(crate) fn running_dns_resolver(
+        &self,
+    ) -> Option<zyri_proto::NetworkDnsClient> {
+        let content = std::fs::read_to_string(self.resolver.path()).ok()?;
+        parse_running_dns_resolver(&content)
+    }
+
+    /// Returns no resolver section when resolver support is not compiled in.
+    #[cfg(not(feature = "dns-cache"))]
+    pub(crate) fn running_dns_resolver(
+        &self,
+    ) -> Option<zyri_proto::NetworkDnsClient> {
+        None
     }
 
     #[cfg(feature = "dns-cache")]
@@ -1064,6 +1088,138 @@ impl ConfigurationService {
             .status(&desired, snapshot, |profile, link| {
                 self.wifi_l3_status(profile, link, snapshot)
             })
+    }
+
+    /// Enables or disables all Wi-Fi activity without changing saved state.
+    #[cfg(all(feature = "wifi", feature = "core-network"))]
+    pub(crate) fn wifi_control(
+        &self,
+        enabled: bool,
+        snapshot: &ObservedSnapshot,
+    ) -> Result<(), Error> {
+        let (_, desired) = self.show();
+        let desired = desired.unwrap_or_default();
+        self.wifi
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .control(enabled, &desired, snapshot)
+    }
+
+    /// Returns whether global Wi-Fi activity is enabled.
+    #[cfg(all(feature = "wifi", feature = "core-network"))]
+    pub(crate) fn wifi_enabled(&self) -> bool {
+        self.wifi
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_enabled()
+    }
+
+    /// Returns false when Wi-Fi support is not compiled in.
+    #[cfg(not(all(feature = "wifi", feature = "core-network")))]
+    #[allow(dead_code)]
+    pub(crate) fn wifi_enabled(&self) -> bool {
+        false
+    }
+
+    /// Returns an unsupported error when Wi-Fi support is not compiled in.
+    #[cfg(not(all(feature = "wifi", feature = "core-network")))]
+    pub(crate) fn wifi_control(
+        &self,
+        _enabled: bool,
+        _snapshot: &ObservedSnapshot,
+    ) -> Result<(), Error> {
+        Err(Error::new(
+            ErrorCode::UnsupportedCapability,
+            "Wi-Fi control requires the wifi and core-network features",
+            Retryability::Never,
+        ))
+    }
+
+    /// Starts one Wi-Fi connect transaction that persists the network on
+    /// success and rolls back the previous configuration on failure.
+    #[cfg(all(feature = "wifi", feature = "core-network"))]
+    pub(crate) fn start_wifi_connect(
+        self: &Arc<Self>,
+        manager: &Arc<JobManager>,
+        ssid: String,
+        password: Option<String>,
+        hidden: bool,
+        job_deadline_ms: u64,
+        snapshot: &ObservedSnapshot,
+    ) -> Result<JobDetails, Error> {
+        let (_, previous) = self.show();
+        let mut desired = previous.clone().unwrap_or_default();
+        let profile = prepare_wifi_connect(
+            &mut desired,
+            snapshot,
+            &ssid,
+            password,
+            hidden,
+        )?;
+        desired.validate()?;
+        let service = Arc::clone(self);
+        manager.start_job(
+            job_deadline_ms,
+            WIFI_CONNECT_JOB_STAGES,
+            move |context| {
+                service.apply(context, &desired)?;
+                context.stage("connect")?;
+                if let Err(error) =
+                    service.wait_wifi_connected(context, &profile, &ssid)
+                {
+                    let rollback = previous.unwrap_or_default();
+                    let _ = service.apply(context, &rollback);
+                    return Err(error);
+                }
+                Ok(())
+            },
+        )
+    }
+
+    #[cfg(not(all(feature = "wifi", feature = "core-network")))]
+    pub(crate) fn start_wifi_connect(
+        self: &Arc<Self>,
+        _manager: &Arc<JobManager>,
+        _ssid: String,
+        _password: Option<String>,
+        _hidden: bool,
+        _job_deadline_ms: u64,
+        _snapshot: &ObservedSnapshot,
+    ) -> Result<JobDetails, Error> {
+        Err(Error::new(
+            ErrorCode::UnsupportedCapability,
+            "Wi-Fi connect requires the wifi and core-network features",
+            Retryability::Never,
+        ))
+    }
+
+    #[cfg(all(feature = "wifi", feature = "core-network"))]
+    fn wait_wifi_connected(
+        &self,
+        context: &JobContext,
+        profile: &str,
+        ssid: &str,
+    ) -> Result<(), Error> {
+        loop {
+            context.check_active("wifi_connect")?;
+            let (associated, error) = {
+                let wifi = self
+                    .wifi
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (
+                    wifi.associated_ssid(profile, ssid),
+                    wifi.connection_error(profile),
+                )
+            };
+            if associated {
+                return Ok(());
+            }
+            if let Some(error) = error {
+                return Err(error);
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
     }
 
     #[cfg(all(feature = "wifi", feature = "core-network"))]
@@ -4930,6 +5086,162 @@ fn with_job(error: Error, job_id: JobId) -> Error {
     error.with_context(context.with_job_id(job_id.to_string()))
 }
 
+#[cfg(all(feature = "wifi", feature = "core-network"))]
+fn prepare_wifi_connect(
+    desired: &mut DesiredState,
+    snapshot: &ObservedSnapshot,
+    ssid: &str,
+    password: Option<String>,
+    hidden: bool,
+) -> Result<String, Error> {
+    let existing_profile = desired
+        .profiles
+        .iter()
+        .find(|profile| {
+            profile.kind == InterfaceKind::Wifi
+                && snapshot.links.iter().any(|link| {
+                    link.wifi_phy.is_some() && profile.selector.matches(link)
+                })
+        })
+        .map(|profile| profile.id.clone());
+    let target_link = snapshot
+        .links
+        .iter()
+        .find(|link| link.wifi_phy.is_some())
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::NotFound,
+                "no Wi-Fi interface is present",
+                Retryability::AfterExternalChange,
+            )
+        })?;
+
+    let profile_id = if let Some(profile_id) = existing_profile {
+        profile_id
+    } else {
+        let mut suffix = 1_u32;
+        let mut profile_id = ssid.to_owned();
+        while desired.profile(&profile_id).is_some() {
+            profile_id = format!("wifi-{ssid}-{suffix}");
+            suffix = suffix.saturating_add(1);
+        }
+        let selector = target_link
+            .permanent_mac
+            .as_deref()
+            .or(target_link.hardware_address.as_deref())
+            .filter(|value| !value.is_empty())
+            .map_or_else(
+                || LinkSelector::Name(target_link.name.clone()),
+                |value| LinkSelector::PermanentMac(value.to_owned()),
+            );
+        desired.profiles.push(InterfaceProfile {
+            id: profile_id.clone(),
+            selector,
+            kind: InterfaceKind::Wifi,
+            up: true,
+            auto_connect: true,
+            mtu: None,
+            mac_address: None,
+            addresses: Vec::new(),
+            dhcp4: Some(Dhcp4Config::default()),
+            ipv6: None,
+        });
+        profile_id
+    };
+
+    let profile = desired
+        .profiles
+        .iter_mut()
+        .find(|profile| profile.id == profile_id)
+        .expect("Wi-Fi profile was created or found");
+    profile.up = true;
+    profile.auto_connect = true;
+    if profile.addresses.is_empty() && profile.dhcp4.is_none() {
+        profile.dhcp4 = Some(Dhcp4Config::default());
+    }
+
+    let wifi = if let Some(wifi) = desired
+        .wifi
+        .iter_mut()
+        .find(|wifi| wifi.profile == profile_id)
+    {
+        wifi
+    } else {
+        desired.wifi.push(WifiDesired {
+            profile: profile_id.clone(),
+            enabled: true,
+            networks: Vec::new(),
+        });
+        desired
+            .wifi
+            .last_mut()
+            .expect("Wi-Fi desired state was appended")
+    };
+    wifi.enabled = true;
+    let priority = wifi
+        .networks
+        .iter()
+        .filter(|network| network.ssid != ssid)
+        .map(|network| network.priority)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    wifi.networks.retain(|network| network.ssid != ssid);
+    wifi.networks.push(WifiProfile {
+        ssid: ssid.to_owned(),
+        security: if password.is_some() {
+            WifiSecurity::Wpa2Psk
+        } else {
+            WifiSecurity::Open
+        },
+        password,
+        priority,
+        bssid: None,
+        hidden,
+        roaming: true,
+        roaming_threshold_dbm: WIFI_DEFAULT_ROAM_THRESHOLD_DBM,
+    });
+    Ok(profile_id)
+}
+
+#[cfg(feature = "dns-cache")]
+fn parse_running_dns_resolver(
+    content: &str,
+) -> Option<zyri_proto::NetworkDnsClient> {
+    let mut servers = Vec::new();
+    let mut search = Vec::new();
+    let mut options = Vec::new();
+    for line in content.lines() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        let Some((keyword, values)) = line.split_once(char::is_whitespace)
+        else {
+            continue;
+        };
+        let values = values
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        if values.is_empty() {
+            continue;
+        }
+        match keyword {
+            "nameserver" | "server" => servers.extend(values),
+            "search" | "domain" => search.extend(values),
+            "options" => options.extend(values),
+            _ => {}
+        }
+    }
+    if servers.is_empty() && search.is_empty() && options.is_empty() {
+        None
+    } else {
+        Some(zyri_proto::NetworkDnsClient {
+            server: (!servers.is_empty()).then_some(servers),
+            search: (!search.is_empty()).then_some(search),
+            options: (!options.is_empty()).then_some(options),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -5415,5 +5727,77 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    #[cfg(all(feature = "wifi", feature = "core-network"))]
+    #[test]
+    fn wifi_connect_builds_a_valid_persisted_profile() {
+        use zyri_model::{ObservationCounts, WifiPhyObservation, WifiSecurity};
+
+        let namespace = NetworkNamespaceId::new(1, 2);
+        let link = LinkId::new(namespace, 7, LinkIncarnation::new(3));
+        let snapshot = ObservedSnapshot {
+            generation: 1,
+            captured_at_unix_ms: 1,
+            network_namespace: namespace,
+            links: vec![ObservedLink {
+                id: link,
+                name: "wlan0".to_owned(),
+                alternative_names: Vec::new(),
+                kind: Some("wifi".to_owned()),
+                mtu: Some(1500),
+                hardware_address: Some("02:00:00:00:00:01".to_owned()),
+                permanent_mac: Some("02:00:00:00:00:01".to_owned()),
+                sysfs_path: None,
+                admin_up: true,
+                carrier: true,
+                running: true,
+                oper_state: "UP".to_owned(),
+                udev: LinkUdevState {
+                    state: UdevState::Ready,
+                    identity: None,
+                    initialized_usec: None,
+                },
+                wifi_phy: Some(WifiPhyObservation {
+                    name: "phy0".to_owned(),
+                    index: Some(0),
+                    device_path: None,
+                    mac_address: Some("02:00:00:00:00:01".to_owned()),
+                }),
+                address_network_key: None,
+                phy_authorized: true,
+            }],
+            addresses: Vec::new(),
+            routes: Vec::new(),
+            rules: Vec::new(),
+            wifi_phys: Vec::new(),
+            counts: ObservationCounts::default(),
+            truncated: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let mut desired = DesiredState::empty();
+        let profile = super::prepare_wifi_connect(
+            &mut desired,
+            &snapshot,
+            "Home",
+            Some("12345678".to_owned()),
+            true,
+        )
+        .expect("prepare Wi-Fi connect");
+        desired.validate().expect("valid desired state");
+
+        assert_eq!(profile, "Home");
+        let profile = desired.profile("Home").expect("Wi-Fi profile");
+        assert_eq!(profile.kind, InterfaceKind::Wifi);
+        assert_eq!(
+            profile.selector,
+            LinkSelector::PermanentMac("02:00:00:00:00:01".to_owned())
+        );
+        assert!(profile.dhcp4.is_some());
+        let wifi = &desired.wifi[0];
+        assert_eq!(wifi.profile, "Home");
+        assert_eq!(wifi.networks[0].security, WifiSecurity::Wpa2Psk);
+        assert!(wifi.networks[0].hidden);
+        assert_eq!(wifi.networks[0].password.as_deref(), Some("12345678"));
     }
 }

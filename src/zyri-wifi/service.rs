@@ -552,8 +552,7 @@ pub fn map_shuli_error(interface: &str, error: WifiError) -> Error {
         ErrorKind::WrongPassword => (
             ErrorCode::AuthenticationFailed,
             Retryability::AfterExternalChange,
-            "Wi-Fi authentication rejected the configured credentials"
-                .to_owned(),
+            "wrong password for Wi-Fi network".to_owned(),
         ),
         ErrorKind::AuthFailed
         | ErrorKind::SaeFailed

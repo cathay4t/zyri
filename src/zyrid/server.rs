@@ -611,6 +611,10 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
                 "cancel".to_owned(),
                 "start_control_job".to_owned(),
                 "show_config".to_owned(),
+                "show_running".to_owned(),
+                "wifi_scan".to_owned(),
+                "wifi_control".to_owned(),
+                "wifi_connect".to_owned(),
                 "status_fresh".to_owned(),
             ];
             if policy.privileged
@@ -694,6 +698,167 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
                     configuration,
                 ),
             })
+        }
+        Command::ShowRunning => {
+            let remaining =
+                request_deadline.saturating_duration_since(Instant::now());
+            let (mut observed, _) = match observation.fresh(remaining) {
+                Ok(observation) => observation,
+                Err(error) => return Reply::error(request_id, error),
+            };
+            configuration.overlay_wifi(&mut observed);
+            let wifi = configuration.wifi_status(Some(&observed));
+            let mut state =
+                zyri_proto::NetworkState::from_observed(&observed, &wifi);
+            state.dns_resolver =
+                configuration.running_dns_resolver().map(|running| {
+                    zyri_proto::NetworkDnsResolver {
+                        running: Some(running),
+                    }
+                });
+            Ok(ReplyPayload::RunningState {
+                state: Box::new(state),
+            })
+        }
+        Command::WifiScan {
+            interface,
+            hidden_ssids,
+            dump,
+        } => {
+            #[cfg(feature = "wifi")]
+            {
+                if !dump && !configuration.wifi_enabled() {
+                    return Reply::error(
+                        request_id,
+                        Error::new(
+                            ErrorCode::Conflict,
+                            "WIFI is off",
+                            Retryability::AfterExternalChange,
+                        ),
+                    );
+                }
+                let mut observed = match observation.cached() {
+                    Some((snapshot, _)) => snapshot,
+                    None => {
+                        let remaining = request_deadline
+                            .saturating_duration_since(Instant::now());
+                        match observation.fresh(remaining) {
+                            Ok((snapshot, _)) => snapshot,
+                            Err(error) => {
+                                return Reply::error(request_id, error);
+                            }
+                        }
+                    }
+                };
+                configuration.overlay_wifi(&mut observed);
+                let wifi = configuration.wifi_status(Some(&observed));
+                let available = observed
+                    .links
+                    .iter()
+                    .filter(|link| link.wifi_phy.is_some())
+                    .map(|link| link.name.clone())
+                    .collect::<Vec<_>>();
+                if let Some(interface) = interface.as_deref()
+                    && !available.iter().any(|name| name == interface)
+                {
+                    return Reply::error(
+                        request_id,
+                        invalid_request(format!(
+                            "Wi-Fi interface {interface:?} is not present"
+                        )),
+                    );
+                }
+                let interfaces = interface.as_ref().map_or_else(
+                    || available.clone(),
+                    |name| vec![name.clone()],
+                );
+                let mut hidden = hidden_ssids;
+                if !dump {
+                    for link in &wifi.links {
+                        if let Some(observed) = &link.observed
+                            && !hidden.contains(&observed.ssid)
+                        {
+                            hidden.push(observed.ssid.clone());
+                        }
+                    }
+                }
+                let results = match zyri_wifi::scan(&interfaces, &hidden, dump)
+                {
+                    Ok(results) => results,
+                    Err(error) => return Reply::error(request_id, error),
+                };
+                let mut active_ssids = wifi
+                    .links
+                    .iter()
+                    .filter_map(|link| {
+                        link.observed
+                            .as_ref()
+                            .map(|observed| observed.ssid.clone())
+                    })
+                    .collect::<Vec<_>>();
+                active_ssids.sort();
+                active_ssids.dedup();
+                Ok(ReplyPayload::WifiScan {
+                    results,
+                    active_ssids,
+                })
+            }
+            #[cfg(not(feature = "wifi"))]
+            {
+                let _ = (interface, hidden_ssids, dump);
+                Err(Error::new(
+                    ErrorCode::UnsupportedCapability,
+                    "Wi-Fi scan requires the wifi feature",
+                    Retryability::Never,
+                ))
+            }
+        }
+        Command::WifiControl { enabled } => {
+            let mut observed = match observation.cached() {
+                Some((snapshot, _)) => snapshot,
+                None => {
+                    let remaining = request_deadline
+                        .saturating_duration_since(Instant::now());
+                    match observation.fresh(remaining) {
+                        Ok((snapshot, _)) => snapshot,
+                        Err(error) => return Reply::error(request_id, error),
+                    }
+                }
+            };
+            configuration.overlay_wifi(&mut observed);
+            match configuration.wifi_control(enabled, &observed) {
+                Ok(()) => Ok(ReplyPayload::WifiControl { enabled }),
+                Err(error) => Err(error),
+            }
+        }
+        Command::WifiConnect {
+            ssid,
+            password,
+            hidden,
+            job_deadline_ms,
+        } => {
+            let mut observed = match observation.cached() {
+                Some((snapshot, _)) => snapshot,
+                None => {
+                    let remaining = request_deadline
+                        .saturating_duration_since(Instant::now());
+                    match observation.fresh(remaining) {
+                        Ok((snapshot, _)) => snapshot,
+                        Err(error) => return Reply::error(request_id, error),
+                    }
+                }
+            };
+            configuration.overlay_wifi(&mut observed);
+            configuration
+                .start_wifi_connect(
+                    manager,
+                    ssid,
+                    password,
+                    hidden,
+                    job_deadline_ms,
+                    &observed,
+                )
+                .map(|job| ReplyPayload::Job { job })
         }
     };
 

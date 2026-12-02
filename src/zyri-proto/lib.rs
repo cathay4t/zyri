@@ -16,8 +16,25 @@ use zyri_model::{
     WifiLinkState, WifiObserved, WifiRfkillState,
 };
 
+mod network_state;
+mod wifi_scan;
+
+pub use network_state::{
+    NETWORK_STATE_VERSION, NetworkAddressFamily, NetworkDnsClient,
+    NetworkDnsResolver, NetworkInterface, NetworkInterfaceState,
+    NetworkInterfaceType, NetworkIpAddr, NetworkIpv4, NetworkIpv6,
+    NetworkLinkState, NetworkRoute, NetworkRouteRule, NetworkRouteRuleAction,
+    NetworkRouteRules, NetworkRouteType, NetworkRoutes, NetworkState,
+    NetworkWifiAuthType, NetworkWifiConfig, NetworkWifiState,
+    network_state_to_yaml, wifi_signal_percent,
+};
+pub use wifi_scan::{
+    WifiAuthType, WifiAuthTypeDetailed, WifiScanResult, format_wifi_scan_table,
+    signal_dbm_to_percent, wifi_scan_results_to_yaml,
+};
+
 /// Version of the wire protocol. It is independent of the model version.
-pub const PROTOCOL_VERSION: u16 = 8;
+pub const PROTOCOL_VERSION: u16 = 9;
 
 /// Default control socket used by both binaries.
 pub const DEFAULT_SOCKET_PATH: &str = "/run/zyri/zyri.sock";
@@ -232,6 +249,30 @@ pub enum Command {
     },
     /// Returns the current durable desired configuration.
     ShowConfig,
+    /// Returns the current running network state using the nipart schema.
+    ShowRunning,
+    /// Scans for or dumps Wi-Fi scan results.
+    WifiScan {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interface: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        hidden_ssids: Vec<String>,
+        #[serde(default)]
+        dump: bool,
+    },
+    /// Enables or disables all Wi-Fi activity without changing saved state.
+    WifiControl {
+        enabled: bool,
+    },
+    /// Connects one Wi-Fi network and waits for association.
+    WifiConnect {
+        ssid: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<String>,
+        #[serde(default)]
+        hidden: bool,
+        job_deadline_ms: u64,
+    },
     /// Starts a control-plane-only staged job used to exercise the job
     /// substrate. It performs no kernel or interface work.
     StartControlJob {
@@ -251,6 +292,9 @@ impl Command {
                 ..
             } | Self::Cancel { .. }
                 | Self::Apply { .. }
+                | Self::WifiScan { dump: false, .. }
+                | Self::WifiControl { .. }
+                | Self::WifiConnect { .. }
                 | Self::StartControlJob { .. }
         )
     }
@@ -268,6 +312,10 @@ impl Command {
             Self::Cancel { .. } => "cancel",
             Self::Apply { .. } => "apply",
             Self::ShowConfig => "show_config",
+            Self::ShowRunning => "show_running",
+            Self::WifiScan { .. } => "wifi_scan",
+            Self::WifiControl { .. } => "wifi_control",
+            Self::WifiConnect { .. } => "wifi_connect",
             Self::StartControlJob { .. } => "start_control_job",
         }
     }
@@ -334,6 +382,16 @@ pub enum ReplyPayload {
     DesiredConfiguration {
         revision: u64,
         configuration: Option<DesiredState>,
+    },
+    RunningState {
+        state: Box<NetworkState>,
+    },
+    WifiScan {
+        results: Vec<WifiScanResult>,
+        active_ssids: Vec<String>,
+    },
+    WifiControl {
+        enabled: bool,
     },
 }
 

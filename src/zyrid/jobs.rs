@@ -30,6 +30,13 @@ pub const APPLY_JOB_STAGES: &[&str] = &[
     "complete",
 ];
 
+/// Stages reported by one interactive Wi-Fi connect transaction.
+#[cfg(all(feature = "core-network", feature = "wifi"))]
+pub const WIFI_CONNECT_JOB_STAGES: &[&str] = &[
+    "queued", "prepare", "execute", "verify", "connect", "rollback",
+    "finalize", "complete",
+];
+
 /// Stages reported by one DHCPv4 lifecycle job.
 #[cfg(feature = "core-network")]
 pub const DHCP4_JOB_STAGES: &[&str] = &[

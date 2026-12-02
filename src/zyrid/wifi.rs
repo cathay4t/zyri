@@ -11,10 +11,20 @@ use zyri_wifi::{
 };
 
 /// Owns the optional shuli worker and the last applied interface policy.
-#[derive(Default)]
 pub(crate) struct WifiManager {
     service: Option<WifiService>,
     configs: Vec<WifiInterfaceConfig>,
+    enabled: bool,
+}
+
+impl Default for WifiManager {
+    fn default() -> Self {
+        Self {
+            service: None,
+            configs: Vec::new(),
+            enabled: true,
+        }
+    }
 }
 
 impl WifiManager {
@@ -25,6 +35,10 @@ impl WifiManager {
         desired: &DesiredState,
         snapshot: &ObservedSnapshot,
     ) -> Result<(), Error> {
+        if !self.enabled {
+            self.shutdown();
+            return Ok(());
+        }
         let configs = configs_from_desired(desired, snapshot);
         if configs == self.configs {
             return Ok(());
@@ -54,6 +68,51 @@ impl WifiManager {
         if let Some(service) = self.service.as_ref() {
             service.runtime().overlay(snapshot);
         }
+    }
+
+    /// Enables or disables all Wi-Fi activity without changing desired state.
+    pub(crate) fn control(
+        &mut self,
+        enabled: bool,
+        desired: &DesiredState,
+        snapshot: &ObservedSnapshot,
+    ) -> Result<(), Error> {
+        self.enabled = enabled;
+        if enabled {
+            self.reconcile(desired, snapshot)
+        } else {
+            self.shutdown();
+            Ok(())
+        }
+    }
+
+    /// Returns whether global Wi-Fi activity is enabled.
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Returns whether the requested profile is associated with `ssid`.
+    pub(crate) fn associated_ssid(&self, profile: &str, ssid: &str) -> bool {
+        self.service.as_ref().is_some_and(|service| {
+            service.runtime().links.values().any(|link| {
+                link.profile == profile
+                    && link
+                        .observed
+                        .as_ref()
+                        .is_some_and(|observed| observed.ssid == ssid)
+            })
+        })
+    }
+
+    /// Returns a fatal connection error for the requested profile.
+    pub(crate) fn connection_error(&self, profile: &str) -> Option<Error> {
+        let runtime = self.service.as_ref()?.runtime();
+        runtime
+            .links
+            .values()
+            .find(|link| link.profile == profile)
+            .filter(|link| link.state == WifiLinkState::Degraded)
+            .and_then(|link| link.error.clone())
     }
 
     /// Returns non-secret Wi-Fi status merged with current layer-3 facts.
@@ -105,7 +164,7 @@ impl WifiManager {
                         networks: wifi.networks.clone(),
                     })
                 });
-            if !profile.up || !wifi.enabled {
+            if !self.enabled || !profile.up || !wifi.enabled {
                 runtime_link.disabled();
             } else if observed_link.is_none()
                 && runtime_link.state == WifiLinkState::Reconnecting

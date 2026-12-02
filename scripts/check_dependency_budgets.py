@@ -35,10 +35,15 @@ CLI_FORBIDDEN_PACKAGES = {
 }
 CLI_FORBIDDEN_PREFIXES = ("ethtool", "genetlink", "netlink-", "shuli-")
 CLI_ALLOWED_PACKAGES = {
+    "equivalent",
+    "hashbrown",
+    "indexmap",
     "itoa",
+    "log",
     "memchr",
     "proc-macro2",
     "quote",
+    "rmsd_yaml",
     "serde",
     "serde_core",
     "serde_derive",

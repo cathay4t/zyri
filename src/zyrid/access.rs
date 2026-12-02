@@ -153,6 +153,12 @@ mod tests {
                 job_id: JobId::new(1),
             },
             Command::ShowConfig,
+            Command::ShowRunning,
+            Command::WifiScan {
+                interface: None,
+                hidden_ssids: Vec::new(),
+                dump: true,
+            },
         ] {
             authorize(peer, &command).expect("read-only command");
         }
@@ -175,6 +181,18 @@ mod tests {
             },
             Command::Apply {
                 configuration: Box::new(zyri_model::DesiredState::empty()),
+                job_deadline_ms: 100,
+            },
+            Command::WifiScan {
+                interface: None,
+                hidden_ssids: Vec::new(),
+                dump: false,
+            },
+            Command::WifiControl { enabled: false },
+            Command::WifiConnect {
+                ssid: "test".to_owned(),
+                password: None,
+                hidden: false,
                 job_deadline_ms: 100,
             },
         ] {
@@ -213,6 +231,19 @@ mod tests {
                 job_deadline_ms: 100,
             },
             Command::ShowConfig,
+            Command::ShowRunning,
+            Command::WifiScan {
+                interface: None,
+                hidden_ssids: Vec::new(),
+                dump: false,
+            },
+            Command::WifiControl { enabled: true },
+            Command::WifiConnect {
+                ssid: "test".to_owned(),
+                password: None,
+                hidden: false,
+                job_deadline_ms: 100,
+            },
         ] {
             authorize(peer, &command).expect("root command");
         }
