@@ -34,7 +34,7 @@ pub use wifi_scan::{
 };
 
 /// Version of the wire protocol. It is independent of the model version.
-pub const PROTOCOL_VERSION: u16 = 9;
+pub const PROTOCOL_VERSION: u16 = 1;
 
 /// Default control socket used by both binaries.
 pub const DEFAULT_SOCKET_PATH: &str = "/run/zyri/zyri.sock";

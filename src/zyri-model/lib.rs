@@ -73,7 +73,7 @@ pub struct ContractVersion(u16);
 
 impl ContractVersion {
     /// The model contract implemented by this crate.
-    pub const CURRENT: Self = Self(9);
+    pub const CURRENT: Self = Self(1);
 
     /// Constructs a contract version from its wire value.
     #[must_use]
@@ -105,7 +105,7 @@ mod tests {
         let decoded: ContractVersion =
             serde_json::from_str(&json).expect("deserialize version");
 
-        assert_eq!(json, "9");
+        assert_eq!(json, "1");
         assert_eq!(decoded, ContractVersion::CURRENT);
     }
 }
