@@ -30,7 +30,11 @@ tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 udev = { version = "0.9.3", features = ["send"] }
 shuli-wifi = { version = "0.3.0", path = "../shuli/src/wifi", default-features = false }
 shuli-ap = { version = "0.3.0", path = "../shuli/src/ap" }
+nl-wireguard = { version = "0.3.0", path = "../netlink/nl-wireguard", default-features = false, features = ["tokio_socket"] }
 
 zyri = { version = "0.1.0", path = "src/lib" }
 zyri-ipc = { version = "0.1.0", path = "src/ipc" }
 zyri-netconf = { version = "0.1.0", path = "src/netconf" }
+
+[patch."https://github.com/rust-netlink/netlink-packet-wireguard"]
+netlink-packet-wireguard = { path = "../netlink/netlink-packet-wireguard" }

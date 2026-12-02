@@ -325,3 +325,92 @@ interfaces:
         Some(NetworkBondMode::ActiveBackup)
     );
 }
+
+#[test]
+fn virtual_l3_and_wireguard_round_trip_and_keep_secrets_private() {
+    let private_key = "6LTHiAM4vgKEgi5vm30f/EBIEWFDmySkTc9EWCcIqEs=";
+    let peer_key = "8bdQrVLqiw3ZoHCucNh1YfH0iCWuyStniRr8t7H24Fk=";
+    let preshared = "JKossUAjywXuJ2YVcaeD6PaHs+afPmIthDuqEVlspwA=";
+    let yaml = format!(
+        r#"
+version: 1
+interfaces:
+- name: base
+  type: dummy
+  state: up
+- name: vlan10
+  type: vlan
+  state: up
+  vlan:
+    id: 10
+    base-iface: base
+- name: ipvl0
+  type: ipvlan
+  state: up
+  ipvlan:
+    base-iface: base
+    mode: l3
+- name: vrf10
+  type: vrf
+  state: up
+  vrf:
+    table-id: 100
+- name: vxlan10
+  type: vxlan
+  state: up
+  vxlan:
+    id: 100
+    base-iface: base
+    dstport: 4789
+- name: wg0
+  type: wireguard
+  state: up
+  wireguard:
+    private-key: {private_key}
+    listen-port: 51820
+    peers:
+    - public-key: {peer_key}
+      preshared-key: {preshared}
+      endpoint: 192.0.2.1:51820
+      allowed-ips: [10.0.0.0/24]
+      persistent-keepalive: 25
+"#
+    );
+    let parsed: NetworkState =
+        crate::from_yaml(yaml.as_bytes()).expect("parse");
+    let desired = parsed.to_network_state(None).expect("convert");
+    assert_eq!(desired.virtual_links.len(), 6);
+    assert!(desired.virtual_links.iter().any(|link| {
+        matches!(
+            &link.config,
+            zyri::VirtualLinkConfig::Vlan { id: 10, parent }
+                if parent == "base"
+        )
+    }));
+    assert!(desired.virtual_links.iter().any(|link| {
+        matches!(
+            &link.config,
+            zyri::VirtualLinkConfig::WireGuard { peers, .. }
+                if peers.len() == 1
+                    && peers[0].preshared_key.is_some()
+        )
+    }));
+
+    let mut public = NetworkState::from_network_state(&desired);
+    let secrets = public.extract_secrets();
+    let public_yaml = crate::to_yaml(&public).expect("public yaml");
+    let secret_yaml = crate::to_yaml(&secrets).expect("secret yaml");
+    assert!(!public_yaml.contains(private_key));
+    assert!(!public_yaml.contains(preshared));
+    assert!(secret_yaml.contains(private_key));
+    assert!(secret_yaml.contains(preshared));
+    public.merge_secrets(&secrets).expect("merge secrets");
+    let restored = public.to_network_state(None).expect("restore");
+    let mut restored_links = restored.virtual_links.clone();
+    let mut desired_links = desired.virtual_links.clone();
+    restored_links.sort_by(|left, right| left.profile.cmp(&right.profile));
+    desired_links.sort_by(|left, right| left.profile.cmp(&right.profile));
+    assert_eq!(restored_links, desired_links);
+    let encoded = crate::to_yaml(&restored).expect("encoded");
+    assert!(!encoded.contains("[redacted]"));
+}

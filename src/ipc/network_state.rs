@@ -2,7 +2,10 @@
 
 //! Network state using the nipart version 1 YAML schema.
 
-use std::{collections::BTreeMap, net::IpAddr};
+use std::{
+    collections::BTreeMap,
+    net::{IpAddr, SocketAddr},
+};
 
 use serde::{Deserialize, Serialize};
 use zyri::{
@@ -338,6 +341,23 @@ fn add_wifi_network(
     Ok(())
 }
 
+fn remap_parent(
+    config: &mut VirtualLinkConfig,
+    aliases: &BTreeMap<String, String>,
+) {
+    let parent = match config {
+        VirtualLinkConfig::Vlan { parent, .. }
+        | VirtualLinkConfig::IpVlan { parent, .. }
+        | VirtualLinkConfig::Vxlan { parent, .. } => Some(parent),
+        _ => None,
+    };
+    if let Some(parent) = parent
+        && let Some(profile) = aliases.get(parent.as_str())
+    {
+        *parent = profile.clone();
+    }
+}
+
 fn bond_mode(mode: NetworkBondMode) -> ZyriBondMode {
     match mode {
         NetworkBondMode::BalanceRr => ZyriBondMode::BalanceRr,
@@ -383,6 +403,119 @@ fn network_veth(
         }
         _ => None,
     }
+}
+
+fn network_vlan(
+    desired: &ZyriNetworkState,
+    profile: &str,
+) -> Option<NetworkVlanConfig> {
+    let VirtualLinkConfig::Vlan { id, parent } =
+        virtual_link(desired, profile)?
+    else {
+        return None;
+    };
+    Some(NetworkVlanConfig {
+        id: *id,
+        base_iface: Some(parent.clone()),
+    })
+}
+
+fn network_ipvlan(
+    desired: &ZyriNetworkState,
+    profile: &str,
+) -> Option<NetworkIpVlanConfig> {
+    let VirtualLinkConfig::IpVlan { parent, mode } =
+        virtual_link(desired, profile)?
+    else {
+        return None;
+    };
+    Some(NetworkIpVlanConfig {
+        base_iface: Some(parent.clone()),
+        mode: match mode {
+            zyri::IpVlanMode::L2 => NetworkIpVlanMode::L2,
+            zyri::IpVlanMode::L3 => NetworkIpVlanMode::L3,
+            zyri::IpVlanMode::L3s => NetworkIpVlanMode::L3s,
+        },
+    })
+}
+
+fn network_vrf(
+    desired: &ZyriNetworkState,
+    profile: &str,
+) -> Option<NetworkVrfConfig> {
+    let VirtualLinkConfig::Vrf { table } = virtual_link(desired, profile)?
+    else {
+        return None;
+    };
+    Some(NetworkVrfConfig {
+        table_id: *table,
+        port: None,
+    })
+}
+
+fn network_vxlan(
+    desired: &ZyriNetworkState,
+    profile: &str,
+) -> Option<NetworkVxlanConfig> {
+    let VirtualLinkConfig::Vxlan {
+        id,
+        parent,
+        destination_port,
+        local,
+        remote,
+        learning,
+    } = virtual_link(desired, profile)?
+    else {
+        return None;
+    };
+    Some(NetworkVxlanConfig {
+        id: *id,
+        base_iface: Some(parent.clone()),
+        local: *local,
+        remote: *remote,
+        dstport: Some(*destination_port),
+        learning: Some(*learning),
+    })
+}
+
+fn network_wireguard(
+    desired: &ZyriNetworkState,
+    profile: &str,
+) -> Option<NetworkWireguardConfig> {
+    let VirtualLinkConfig::WireGuard {
+        private_key,
+        listen_port,
+        fwmark,
+        peers,
+    } = virtual_link(desired, profile)?
+    else {
+        return None;
+    };
+    Some(NetworkWireguardConfig {
+        private_key: Some(private_key.expose().to_owned()),
+        listen_port: *listen_port,
+        fwmark: *fwmark,
+        peers: Some(
+            peers
+                .iter()
+                .map(|peer| NetworkWireguardPeer {
+                    public_key: peer.public_key.clone(),
+                    preshared_key: peer
+                        .preshared_key
+                        .as_ref()
+                        .map(|key| key.expose().to_owned()),
+                    endpoint: peer.endpoint,
+                    allowed_ips: Some(
+                        peer.allowed_ips
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect(),
+                    ),
+                    persistent_keepalive: peer.persistent_keepalive,
+                })
+                .collect(),
+        ),
+    })
 }
 
 fn network_bridge(
@@ -1118,6 +1251,141 @@ impl NetworkState {
                         }),
                     )
                 }
+                NetworkInterfaceType::Vlan => {
+                    let vlan = interface.vlan.clone().ok_or_else(|| {
+                        invalid(format!(
+                            "VLAN interface {:?} has no vlan section",
+                            interface.name
+                        ))
+                    })?;
+                    let parent = vlan.base_iface.ok_or_else(|| {
+                        invalid(format!(
+                            "VLAN interface {:?} has no base-iface",
+                            interface.name
+                        ))
+                    })?;
+                    (
+                        InterfaceKind::Vlan,
+                        Some(VirtualLinkConfig::Vlan {
+                            id: vlan.id,
+                            parent,
+                        }),
+                    )
+                }
+                NetworkInterfaceType::IpVlan => {
+                    let ipvlan = interface.ipvlan.clone().ok_or_else(|| {
+                        invalid(format!(
+                            "IPVLAN interface {:?} has no ipvlan section",
+                            interface.name
+                        ))
+                    })?;
+                    let parent = ipvlan.base_iface.ok_or_else(|| {
+                        invalid(format!(
+                            "IPVLAN interface {:?} has no base-iface",
+                            interface.name
+                        ))
+                    })?;
+                    (
+                        InterfaceKind::IpVlan,
+                        Some(VirtualLinkConfig::IpVlan {
+                            parent,
+                            mode: match ipvlan.mode {
+                                NetworkIpVlanMode::L2 => zyri::IpVlanMode::L2,
+                                NetworkIpVlanMode::L3 => zyri::IpVlanMode::L3,
+                                NetworkIpVlanMode::L3s => zyri::IpVlanMode::L3s,
+                            },
+                        }),
+                    )
+                }
+                NetworkInterfaceType::Vrf => {
+                    let vrf = interface.vrf.clone().ok_or_else(|| {
+                        invalid(format!(
+                            "VRF interface {:?} has no vrf section",
+                            interface.name
+                        ))
+                    })?;
+                    (
+                        InterfaceKind::Vrf,
+                        Some(VirtualLinkConfig::Vrf {
+                            table: vrf.table_id,
+                        }),
+                    )
+                }
+                NetworkInterfaceType::Vxlan => {
+                    let vxlan = interface.vxlan.clone().ok_or_else(|| {
+                        invalid(format!(
+                            "VXLAN interface {:?} has no vxlan section",
+                            interface.name
+                        ))
+                    })?;
+                    let parent = vxlan.base_iface.ok_or_else(|| {
+                        invalid(format!(
+                            "VXLAN interface {:?} has no base-iface",
+                            interface.name
+                        ))
+                    })?;
+                    (
+                        InterfaceKind::Vxlan,
+                        Some(VirtualLinkConfig::Vxlan {
+                            id: vxlan.id,
+                            parent,
+                            destination_port: vxlan.dstport.unwrap_or(4789),
+                            local: vxlan.local,
+                            remote: vxlan.remote,
+                            learning: vxlan.learning.unwrap_or(false),
+                        }),
+                    )
+                }
+                NetworkInterfaceType::Wireguard => {
+                    let wireguard =
+                        interface.wireguard.clone().ok_or_else(|| {
+                            invalid(format!(
+                                "WireGuard interface {:?} has no wireguard \
+                                 section",
+                                interface.name
+                            ))
+                        })?;
+                    let private_key = wireguard
+                        .private_key
+                        .ok_or_else(|| {
+                            invalid(format!(
+                                "WireGuard interface {:?} has no private-key",
+                                interface.name
+                            ))
+                        })
+                        .and_then(zyri::WireguardSecret::new)?;
+                    let peers = wireguard
+                        .peers
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|peer| {
+                            Ok(zyri::WireguardPeer {
+                                public_key: peer.public_key,
+                                preshared_key: peer
+                                    .preshared_key
+                                    .map(zyri::WireguardSecret::new)
+                                    .transpose()?,
+                                endpoint: peer.endpoint,
+                                allowed_ips: peer
+                                    .allowed_ips
+                                    .unwrap_or_default()
+                                    .iter()
+                                    .map(|prefix| parse_prefix(prefix))
+                                    .collect::<Result<Vec<_>, _>>()?,
+                                persistent_keepalive: peer.persistent_keepalive,
+                            })
+                        })
+                        .collect::<Result<Vec<_>, Error>>()?;
+                    (
+                        InterfaceKind::WireGuard,
+                        Some(VirtualLinkConfig::WireGuard {
+                            private_key,
+                            listen_port: wireguard.listen_port,
+                            fwmark: wireguard.fwmark,
+                            peers,
+                        }),
+                    )
+                }
                 unsupported => {
                     return Err(Error::new(
                         ErrorCode::UnsupportedCapability,
@@ -1158,6 +1426,10 @@ impl NetworkState {
             }
         }
 
+        let aliases = profile_aliases(self);
+        for link in &mut desired_virtual_links {
+            remap_parent(&mut link.config, &aliases);
+        }
         desired.profiles = profiles.into_values().collect();
         desired.wifi = wifi_by_profile.into_values().collect();
         desired.virtual_links = desired_virtual_links;
@@ -1200,6 +1472,11 @@ impl NetworkState {
                     InterfaceKind::Veth => NetworkInterfaceType::Veth,
                     InterfaceKind::Bridge => NetworkInterfaceType::LinuxBridge,
                     InterfaceKind::Bond => NetworkInterfaceType::Bond,
+                    InterfaceKind::Vlan => NetworkInterfaceType::Vlan,
+                    InterfaceKind::IpVlan => NetworkInterfaceType::IpVlan,
+                    InterfaceKind::Vrf => NetworkInterfaceType::Vrf,
+                    InterfaceKind::Vxlan => NetworkInterfaceType::Vxlan,
+                    InterfaceKind::WireGuard => NetworkInterfaceType::Wireguard,
                 },
                 identifier,
                 state: if profile.up {
@@ -1220,6 +1497,11 @@ impl NetworkState {
                 veth: network_veth(desired, &profile.id),
                 bridge: network_bridge(desired, &profile.id),
                 bond: network_bond(desired, &profile.id),
+                vlan: network_vlan(desired, &profile.id),
+                ipvlan: network_ipvlan(desired, &profile.id),
+                vrf: network_vrf(desired, &profile.id),
+                vxlan: network_vxlan(desired, &profile.id),
+                wireguard: network_wireguard(desired, &profile.id),
             });
             if let Some(wifi) = wifi.get(profile.id.as_str()) {
                 let mut networks = wifi.networks.iter().collect::<Vec<_>>();
@@ -1275,6 +1557,11 @@ impl NetworkState {
                         veth: None,
                         bridge: None,
                         bond: None,
+                        vlan: None,
+                        ipvlan: None,
+                        vrf: None,
+                        vxlan: None,
+                        wireguard: None,
                     });
                 }
             }
@@ -1321,12 +1608,21 @@ impl NetworkState {
         let mut secrets = Self::empty();
         secrets.version = self.version;
         for interface in &mut self.interfaces {
-            if interface
+            let has_wifi = interface
                 .wifi
                 .as_ref()
                 .and_then(|wifi| wifi.password.as_ref())
-                .is_none()
-            {
+                .is_some();
+            let has_wireguard =
+                interface.wireguard.as_ref().is_some_and(|wireguard| {
+                    wireguard.private_key.is_some()
+                        || wireguard.peers.as_ref().is_some_and(|peers| {
+                            peers
+                                .iter()
+                                .any(|peer| peer.preshared_key.is_some())
+                        })
+                });
+            if !has_wifi && !has_wireguard {
                 continue;
             }
             let mut secret_interface = interface.clone();
@@ -1338,16 +1634,38 @@ impl NetworkState {
             secret_interface.permanent_mac_address = None;
             secret_interface.ipv4 = None;
             secret_interface.ipv6 = None;
-            let password = interface
-                .wifi
-                .as_mut()
-                .and_then(|wifi| wifi.password.take())
-                .expect("checked Wi-Fi password");
-            let secret_wifi = secret_interface
-                .wifi
-                .as_mut()
-                .expect("checked Wi-Fi configuration");
-            secret_wifi.password = Some(password);
+            secret_interface.veth = None;
+            secret_interface.bridge = None;
+            secret_interface.bond = None;
+            secret_interface.vlan = None;
+            secret_interface.ipvlan = None;
+            secret_interface.vrf = None;
+            secret_interface.vxlan = None;
+            if let Some(wifi) = interface.wifi.as_mut()
+                && let Some(password) = wifi.password.take()
+            {
+                secret_interface
+                    .wifi
+                    .as_mut()
+                    .expect("checked Wi-Fi configuration")
+                    .password = Some(password);
+            }
+            if let Some(wireguard) = interface.wireguard.as_mut() {
+                let secret_wireguard = secret_interface
+                    .wireguard
+                    .as_mut()
+                    .expect("checked WireGuard configuration");
+                secret_wireguard.private_key = wireguard.private_key.take();
+                if let (Some(peers), Some(secret_peers)) =
+                    (wireguard.peers.as_mut(), secret_wireguard.peers.as_mut())
+                {
+                    for (peer, secret_peer) in
+                        peers.iter_mut().zip(secret_peers.iter_mut())
+                    {
+                        secret_peer.preshared_key = peer.preshared_key.take();
+                    }
+                }
+            }
             secrets.interfaces.push(secret_interface);
         }
         secrets
@@ -1357,12 +1675,6 @@ impl NetworkState {
     /// [`Self::extract_secrets`].
     pub fn merge_secrets(&mut self, secrets: &Self) -> Result<(), Error> {
         for secret_interface in &secrets.interfaces {
-            let Some(secret_wifi) = secret_interface.wifi.as_ref() else {
-                continue;
-            };
-            let Some(password) = secret_wifi.password.clone() else {
-                continue;
-            };
             let exact = self.interfaces.iter().position(|interface| {
                 interface.name == secret_interface.name
                     && interface.kernel_iface_name
@@ -1383,19 +1695,52 @@ impl NetworkState {
                 )));
             };
             let interface = &mut self.interfaces[index];
-            let Some(wifi) = interface.wifi.as_mut() else {
-                return Err(invalid(format!(
-                    "secret state references non-Wi-Fi interface {:?}",
-                    secret_interface.name
-                )));
-            };
-            if !secret_wifi.ssid.is_empty() && wifi.ssid != secret_wifi.ssid {
-                return Err(invalid(format!(
-                    "secret state SSID {:?} does not match interface {:?}",
-                    secret_wifi.ssid, secret_interface.name
-                )));
+            if let Some(secret_wifi) = secret_interface.wifi.as_ref()
+                && let Some(password) = secret_wifi.password.clone()
+            {
+                let Some(wifi) = interface.wifi.as_mut() else {
+                    return Err(invalid(format!(
+                        "secret state references non-Wi-Fi interface {:?}",
+                        secret_interface.name
+                    )));
+                };
+                if !secret_wifi.ssid.is_empty() && wifi.ssid != secret_wifi.ssid
+                {
+                    return Err(invalid(format!(
+                        "secret state SSID {:?} does not match interface {:?}",
+                        secret_wifi.ssid, secret_interface.name
+                    )));
+                }
+                wifi.password = Some(password);
             }
-            wifi.password = Some(password);
+            if let Some(secret_wireguard) = secret_interface.wireguard.as_ref()
+            {
+                let Some(wireguard) = interface.wireguard.as_mut() else {
+                    return Err(invalid(format!(
+                        "secret state references non-WireGuard interface {:?}",
+                        secret_interface.name
+                    )));
+                };
+                if let Some(private_key) = &secret_wireguard.private_key {
+                    wireguard.private_key = Some(private_key.clone());
+                }
+                if let (Some(secret_peers), Some(peers)) =
+                    (secret_wireguard.peers.as_ref(), wireguard.peers.as_mut())
+                {
+                    for (secret_peer, peer) in
+                        secret_peers.iter().zip(peers.iter_mut())
+                    {
+                        if secret_peer.public_key != peer.public_key {
+                            return Err(invalid(format!(
+                                "secret state WireGuard peer {:?} does not \
+                                 match interface {:?}",
+                                secret_peer.public_key, secret_interface.name
+                            )));
+                        }
+                        peer.preshared_key = secret_peer.preshared_key.clone();
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -1548,6 +1893,104 @@ pub struct NetworkInterface {
     pub bridge: Option<NetworkBridgeConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bond: Option<NetworkBondConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vlan: Option<NetworkVlanConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipvlan: Option<NetworkIpVlanConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vrf: Option<NetworkVrfConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vxlan: Option<NetworkVxlanConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wireguard: Option<NetworkWireguardConfig>,
+}
+
+/// nipart VLAN configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct NetworkVlanConfig {
+    pub id: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_iface: Option<String>,
+}
+
+/// nipart IPVLAN configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct NetworkIpVlanConfig {
+    pub base_iface: Option<String>,
+    pub mode: NetworkIpVlanMode,
+}
+
+/// nipart IPVLAN mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NetworkIpVlanMode {
+    L2,
+    L3,
+    L3s,
+}
+
+/// nipart VRF configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct NetworkVrfConfig {
+    pub table_id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<Vec<NetworkVrfPort>>,
+}
+
+/// nipart VRF port.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct NetworkVrfPort {
+    pub name: String,
+}
+
+/// nipart VXLAN configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct NetworkVxlanConfig {
+    pub id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_iface: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<IpAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<IpAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dstport: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub learning: Option<bool>,
+}
+
+/// nipart WireGuard configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct NetworkWireguardConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fwmark: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peers: Option<Vec<NetworkWireguardPeer>>,
+}
+
+/// nipart WireGuard peer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct NetworkWireguardPeer {
+    pub public_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preshared_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_ips: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistent_keepalive: Option<u16>,
 }
 
 /// nipart veth configuration.
@@ -2046,6 +2489,11 @@ fn interface_from_observed(
                 options: None,
             }
         }),
+        vlan: None,
+        ipvlan: None,
+        vrf: None,
+        vxlan: None,
+        wireguard: None,
     }
 }
 

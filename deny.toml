@@ -1,6 +1,14 @@
 [graph]
 all-features = true
-exclude = ["shuli-core", "shuli-wifi", "shuli-ap", "wl-nl80211"]
+exclude = [
+  "shuli-core",
+  "shuli-wifi",
+  "shuli-ap",
+  "wl-nl80211",
+  # The local crate tracks netlink-packet-wireguard by git branch. Its
+  # manifest is otherwise license- and source-checked by the local workspace.
+  "nl-wireguard",
+]
 
 [bans]
 multiple-versions = "allow"

@@ -24,7 +24,7 @@ core-network = [
   "dep:udev",
 ]
 virtual-l2 = ["core-network"]
-virtual-l3 = ["core-network"]
+virtual-l3 = ["virtual-l2", "dep:nl-wireguard"]
 wifi = ["dep:shuli-wifi", "dep:tokio"]
 dns-cache = ["dep:libc", "dep:rmsd_yaml", "dep:serde", "dep:socket2"]
 ovs = []
@@ -35,6 +35,7 @@ ipsec = []
 futures-channel = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
+nl-wireguard = { workspace = true, optional = true }
 nix = { workspace = true, optional = true }
 rmsd_yaml = { workspace = true, optional = true }
 rtnetlink = { workspace = true, optional = true }

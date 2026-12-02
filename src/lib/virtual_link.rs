@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    fmt,
+    net::{IpAddr, SocketAddr},
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +41,135 @@ pub enum VirtualLinkConfig {
         #[serde(default)]
         options: BondOptions,
     },
+    /// An 802.1Q VLAN interface.
+    Vlan { id: u16, parent: String },
+    /// An IPVLAN interface.
+    #[serde(rename = "ipvlan")]
+    IpVlan { parent: String, mode: IpVlanMode },
+    /// A VRF routing table device.
+    Vrf { table: u32 },
+    /// A VXLAN tunnel interface.
+    Vxlan {
+        id: u32,
+        parent: String,
+        #[serde(default = "default_vxlan_port")]
+        destination_port: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local: Option<IpAddr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote: Option<IpAddr>,
+        #[serde(default)]
+        learning: bool,
+    },
+    /// A WireGuard interface and its peers.
+    #[serde(rename = "wireguard")]
+    WireGuard {
+        private_key: WireguardSecret,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        listen_port: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fwmark: Option<u32>,
+        #[serde(default)]
+        peers: Vec<WireguardPeer>,
+    },
+}
+
+const fn default_vxlan_port() -> u16 {
+    4789
+}
+
+/// IPVLAN forwarding mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IpVlanMode {
+    L2,
+    L3,
+    L3s,
+}
+
+/// WireGuard private or pre-shared key.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct WireguardSecret(String);
+
+impl fmt::Debug for WireguardSecret {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("[redacted]")
+    }
+}
+
+impl WireguardSecret {
+    /// Validates and stores a base64-encoded 32-byte WireGuard key.
+    pub fn new(value: impl Into<String>) -> Result<Self, Error> {
+        let value = value.into();
+        validate_wireguard_key(&value)?;
+        Ok(Self(value))
+    }
+
+    /// Returns the redaction marker used in non-root queries.
+    #[must_use]
+    pub fn redacted() -> Self {
+        Self(crate::REDACTED_WIFI_SECRET.to_owned())
+    }
+
+    /// Returns the serialized key material.
+    ///
+    /// Callers must enforce root-only access before exposing this value.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns whether this key has been replaced by the redaction marker.
+    #[must_use]
+    pub fn is_redacted(&self) -> bool {
+        self.0 == crate::REDACTED_WIFI_SECRET
+    }
+}
+
+/// One WireGuard peer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireguardPeer {
+    /// Base64-encoded public key.
+    pub public_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preshared_key: Option<WireguardSecret>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<SocketAddr>,
+    #[serde(default)]
+    pub allowed_ips: Vec<crate::IpPrefix>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistent_keepalive: Option<u16>,
+}
+
+impl WireguardPeer {
+    fn validate(&self) -> Result<(), Error> {
+        validate_wireguard_key(&self.public_key)?;
+        if let Some(key) = &self.preshared_key
+            && !key.is_redacted()
+        {
+            validate_wireguard_key(key.expose())?;
+        }
+        if self.allowed_ips.len() > 256 {
+            return Err(invalid("WireGuard peer has too many allowed IPs"));
+        }
+        for prefix in &self.allowed_ips {
+            crate::IpPrefix::new(prefix.address, prefix.prefix_len).map_err(
+                |_| invalid("WireGuard peer has an invalid allowed IP"),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn redacted(&self) -> Self {
+        let mut peer = self.clone();
+        peer.preshared_key = peer
+            .preshared_key
+            .as_ref()
+            .map(|_| WireguardSecret::redacted());
+        peer
+    }
 }
 
 impl VirtualLinkConfig {
@@ -48,6 +181,46 @@ impl VirtualLinkConfig {
             Self::Veth { .. } => InterfaceKind::Veth,
             Self::Bridge { .. } => InterfaceKind::Bridge,
             Self::Bond { .. } => InterfaceKind::Bond,
+            Self::Vlan { .. } => InterfaceKind::Vlan,
+            Self::IpVlan { .. } => InterfaceKind::IpVlan,
+            Self::Vrf { .. } => InterfaceKind::Vrf,
+            Self::Vxlan { .. } => InterfaceKind::Vxlan,
+            Self::WireGuard { .. } => InterfaceKind::WireGuard,
+        }
+    }
+
+    /// Returns the profile that must exist before this link can be created.
+    #[must_use]
+    pub fn parent(&self) -> Option<&str> {
+        match self {
+            Self::Vlan { parent, .. }
+            | Self::IpVlan { parent, .. }
+            | Self::Vxlan { parent, .. } => Some(parent),
+            Self::Dummy
+            | Self::Veth { .. }
+            | Self::Bridge { .. }
+            | Self::Bond { .. }
+            | Self::Vrf { .. }
+            | Self::WireGuard { .. } => None,
+        }
+    }
+
+    /// Returns a copy with WireGuard secret material redacted.
+    #[must_use]
+    pub fn redacted(&self) -> Self {
+        match self {
+            Self::WireGuard {
+                private_key: _,
+                listen_port,
+                fwmark,
+                peers,
+            } => Self::WireGuard {
+                private_key: WireguardSecret::redacted(),
+                listen_port: *listen_port,
+                fwmark: *fwmark,
+                peers: peers.iter().map(WireguardPeer::redacted).collect(),
+            },
+            other => other.clone(),
         }
     }
 
@@ -56,7 +229,13 @@ impl VirtualLinkConfig {
     pub fn ports(&self) -> &[String] {
         match self {
             Self::Bridge { ports, .. } | Self::Bond { ports, .. } => ports,
-            Self::Dummy | Self::Veth { .. } => &[],
+            Self::Dummy
+            | Self::Veth { .. }
+            | Self::Vlan { .. }
+            | Self::IpVlan { .. }
+            | Self::Vrf { .. }
+            | Self::Vxlan { .. }
+            | Self::WireGuard { .. } => &[],
         }
     }
 
@@ -84,8 +263,34 @@ impl VirtualLinkConfig {
                     ..
                 },
             ) => left_mode != right_mode || left_options != right_options,
-            _ => true,
+            (
+                Self::Vlan {
+                    id: left_id,
+                    parent: left_parent,
+                },
+                Self::Vlan {
+                    id: right_id,
+                    parent: right_parent,
+                },
+            ) => left_id != right_id || left_parent != right_parent,
+            (
+                Self::IpVlan {
+                    parent: left_parent,
+                    mode: left_mode,
+                },
+                Self::IpVlan {
+                    parent: right_parent,
+                    mode: right_mode,
+                },
+            ) => left_parent != right_parent || left_mode != right_mode,
+            _ => self != other,
         }
+    }
+
+    /// Returns whether this is a WireGuard configuration.
+    #[must_use]
+    pub const fn is_wireguard(&self) -> bool {
+        matches!(self, Self::WireGuard { .. })
     }
 }
 
@@ -150,6 +355,82 @@ impl VirtualLinkDesired {
             } => {
                 validate_ports(ports)?;
                 options.validate()?;
+            }
+            VirtualLinkConfig::Vlan { id, parent } => {
+                if *id == 0 || *id > 4094 {
+                    return Err(invalid(format!(
+                        "VLAN ID {id} is outside the supported range 1..=4094"
+                    )));
+                }
+                validate_parent(parent)?;
+            }
+            VirtualLinkConfig::IpVlan { parent, .. } => {
+                validate_parent(parent)?;
+            }
+            VirtualLinkConfig::Vrf { table } => {
+                if *table == 0 || *table == crate::MAIN_ROUTE_TABLE {
+                    return Err(invalid(format!(
+                        "VRF table {table} must be a non-zero non-main table"
+                    )));
+                }
+            }
+            VirtualLinkConfig::Vxlan {
+                id,
+                parent,
+                destination_port,
+                local,
+                remote,
+                ..
+            } => {
+                if *id == 0 || *id > 0x00ff_ffff {
+                    return Err(invalid(format!(
+                        "VXLAN VNI {id} is outside the supported 24-bit range"
+                    )));
+                }
+                if *destination_port == 0 {
+                    return Err(invalid(
+                        "VXLAN destination port must be greater than zero",
+                    ));
+                }
+                validate_parent(parent)?;
+                if let (Some(local), Some(remote)) = (local, remote)
+                    && local.is_ipv6() != remote.is_ipv6()
+                {
+                    return Err(invalid(
+                        "VXLAN local and remote addresses use different \
+                         families",
+                    ));
+                }
+            }
+            VirtualLinkConfig::WireGuard {
+                private_key,
+                listen_port,
+                peers,
+                ..
+            } => {
+                if !private_key.is_redacted() {
+                    validate_wireguard_key(private_key.expose())?;
+                }
+                if *listen_port == Some(0) {
+                    return Err(invalid(
+                        "WireGuard listen port must be greater than zero",
+                    ));
+                }
+                if peers.len() > 128 {
+                    return Err(invalid(
+                        "WireGuard interface has too many peers",
+                    ));
+                }
+                let mut keys = HashSet::new();
+                for peer in peers {
+                    peer.validate()?;
+                    if !keys.insert(peer.public_key.as_str()) {
+                        return Err(invalid(format!(
+                            "WireGuard interface has duplicate peer {:?}",
+                            peer.public_key
+                        )));
+                    }
+                }
             }
         }
         Ok(())
@@ -385,6 +666,32 @@ fn validate_ports(ports: &[String]) -> Result<(), Error> {
                 "controller contains duplicate port profile {port:?}"
             )));
         }
+    }
+    Ok(())
+}
+
+fn validate_parent(parent: &str) -> Result<(), Error> {
+    if parent.is_empty() || parent.chars().any(char::is_control) {
+        return Err(invalid(
+            "virtual link parent profile ID must not be empty or contain              control characters",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_wireguard_key(value: &str) -> Result<(), Error> {
+    if value.len() != 44
+        || !value.ends_with('=')
+        || value[..43].contains('=')
+        || !value[..43].chars().all(|character| {
+            character.is_ascii_alphanumeric()
+                || character == '+'
+                || character == '/'
+        })
+    {
+        return Err(invalid(
+            "WireGuard keys must be base64-encoded 32-byte values",
+        ));
     }
     Ok(())
 }

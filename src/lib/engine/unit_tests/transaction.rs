@@ -319,7 +319,8 @@ fn apply_operation(
         | NetworkOperation::RemoveRule(_)
         | NetworkOperation::CreateVirtualLink(_)
         | NetworkOperation::DeleteVirtualLink(_)
-        | NetworkOperation::SetController { .. } => {}
+        | NetworkOperation::SetController { .. }
+        | NetworkOperation::SetWireguard { .. } => {}
     }
 }
 

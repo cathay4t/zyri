@@ -283,3 +283,97 @@ fn virtual_link_desired_requires_matching_profile_name_selector() {
         LinkSelector::PermanentMac("02:00:00:00:00:01".to_owned());
     assert!(state.validate().is_err());
 }
+
+fn wireguard_key(seed: u8) -> String {
+    let mut bytes = [seed; 32];
+    bytes[0] = seed;
+    let mut encoded = String::with_capacity(44);
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut index = 0;
+    while index < 30 {
+        let a = bytes[index] as u32;
+        let b = bytes[index + 1] as u32;
+        let c = bytes[index + 2] as u32;
+        encoded.push(TABLE[(a >> 2) as usize] as char);
+        encoded.push(TABLE[(((a & 3) << 4) | (b >> 4)) as usize] as char);
+        encoded.push(TABLE[(((b & 15) << 2) | (c >> 6)) as usize] as char);
+        encoded.push(TABLE[(c & 63) as usize] as char);
+        index += 3;
+    }
+    let a = bytes[30] as u32;
+    let b = bytes[31] as u32;
+    encoded.push(TABLE[(a >> 2) as usize] as char);
+    encoded.push(TABLE[(((a & 3) << 4) | (b >> 4)) as usize] as char);
+    encoded.push(TABLE[((b & 15) << 2) as usize] as char);
+    encoded.push('=');
+    encoded
+}
+
+#[test]
+fn virtual_l3_types_validate_ordering_and_redaction() {
+    let key = wireguard_key(7);
+    let peer_key = wireguard_key(9);
+    let state = state(json!({
+        "version": 1,
+        "profiles": [
+            {"id": "base", "selector": {"kind": "name", "value": "base0"}, "kind": "dummy", "up": true},
+            {"id": "vlan", "selector": {"kind": "name", "value": "vlan10"}, "kind": "vlan", "up": true},
+            {"id": "ipvlan", "selector": {"kind": "name", "value": "ipvl0"}, "kind": "ipvlan", "up": true},
+            {"id": "vrf", "selector": {"kind": "name", "value": "vrf10"}, "kind": "vrf", "up": true},
+            {"id": "vxlan", "selector": {"kind": "name", "value": "vxlan10"}, "kind": "vxlan", "up": true},
+            {"id": "wg", "selector": {"kind": "name", "value": "wg0"}, "kind": "wireguard", "up": true}
+        ],
+        "virtual_links": [
+            {"profile": "vxlan", "type": "vxlan", "id": 100, "parent": "base", "learning": true},
+            {"profile": "vlan", "type": "vlan", "id": 10, "parent": "base"},
+            {"profile": "base", "type": "dummy"},
+            {"profile": "vrf", "type": "vrf", "table": 100},
+            {"profile": "ipvlan", "type": "ipvlan", "parent": "base", "mode": "l3"},
+            {"profile": "wg", "type": "wireguard", "private_key": key, "listen_port": 51820,
+             "peers": [{"public_key": peer_key, "allowed_ips": [{"address": "10.0.0.0", "prefix_len": 24}], "endpoint": "192.0.2.1:51820"}]}
+        ]
+    }));
+    state.validate().expect("valid virtual L3 graph");
+    let order = virtual_link_order(&state).expect("order");
+    let base = order
+        .iter()
+        .position(|link| link.profile == "base")
+        .unwrap();
+    for profile in ["vlan", "ipvlan", "vxlan"] {
+        assert!(
+            order
+                .iter()
+                .position(|link| link.profile == profile)
+                .unwrap()
+                > base
+        );
+    }
+    let redacted = state.redacted();
+    let encoded = serde_json::to_string(&redacted).expect("serialize");
+    assert!(!encoded.contains(&wireguard_key(7)));
+    assert!(encoded.contains("[redacted]"));
+
+    let mut invalid = state.clone();
+    invalid.virtual_links[1].config = VirtualLinkConfig::Vlan {
+        id: 0,
+        parent: "base".to_owned(),
+    };
+    assert!(invalid.validate().is_err());
+
+    let mut invalid = state;
+    invalid.virtual_links[5].config = VirtualLinkConfig::WireGuard {
+        private_key: crate::WireguardSecret::new(wireguard_key(7))
+            .expect("key"),
+        listen_port: Some(51820),
+        fwmark: None,
+        peers: vec![crate::WireguardPeer {
+            public_key: "not-a-key".to_owned(),
+            preshared_key: None,
+            endpoint: None,
+            allowed_ips: Vec::new(),
+            persistent_keepalive: None,
+        }],
+    };
+    assert!(invalid.validate().is_err());
+}

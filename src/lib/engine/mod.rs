@@ -46,7 +46,8 @@ pub use transaction::{
     execute_plan,
 };
 pub use virtual_links::{
-    plan_controller_phase, plan_virtual_link_phase, virtual_link_order,
+    plan_controller_phase, plan_virtual_link_phase, plan_wireguard_phase,
+    virtual_link_order,
 };
 
 /// Model contract consumed by the engine.

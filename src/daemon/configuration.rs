@@ -35,8 +35,8 @@ use zyri::engine::{
     dhcp6_onlink_prefixes, dhcp6_session_identity, execute_plan, plan_apply,
     plan_boot_rules, plan_carrier_activation, plan_controller_phase,
     plan_dhcp4_lease, plan_ipv6_kernel_state, plan_profile_restore,
-    plan_virtual_link_phase, ra_kernel_state, ra_session_identity,
-    resolve_profile,
+    plan_virtual_link_phase, plan_wireguard_phase, ra_kernel_state,
+    ra_session_identity, resolve_profile,
 };
 #[cfg(all(feature = "wifi", feature = "core-network"))]
 use zyri::{
@@ -979,6 +979,40 @@ impl ConfigurationService {
                 return Err(with_job(error, context.id()));
             }
             compensation.push(controller_plan);
+            observed = match self.reobserve_after_link_change(context) {
+                Ok(observed) => observed,
+                Err(error) => {
+                    let _ = self.compensate_plans(context, &compensation);
+                    if journal_transaction {
+                        let _ =
+                            self.persistence.finish_transaction(transaction_id);
+                    }
+                    return Err(with_job(error, context.id()));
+                }
+            };
+        }
+        let wireguard_plan =
+            match plan_wireguard_phase(desired, previous.as_ref(), &observed) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    let _ = self.compensate_plans(context, &compensation);
+                    if journal_transaction {
+                        let _ =
+                            self.persistence.finish_transaction(transaction_id);
+                    }
+                    return Err(with_job(error, context.id()));
+                }
+            };
+        if !wireguard_plan.is_empty() {
+            if let Err(error) = self.execute_aux_plan(context, &wireguard_plan)
+            {
+                let _ = self.compensate_plans(context, &compensation);
+                if journal_transaction {
+                    let _ = self.persistence.finish_transaction(transaction_id);
+                }
+                return Err(with_job(error, context.id()));
+            }
+            compensation.push(wireguard_plan);
             observed = match self.reobserve_after_link_change(context) {
                 Ok(observed) => observed,
                 Err(error) => {

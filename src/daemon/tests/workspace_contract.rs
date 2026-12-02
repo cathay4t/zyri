@@ -143,7 +143,7 @@ fn daemon_feature_contract_is_complete() {
     );
     assert_eq!(
         daemon["features"]["virtual-l3"],
-        json!(["core-network", "zyri-netconf/virtual-l3"])
+        json!(["virtual-l2", "zyri-netconf/virtual-l3"])
     );
     assert_eq!(
         daemon["features"]["wifi"],

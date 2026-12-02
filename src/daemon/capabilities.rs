@@ -222,6 +222,18 @@ pub fn validate_configuration(
                     Some(&profile.id),
                 )?;
             }
+            InterfaceKind::Vlan
+            | InterfaceKind::IpVlan
+            | InterfaceKind::Vrf
+            | InterfaceKind::Vxlan
+            | InterfaceKind::WireGuard => {
+                require(
+                    "virtual-l3",
+                    "virtual L3 and tunnel interfaces require the virtual-l3 \
+                     feature",
+                    Some(&profile.id),
+                )?;
+            }
         }
     }
     if !desired.virtual_links.is_empty() {

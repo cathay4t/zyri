@@ -16,8 +16,9 @@ use std::{
 #[cfg(feature = "core-network")]
 use zyri::{
     Dhcp4Route, DhcpLease4, InterfaceKind, InterfaceProfile, IpPrefix, LinkId,
-    LinkIncarnation, LinkSelector, NetworkNamespaceId, WifiDesired,
-    WifiProfile, WifiSecurity,
+    LinkIncarnation, LinkSelector, NetworkNamespaceId, VirtualLinkConfig,
+    VirtualLinkDesired, WifiDesired, WifiProfile, WifiSecurity, WireguardPeer,
+    WireguardSecret,
 };
 use zyri::{ErrorCode, NETWORK_STATE_VERSION, NetworkState};
 use zyri_ipc::{PersistenceSource, PersistenceState, RestorePolicy};
@@ -168,6 +169,64 @@ fn applied_yaml_round_trips_with_secrets_in_separate_file() {
     let reopened = reopened.expect("applied configuration");
     assert_eq!(reopened.revision, 1);
     assert_eq!(reopened.desired, desired);
+    fs::remove_dir_all(state_directory).expect("remove test directory");
+}
+
+#[cfg(all(feature = "core-network", feature = "virtual-l3"))]
+#[test]
+fn wireguard_private_material_is_written_only_to_the_secret_sidecar() {
+    let state_directory = test_directory();
+    let config_directory = state_directory.join("config");
+    let (store, loaded) = open_with_config(&state_directory, &config_directory);
+    assert!(loaded.is_none());
+    let private_key = "6LTHiAM4vgKEgi5vm30f/EBIEWFDmySkTc9EWCcIqEs=";
+    let public_key = "8bdQrVLqiw3ZoHCucNh1YfH0iCWuyStniRr8t7H24Fk=";
+    let mut desired = NetworkState::empty();
+    desired.profiles.push(InterfaceProfile {
+        id: "wg0".to_owned(),
+        selector: LinkSelector::Name("wg0".to_owned()),
+        kind: InterfaceKind::WireGuard,
+        up: true,
+        auto_connect: false,
+        mtu: None,
+        mac_address: None,
+        addresses: Vec::new(),
+        dhcp4: None,
+        ipv6: None,
+    });
+    desired.virtual_links.push(VirtualLinkDesired {
+        profile: "wg0".to_owned(),
+        config: VirtualLinkConfig::WireGuard {
+            private_key: WireguardSecret::new(private_key).expect("key"),
+            listen_port: Some(51820),
+            fwmark: None,
+            peers: vec![WireguardPeer {
+                public_key: public_key.to_owned(),
+                preshared_key: Some(
+                    WireguardSecret::new(
+                        "JKossUAjywXuJ2YVcaeD6PaHs+afPmIthDuqEVlspwA=",
+                    )
+                    .expect("preshared key"),
+                ),
+                endpoint: None,
+                allowed_ips: Vec::new(),
+                persistent_keepalive: None,
+            }],
+        },
+    });
+    store
+        .commit(None, &LoadedConfiguration::new(1, desired.clone()))
+        .expect("commit applied configuration");
+    let applied =
+        fs::read_to_string(config_directory.join(APPLIED_CONFIG_FILE))
+            .expect("applied YAML");
+    let secrets =
+        fs::read_to_string(config_directory.join(APPLIED_SECRETS_FILE))
+            .expect("secret YAML");
+    assert!(!applied.contains(private_key), "{applied}");
+    assert!(secrets.contains(private_key), "{secrets}");
+    let (_, reopened) = open_with_config(&state_directory, &config_directory);
+    assert_eq!(reopened.expect("reopened").desired, desired);
     fs::remove_dir_all(state_directory).expect("remove test directory");
 }
 

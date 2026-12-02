@@ -55,7 +55,8 @@ pub use resolver::{
 };
 use serde::{Deserialize, Serialize};
 pub use virtual_link::{
-    BondMode, BondOptions, BridgeOptions, VirtualLinkConfig, VirtualLinkDesired,
+    BondMode, BondOptions, BridgeOptions, IpVlanMode, VirtualLinkConfig,
+    VirtualLinkDesired, WireguardPeer, WireguardSecret,
 };
 pub use wifi::{
     REDACTED_WIFI_SECRET, WIFI_DEFAULT_ROAM_THRESHOLD_DBM, WifiDesired,

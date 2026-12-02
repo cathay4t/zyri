@@ -181,6 +181,7 @@ pub struct ManagedVirtualLink {
     pub profile: String,
     pub name: String,
     pub kind: InterfaceKind,
+    pub parent: Option<String>,
     pub config: VirtualLinkConfig,
 }
 
@@ -214,6 +215,10 @@ pub enum NetworkOperation {
         port: LinkId,
         controller: Option<LinkId>,
     },
+    SetWireguard {
+        link: LinkId,
+        config: VirtualLinkConfig,
+    },
 }
 
 impl NetworkOperation {
@@ -230,7 +235,8 @@ impl NetworkOperation {
             Self::AddRoute(route) | Self::RemoveRoute(route) => {
                 Some(route.link)
             }
-            Self::SetController { port, .. } => Some(*port),
+            Self::SetController { port, .. }
+            | Self::SetWireguard { link: port, .. } => Some(*port),
             Self::AddRule(_)
             | Self::RemoveRule(_)
             | Self::CreateVirtualLink(_)
@@ -267,6 +273,9 @@ impl NetworkOperation {
                 }
                 None => format!("detach controller from port {port}"),
             },
+            Self::SetWireguard { link, .. } => {
+                format!("WireGuard configuration on {link}")
+            }
         }
     }
 }
@@ -1035,6 +1044,11 @@ fn profile_kind_matches(
         InterfaceKind::Veth => link.kind.as_deref() == Some("veth"),
         InterfaceKind::Bridge => link.kind.as_deref() == Some("bridge"),
         InterfaceKind::Bond => link.kind.as_deref() == Some("bond"),
+        InterfaceKind::Vlan => link.kind.as_deref() == Some("vlan"),
+        InterfaceKind::IpVlan => link.kind.as_deref() == Some("ipvlan"),
+        InterfaceKind::Vrf => link.kind.as_deref() == Some("vrf"),
+        InterfaceKind::Vxlan => link.kind.as_deref() == Some("vxlan"),
+        InterfaceKind::WireGuard => link.kind.as_deref() == Some("wireguard"),
     }
 }
 
@@ -1644,6 +1658,7 @@ pub fn operation_is_satisfied(
             .iter()
             .find(|item| item.id == *port)
             .is_some_and(|item| item.controller == *controller),
+        NetworkOperation::SetWireguard { .. } => true,
     }
 }
 
@@ -1662,6 +1677,11 @@ fn observed_kind_matches(link: &ObservedLink, kind: InterfaceKind) -> bool {
         InterfaceKind::Veth => link.kind.as_deref() == Some("veth"),
         InterfaceKind::Bridge => link.kind.as_deref() == Some("bridge"),
         InterfaceKind::Bond => link.kind.as_deref() == Some("bond"),
+        InterfaceKind::Vlan => link.kind.as_deref() == Some("vlan"),
+        InterfaceKind::IpVlan => link.kind.as_deref() == Some("ipvlan"),
+        InterfaceKind::Vrf => link.kind.as_deref() == Some("vrf"),
+        InterfaceKind::Vxlan => link.kind.as_deref() == Some("vxlan"),
+        InterfaceKind::WireGuard => link.kind.as_deref() == Some("wireguard"),
     }
 }
 

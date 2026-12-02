@@ -798,7 +798,7 @@ execution priority; detailed sections below remain ordered by ID.
 | P0 | M16 | Core feature isolation and embedded builds | M08-M12 | Complete |
 | P0 | M17 | Core release hardening and privilege reduction | M16 | Complete |
 | P1 | M06 | Virtual L2 interfaces | M04, M05 | Complete |
-| P1 | M07 | Virtual L3, tunnels, and WireGuard | M06 | Planned |
+| P1 | M07 | Virtual L3, tunnels, and WireGuard | M06 | Complete |
 | P1 | M13 | Open vSwitch | M06, M07 | Planned |
 | P1 | M14 | MACsec and MKA | M07 | Planned |
 | P1 | M15 | IPsec and XFRM | M04, M07 | Planned |
@@ -2493,6 +2493,60 @@ The live tests create dummy, veth, bridge, and bond interfaces in a private
 network namespace, attach and detach bridge and bond ports, and verify
 removal. The daemon test applies the nipart schema end to end and verifies
 that applying an empty state removes the managed links.
+
+### M07 - Virtual L3, Tunnels, and WireGuard (2026-12-02)
+
+Implemented outcomes:
+
+- Added VLAN, IPVLAN, VRF, VXLAN, and WireGuard link profiles with
+  nipart-compatible YAML sections and parent-profile references.
+- Added virtual-link dependency ordering across parents, ports, and
+  controllers. Parent links are created before VLAN, IPVLAN, and VXLAN
+  children, and removal runs in reverse dependency order.
+- Added native rtnetlink creation for VLAN, IPVLAN, VRF, VXLAN, and
+  WireGuard links. VLAN and IPVLAN parents are resolved by durable profile
+  selector, and VXLAN supports local and remote endpoint addresses.
+- Integrated the local `nl-wireguard` crate for WireGuard device and peer
+  configuration through generic netlink. Peer replacement is deterministic
+  and does not require a helper process.
+- WireGuard private keys and peer pre-shared keys use a redacted `Debug`
+  representation, are removed from non-root state, and are persisted only in
+  the private `applied.secrets.yml` sidecar.
+- Apply now runs virtual L3 creation, controller reconciliation, WireGuard
+  configuration, and then the normal layer-3 transaction. Compensation
+  covers failures in the earlier phases.
+- Added feature isolation for `virtual-l3`; the feature depends on
+  `virtual-l2` and the WireGuard netlink implementation.
+
+Important deviations:
+
+- VRF table assignment is implemented through link creation. Route
+  isolation is expressed through the existing route table support rather
+  than a VRF-specific route schema.
+- WireGuard endpoint and allowed-IP replacement uses the kernel's
+  `ReplacePeers` and `ReplaceAllowedIps` semantics. A peer removed from the
+  desired list is removed by replacement rather than by a separate public
+  API operation.
+- WireGuard live coverage requires the kernel WireGuard module and a private
+  network namespace.
+
+Relevant tests and how to rerun them:
+
+```console
+cd /home/fge/Source/zyri
+cargo test -p zyri virtual_l3
+cargo test -p zyri-ipc virtual_l3_and_wireguard
+cargo test -p zyri-daemon --all-features wireguard_private_material \
+  -- --nocapture
+cargo test -p zyri-netconf --all-features --test virtual_l3_live
+cargo test -p zyri-daemon --all-features --test virtual_l3
+rustup run stable make check
+```
+
+The live netconf test creates every M07 link type, applies a WireGuard peer,
+queries the kernel configuration through `nl-wireguard`, and removes the
+graph. The daemon test applies the same graph through the public YAML API
+and verifies removal.
 
 ## First Release Scope
 

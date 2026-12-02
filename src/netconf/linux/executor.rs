@@ -9,8 +9,9 @@ use std::{
 
 use futures_util::TryStreamExt;
 use rtnetlink::{
-    AddressMessageBuilder, LinkBond, LinkBridge, LinkDummy, LinkUnspec,
-    LinkVeth, RouteMessageBuilder, new_connection,
+    AddressMessageBuilder, LinkBond, LinkBridge, LinkDummy, LinkIpVlan,
+    LinkUnspec, LinkVeth, LinkVlan, LinkVrf, LinkVxlan, LinkWireguard,
+    RouteMessageBuilder, new_connection,
     packet_route::{
         AddressFamily,
         address::{AddressAttribute, AddressMessage, CacheInfo},
@@ -180,7 +181,7 @@ async fn execute_with_handle(
                 .or_else(ignore_missing)
         }
         NetworkOperation::CreateVirtualLink(link) => {
-            let message = virtual_link_message(link)?;
+            let message = virtual_link_message(handle, link).await?;
             handle
                 .link()
                 .add(message)
@@ -219,6 +220,21 @@ async fn execute_with_handle(
                 .await
                 .map_err(netlink_error)
         }
+        NetworkOperation::SetWireguard { link, config } => {
+            #[cfg(feature = "virtual-l3")]
+            {
+                set_wireguard(handle, link, config).await
+            }
+            #[cfg(not(feature = "virtual-l3"))]
+            {
+                let _ = (link, config);
+                Err(Error::new(
+                    ErrorCode::UnsupportedCapability,
+                    "WireGuard requires the virtual-l3 feature",
+                    Retryability::Never,
+                ))
+            }
+        }
         NetworkOperation::AddRule(rule) => {
             let message = rule_message(rule);
             handle
@@ -241,13 +257,15 @@ async fn execute_with_handle(
     }
 }
 
-fn virtual_link_message(
+async fn virtual_link_message(
+    handle: &rtnetlink::Handle,
     link: &ManagedVirtualLink,
 ) -> Result<rtnetlink::packet_route::link::LinkMessage, Error> {
     use rtnetlink::packet_route::link::{
         BondMode as KernelBondMode, BridgeStpState,
+        IpVlanMode as KernelIpVlanMode,
     };
-    use zyri::{BondMode, VirtualLinkConfig};
+    use zyri::{BondMode, IpVlanMode, VirtualLinkConfig};
 
     let message = match &link.config {
         VirtualLinkConfig::Dummy => LinkDummy::new(&link.name).build(),
@@ -308,8 +326,68 @@ fn virtual_link_message(
             }
             builder.build()
         }
+        VirtualLinkConfig::Vlan { id, .. } => {
+            let parent = parent_index(handle, link).await?;
+            LinkVlan::new(&link.name, parent, *id).build()
+        }
+        VirtualLinkConfig::IpVlan { mode, .. } => {
+            let parent = parent_index(handle, link).await?;
+            let mode = match mode {
+                IpVlanMode::L2 => KernelIpVlanMode::L2,
+                IpVlanMode::L3 => KernelIpVlanMode::L3,
+                IpVlanMode::L3s => KernelIpVlanMode::L3S,
+            };
+            LinkIpVlan::new(&link.name, parent, mode).build()
+        }
+        VirtualLinkConfig::Vrf { table } => {
+            LinkVrf::new(&link.name, *table).build()
+        }
+        VirtualLinkConfig::Vxlan {
+            id,
+            destination_port,
+            local,
+            remote,
+            learning,
+            ..
+        } => {
+            let parent = parent_index(handle, link).await?;
+            let mut builder = LinkVxlan::new(&link.name, *id)
+                .dev(parent)
+                .port(*destination_port)
+                .learning(*learning);
+            if let Some(local) = local {
+                builder = match local {
+                    std::net::IpAddr::V4(address) => builder.local(*address),
+                    std::net::IpAddr::V6(address) => builder.local6(*address),
+                };
+            }
+            if let Some(remote) = remote {
+                builder = match remote {
+                    std::net::IpAddr::V4(address) => builder.remote(*address),
+                    std::net::IpAddr::V6(address) => builder.remote6(*address),
+                };
+            }
+            builder.build()
+        }
+        VirtualLinkConfig::WireGuard { .. } => {
+            LinkWireguard::new(&link.name).build()
+        }
     };
     Ok(message)
+}
+
+async fn parent_index(
+    handle: &rtnetlink::Handle,
+    link: &ManagedVirtualLink,
+) -> Result<u32, Error> {
+    let parent = link.parent.as_deref().ok_or_else(|| {
+        Error::new(
+            ErrorCode::InvalidRequest,
+            format!("virtual link {:?} requires a parent link", link.name),
+            Retryability::Never,
+        )
+    })?;
+    link_index_by_name(handle, parent).await
 }
 
 async fn link_index_by_name(
@@ -326,6 +404,121 @@ async fn link_index_by_name(
         )),
         Err(error) => Err(netlink_error(error)),
     }
+}
+
+#[cfg(feature = "virtual-l3")]
+async fn set_wireguard(
+    handle: &rtnetlink::Handle,
+    link: &zyri::LinkId,
+    config: &zyri::VirtualLinkConfig,
+) -> Result<(), Error> {
+    use nl_wireguard::{
+        WireguardIpAddress, WireguardParsed, WireguardParsedDeviceFlags,
+        WireguardParsedPeerFlags, WireguardPeerParsed,
+    };
+    let zyri::VirtualLinkConfig::WireGuard {
+        private_key,
+        listen_port,
+        fwmark,
+        peers,
+    } = config
+    else {
+        return Err(Error::new(
+            ErrorCode::InvalidRequest,
+            "WireGuard operation received a non-WireGuard configuration",
+            Retryability::Never,
+        ));
+    };
+    let name = link_name(handle, link.ifindex).await?;
+    let peers = peers
+        .iter()
+        .map(|peer| {
+            let mut parsed = WireguardPeerParsed::default();
+            parsed.public_key = Some(peer.public_key.clone());
+            parsed.preshared_key = peer
+                .preshared_key
+                .as_ref()
+                .map(|key| key.expose().to_owned());
+            parsed.endpoint = peer.endpoint;
+            parsed.persistent_keepalive = peer.persistent_keepalive;
+            parsed.allowed_ips = Some(
+                peer.allowed_ips
+                    .iter()
+                    .map(|prefix| WireguardIpAddress {
+                        ip_addr: prefix.address,
+                        prefix_length: prefix.prefix_len,
+                        flags: None,
+                    })
+                    .collect(),
+            );
+            parsed.flags =
+                Some(vec![WireguardParsedPeerFlags::ReplaceAllowedIps]);
+            Ok(parsed)
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    let mut config = WireguardParsed::default();
+    config.iface_name = Some(name);
+    config.private_key = Some(private_key.expose().to_owned());
+    config.listen_port = *listen_port;
+    config.fwmark = *fwmark;
+    config.peers = Some(peers);
+    config.flags = Some(vec![WireguardParsedDeviceFlags::ReplacePeers]);
+    let (connection, mut wireguard, _) = nl_wireguard::new_connection()
+        .map_err(|error| {
+            Error::from_io(
+                "open WireGuard generic netlink socket",
+                &io_error(error),
+            )
+        })?;
+    tokio::spawn(connection);
+    wireguard.set(config).await.map_err(|error| {
+        Error::new(
+            ErrorCode::Io,
+            format!("WireGuard configuration failed: {error}"),
+            Retryability::AfterExternalChange,
+        )
+    })
+}
+
+#[cfg(feature = "virtual-l3")]
+async fn link_name(
+    handle: &rtnetlink::Handle,
+    ifindex: u32,
+) -> Result<String, Error> {
+    let mut stream = handle.link().get().match_index(ifindex).execute();
+    match stream.try_next().await {
+        Ok(Some(message)) => message
+            .attributes
+            .iter()
+            .find_map(|attribute| {
+                if let rtnetlink::packet_route::link::LinkAttribute::IfName(
+                    name,
+                ) = attribute
+                {
+                    Some(name.clone())
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Internal,
+                    format!("link {ifindex} has no name"),
+                    Retryability::Never,
+                )
+            }),
+        Ok(None) => Err(Error::new(
+            ErrorCode::NotFound,
+            format!("link {ifindex} does not exist"),
+            Retryability::Never,
+        )),
+        Err(error) => Err(netlink_error(error)),
+    }
+}
+
+#[cfg(feature = "virtual-l3")]
+fn io_error(error: impl std::fmt::Display) -> std::io::Error {
+    std::io::Error::other(error.to_string())
 }
 
 fn address_message(id: &AddressId) -> AddressMessage {
@@ -495,7 +688,10 @@ fn validate_namespace(operation: &NetworkOperation) -> Result<(), Error> {
         | NetworkOperation::RemoveRule(rule) => rule.network_namespace,
         NetworkOperation::CreateVirtualLink(link)
         | NetworkOperation::DeleteVirtualLink(link) => link.network_namespace,
-        NetworkOperation::SetController { port, .. } => port.network_namespace,
+        NetworkOperation::SetController { port, .. }
+        | NetworkOperation::SetWireguard { link: port, .. } => {
+            port.network_namespace
+        }
     };
     let actual = current_namespace()?;
     if expected != actual {

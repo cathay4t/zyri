@@ -216,6 +216,9 @@ impl NetworkState {
                 *network = network.redacted();
             }
         }
+        for link in &mut desired.virtual_links {
+            link.config = link.config.redacted();
+        }
         desired
     }
 }
@@ -259,6 +262,18 @@ pub enum InterfaceKind {
     Bridge,
     /// Linux bonding controller.
     Bond,
+    /// 802.1Q VLAN interface.
+    Vlan,
+    /// IPVLAN interface.
+    #[serde(rename = "ipvlan")]
+    IpVlan,
+    /// VRF routing table device.
+    Vrf,
+    /// VXLAN tunnel interface.
+    Vxlan,
+    /// WireGuard interface.
+    #[serde(rename = "wireguard")]
+    WireGuard,
 }
 
 /// One logical interface profile.

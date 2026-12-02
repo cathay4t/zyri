@@ -38,7 +38,7 @@ pub fn plan_virtual_link_phase(
     let mut removed_names = BTreeSet::new();
 
     if let Some(previous) = previous {
-        for link in &previous.virtual_links {
+        for link in virtual_link_order(previous)?.into_iter().rev() {
             let unchanged = desired_links
                 .get(link.profile.as_str())
                 .is_some_and(|desired| {
@@ -64,6 +64,7 @@ pub fn plan_virtual_link_phase(
                 profile: link.profile.clone(),
                 name: observed_link.name.clone(),
                 kind: link.kind(),
+                parent: parent_name(previous, &link.config),
                 config: link.config.clone(),
             };
             operations.push(PlannedOperation::new(
@@ -115,6 +116,7 @@ pub fn plan_virtual_link_phase(
             profile: link.profile.clone(),
             name: name.to_owned(),
             kind: link.kind(),
+            parent: parent_name(desired, &link.config),
             config: link.config.clone(),
         };
         operations.push(PlannedOperation::new(
@@ -266,6 +268,11 @@ fn visit_link<'a>(
             link.profile
         )));
     }
+    if let Some(parent) = link.config.parent()
+        && let Some(parent_link) = links.get(parent)
+    {
+        visit_link(parent_link, links, visiting, visited, ordered)?;
+    }
     for port in link.config.ports() {
         if let Some(port_link) = links.get(port.as_str()) {
             visit_link(port_link, links, visiting, visited, ordered)?;
@@ -306,6 +313,17 @@ fn resolve_observed<'a>(
         })
 }
 
+fn parent_name(
+    state: &NetworkState,
+    config: &crate::VirtualLinkConfig,
+) -> Option<String> {
+    let parent = config.parent()?;
+    state
+        .profile(parent)
+        .and_then(profile_name)
+        .map(ToOwned::to_owned)
+}
+
 fn profile_name(profile: &crate::InterfaceProfile) -> Option<&str> {
     match &profile.selector {
         crate::LinkSelector::Name(name) => Some(name),
@@ -328,6 +346,11 @@ fn observed_kind_matches(link: &ObservedLink, kind: InterfaceKind) -> bool {
         InterfaceKind::Veth => link.kind.as_deref() == Some("veth"),
         InterfaceKind::Bridge => link.kind.as_deref() == Some("bridge"),
         InterfaceKind::Bond => link.kind.as_deref() == Some("bond"),
+        InterfaceKind::Vlan => link.kind.as_deref() == Some("vlan"),
+        InterfaceKind::IpVlan => link.kind.as_deref() == Some("ipvlan"),
+        InterfaceKind::Vrf => link.kind.as_deref() == Some("vrf"),
+        InterfaceKind::Vxlan => link.kind.as_deref() == Some("vxlan"),
+        InterfaceKind::WireGuard => link.kind.as_deref() == Some("wireguard"),
     }
 }
 
@@ -353,4 +376,46 @@ fn plan_from_parts(
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::new(ErrorCode::InvalidRequest, message, Retryability::Never)
+}
+
+/// Plans WireGuard device and peer configuration after the link exists.
+pub fn plan_wireguard_phase(
+    desired: &NetworkState,
+    previous: Option<&NetworkState>,
+    observed: &ObservedSnapshot,
+) -> Result<Plan, Error> {
+    let mut operations = Vec::new();
+    for link in &desired.virtual_links {
+        if !link.config.is_wireguard() {
+            continue;
+        }
+        let observed_link = resolve_observed(desired, &link.profile, observed)?;
+        let previous_config = previous
+            .and_then(|state| {
+                state.virtual_links.iter().find(|item| {
+                    item.profile == link.profile && item.config.is_wireguard()
+                })
+            })
+            .map(|item| item.config.clone());
+        if previous_config.as_ref() == Some(&link.config) {
+            continue;
+        }
+        let inverse = previous_config.unwrap_or_else(|| link.config.clone());
+        operations.push(PlannedOperation::new(
+            NetworkOperation::SetWireguard {
+                link: observed_link.id,
+                config: link.config.clone(),
+            },
+            NetworkOperation::SetWireguard {
+                link: observed_link.id,
+                config: inverse,
+            },
+        ));
+    }
+    Ok(plan_from_parts(
+        observed,
+        operations,
+        Vec::new(),
+        "wireguard",
+    ))
 }

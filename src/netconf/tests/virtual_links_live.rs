@@ -27,6 +27,7 @@ fn link(
         profile: name.to_owned(),
         name: name.to_owned(),
         kind,
+        parent: None,
         config,
     }
 }
