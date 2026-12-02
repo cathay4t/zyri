@@ -169,6 +169,7 @@ fn cli_dependencies_respect_the_architecture_boundary() {
     assert_eq!(
         dependencies,
         vec![
+            "clap".to_owned(),
             "zyri-client".to_owned(),
             "zyri-model".to_owned(),
             "zyri-proto".to_owned(),

@@ -24,6 +24,7 @@ rust-version = "1.96"
 license = "Apache-2.0"
 
 [workspace.dependencies]
+clap = { version = "4.5", default-features = false, features = ["std", "help", "usage", "error-context"] }
 futures-channel = "0.3"
 futures-util = "0.3"
 libc = "0.2"

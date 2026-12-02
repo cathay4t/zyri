@@ -175,112 +175,154 @@ enum OutputMode {
 }
 
 fn parse_args(
-    mut args: impl Iterator<Item = std::ffi::OsString>,
+    args: impl Iterator<Item = std::ffi::OsString>,
 ) -> Result<Option<Options>, Error> {
-    let mut socket = Client::default_socket_path();
-    let mut deadline_ms = DEFAULT_REQUEST_DEADLINE_MS;
-    let mut deadline_explicit = false;
+    let mut arguments = Vec::new();
+    arguments.push(std::ffi::OsString::from("zyri"));
+    arguments.extend(args);
+    let matches = match cli().try_get_matches_from(arguments) {
+        Ok(matches) => matches,
+        Err(error)
+            if matches!(
+                error.kind(),
+                clap::error::ErrorKind::DisplayHelp
+                    | clap::error::ErrorKind::DisplayVersion
+                    | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            ) =>
+        {
+            let _ = error.print();
+            return Ok(None);
+        }
+        Err(error) => return Err(invalid_argument(error.to_string())),
+    };
+    let socket = matches
+        .get_one::<PathBuf>("socket")
+        .cloned()
+        .unwrap_or_else(Client::default_socket_path);
+    let deadline_explicit = matches.value_source("timeout-ms")
+        == Some(clap::parser::ValueSource::CommandLine);
+    let mut deadline_ms = matches
+        .get_one::<u64>("timeout-ms")
+        .copied()
+        .unwrap_or(DEFAULT_REQUEST_DEADLINE_MS);
     let mut wait_after_start = None;
     let mut output_mode = OutputMode::Json;
 
-    let command = loop {
-        let Some(argument) = args.next() else {
-            print_help();
-            return Err(invalid_argument("a command is required"));
-        };
-        let Some(argument) = argument.to_str() else {
-            return Err(invalid_argument("arguments must be valid UTF-8"));
-        };
-        match argument {
-            "--socket" => {
-                socket = PathBuf::from(args.next().ok_or_else(|| {
-                    invalid_argument("--socket requires a path")
-                })?);
-            }
-            "--timeout-ms" => {
-                let value = args.next().ok_or_else(|| {
-                    invalid_argument("--timeout-ms requires a value")
-                })?;
-                deadline_ms = value
-                    .to_str()
-                    .ok_or_else(|| invalid_argument("timeout must be UTF-8"))?
-                    .parse()
-                    .map_err(|_| {
-                        invalid_argument("timeout must be an integer")
-                    })?;
-                deadline_explicit = true;
-            }
-            "--version" | "-V" => {
-                println!(
-                    "zyri {} (protocol {}, model {})",
-                    env!("CARGO_PKG_VERSION"),
-                    zyri_client::protocol_version(),
-                    zyri_client::model_contract_version()
-                );
-                return Ok(None);
-            }
-            "--help" | "-h" => {
-                print_help();
-                return Ok(None);
-            }
-            command => break command.to_owned(),
-        }
-    };
-
-    let command = match command.as_str() {
+    let (name, matches) =
+        matches.subcommand().expect("clap requires a subcommand");
+    let command = match name {
         "ping" => Command::Ping,
-        "status" => {
-            let mut include_secrets = false;
-            let mut fresh = false;
-            for argument in args {
-                match argument.to_str() {
-                    Some("--secrets") => include_secrets = true,
-                    Some("--fresh") => fresh = true,
-                    _ => {
-                        return Err(invalid_argument(format!(
-                            "unknown status argument {argument:?}"
-                        )));
-                    }
-                }
+        "status" => Command::Status {
+            include_secrets: matches.get_flag("secrets"),
+            fresh: matches.get_flag("fresh"),
+        },
+        "capabilities" => Command::Capabilities,
+        "jobs" => Command::Jobs,
+        "job" => {
+            let (name, matches) =
+                matches.subcommand().expect("clap requires job subcommand");
+            debug_assert_eq!(name, "status");
+            let job_id = *matches
+                .get_one::<JobId>("job-id")
+                .expect("clap requires job ID");
+            if matches.get_flag("wait") {
+                Command::WaitForJob { job_id }
+            } else {
+                Command::JobStatus { job_id }
             }
-            Command::Status {
-                include_secrets,
-                fresh,
-            }
         }
-        "capabilities" => {
-            require_no_arguments(args)?;
-            Command::Capabilities
-        }
-        "jobs" => {
-            require_no_arguments(args)?;
-            Command::Jobs
-        }
-        "job" => parse_job_command(args)?,
         "apply" => {
-            let (command, wait) = parse_apply_command(args)?;
-            wait_after_start = wait;
-            command
+            let (configuration, job_deadline_ms) = load_apply_configuration(
+                matches
+                    .get_one::<PathBuf>("file")
+                    .expect("clap requires apply file"),
+                matches
+                    .get_one::<u64>("job-timeout-ms")
+                    .copied()
+                    .unwrap_or(DEFAULT_JOB_DEADLINE_MS),
+            )?;
+            if matches.get_flag("wait") {
+                wait_after_start = Some(job_deadline_ms);
+            }
+            Command::Apply {
+                configuration,
+                job_deadline_ms,
+            }
         }
         "show" => {
-            let (command, mode) = parse_show_command(args)?;
-            output_mode = mode;
-            command
+            if matches.get_flag("config") {
+                output_mode = OutputMode::ShowConfig;
+                Command::ShowConfig
+            } else {
+                output_mode = OutputMode::ShowRunning;
+                Command::ShowRunning
+            }
         }
-        "wifi" => {
-            let (command, wait, mode) = parse_wifi_command(args)?;
-            wait_after_start = wait;
-            output_mode = mode;
-            command
-        }
-        "cancel" => {
-            let id = parse_job_id(&mut args, "cancel")?;
-            require_no_arguments(args)?;
-            Command::Cancel { job_id: id }
-        }
-        _ => {
+        "wifi" => match matches.subcommand() {
+            None => {
+                output_mode = OutputMode::WifiScan { yaml: false };
+                Command::WifiScan {
+                    interface: None,
+                    hidden_ssids: Vec::new(),
+                    dump: true,
+                }
+            }
+            Some(("scan", matches)) => {
+                output_mode = OutputMode::WifiScan {
+                    yaml: matches.get_flag("yaml"),
+                };
+                Command::WifiScan {
+                    interface: matches.get_one::<String>("interface").cloned(),
+                    hidden_ssids: matches
+                        .get_many::<String>("with-hidden")
+                        .map(|values| values.cloned().collect())
+                        .unwrap_or_default(),
+                    dump: false,
+                }
+            }
+            Some(("connect", matches)) => {
+                let job_deadline_ms = matches
+                    .get_one::<u64>("job-timeout-ms")
+                    .copied()
+                    .unwrap_or(DEFAULT_WIFI_CONNECT_DEADLINE_MS);
+                let ssid = matches
+                    .get_one::<String>("ssid")
+                    .expect("clap requires SSID")
+                    .clone();
+                let password = if matches.get_flag("no-pass") {
+                    None
+                } else {
+                    Some(getpass()?)
+                };
+                output_mode = OutputMode::WifiConnect;
+                wait_after_start = Some(job_deadline_ms);
+                Command::WifiConnect {
+                    ssid,
+                    password,
+                    hidden: matches.get_flag("hidden"),
+                    job_deadline_ms,
+                }
+            }
+            Some(("off", _)) => {
+                output_mode = OutputMode::WifiControl;
+                Command::WifiControl { enabled: false }
+            }
+            Some(("on", _)) => {
+                output_mode = OutputMode::WifiControl;
+                Command::WifiControl { enabled: true }
+            }
+            Some((name, _)) => {
+                return Err(invalid_argument(format!(
+                    "unknown wifi subcommand {name:?}"
+                )));
+            }
+        },
+        "cancel" => Command::Cancel {
+            job_id: *matches.get_one::<JobId>("job-id").expect("job ID"),
+        },
+        name => {
             return Err(invalid_argument(format!(
-                "unknown command {command:?}; run `zyri --help`"
+                "unknown command {name:?}; run `zyri --help`"
             )));
         }
     };
@@ -298,42 +340,215 @@ fn parse_args(
     }))
 }
 
-fn parse_apply_command(
-    mut args: impl Iterator<Item = std::ffi::OsString>,
-) -> Result<(Command, Option<u64>), Error> {
-    let mut file = None;
-    let mut wait = false;
-    let mut job_deadline_ms = DEFAULT_JOB_DEADLINE_MS;
-    while let Some(argument) = args.next() {
-        match argument.to_str() {
-            Some("--file") => {
-                if file.is_some() {
-                    return Err(invalid_argument(
-                        "apply accepts one configuration file",
-                    ));
-                }
-                file = Some(PathBuf::from(args.next().ok_or_else(|| {
-                    invalid_argument("--file requires a path")
-                })?));
-            }
-            Some("--wait") => wait = true,
-            Some("--job-timeout-ms") => {
-                let value = args.next().ok_or_else(|| {
-                    invalid_argument("--job-timeout-ms requires a value")
-                })?;
-                job_deadline_ms = parse_u64(value.to_str(), "job timeout")?;
-            }
-            Some(value) => {
-                return Err(invalid_argument(format!(
-                    "unknown apply argument {value:?}"
-                )));
-            }
-            None => return Err(invalid_argument("arguments must be UTF-8")),
-        }
-    }
-    let file =
-        file.ok_or_else(|| invalid_argument("apply requires --file PATH"))?;
-    let metadata = fs::metadata(&file).map_err(|error| {
+fn cli() -> clap::Command {
+    clap::Command::new("zyri")
+        .about("Zyri network management CLI")
+        .version(cli_version())
+        .subcommand_required(true)
+        .arg_required_else_help(true)
+        .arg(
+            clap::Arg::new("socket")
+                .long("socket")
+                .value_name("PATH")
+                .value_parser(clap::value_parser!(PathBuf))
+                .global(true)
+                .help("Control socket path"),
+        )
+        .arg(
+            clap::Arg::new("timeout-ms")
+                .long("timeout-ms")
+                .value_name("N")
+                .value_parser(clap::value_parser!(u64))
+                .global(true)
+                .help("Request deadline in milliseconds"),
+        )
+        .subcommand(clap::Command::new("ping").about("Check daemon connection"))
+        .subcommand(
+            clap::Command::new("status")
+                .about("Show daemon status")
+                .arg(
+                    clap::Arg::new("secrets")
+                        .long("secrets")
+                        .action(clap::ArgAction::SetTrue)
+                        .help("Include authorized secret material"),
+                )
+                .arg(
+                    clap::Arg::new("fresh")
+                        .long("fresh")
+                        .action(clap::ArgAction::SetTrue)
+                        .help("Query the kernel instead of using cached state"),
+                ),
+        )
+        .subcommand(
+            clap::Command::new("capabilities")
+                .about("Show compiled and API capabilities"),
+        )
+        .subcommand(clap::Command::new("jobs").about("List jobs"))
+        .subcommand(
+            clap::Command::new("job")
+                .about("Inspect one job")
+                .subcommand_required(true)
+                .subcommand(
+                    clap::Command::new("status")
+                        .about("Show job status or wait for completion")
+                        .arg(
+                            clap::Arg::new("job-id")
+                                .required(true)
+                                .value_parser(parse_job_id_value)
+                                .help("Job identifier"),
+                        )
+                        .arg(
+                            clap::Arg::new("wait")
+                                .long("wait")
+                                .action(clap::ArgAction::SetTrue)
+                                .help("Wait for the job to finish"),
+                        ),
+                ),
+        )
+        .subcommand(
+            clap::Command::new("apply")
+                .visible_alias("a")
+                .about("Apply a YAML network configuration")
+                .arg(
+                    clap::Arg::new("file")
+                        .long("file")
+                        .value_name("PATH")
+                        .required(true)
+                        .value_parser(clap::value_parser!(PathBuf))
+                        .help("Network state YAML file"),
+                )
+                .arg(
+                    clap::Arg::new("wait")
+                        .long("wait")
+                        .action(clap::ArgAction::SetTrue)
+                        .help("Wait for the apply job to finish"),
+                )
+                .arg(
+                    clap::Arg::new("job-timeout-ms")
+                        .long("job-timeout-ms")
+                        .value_name("N")
+                        .value_parser(clap::value_parser!(u64))
+                        .help("Apply job deadline in milliseconds"),
+                ),
+        )
+        .subcommand(
+            clap::Command::new("show")
+                .visible_alias("s")
+                .about("Show network state")
+                .arg(
+                    clap::Arg::new("running")
+                        .long("running")
+                        .action(clap::ArgAction::SetTrue)
+                        .conflicts_with("config")
+                        .help("Show running state (default)"),
+                )
+                .arg(
+                    clap::Arg::new("config")
+                        .long("config")
+                        .action(clap::ArgAction::SetTrue)
+                        .help("Show durable configuration"),
+                ),
+        )
+        .subcommand(wifi_command())
+        .subcommand(
+            clap::Command::new("cancel")
+                .about("Cancel a queued or running job")
+                .arg(
+                    clap::Arg::new("job-id")
+                        .required(true)
+                        .value_parser(parse_job_id_value)
+                        .help("Job identifier"),
+                ),
+        )
+}
+
+fn wifi_command() -> clap::Command {
+    clap::Command::new("wifi")
+        .about("Query or control Wi-Fi")
+        .subcommand(
+            clap::Command::new("scan")
+                .visible_alias("s")
+                .about("Actively scan Wi-Fi networks")
+                .arg(
+                    clap::Arg::new("interface")
+                        .value_name("IFACE")
+                        .help("Wi-Fi interface to scan"),
+                )
+                .arg(
+                    clap::Arg::new("yaml")
+                        .short('y')
+                        .long("yaml")
+                        .action(clap::ArgAction::SetTrue)
+                        .help("Emit YAML instead of a table"),
+                )
+                .arg(
+                    clap::Arg::new("with-hidden")
+                        .long("with-hidden")
+                        .value_name("SSID")
+                        .action(clap::ArgAction::Append)
+                        .help("Also probe a hidden SSID"),
+                ),
+        )
+        .subcommand(
+            clap::Command::new("connect")
+                .visible_alias("c")
+                .about("Connect to a Wi-Fi network")
+                .arg(clap::Arg::new("ssid").required(true).help("Wi-Fi SSID"))
+                .arg(
+                    clap::Arg::new("no-pass")
+                        .long("no-pass")
+                        .action(clap::ArgAction::SetTrue)
+                        .help("Do not prompt for a password"),
+                )
+                .arg(
+                    clap::Arg::new("hidden")
+                        .long("hidden")
+                        .action(clap::ArgAction::SetTrue)
+                        .help("Mark the SSID as hidden"),
+                )
+                .arg(
+                    clap::Arg::new("job-timeout-ms")
+                        .long("job-timeout-ms")
+                        .value_name("N")
+                        .value_parser(clap::value_parser!(u64))
+                        .help("Connection job deadline in milliseconds"),
+                ),
+        )
+        .subcommand(
+            clap::Command::new("off")
+                .visible_alias("down")
+                .about("Disable Wi-Fi"),
+        )
+        .subcommand(
+            clap::Command::new("on")
+                .visible_alias("up")
+                .about("Enable Wi-Fi"),
+        )
+}
+
+fn cli_version() -> &'static str {
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VERSION.get_or_init(|| {
+        format!(
+            "{} (protocol {}, model {})",
+            env!("CARGO_PKG_VERSION"),
+            zyri_client::protocol_version(),
+            zyri_client::model_contract_version()
+        )
+    })
+}
+
+fn parse_job_id_value(value: &str) -> Result<JobId, String> {
+    value
+        .parse()
+        .map_err(|_| format!("invalid job ID {value:?}"))
+}
+
+fn load_apply_configuration(
+    file: &PathBuf,
+    job_deadline_ms: u64,
+) -> Result<(String, u64), Error> {
+    let metadata = fs::metadata(file).map_err(|error| {
         Error::from_io(
             format!("inspect configuration {}", file.display()),
             &error,
@@ -345,7 +560,7 @@ fn parse_apply_command(
             file.display()
         )));
     }
-    let bytes = fs::read(&file).map_err(|error| {
+    let bytes = fs::read(file).map_err(|error| {
         Error::from_io(format!("read configuration {}", file.display()), &error)
     })?;
     let configuration = String::from_utf8(bytes).map_err(|error| {
@@ -354,13 +569,7 @@ fn parse_apply_command(
             file.display()
         ))
     })?;
-    Ok((
-        Command::Apply {
-            configuration,
-            job_deadline_ms,
-        },
-        wait.then_some(job_deadline_ms),
-    ))
+    Ok((configuration, job_deadline_ms))
 }
 
 fn wait_for_job(
@@ -399,233 +608,6 @@ fn wait_for_job(
     }
 }
 
-fn parse_show_command(
-    mut args: impl Iterator<Item = std::ffi::OsString>,
-) -> Result<(Command, OutputMode), Error> {
-    match args
-        .next()
-        .and_then(|value| value.to_str().map(str::to_owned))
-    {
-        Some(value) if value == "--config" => {
-            require_no_arguments(args)?;
-            Ok((Command::ShowConfig, OutputMode::ShowConfig))
-        }
-        Some(value) if value == "--running" => {
-            require_no_arguments(args)?;
-            Ok((Command::ShowRunning, OutputMode::ShowRunning))
-        }
-        Some(value) => {
-            Err(invalid_argument(format!("unknown show argument {value:?}")))
-        }
-        None => Ok((Command::ShowRunning, OutputMode::ShowRunning)),
-    }
-}
-
-fn parse_wifi_command(
-    mut args: impl Iterator<Item = std::ffi::OsString>,
-) -> Result<(Command, Option<u64>, OutputMode), Error> {
-    let Some(subcommand) = args.next() else {
-        return Ok((
-            Command::WifiScan {
-                interface: None,
-                hidden_ssids: Vec::new(),
-                dump: true,
-            },
-            None,
-            OutputMode::WifiScan { yaml: false },
-        ));
-    };
-    let Some(subcommand) = subcommand.to_str() else {
-        return Err(invalid_argument("Wi-Fi arguments must be UTF-8"));
-    };
-    match subcommand {
-        "scan" | "s" => {
-            let mut interface = None;
-            let mut yaml = false;
-            let mut hidden_ssids = Vec::new();
-            while let Some(argument) = args.next() {
-                match argument.to_str() {
-                    Some("-y" | "--yaml") => yaml = true,
-                    Some("--with-hidden") => {
-                        let value = args.next().ok_or_else(|| {
-                            invalid_argument("--with-hidden requires an SSID")
-                        })?;
-                        hidden_ssids.push(
-                            value
-                                .to_str()
-                                .ok_or_else(|| {
-                                    invalid_argument("SSID must be UTF-8")
-                                })?
-                                .to_owned(),
-                        );
-                    }
-                    Some(value) if !value.starts_with('-') => {
-                        if interface.is_some() {
-                            return Err(invalid_argument(
-                                "wifi scan accepts one interface",
-                            ));
-                        }
-                        interface = Some(value.to_owned());
-                    }
-                    Some(value) => {
-                        return Err(invalid_argument(format!(
-                            "unknown wifi scan argument {value:?}"
-                        )));
-                    }
-                    None => {
-                        return Err(invalid_argument(
-                            "Wi-Fi arguments must be UTF-8",
-                        ));
-                    }
-                }
-            }
-            Ok((
-                Command::WifiScan {
-                    interface,
-                    hidden_ssids,
-                    dump: false,
-                },
-                None,
-                OutputMode::WifiScan { yaml },
-            ))
-        }
-        "connect" | "c" => {
-            let ssid = args.next().ok_or_else(|| {
-                invalid_argument("wifi connect requires an SSID")
-            })?;
-            let ssid = ssid
-                .to_str()
-                .ok_or_else(|| invalid_argument("SSID must be UTF-8"))?
-                .to_owned();
-            let mut no_pass = false;
-            let mut hidden = false;
-            let mut job_deadline_ms = DEFAULT_WIFI_CONNECT_DEADLINE_MS;
-            while let Some(argument) = args.next() {
-                match argument.to_str() {
-                    Some("--no-pass") => no_pass = true,
-                    Some("--hidden") => hidden = true,
-                    Some("--job-timeout-ms") => {
-                        let value = args.next().ok_or_else(|| {
-                            invalid_argument(
-                                "--job-timeout-ms requires a value",
-                            )
-                        })?;
-                        job_deadline_ms =
-                            parse_u64(value.to_str(), "job timeout")?;
-                    }
-                    Some(value) => {
-                        return Err(invalid_argument(format!(
-                            "unknown wifi connect argument {value:?}"
-                        )));
-                    }
-                    None => {
-                        return Err(invalid_argument(
-                            "Wi-Fi arguments must be UTF-8",
-                        ));
-                    }
-                }
-            }
-            let password = if no_pass { None } else { Some(getpass()?) };
-            Ok((
-                Command::WifiConnect {
-                    ssid,
-                    password,
-                    hidden,
-                    job_deadline_ms,
-                },
-                Some(job_deadline_ms),
-                OutputMode::WifiConnect,
-            ))
-        }
-        "off" | "down" => {
-            require_no_arguments(args)?;
-            Ok((
-                Command::WifiControl { enabled: false },
-                None,
-                OutputMode::WifiControl,
-            ))
-        }
-        "on" | "up" => {
-            require_no_arguments(args)?;
-            Ok((
-                Command::WifiControl { enabled: true },
-                None,
-                OutputMode::WifiControl,
-            ))
-        }
-        subcommand => Err(invalid_argument(format!(
-            "unknown wifi subcommand {subcommand:?}"
-        ))),
-    }
-}
-
-fn parse_job_command(
-    mut args: impl Iterator<Item = std::ffi::OsString>,
-) -> Result<Command, Error> {
-    match args
-        .next()
-        .and_then(|value| value.to_str().map(str::to_owned))
-    {
-        Some(action) if action == "status" => {
-            let mut wait = false;
-            let mut id = None;
-            for argument in args {
-                match argument.to_str() {
-                    Some("--wait") => wait = true,
-                    Some(value) => {
-                        if id.is_some() {
-                            return Err(invalid_argument(
-                                "job status accepts one job ID",
-                            ));
-                        }
-                        id = Some(value.parse::<JobId>().map_err(|_| {
-                            invalid_argument(format!(
-                                "invalid job ID {value:?}"
-                            ))
-                        })?);
-                    }
-                    None => {
-                        return Err(invalid_argument("job ID must be UTF-8"));
-                    }
-                }
-            }
-            let job_id = id
-                .ok_or_else(|| invalid_argument("job status requires an ID"))?;
-            if wait {
-                Ok(Command::WaitForJob { job_id })
-            } else {
-                Ok(Command::JobStatus { job_id })
-            }
-        }
-        Some(action) => {
-            Err(invalid_argument(format!("unknown job command {action:?}")))
-        }
-        None => Err(invalid_argument("job requires a subcommand")),
-    }
-}
-
-fn parse_job_id(
-    args: &mut impl Iterator<Item = std::ffi::OsString>,
-    command: &str,
-) -> Result<JobId, Error> {
-    let value = args.next().ok_or_else(|| {
-        invalid_argument(format!("{command} requires a job ID"))
-    })?;
-    let value = value
-        .to_str()
-        .ok_or_else(|| invalid_argument("job ID must be UTF-8"))?;
-    value
-        .parse()
-        .map_err(|_| invalid_argument(format!("invalid job ID {value:?}")))
-}
-
-fn parse_u64(value: Option<&str>, name: &str) -> Result<u64, Error> {
-    value
-        .ok_or_else(|| invalid_argument(format!("{name} must be UTF-8")))?
-        .parse()
-        .map_err(|_| invalid_argument(format!("{name} must be an integer")))
-}
-
 fn getpass() -> Result<String, Error> {
     let terminal = io::stdin().is_terminal();
     if terminal {
@@ -654,38 +636,6 @@ fn getpass() -> Result<String, Error> {
         let _ = std::process::Command::new("stty").arg("echo").status();
     }
     result
-}
-
-fn require_no_arguments(
-    mut args: impl Iterator<Item = std::ffi::OsString>,
-) -> Result<(), Error> {
-    if let Some(argument) = args.next() {
-        Err(invalid_argument(format!(
-            "unexpected argument {argument:?}"
-        )))
-    } else {
-        Ok(())
-    }
-}
-
-fn print_help() {
-    println!(
-        "Usage: zyri [--socket PATH] [--timeout-ms N] \
-         COMMAND\n\nCommands:\nping                       Check daemon \
-         connectivity\nstatus [--secrets] [--fresh]\nShow cached or freshly \
-         queried status\ncapabilities               Show compiled and API \
-         capabilities\njobs                       List jobs\njob status \
-         [--wait] ID     Show job status or wait for completion\napply --file \
-         PATH [--wait] [--job-timeout-ms N]\nApply a YAML network \
-         configuration (root)\nshow [--running]           Show running \
-         network state as YAML\nshow --config              Show durable \
-         configuration as YAML\nwifi                       Dump cached Wi-Fi \
-         scan results\nwifi scan [IFACE] [-y] [--with-hidden SSID]\nActively \
-         scan Wi-Fi networks (root)\nwifi connect SSID [--no-pass] \
-         [--hidden]\nConnect Wi-Fi (root)\nwifi off|on                Disable \
-         or enable Wi-Fi (root)\ncancel ID                  Cancel a queued \
-         or running job (root)"
-    );
 }
 
 fn invalid_argument(message: impl Into<String>) -> Error {

@@ -35,6 +35,10 @@ CLI_FORBIDDEN_PACKAGES = {
 }
 CLI_FORBIDDEN_PREFIXES = ("ethtool", "genetlink", "netlink-", "shuli-")
 CLI_ALLOWED_PACKAGES = {
+    "anstyle",
+    "clap",
+    "clap_builder",
+    "clap_lex",
     "equivalent",
     "hashbrown",
     "indexmap",
