@@ -208,3 +208,54 @@ fn empty_core_status_and_full_configuration_are_supported() {
     validate_configuration(&full, &crate::enabled_features())
         .expect("full build accepts supported configuration");
 }
+
+#[test]
+fn macsec_configuration_requires_the_macsec_feature() {
+    let desired = state(json!({
+        "version": 1,
+        "profiles": [
+            {
+                "id": "base",
+                "selector": {"kind": "name", "value": "eth0"},
+                "kind": "ethernet",
+                "up": true
+            },
+            {
+                "id": "macsec0",
+                "selector": {"kind": "name", "value": "macsec0"},
+                "kind": "macsec",
+                "up": true
+            }
+        ],
+        "virtual_links": [{
+            "profile": "macsec0",
+            "type": "macsec",
+            "parent": "base",
+            "cak": "00112233445566778899aabbccddeeff",
+            "ckn": "6c6162"
+        }]
+    }));
+    let error = validate_configuration(
+        &desired,
+        &features(&["core-network", "virtual-l2"]),
+    )
+    .expect_err("MACsec needs the macsec feature");
+    assert_eq!(error.code(), ErrorCode::UnsupportedCapability);
+
+    validate_configuration(
+        &desired,
+        &features(&["core-network", "virtual-l2", "macsec"]),
+    )
+    .expect("MACsec is supported");
+
+    let macsec = interface_capabilities(&features(&[
+        "core-network",
+        "virtual-l2",
+        "macsec",
+    ]));
+    assert!(
+        macsec
+            .iter()
+            .any(|item| item.name == "macsec" && item.feature == "macsec")
+    );
+}

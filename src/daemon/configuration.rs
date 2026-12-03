@@ -2,6 +2,12 @@
 
 #[cfg(all(feature = "core-network", feature = "dns-cache"))]
 use std::collections::HashMap;
+#[cfg(all(
+    feature = "macsec",
+    not(feature = "core-network"),
+    not(feature = "dns-cache")
+))]
+use std::sync::Mutex;
 #[cfg(all(feature = "dns-cache", not(feature = "core-network")))]
 use std::{collections::BTreeMap, sync::Mutex};
 #[cfg(feature = "core-network")]
@@ -61,6 +67,10 @@ use zyri_ipc::{
 use zyri_ipc::{Ipv6Status, JobDetails, PersistenceStatus};
 #[cfg(feature = "dns-cache")]
 use zyri_netconf::dns::{DnsServer, ResolverFile, ResolverSnapshot};
+#[cfg(all(feature = "macsec", feature = "core-network"))]
+use zyri_netconf::macsec::MacsecInterfaceConfig;
+#[cfg(feature = "macsec")]
+use zyri_netconf::macsec::MacsecService;
 
 #[cfg(feature = "core-network")]
 use crate::dhcp::{
@@ -273,6 +283,11 @@ pub(crate) struct ConfigurationService {
     state: RwLock<CommittedState>,
     #[cfg(feature = "core-network")]
     commit_lock: Mutex<()>,
+    /// Prevents the reconciler from observing the old committed state while
+    /// an apply is still building the new one. MACsec workers must survive
+    /// the whole transaction.
+    #[cfg(feature = "core-network")]
+    apply_gate: Mutex<()>,
     #[cfg(feature = "core-network")]
     observation: Arc<ObservationService>,
     persistence: Arc<PersistenceStore>,
@@ -290,6 +305,8 @@ pub(crate) struct ConfigurationService {
     ipv6: Mutex<Ipv6Runtime>,
     #[cfg(all(feature = "wifi", feature = "core-network"))]
     wifi: Mutex<WifiManager>,
+    #[cfg(feature = "macsec")]
+    macsec: Mutex<MacsecService>,
     #[cfg(feature = "dns-cache")]
     resolver: ResolverFile,
     #[cfg(feature = "dns-cache")]
@@ -329,6 +346,8 @@ impl ConfigurationService {
             #[cfg(feature = "core-network")]
             commit_lock: Mutex::new(()),
             #[cfg(feature = "core-network")]
+            apply_gate: Mutex::new(()),
+            #[cfg(feature = "core-network")]
             observation,
             persistence,
             #[cfg(feature = "core-network")]
@@ -345,6 +364,11 @@ impl ConfigurationService {
             ipv6: Mutex::new(Ipv6Runtime::default()),
             #[cfg(all(feature = "wifi", feature = "core-network"))]
             wifi: Mutex::new(WifiManager::default()),
+            #[cfg(feature = "macsec")]
+            macsec: Mutex::new(
+                MacsecService::start(Vec::new())
+                    .expect("empty MACsec service starts without workers"),
+            ),
             #[cfg(feature = "dns-cache")]
             resolver: ResolverFile::new(resolver_path, state_directory),
             #[cfg(feature = "dns-cache")]
@@ -920,6 +944,7 @@ impl ConfigurationService {
                     };
                     if let Some(snapshot) = snapshot.as_mut() {
                         let _ = service.reconcile_wifi(snapshot);
+                        let _ = service.reconcile_macsec(snapshot);
                         service.overlay_wifi(snapshot);
                         let _ = service
                             .reconcile_boot_activation(&manager, snapshot);
@@ -950,6 +975,10 @@ impl ConfigurationService {
         context: &JobContext,
         desired: &NetworkState,
     ) -> Result<(), Error> {
+        let _apply_gate = self
+            .apply_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         context.stage("prepare")?;
         context.check_active("prepare")?;
         let mut observed = self
@@ -1069,6 +1098,31 @@ impl ConfigurationService {
                 }
             };
         }
+        #[cfg(feature = "macsec")]
+        if desired
+            .virtual_links
+            .iter()
+            .any(|link| link.config.is_macsec())
+        {
+            let synced = self
+                .sync_macsec(desired, &observed)
+                .map_err(|error| with_job(error, context.id()))
+                .and_then(|()| {
+                    self.fresh_macsec(context, desired)
+                        .map_err(|error| with_job(error, context.id()))
+                });
+            match synced {
+                Ok(snapshot) => observed = snapshot,
+                Err(error) => {
+                    let _ = self.compensate_plans(context, &compensation);
+                    if journal_transaction {
+                        let _ =
+                            self.persistence.finish_transaction(transaction_id);
+                    }
+                    return Err(error);
+                }
+            }
+        }
         let merged = match MergedNetworkState::new(
             desired.clone(),
             previous.clone(),
@@ -1175,6 +1229,52 @@ impl ConfigurationService {
             || Ok(()),
         )
         .map(|_| ())
+    }
+
+    #[cfg(all(feature = "macsec", feature = "core-network"))]
+    fn fresh_macsec(
+        &self,
+        context: &JobContext,
+        desired: &NetworkState,
+    ) -> Result<ObservedSnapshot, Error> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            context.check_active("verify")?;
+            let snapshot = self.fresh(context.deadline())?;
+            let ready = desired.virtual_links.iter().all(|link| {
+                let zyri::VirtualLinkConfig::Macsec { macsec_iface, .. } =
+                    &link.config
+                else {
+                    return true;
+                };
+                let expected = macsec_iface.clone().or_else(|| {
+                    desired
+                        .profile(&link.profile)
+                        .and_then(|profile| selector_name(&profile.selector))
+                });
+                expected.is_some_and(|name| {
+                    snapshot.links.iter().any(|item| {
+                        item.name == name
+                            && item.kind.as_deref() == Some("macsec")
+                    })
+                })
+            });
+            if ready {
+                return Ok(snapshot);
+            }
+            if Instant::now() >= deadline {
+                let status = self.macsec_status();
+                return Err(Error::new(
+                    ErrorCode::DependencyUnavailable,
+                    format!(
+                        "MACsec interfaces did not appear before the verify \
+                         deadline: {status:?}"
+                    ),
+                    Retryability::AfterDelay,
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[cfg(feature = "core-network")]
@@ -1331,6 +1431,89 @@ impl ConfigurationService {
         self.overlay_wifi(&mut snapshot);
         Ok(snapshot)
     }
+
+    /// Reconciles MACsec workers with the committed desired state.
+    #[cfg(all(feature = "macsec", feature = "core-network"))]
+    pub(crate) fn reconcile_macsec(
+        &self,
+        snapshot: &ObservedSnapshot,
+    ) -> Result<(), Error> {
+        let _apply_gate = self
+            .apply_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_, desired) = self.show();
+        let Some(desired) = desired.as_ref() else {
+            return self
+                .macsec
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .configure(Vec::new());
+        };
+        self.sync_macsec(desired, snapshot)
+    }
+
+    /// Reconciles MACsec workers with an explicit desired state.
+    #[cfg(all(feature = "macsec", feature = "core-network"))]
+    fn sync_macsec(
+        &self,
+        desired: &NetworkState,
+        snapshot: &ObservedSnapshot,
+    ) -> Result<(), Error> {
+        let configs = macsec_configs(desired, snapshot)?;
+        self.macsec
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .configure(configs)
+    }
+
+    /// No-op when MACsec support is disabled.
+    #[cfg(all(not(feature = "macsec"), feature = "core-network"))]
+    pub(crate) fn reconcile_macsec(
+        &self,
+        _snapshot: &ObservedSnapshot,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /// Returns non-secret MACsec worker status.
+    #[cfg(feature = "macsec")]
+    pub(crate) fn macsec_status(&self) -> zyri_ipc::MacsecStatus {
+        let mut links = self
+            .macsec
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .status()
+            .into_iter()
+            .map(|status| zyri_ipc::MacsecLinkStatus {
+                profile: status.profile,
+                interface: status.interface,
+                state: status.state,
+                error: status.error,
+            })
+            .collect::<Vec<_>>();
+        links.sort_by(|left, right| left.profile.cmp(&right.profile));
+        zyri_ipc::MacsecStatus { links }
+    }
+
+    /// Returns empty MACsec status when the feature is disabled.
+    #[cfg(not(feature = "macsec"))]
+    pub(crate) fn macsec_status(&self) -> zyri_ipc::MacsecStatus {
+        zyri_ipc::MacsecStatus::default()
+    }
+
+    /// Stops all MACsec workers.
+    #[cfg(feature = "macsec")]
+    pub(crate) fn shutdown_macsec(&self) {
+        self.macsec
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .shutdown();
+    }
+
+    /// No-op when MACsec support is disabled.
+    #[cfg(not(feature = "macsec"))]
+    pub(crate) fn shutdown_macsec(&self) {}
 
     #[cfg(all(feature = "wifi", feature = "core-network"))]
     pub(crate) fn reconcile_wifi(
@@ -5424,6 +5607,118 @@ impl TransactionHooks for JobHooks<'_> {
 
     fn owner(&self) -> u64 {
         self.context.id().get()
+    }
+}
+
+#[cfg(all(feature = "macsec", feature = "core-network"))]
+fn macsec_configs(
+    desired: &NetworkState,
+    snapshot: &ObservedSnapshot,
+) -> Result<Vec<MacsecInterfaceConfig>, Error> {
+    let mut configs = Vec::new();
+    for link in &desired.virtual_links {
+        let zyri::VirtualLinkConfig::Macsec {
+            parent,
+            cak,
+            ckn,
+            key_server_priority,
+            can_be_key_server,
+            replay_window,
+            encrypt,
+            macsec_iface,
+        } = &link.config
+        else {
+            continue;
+        };
+        let profile = desired.profile(&link.profile).ok_or_else(|| {
+            Error::new(
+                ErrorCode::InvalidRequest,
+                format!("unknown MACsec profile {:?}", link.profile),
+                Retryability::Never,
+            )
+        })?;
+        let parent_profile = desired.profile(parent).ok_or_else(|| {
+            Error::new(
+                ErrorCode::InvalidRequest,
+                format!("unknown MACsec parent profile {parent:?}"),
+                Retryability::Never,
+            )
+        })?;
+        let Some(interface) = selector_name(&profile.selector) else {
+            return Err(Error::new(
+                ErrorCode::InvalidRequest,
+                format!(
+                    "MACsec profile {:?} must use a name selector",
+                    profile.id
+                ),
+                Retryability::Never,
+            ));
+        };
+        let Some(parent_name) = selector_name(&parent_profile.selector) else {
+            return Err(Error::new(
+                ErrorCode::InvalidRequest,
+                format!(
+                    "MACsec parent profile {parent:?} must use a name selector"
+                ),
+                Retryability::Never,
+            ));
+        };
+        if !snapshot.links.iter().any(|item| item.name == parent_name) {
+            continue;
+        }
+        configs.push(MacsecInterfaceConfig {
+            profile: profile.id.clone(),
+            interface: macsec_iface.clone().unwrap_or(interface),
+            parent: parent_name,
+            cak: decode_hex(cak.expose())?,
+            ckn: decode_hex(ckn.expose())?,
+            key_server_priority: *key_server_priority,
+            can_be_key_server: *can_be_key_server,
+            replay_window: *replay_window,
+            encrypt: *encrypt,
+        });
+    }
+    Ok(configs)
+}
+
+#[cfg(all(feature = "macsec", feature = "core-network"))]
+fn decode_hex(value: &str) -> Result<Vec<u8>, Error> {
+    let value = value
+        .chars()
+        .filter(|character| {
+            !character.is_ascii_whitespace() && *character != ':'
+        })
+        .collect::<String>();
+    if value.len() % 2 != 0 {
+        return Err(Error::new(
+            ErrorCode::InvalidRequest,
+            "MACsec CAK has an odd number of hexadecimal characters",
+            Retryability::Never,
+        ));
+    }
+    value
+        .as_bytes()
+        .chunks(2)
+        .map(|chunk| {
+            std::str::from_utf8(chunk)
+                .ok()
+                .and_then(|part| u8::from_str_radix(part, 16).ok())
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::InvalidRequest,
+                        "MACsec CAK is not hexadecimal",
+                        Retryability::Never,
+                    )
+                })
+        })
+        .collect()
+}
+
+#[cfg(all(feature = "macsec", feature = "core-network"))]
+fn selector_name(selector: &zyri::LinkSelector) -> Option<String> {
+    match selector {
+        zyri::LinkSelector::Name(name) => Some(name.clone()),
+        _ => None,
     }
 }
 

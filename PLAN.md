@@ -800,7 +800,7 @@ execution priority; detailed sections below remain ordered by ID.
 | P1 | M06 | Virtual L2 interfaces | M04, M05 | Complete |
 | P1 | M07 | Virtual L3, tunnels, and WireGuard | M06 | Complete |
 | P1 | M13 | Open vSwitch | M06, M07 | Complete |
-| P1 | M14 | MACsec and MKA | M07 | Planned |
+| P1 | M14 | MACsec and MKA | M07 | Complete |
 | P1 | M15 | IPsec and XFRM | M04, M07 | Planned |
 
 ### M01 - Workspace and Core Contracts
@@ -2586,6 +2586,94 @@ cargo test -p zyri-netconf --all-features --test ovs_live -- --nocapture
 cargo test -p zyri-daemon --all-features --test ovs -- --nocapture
 rustup run stable make check
 ```
+
+### M14 - MACsec and MKA (2026-12-02)
+
+Implemented outcomes:
+
+- Added a `Macsec` virtual-link configuration and nipart-style `macsec`
+  interface sections for the parent, CAK, CKN, key-server priority,
+  key-server eligibility, replay window, encryption, and optional MACsec
+  netdev name.
+- Validated CAK and CKN as hex byte strings, tolerating colon and
+  whitespace separators. Invalid key lengths, missing parents, missing
+  parent profiles, and invalid netdev names fail before any worker or
+  kernel state is created.
+- Redacted CAK and CKN in `Debug`, desired-state redaction, and non-secret
+  status output. `extract_secrets` moves both values into the secret
+  sidecar and `merge_secrets` restores them.
+- Added a bounded `MacsecService` with one named worker thread and
+  current-thread Tokio runtime per MACsec interface. Worker reconfiguration
+  is driven by full configuration equality; a changed key set restarts the
+  worker, and shutdown removes the MACsec netdev.
+- Integrated worker lifecycle with the reconciler and apply path. Apply
+  synchronizes workers against the job's desired state after parent links
+  exist and waits for the kernel netdev before address planning. An apply
+  gate prevents the reconciler from stopping workers using the previous
+  committed state during a transaction.
+- Added MACsec status reporting to the daemon `Status` reply and
+  capability reporting for the `macsec` feature.
+- Added feature isolation for `shuli-wired`, `nl-macsec`, and
+  `netlink-packet-macsec`; builds without `macsec` do not link them.
+
+Known limitations and deferred work:
+
+- The live test runs two MKA peers in a private network namespace over a
+  veth pair and drives the secured data path with raw Ethernet frames.
+- In-place SAK rekey remains owned by `shuli-wired`. Zyri covers CAK/CKN
+  rotation by restarting workers, peer loss, and peer recovery.
+- A failed worker initialization is retried on the next reconciliation
+  pass. The number of workers remains bounded by the configured MACsec
+  interface count.
+- A MACsec parent profile must use a name selector. The `macsec` feature
+  alone does not imply `virtual-l2`; capability validation requires both
+  for a MACsec virtual link.
+- EAP-based wired 802.1X and Wi-Fi EAP are not exposed through M14.
+
+Relevant tests and how to rerun them:
+
+```console
+cd /home/fge/Source/zyri
+cargo test -p zyri macsec
+cargo test -p zyri-ipc macsec
+cargo test -p zyri-netconf --all-features macsec:: -- --nocapture
+cargo test -p zyri-netconf --all-features --test macsec_live -- --nocapture
+cargo test -p zyri-daemon --all-features --test macsec -- --nocapture
+rustup run stable make check
+```
+
+The live netconf test creates a veth pair, connects two MKA workers,
+verifies the kernel replay window and encryption settings through
+`nl-macsec`, exercises the secured data path with raw frames, rotates the
+CAK, observes peer loss and recovery, and confirms netdev removal on
+shutdown. The daemon test applies two MACsec peers through the public YAML
+API, checks connected status and secret redaction, rotates keys, and
+removes the MACsec links.
+
+M14 completion state (2026-12-03):
+
+- M14 is complete. The full `rustup run stable make check` gate passed on
+  the `dev` VM, including the live MACsec/MKA namespace test and the
+  daemon apply, rotation, status, and removal test.
+- The Wi-Fi integration was migrated to the current persistent
+  `shuli_wifi::WifiClient` API before the all-features gate.
+- `cargo install` checks now use `--locked` so Git dependencies resolve
+  from the committed lockfile instead of a floating upstream revision.
+- Dependency and binary budgets were updated for the MKA crypto stack:
+  120 production packages and an 18 MiB default `zyrid` release binary.
+
+M15 resume notes:
+
+- No M15 code has been written. The local reference implementation is
+  `/home/fge/Source/shuli/src/ipsec`, especially `config.rs`, `client.rs`,
+  `tests.rs`, and `examples/nipart_flow.rs`.
+- The `shuli` workspace already declares `shuli-ipsec` and
+  `netlink-packet-xfrm` dependencies. Re-inspect their public contracts
+  after the current `shuli` refactor lands; do not assume the API captured
+  by this plan is final.
+- Follow the M14 ownership pattern: a bounded worker per connection,
+  typed job errors, secret-safe persistence and status, feature isolation,
+  and no helper processes.
 
 ## First Release Scope
 

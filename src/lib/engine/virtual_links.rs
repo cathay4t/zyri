@@ -39,6 +39,9 @@ pub fn plan_virtual_link_phase(
 
     if let Some(previous) = previous {
         for link in virtual_link_order(previous)?.into_iter().rev() {
+            if link.config.is_macsec() {
+                continue;
+            }
             let unchanged = desired_links
                 .get(link.profile.as_str())
                 .is_some_and(|desired| {
@@ -79,6 +82,9 @@ pub fn plan_virtual_link_phase(
     }
 
     for link in virtual_link_order(desired)? {
+        if link.config.is_macsec() {
+            continue;
+        }
         let Some(profile) = desired.profile(&link.profile) else {
             continue;
         };
@@ -346,6 +352,7 @@ fn observed_kind_matches(link: &ObservedLink, kind: InterfaceKind) -> bool {
         InterfaceKind::Vrf => link.kind.as_deref() == Some("vrf"),
         InterfaceKind::Vxlan => link.kind.as_deref() == Some("vxlan"),
         InterfaceKind::WireGuard => link.kind.as_deref() == Some("wireguard"),
+        InterfaceKind::Macsec => link.kind.as_deref() == Some("macsec"),
         InterfaceKind::OvsBridge => matches!(
             link.kind.as_deref(),
             Some("openvswitch" | "ovs" | "ovs_bridge")

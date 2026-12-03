@@ -82,6 +82,12 @@ pub fn interface_capabilities(features: &[String]) -> Vec<InterfaceCapability> {
             feature: "ovs",
         });
     }
+    if features.iter().any(|feature| feature == "macsec") {
+        capabilities.push(InterfaceCapability {
+            name: "macsec",
+            feature: "macsec",
+        });
+    }
     if features.iter().any(|feature| feature == "wifi") {
         capabilities.push(InterfaceCapability {
             name: "wifi",
@@ -244,6 +250,13 @@ pub fn validate_configuration(
                 require(
                     "ovs",
                     "Open vSwitch bridges require the ovs feature",
+                    Some(&profile.id),
+                )?;
+            }
+            InterfaceKind::Macsec => {
+                require(
+                    "macsec",
+                    "MACsec interfaces require the macsec feature",
                     Some(&profile.id),
                 )?;
             }

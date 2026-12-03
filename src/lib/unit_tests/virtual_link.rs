@@ -377,3 +377,125 @@ fn virtual_l3_types_validate_ordering_and_redaction() {
     };
     assert!(invalid.validate().is_err());
 }
+
+#[test]
+fn macsec_configuration_is_validated_and_redacted() {
+    let cak = "00".repeat(16);
+    let state = state(json!({
+        "version": 1,
+        "profiles": [
+            {
+                "id": "base",
+                "selector": {"kind": "name", "value": "eth0"},
+                "kind": "ethernet",
+                "up": true
+            },
+            {
+                "id": "macsec0",
+                "selector": {"kind": "name", "value": "macsec0"},
+                "kind": "macsec",
+                "up": true
+            }
+        ],
+        "virtual_links": [{
+            "profile": "macsec0",
+            "type": "macsec",
+            "parent": "base",
+            "cak": cak,
+            "ckn": "6c6162",
+            "key_server_priority": 10,
+            "can_be_key_server": true,
+            "replay_window": 32,
+            "encrypt": true
+        }]
+    }));
+    state.validate().expect("valid MACsec configuration");
+    let encoded = serde_json::to_string(&state).expect("serialize");
+    assert!(encoded.contains(&cak));
+    let redacted = state.redacted();
+    let encoded = serde_json::to_string(&redacted).expect("serialize");
+    assert!(!encoded.contains(&cak));
+    assert!(encoded.contains("[redacted]"));
+
+    let mut invalid = state.clone();
+    invalid.virtual_links[0].config = serde_json::from_value(json!({
+        "type": "macsec",
+        "parent": "base",
+        "cak": "00",
+        "ckn": "6c6162"
+    }))
+    .expect("deserialize invalid CAK");
+    assert!(invalid.validate().is_err());
+}
+
+#[test]
+fn macsec_rejects_invalid_keys_and_missing_parent() {
+    let cak = "00".repeat(16);
+    let with_link = |virtual_link: serde_json::Value| {
+        state(json!({
+            "version": 1,
+            "profiles": [
+                {
+                    "id": "base",
+                    "selector": {"kind": "name", "value": "eth0"},
+                    "kind": "ethernet",
+                    "up": true
+                },
+                {
+                    "id": "macsec0",
+                    "selector": {"kind": "name", "value": "macsec0"},
+                    "kind": "macsec",
+                    "up": true
+                }
+            ],
+            "virtual_links": [virtual_link]
+        }))
+    };
+    let valid = json!({
+        "profile": "macsec0",
+        "type": "macsec",
+        "parent": "base",
+        "cak": cak,
+        "ckn": "6c6162"
+    });
+
+    for (name, update) in [
+        ("short CAK", json!({"cak": "0011"})),
+        ("non-hex CAK", json!({"cak": "zz".repeat(16)})),
+        ("empty CKN", json!({"ckn": ""})),
+        ("non-hex CKN", json!({"ckn": "zz"})),
+        ("long CKN", json!({"ckn": "11".repeat(33)})),
+        ("empty parent", json!({"parent": ""})),
+        ("control parent", json!({"parent": "base\n"})),
+        ("invalid interface", json!({"macsec_iface": "bad name"})),
+    ] {
+        let mut virtual_link = valid.clone();
+        let object = virtual_link.as_object_mut().expect("object");
+        object.extend(update.as_object().expect("object").clone());
+        let error = with_link(virtual_link)
+            .validate()
+            .expect_err(&format!("{name} must fail"));
+        assert_eq!(error.code(), crate::ErrorCode::InvalidRequest, "{name}");
+    }
+
+    let mut missing_parent = valid;
+    missing_parent["parent"] = json!("absent");
+    let error = with_link(missing_parent)
+        .validate()
+        .expect_err("missing parent must fail");
+    assert_eq!(error.code(), crate::ErrorCode::InvalidRequest);
+
+    let missing_config = state(json!({
+        "version": 1,
+        "profiles": [{
+            "id": "macsec0",
+            "selector": {"kind": "name", "value": "macsec0"},
+            "kind": "macsec",
+            "up": true
+        }]
+    }));
+    let error = missing_config
+        .validate()
+        .expect_err("MACsec profile without link configuration must fail");
+    assert_eq!(error.code(), crate::ErrorCode::InvalidRequest);
+}

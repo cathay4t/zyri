@@ -61,6 +61,22 @@ pub enum VirtualLinkConfig {
         #[serde(default)]
         learning: bool,
     },
+    /// A MACsec interface secured through MKA.
+    Macsec {
+        parent: String,
+        cak: MacsecSecret,
+        ckn: MacsecCkn,
+        #[serde(default = "default_macsec_priority")]
+        key_server_priority: u8,
+        #[serde(default)]
+        can_be_key_server: bool,
+        #[serde(default)]
+        replay_window: u32,
+        #[serde(default = "default_macsec_encrypt")]
+        encrypt: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        macsec_iface: Option<String>,
+    },
     /// A WireGuard interface and its peers.
     #[serde(rename = "wireguard")]
     WireGuard {
@@ -84,6 +100,113 @@ pub enum VirtualLinkConfig {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         datapath_type: Option<String>,
     },
+}
+
+/// MACsec connectivity association key.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct MacsecSecret(String);
+
+impl fmt::Debug for MacsecSecret {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("[redacted]")
+    }
+}
+
+impl MacsecSecret {
+    /// Validates a hexadecimal 16- or 32-byte CAK.
+    pub fn new(value: impl Into<String>) -> Result<Self, Error> {
+        let value = normalize_hex(value.into(), "MACsec CAK")?;
+        if value.len() != 32 && value.len() != 64 {
+            return Err(invalid("MACsec CAK must contain 16 or 32 octets"));
+        }
+        Ok(Self(value))
+    }
+
+    /// Returns the normalized hexadecimal CAK material.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns the redaction marker.
+    #[must_use]
+    pub fn redacted() -> Self {
+        Self(crate::REDACTED_WIFI_SECRET.to_owned())
+    }
+
+    /// Returns whether this value is redacted.
+    #[must_use]
+    pub fn is_redacted(&self) -> bool {
+        self.0 == crate::REDACTED_WIFI_SECRET
+    }
+}
+
+/// MACsec connectivity association key name.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct MacsecCkn(String);
+
+impl fmt::Debug for MacsecCkn {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("[redacted]")
+    }
+}
+
+impl MacsecCkn {
+    /// Validates a hexadecimal 1- to 32-byte CKN.
+    pub fn new(value: impl Into<String>) -> Result<Self, Error> {
+        let value = normalize_hex(value.into(), "MACsec CKN")?;
+        if value.is_empty() || value.len() > 64 {
+            return Err(invalid("MACsec CKN must contain 1 to 32 octets"));
+        }
+        Ok(Self(value))
+    }
+
+    /// Returns the normalized hexadecimal CKN material.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns the redaction marker.
+    #[must_use]
+    pub fn redacted() -> Self {
+        Self(crate::REDACTED_WIFI_SECRET.to_owned())
+    }
+
+    /// Returns whether this value is redacted.
+    #[must_use]
+    pub fn is_redacted(&self) -> bool {
+        self.0 == crate::REDACTED_WIFI_SECRET
+    }
+}
+
+fn normalize_hex(value: String, field: &str) -> Result<String, Error> {
+    let cleaned = value
+        .chars()
+        .filter(|character| {
+            !character.is_ascii_whitespace() && *character != ':'
+        })
+        .collect::<String>();
+    if !cleaned.len().is_multiple_of(2)
+        || !cleaned
+            .chars()
+            .all(|character| character.is_ascii_hexdigit())
+    {
+        return Err(invalid(format!(
+            "{field} must contain an even number of hexadecimal characters"
+        )));
+    }
+    Ok(cleaned)
+}
+
+const fn default_macsec_priority() -> u8 {
+    0xff
+}
+
+const fn default_macsec_encrypt() -> bool {
+    true
 }
 
 /// One Open vSwitch port.
@@ -254,6 +377,7 @@ impl VirtualLinkConfig {
             Self::IpVlan { .. } => InterfaceKind::IpVlan,
             Self::Vrf { .. } => InterfaceKind::Vrf,
             Self::Vxlan { .. } => InterfaceKind::Vxlan,
+            Self::Macsec { .. } => InterfaceKind::Macsec,
             Self::WireGuard { .. } => InterfaceKind::WireGuard,
             Self::OvsBridge { .. } => InterfaceKind::OvsBridge,
         }
@@ -265,7 +389,8 @@ impl VirtualLinkConfig {
         match self {
             Self::Vlan { parent, .. }
             | Self::IpVlan { parent, .. }
-            | Self::Vxlan { parent, .. } => Some(parent),
+            | Self::Vxlan { parent, .. }
+            | Self::Macsec { parent, .. } => Some(parent),
             Self::Dummy
             | Self::Veth { .. }
             | Self::Bridge { .. }
@@ -291,6 +416,25 @@ impl VirtualLinkConfig {
                 fwmark: *fwmark,
                 peers: peers.iter().map(WireguardPeer::redacted).collect(),
             },
+            Self::Macsec {
+                parent,
+                cak: _,
+                ckn: _,
+                key_server_priority,
+                can_be_key_server,
+                replay_window,
+                encrypt,
+                macsec_iface,
+            } => Self::Macsec {
+                parent: parent.clone(),
+                cak: MacsecSecret::redacted(),
+                ckn: MacsecCkn::redacted(),
+                key_server_priority: *key_server_priority,
+                can_be_key_server: *can_be_key_server,
+                replay_window: *replay_window,
+                encrypt: *encrypt,
+                macsec_iface: macsec_iface.clone(),
+            },
             other => other.clone(),
         }
     }
@@ -307,7 +451,8 @@ impl VirtualLinkConfig {
             | Self::Vrf { .. }
             | Self::Vxlan { .. }
             | Self::WireGuard { .. }
-            | Self::OvsBridge { .. } => &[],
+            | Self::OvsBridge { .. }
+            | Self::Macsec { .. } => &[],
         }
     }
 
@@ -389,6 +534,13 @@ impl VirtualLinkConfig {
     #[must_use]
     pub const fn is_wireguard(&self) -> bool {
         matches!(self, Self::WireGuard { .. })
+    }
+
+    /// Returns whether this is a MACsec configuration handled by a wired
+    /// authentication worker rather than a plain rtnetlink link.
+    #[must_use]
+    pub const fn is_macsec(&self) -> bool {
+        matches!(self, Self::Macsec { .. })
     }
 }
 
@@ -568,6 +720,24 @@ impl VirtualLinkDesired {
                     return Err(invalid("OVS datapath type must not be empty"));
                 }
             }
+            VirtualLinkConfig::Macsec {
+                parent,
+                cak,
+                ckn,
+                macsec_iface,
+                ..
+            } => {
+                validate_parent(parent)?;
+                if !cak.is_redacted() {
+                    MacsecSecret::new(cak.expose())?;
+                }
+                if !ckn.is_redacted() {
+                    MacsecCkn::new(ckn.expose())?;
+                }
+                if let Some(name) = macsec_iface {
+                    validate_link_name(name, "MACsec interface name")?;
+                }
+            }
             VirtualLinkConfig::WireGuard {
                 private_key,
                 listen_port,
@@ -732,6 +902,15 @@ pub(crate) fn validate_virtual_links(
                 link.profile
             )));
         }
+        if let Some(parent) = link.config.parent()
+            && !profiles.contains_key(parent)
+        {
+            return Err(invalid(format!(
+                "virtual link profile {:?} references missing parent profile \
+                 {parent:?}",
+                link.profile
+            )));
+        }
         for port in link.config.ports() {
             let Some(port_profile) = profiles.get(port.as_str()) else {
                 return Err(invalid(format!(
@@ -760,6 +939,7 @@ pub(crate) fn validate_virtual_links(
                 | InterfaceKind::Vrf
                 | InterfaceKind::Vxlan
                 | InterfaceKind::WireGuard
+                | InterfaceKind::Macsec
                 | InterfaceKind::OvsBridge
         );
         if virtual_kind && !seen.contains(profile.id.as_str()) {
@@ -845,7 +1025,8 @@ fn validate_ports(ports: &[String]) -> Result<(), Error> {
 fn validate_parent(parent: &str) -> Result<(), Error> {
     if parent.is_empty() || parent.chars().any(char::is_control) {
         return Err(invalid(
-            "virtual link parent profile ID must not be empty or contain              control characters",
+            "virtual link parent profile ID must not be empty or contain \
+             control characters",
         ));
     }
     Ok(())
@@ -871,7 +1052,9 @@ fn validate_wireguard_key(value: &str) -> Result<(), Error> {
 fn validate_link_name(name: &str, field: &str) -> Result<(), Error> {
     if name.is_empty()
         || name.len() > MAX_LINK_NAME_BYTES
-        || name.chars().any(char::is_control)
+        || name.chars().any(|character| {
+            character.is_control() || character.is_whitespace()
+        })
     {
         return Err(invalid(format!(
             "{field} {name:?} must contain 1 to {MAX_LINK_NAME_BYTES} \

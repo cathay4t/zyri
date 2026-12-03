@@ -42,6 +42,9 @@ FEATURE_ISOLATION = {
             "rtnetlink",
             "shuli-core",
             "shuli-wifi",
+            "shuli-wired",
+            "nl-macsec",
+            "netlink-packet-macsec",
             "socket2",
             "tokio",
             "udev",
@@ -49,7 +52,7 @@ FEATURE_ISOLATION = {
     },
     "core-network": {
         "present": {"nix", "rtnetlink", "socket2", "tokio", "udev"},
-        "absent": {"shuli-core", "shuli-wifi"},
+        "absent": {"shuli-core", "shuli-wifi", "shuli-wired"},
     },
     "wifi": {
         "present": {"shuli-core", "shuli-wifi", "tokio"},
@@ -58,6 +61,16 @@ FEATURE_ISOLATION = {
     "dns-cache": {
         "present": {"socket2"},
         "absent": {"rtnetlink", "shuli-core", "shuli-wifi", "udev"},
+    },
+    "macsec": {
+        "present": {
+            "shuli-core",
+            "shuli-wired",
+            "nl-macsec",
+            "netlink-packet-macsec",
+            "tokio",
+        },
+        "absent": {"shuli-ap", "shuli-wifi", "udev", "wl-nl80211"},
     },
 }
 
@@ -457,6 +470,7 @@ def validate_end_to_end_commands(data):
                     "vxlan",
                     "wireguard",
                     "ovs_bridge",
+                    "macsec",
                     "wifi",
                 ],
                 "daemon did not report compiled interface types",

@@ -408,6 +408,13 @@ async fn virtual_link_message(
         VirtualLinkConfig::WireGuard { .. } => {
             LinkWireguard::new(&link.name).build()
         }
+        VirtualLinkConfig::Macsec { .. } => {
+            return Err(Error::new(
+                ErrorCode::Internal,
+                "MACsec links are managed by the MACsec worker",
+                Retryability::Never,
+            ));
+        }
         VirtualLinkConfig::OvsBridge { .. } => {
             return Err(Error::new(
                 ErrorCode::Internal,

@@ -4,10 +4,14 @@ exclude = [
   "shuli-core",
   "shuli-wifi",
   "shuli-ap",
+  "shuli-wired",
   "wl-nl80211",
-  # The local crate tracks netlink-packet-wireguard by git branch. Its
-  # manifest is otherwise license- and source-checked by the local workspace.
+  # The local crates track netlink-packet-wireguard and
+  # netlink-packet-macsec by git branch. Their manifests are otherwise
+  # license- and source-checked by the local workspace.
   "nl-wireguard",
+  "nl-macsec",
+  "netlink-packet-macsec",
 ]
 
 [bans]

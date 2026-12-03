@@ -414,3 +414,54 @@ interfaces:
     let encoded = crate::to_yaml(&restored).expect("encoded");
     assert!(!encoded.contains("[redacted]"));
 }
+
+#[test]
+fn macsec_configuration_round_trips_and_secret_is_separated() {
+    let cak = "00112233445566778899aabbccddeeff";
+    let yaml = format!(
+        r#"
+version: 1
+interfaces:
+- name: base
+  type: ethernet
+  state: up
+- name: macsec0
+  type: macsec
+  state: up
+  macsec:
+    base-iface: base
+    cak: {cak}
+    ckn: 6c6162
+    key-server-priority: 10
+    can-be-key-server: true
+    replay-window: 32
+"#
+    );
+    let parsed: NetworkState =
+        crate::from_yaml(yaml.as_bytes()).expect("parse");
+    let desired = parsed.to_network_state(None).expect("convert");
+    assert!(desired.virtual_links.iter().any(|link| {
+        matches!(
+            &link.config,
+            zyri::VirtualLinkConfig::Macsec { parent, cak: key, .. }
+                if parent == "base" && key.expose() == cak
+        )
+    }));
+    let mut public = NetworkState::from_network_state(&desired);
+    let secrets = public.extract_secrets();
+    let public_yaml = crate::to_yaml(&public).expect("public");
+    let secret_yaml = crate::to_yaml(&secrets).expect("secrets");
+    assert!(!public_yaml.contains(cak));
+    assert!(secret_yaml.contains(cak));
+    assert!(!public_yaml.contains("6c6162"));
+    assert!(secret_yaml.contains("6c6162"));
+    public.merge_secrets(&secrets).expect("merge");
+    let restored = public.to_network_state(None).expect("restore");
+    assert!(restored.virtual_links.iter().any(|link| {
+        matches!(
+            &link.config,
+            zyri::VirtualLinkConfig::Macsec { cak: key, .. }
+                if key.expose() == cak
+        )
+    }));
+}

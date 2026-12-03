@@ -707,6 +707,22 @@ pub struct WifiLinkStatus {
     pub error: Option<Error>,
 }
 
+/// Non-secret MACsec worker status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacsecLinkStatus {
+    pub profile: String,
+    pub interface: String,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<Error>,
+}
+
+/// Aggregate MACsec worker health.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacsecStatus {
+    pub links: Vec<MacsecLinkStatus>,
+}
+
 /// Non-secret OVS port status.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OvsPortStatus {
@@ -759,6 +775,8 @@ pub struct Status {
     pub wifi: WifiStatus,
     #[serde(default)]
     pub ovs: OvsStatus,
+    #[serde(default)]
+    pub macsec: MacsecStatus,
     pub resolver: ResolverFacts,
     pub resolver_file: ResolverStatus,
     pub dns_cache: DnsCacheStatus,

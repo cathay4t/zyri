@@ -13,8 +13,8 @@ use std::{
 };
 
 use shuli_wifi::{
-    ErrorKind, SecurityType, WifiClient, WifiConfig, WifiError, WifiIfaceState,
-    WifiState,
+    ErrorKind, InterfaceState, LinkStatus, SecurityType, WifiClient, WifiError,
+    WifiInterface,
 };
 use zyri::{
     Error, ErrorCode, ErrorContext, ObservedSnapshot, Retryability,
@@ -28,7 +28,6 @@ use crate::wifi::{
 };
 
 const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(250);
-const RUN_TIMEOUT: Duration = Duration::from_millis(500);
 const RESUME_GAP_THRESHOLD_MS: u64 = 2_000;
 
 /// Snapshot of all Wi-Fi worker state.
@@ -162,8 +161,9 @@ async fn worker_loop(
     let mut desired_by_interface = index_configs(desired.clone());
     publish(&shared, &desired_by_interface);
     let mut client: Option<WifiClient> = None;
-    let mut managed: BTreeMap<String, WifiConfig> = BTreeMap::new();
-    let mut previous_reported = BTreeMap::new();
+    let mut managed: BTreeMap<String, WifiInterface> = BTreeMap::new();
+    let mut managed_configs: BTreeMap<String, WifiInterfaceConfig> =
+        BTreeMap::new();
     let mut last_instant = Instant::now();
     let mut last_wall = unix_time_ms();
 
@@ -237,156 +237,90 @@ async fn worker_loop(
                     && !blocked
                     && shuli_config(config).is_some()
             })
-            .map(|(interface, config)| {
-                (
-                    interface.clone(),
-                    shuli_config(config).expect("active shuli config"),
-                )
-            })
+            .map(|(interface, config)| (interface.clone(), config.clone()))
             .collect::<BTreeMap<_, _>>();
 
-        if active.is_empty() {
-            if let Some(mut active_client) = client.take() {
-                active_client.shutdown().await;
+        if client.is_none() && !active.is_empty() {
+            match WifiClient::new().await {
+                Ok(created) => client = Some(created),
+                Err(error) => {
+                    for interface in active.keys() {
+                        set_interface_error(
+                            &shared,
+                            interface,
+                            map_shuli_error(interface, error.clone()),
+                            false,
+                        );
+                    }
+                }
             }
-            managed.clear();
-            previous_reported.clear();
-            tokio::time::sleep(WORKER_POLL_INTERVAL).await;
-            continue;
         }
 
-        if client.is_none()
-            && let Some((initialized, initialized_interfaces)) =
-                initialize_client(&shared, &active).await
-        {
-            client = Some(initialized);
-            managed = initialized_interfaces;
-        }
-
-        let Some(active_client) = client.as_mut() else {
-            tokio::time::sleep(WORKER_POLL_INTERVAL).await;
-            continue;
-        };
-
-        sync_client(&shared, active_client, &active, &mut managed).await;
-        if resumed && !managed.is_empty() {
-            active_client.notify_resume();
-        }
-        if managed.is_empty() {
-            tokio::time::sleep(WORKER_POLL_INTERVAL).await;
-            continue;
-        }
-
-        match tokio::time::timeout(RUN_TIMEOUT, active_client.run()).await {
-            Ok(Ok(result)) => {
-                apply_shuli_state(
-                    active_client,
-                    &shared,
-                    &result,
-                    &mut previous_reported,
-                );
+        if let Some(active_client) = client.as_ref() {
+            sync_client(
+                &shared,
+                active_client,
+                &active,
+                &mut managed,
+                &mut managed_configs,
+            )
+            .await;
+            if resumed && !managed.is_empty() {
+                active_client.notify_resume();
             }
-            Ok(Err(error)) => {
-                apply_shuli_error(&shared, &mut previous_reported, error);
+            for interface in managed.values() {
+                apply_shuli_state(&shared, &interface.current_state());
             }
-            Err(_) => {}
         }
         update_signal(&shared);
         tokio::time::sleep(WORKER_POLL_INTERVAL).await;
     }
 
-    if let Some(mut client) = client {
+    if let Some(client) = client {
         client.shutdown().await;
     }
 }
 
-async fn initialize_client(
-    shared: &Arc<RwLock<WifiRuntimeSnapshot>>,
-    active: &BTreeMap<String, WifiConfig>,
-) -> Option<(WifiClient, BTreeMap<String, WifiConfig>)> {
-    let mut client = None;
-    let mut initialized_interfaces = BTreeMap::new();
-    for (interface, config) in active {
-        match WifiClient::init(vec![config.clone()]).await {
-            Ok(initialized) => {
-                client = Some(initialized);
-                initialized_interfaces
-                    .insert(interface.clone(), config.clone());
-                break;
-            }
-            Err(error) => {
-                set_interface_error(
-                    shared,
-                    interface,
-                    map_shuli_error(interface, error),
-                    false,
-                );
-            }
-        }
-    }
-    let mut client = client?;
-    for (interface, config) in active {
-        if initialized_interfaces.contains_key(interface) {
-            continue;
-        }
-        match client.add_iface(config.clone()).await {
-            Ok(()) => {
-                initialized_interfaces
-                    .insert(interface.clone(), config.clone());
-            }
-            Err(error) => {
-                set_interface_error(
-                    shared,
-                    interface,
-                    map_shuli_error(interface, error),
-                    false,
-                );
-            }
-        }
-    }
-    Some((client, initialized_interfaces))
-}
-
 async fn sync_client(
     shared: &Arc<RwLock<WifiRuntimeSnapshot>>,
-    client: &mut WifiClient,
-    active: &BTreeMap<String, WifiConfig>,
-    managed: &mut BTreeMap<String, WifiConfig>,
+    client: &WifiClient,
+    active: &BTreeMap<String, WifiInterfaceConfig>,
+    managed: &mut BTreeMap<String, WifiInterface>,
+    managed_configs: &mut BTreeMap<String, WifiInterfaceConfig>,
 ) {
-    let removed = managed
+    let removed = managed_configs
         .keys()
         .filter(|interface| !active.contains_key(*interface))
         .cloned()
         .collect::<Vec<_>>();
     for interface in removed {
-        let _ = client.remove_iface(&interface).await;
-        managed.remove(&interface);
+        if let Some(iface) = managed.remove(&interface)
+            && let Err(error) = client.remove_interface(iface.id()).await
+        {
+            set_interface_error(
+                shared,
+                &interface,
+                map_shuli_error(&interface, error),
+                false,
+            );
+        }
+        managed_configs.remove(&interface);
         mark_disabled(shared, &interface);
     }
 
     for (interface, config) in active {
-        match managed.get(interface) {
-            None => match client.add_iface(config.clone()).await {
-                Ok(()) => {
-                    managed.insert(interface.clone(), config.clone());
-                    clear_interface_error(shared, interface);
-                }
-                Err(error) => {
-                    set_interface_error(
-                        shared,
-                        interface,
-                        map_shuli_error(interface, error),
-                        false,
-                    );
-                }
-            },
-            Some(current) if current.networks != config.networks => {
-                match client
-                    .update_networks(interface, config.networks.clone())
-                    .await
-                {
-                    Ok(()) => {
-                        managed.insert(interface.clone(), config.clone());
+        let Some(shuli) = shuli_config(config) else {
+            continue;
+        };
+        if let Some(iface) = managed.get(interface).cloned() {
+            let needs_update = managed_configs
+                .get(interface)
+                .is_none_or(|previous| previous.networks != config.networks);
+            if needs_update {
+                match iface.set_networks(shuli.networks).await {
+                    Ok(_) => {
+                        managed_configs
+                            .insert(interface.clone(), config.clone());
                         clear_interface_error(shared, interface);
                     }
                     Err(error) => {
@@ -398,94 +332,118 @@ async fn sync_client(
                         );
                     }
                 }
+            } else {
+                managed_configs.insert(interface.clone(), config.clone());
             }
-            Some(_) => {}
+            continue;
+        }
+        match client.add_interface(shuli).await {
+            Ok(iface) => {
+                managed.insert(interface.clone(), iface);
+                managed_configs.insert(interface.clone(), config.clone());
+                clear_interface_error(shared, interface);
+            }
+            Err(error) => {
+                set_interface_error(
+                    shared,
+                    interface,
+                    map_shuli_error(interface, error),
+                    false,
+                );
+            }
         }
     }
 }
 
 fn apply_shuli_state(
-    client: &WifiClient,
     shared: &Arc<RwLock<WifiRuntimeSnapshot>>,
-    result: &WifiIfaceState,
-    previous_reported: &mut BTreeMap<String, WifiState>,
+    state: &InterfaceState,
 ) {
-    let interface = result.iface_name.as_str();
-    let state = result.state;
-    let previous = previous_reported.insert(interface.to_owned(), state);
+    let interface = state.name.as_ref();
     let mut runtime = shared
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(link) = runtime.links.get_mut(interface) else {
         return;
     };
-    match state {
-        WifiState::Init | WifiState::Scanning | WifiState::SchedScanWait => {
-            if !matches!(
-                previous,
-                Some(
-                    WifiState::Scanning
-                        | WifiState::SchedScanWait
-                        | WifiState::Failed
-                        | WifiState::FailedAuthentication
-                )
-            ) && link.observed.is_some()
-            {
-                link.offline();
-            } else {
-                link.scanning();
+    let previous_state = link.state;
+    let previous_error = link.error.clone();
+    if let Some(error) = state.last_error.as_ref() {
+        let mapped = map_shuli_error(interface, error.clone());
+        if link.error.as_ref() != Some(&mapped) {
+            link.failed(mapped, fatal_shuli_error(error));
+        }
+    } else {
+        link.error = None;
+        match state.link {
+            LinkStatus::Connected => {
+                if let Some(observed) = observed_from_state(state) {
+                    link.associated(observed, unix_time_ms());
+                    link.rfkill = WifiRfkillState::Unblocked;
+                }
             }
-        }
-        WifiState::Authenticating => link.authenticating(),
-        WifiState::ConnectedWithoutOffloadRekey
-        | WifiState::ConnectedWithOffloadRekey => {
-            if let Some(observed) = current_observed(client, interface) {
-                link.associated(observed, unix_time_ms());
-                link.rfkill = WifiRfkillState::Unblocked;
+            LinkStatus::Connecting => {
+                if state.scanning {
+                    link.scanning();
+                } else {
+                    link.associating();
+                }
             }
+            LinkStatus::Roaming => link.associating(),
+            LinkStatus::Disconnected | LinkStatus::Retrying => {
+                if link.observed.is_some() {
+                    link.offline();
+                } else if state.scanning {
+                    link.scanning();
+                } else if link.state != WifiLinkState::Reconnecting {
+                    link.state = WifiLinkState::Reconnecting;
+                }
+            }
+            LinkStatus::Disconnecting | LinkStatus::Unavailable => {
+                if link.observed.is_some() {
+                    link.offline();
+                } else {
+                    link.state = WifiLinkState::Reconnecting;
+                }
+            }
+            _ => {}
         }
-        WifiState::Failed | WifiState::FailedAuthentication => {
-            let fatal = state == WifiState::FailedAuthentication;
-            link.failed(
-                Error::new(
-                    if fatal {
-                        ErrorCode::AuthenticationFailed
-                    } else {
-                        ErrorCode::DependencyUnavailable
-                    },
-                    format!(
-                        "Wi-Fi interface {interface} entered state {state:?}"
-                    ),
-                    if fatal {
-                        Retryability::AfterExternalChange
-                    } else {
-                        Retryability::AfterDelay
-                    },
-                )
-                .with_context(
-                    ErrorContext::default()
-                        .with_operation("wifi_state")
-                        .with_interface(interface)
-                        .with_profile(&link.profile),
-                ),
-                fatal,
-            );
-        }
-        _ => {}
     }
-    runtime.revision = runtime.revision.wrapping_add(1).max(1);
+    if link.state != previous_state || link.error != previous_error {
+        runtime.revision = runtime.revision.wrapping_add(1).max(1);
+    }
 }
 
-fn apply_shuli_error(
-    shared: &Arc<RwLock<WifiRuntimeSnapshot>>,
-    previous_reported: &mut BTreeMap<String, WifiState>,
-    error: WifiError,
-) {
-    let Some(interface) = error.iface_name.clone() else {
-        return;
-    };
-    previous_reported.remove(&interface);
-    let fatal = matches!(
+fn observed_from_state(state: &InterfaceState) -> Option<WifiObserved> {
+    let current = state.current_link.as_ref()?;
+    if current.ssid.is_empty() {
+        return None;
+    }
+    let bss = state.current_bss.as_ref();
+    Some(WifiObserved {
+        ssid: current.ssid.clone(),
+        bssid: if current.bssid != [0; 6] {
+            format_mac_address(current.bssid)
+        } else {
+            String::new()
+        },
+        security: map_security(current.security),
+        signal_dbm: Some(current.signal_dbm),
+        frequency_mhz: (current.frequency_mhz != 0)
+            .then_some(current.frequency_mhz),
+        beacon_interval: bss.and_then(|bss| {
+            (bss.beacon_interval != 0).then_some(bss.beacon_interval)
+        }),
+        dtim_period: bss
+            .and_then(|bss| (bss.dtim_period != 0).then_some(bss.dtim_period)),
+        supported_rates_100kbps: bss
+            .map(|bss| bss.supported_rates_100kbps.clone())
+            .unwrap_or_default(),
+    })
+}
+
+fn fatal_shuli_error(error: &WifiError) -> bool {
+    matches!(
         error.kind,
         ErrorKind::WrongPassword
             | ErrorKind::AuthFailed
@@ -493,43 +451,7 @@ fn apply_shuli_error(
             | ErrorKind::HandshakeFailed
             | ErrorKind::KeyInstallFailed
             | ErrorKind::NoSupport
-    );
-    set_interface_error(
-        shared,
-        &interface,
-        map_shuli_error(&interface, error),
-        fatal,
-    );
-}
-
-fn current_observed(
-    client: &WifiClient,
-    interface: &str,
-) -> Option<WifiObserved> {
-    let ssid = client.current_ssid(interface)?;
-    if ssid.is_empty() {
-        return None;
-    }
-    let bssid = client
-        .current_bssid(interface)
-        .filter(|bssid| *bssid != [0; 6])
-        .map(format_mac_address)
-        .unwrap_or_default();
-    let hints = client.export_hints(interface);
-    Some(WifiObserved {
-        ssid: ssid.to_owned(),
-        bssid,
-        security: hints
-            .as_ref()
-            .and_then(|hints| hints.security)
-            .map(map_security)
-            .unwrap_or(WifiSecurity::Open),
-        signal_dbm: read_signal_dbm(interface),
-        frequency_mhz: hints.as_ref().and_then(|hints| hints.frequency_mhz),
-        beacon_interval: None,
-        dtim_period: None,
-        supported_rates_100kbps: Vec::new(),
-    })
+    )
 }
 
 fn map_security(security: SecurityType) -> WifiSecurity {

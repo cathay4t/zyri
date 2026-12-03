@@ -28,7 +28,7 @@ virtual-l3 = ["virtual-l2", "dep:nl-wireguard"]
 wifi = ["dep:shuli-wifi", "dep:tokio"]
 dns-cache = ["dep:libc", "dep:rmsd_yaml", "dep:serde", "dep:socket2"]
 ovs = ["dep:serde", "dep:serde_json"]
-macsec = []
+macsec = ["dep:shuli-wired", "dep:tokio"]
 ipsec = []
 
 [dependencies]
@@ -42,6 +42,7 @@ rtnetlink = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 shuli-wifi = { workspace = true, optional = true }
+shuli-wired = { workspace = true, optional = true }
 socket2 = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 udev = { workspace = true, optional = true }
@@ -49,5 +50,7 @@ zyri.workspace = true
 zyri-ipc.workspace = true
 
 [dev-dependencies]
+libc.workspace = true
+nl-macsec.workspace = true
 rstest = "0.27"
 shuli-ap.workspace = true

@@ -30,6 +30,8 @@ tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 udev = { version = "0.9.3", features = ["send"] }
 shuli-wifi = { version = "0.3.0", path = "../shuli/src/wifi", default-features = false }
 shuli-ap = { version = "0.3.0", path = "../shuli/src/ap" }
+shuli-wired = { version = "0.3.0", path = "../shuli/src/wired" }
+nl-macsec = { version = "0.2.0", path = "../netlink/nl-macsec", default-features = false, features = ["tokio_socket"] }
 nl-wireguard = { version = "0.3.0", path = "../netlink/nl-wireguard", default-features = false, features = ["tokio_socket"] }
 
 zyri = { version = "0.1.0", path = "src/lib" }
@@ -38,3 +40,9 @@ zyri-netconf = { version = "0.1.0", path = "src/netconf" }
 
 [patch."https://github.com/rust-netlink/netlink-packet-wireguard"]
 netlink-packet-wireguard = { path = "../netlink/netlink-packet-wireguard" }
+
+[patch."https://github.com/rust-netlink/nl-macsec.git"]
+nl-macsec = { path = "../netlink/nl-macsec" }
+
+[patch."https://github.com/rust-netlink/netlink-packet-macsec"]
+netlink-packet-macsec = { path = "../netlink/netlink-packet-macsec" }

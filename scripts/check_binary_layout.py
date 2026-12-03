@@ -142,6 +142,7 @@ def check_installation():
                 [
                     CARGO,
                     "install",
+                    "--locked",
                     "--path",
                     str(ROOT / "src" / ("cli" if name == "zyri" else "daemon")),
                     "--root",

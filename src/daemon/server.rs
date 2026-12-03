@@ -343,6 +343,7 @@ impl Daemon {
         #[cfg(feature = "core-network")]
         self.configuration.shutdown_ipv6(&self.manager)?;
         self.configuration.shutdown_wifi();
+        self.configuration.shutdown_macsec();
         self.configuration.shutdown_dns();
         self.configuration.shutdown_resolver()?;
         crate::logging::event("daemon_stop", &[("features", &features)]);
@@ -352,6 +353,7 @@ impl Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
+        self.configuration.shutdown_macsec();
         self.configuration.shutdown_dns();
         let _ = self.configuration.shutdown_resolver();
         cleanup_owned_socket(&self.config.socket_path, self.socket_identity);
@@ -618,6 +620,7 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
                     ipv6: configuration.ipv6_status(),
                     wifi,
                     ovs: configuration.ovs_status(),
+                    macsec: configuration.macsec_status(),
                     resolver: configuration.resolver_facts(),
                     resolver_file: configuration.resolver_status(),
                     dns_cache: configuration.dns_status(),

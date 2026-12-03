@@ -478,6 +478,35 @@ fn network_vxlan(
     })
 }
 
+fn network_macsec(
+    desired: &ZyriNetworkState,
+    profile: &str,
+) -> Option<NetworkMacsecConfig> {
+    let VirtualLinkConfig::Macsec {
+        parent,
+        cak,
+        ckn,
+        key_server_priority,
+        can_be_key_server,
+        replay_window,
+        encrypt,
+        macsec_iface,
+    } = virtual_link(desired, profile)?
+    else {
+        return None;
+    };
+    Some(NetworkMacsecConfig {
+        cak: cak.expose().to_owned(),
+        ckn: ckn.expose().to_owned(),
+        key_server_priority: Some(*key_server_priority),
+        can_be_key_server: *can_be_key_server,
+        replay_window: *replay_window,
+        encrypt: *encrypt,
+        macsec_iface: macsec_iface.clone(),
+        base_iface: Some(parent.clone()),
+    })
+}
+
 fn network_wireguard(
     desired: &ZyriNetworkState,
     profile: &str,
@@ -1515,6 +1544,35 @@ impl NetworkState {
                         }),
                     )
                 }
+                NetworkInterfaceType::MacSec => {
+                    let macsec = interface.macsec.clone().ok_or_else(|| {
+                        invalid(format!(
+                            "MACsec interface {:?} has no macsec section",
+                            interface.name
+                        ))
+                    })?;
+                    let parent = macsec.base_iface.ok_or_else(|| {
+                        invalid(format!(
+                            "MACsec interface {:?} has no base-iface",
+                            interface.name
+                        ))
+                    })?;
+                    (
+                        InterfaceKind::Macsec,
+                        Some(VirtualLinkConfig::Macsec {
+                            parent,
+                            cak: zyri::MacsecSecret::new(macsec.cak)?,
+                            ckn: zyri::MacsecCkn::new(macsec.ckn)?,
+                            key_server_priority: macsec
+                                .key_server_priority
+                                .unwrap_or(0xff),
+                            can_be_key_server: macsec.can_be_key_server,
+                            replay_window: macsec.replay_window,
+                            encrypt: macsec.encrypt,
+                            macsec_iface: macsec.macsec_iface,
+                        }),
+                    )
+                }
                 unsupported => {
                     return Err(Error::new(
                         ErrorCode::UnsupportedCapability,
@@ -1606,6 +1664,7 @@ impl NetworkState {
                     InterfaceKind::Vrf => NetworkInterfaceType::Vrf,
                     InterfaceKind::Vxlan => NetworkInterfaceType::Vxlan,
                     InterfaceKind::WireGuard => NetworkInterfaceType::Wireguard,
+                    InterfaceKind::Macsec => NetworkInterfaceType::MacSec,
                     InterfaceKind::OvsBridge => NetworkInterfaceType::OvsBridge,
                 },
                 identifier,
@@ -1636,6 +1695,7 @@ impl NetworkState {
                 vrf: network_vrf(desired, &profile.id),
                 vxlan: network_vxlan(desired, &profile.id),
                 wireguard: network_wireguard(desired, &profile.id),
+                macsec: network_macsec(desired, &profile.id),
             });
             if let Some(wifi) = wifi.get(profile.id.as_str()) {
                 let mut networks = wifi.networks.iter().collect::<Vec<_>>();
@@ -1696,6 +1756,7 @@ impl NetworkState {
                         vrf: None,
                         vxlan: None,
                         wireguard: None,
+                        macsec: None,
                     });
                 }
             }
@@ -1756,7 +1817,10 @@ impl NetworkState {
                                 .any(|peer| peer.preshared_key.is_some())
                         })
                 });
-            if !has_wifi && !has_wireguard {
+            let has_macsec = interface.macsec.as_ref().is_some_and(|macsec| {
+                !macsec.cak.is_empty() || !macsec.ckn.is_empty()
+            });
+            if !has_wifi && !has_wireguard && !has_macsec {
                 continue;
             }
             let mut secret_interface = interface.clone();
@@ -1783,6 +1847,18 @@ impl NetworkState {
                     .as_mut()
                     .expect("checked Wi-Fi configuration")
                     .password = Some(password);
+            }
+            if has_macsec {
+                let macsec = interface
+                    .macsec
+                    .as_mut()
+                    .expect("checked MACsec configuration");
+                let secret_macsec = secret_interface
+                    .macsec
+                    .as_mut()
+                    .expect("checked MACsec configuration");
+                secret_macsec.cak = std::mem::take(&mut macsec.cak);
+                secret_macsec.ckn = std::mem::take(&mut macsec.ckn);
             }
             if let Some(wireguard) = interface.wireguard.as_mut() {
                 let secret_wireguard = secret_interface
@@ -1846,6 +1922,23 @@ impl NetworkState {
                     )));
                 }
                 wifi.password = Some(password);
+            }
+            if let Some(secret_macsec) = secret_interface.macsec.as_ref()
+                && (!secret_macsec.cak.is_empty()
+                    || !secret_macsec.ckn.is_empty())
+            {
+                let Some(macsec) = interface.macsec.as_mut() else {
+                    return Err(invalid(format!(
+                        "secret state references non-MACsec interface {:?}",
+                        secret_interface.name
+                    )));
+                };
+                if !secret_macsec.cak.is_empty() {
+                    macsec.cak = secret_macsec.cak.clone();
+                }
+                if !secret_macsec.ckn.is_empty() {
+                    macsec.ckn = secret_macsec.ckn.clone();
+                }
             }
             if let Some(secret_wireguard) = secret_interface.wireguard.as_ref()
             {
@@ -2037,6 +2130,48 @@ pub struct NetworkInterface {
     pub vxlan: Option<NetworkVxlanConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wireguard: Option<NetworkWireguardConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macsec: Option<NetworkMacsecConfig>,
+}
+
+const fn macsec_encrypt_default() -> bool {
+    true
+}
+
+/// nipart MACsec configuration.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct NetworkMacsecConfig {
+    pub cak: String,
+    pub ckn: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_server_priority: Option<u8>,
+    #[serde(default)]
+    pub can_be_key_server: bool,
+    #[serde(default)]
+    pub replay_window: u32,
+    #[serde(default = "macsec_encrypt_default")]
+    pub encrypt: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macsec_iface: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_iface: Option<String>,
+}
+
+impl std::fmt::Debug for NetworkMacsecConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("NetworkMacsecConfig")
+            .field("cak", &"[redacted]")
+            .field("ckn", &"[redacted]")
+            .field("key_server_priority", &self.key_server_priority)
+            .field("can_be_key_server", &self.can_be_key_server)
+            .field("replay_window", &self.replay_window)
+            .field("encrypt", &self.encrypt)
+            .field("macsec_iface", &self.macsec_iface)
+            .field("base_iface", &self.base_iface)
+            .finish()
+    }
 }
 
 /// nipart VLAN configuration.
@@ -2679,6 +2814,7 @@ fn interface_from_observed(
         vrf: None,
         vxlan: None,
         wireguard: None,
+        macsec: None,
     }
 }
 

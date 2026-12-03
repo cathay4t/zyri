@@ -274,6 +274,8 @@ pub enum InterfaceKind {
     /// WireGuard interface.
     #[serde(rename = "wireguard")]
     WireGuard,
+    /// MACsec secured Ethernet interface.
+    Macsec,
     /// Open vSwitch bridge.
     #[serde(rename = "ovs-bridge")]
     OvsBridge,
