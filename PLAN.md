@@ -170,7 +170,7 @@ Use a small number of internal crates:
 - `zyri-ovs`: Open vSwitch integration.
 - `zyri-macsec`: MACsec, EAPOL, and MKA integration.
 - `zyri-ipsec`: IKEv2 and XFRM integration.
-- `zyri-testlib`: dev-only fixtures and integration-test helpers.
+- `zyri-integ-tests`: dev-only integration-test package and fixtures.
 - `zyrid`: daemon binary.
 - `zyri`: CLI binary.
 
@@ -180,8 +180,8 @@ executables and do not use helper sockets.
 The CLI must not link Tokio, netlink, shuli, DNS cache code, or platform
 adapters.
 
-`zyri-testlib` is never linked into production binaries or installed as
-an executable.
+`integ_tests/` is a standalone test package excluded from the production
+workspace. It is never linked into production binaries or installed.
 
 ## State Model
 
@@ -694,22 +694,41 @@ Track these budgets in CI:
 Use three test layers:
 
 1. Pure unit tests for models, validation, planning, verification, and
-   error mapping.
-2. Integration tests in network namespaces for links, addresses, routes,
-   DHCP, and resolver-file replacement.
+   error mapping. Unit tests live in `src/<crate>/unit_tests/` and must run
+   with plain `cargo test` without root privileges or real network changes.
+2. Integration tests for links, addresses, routes, DHCP, DNS, OVS,
+   MACsec, and resolver-file replacement. Integration test code lives in
+   `integ_tests/`, grouped by area, for example
+   `integ_tests/ip/dhcpv4_test.rs` and
+   `integ_tests/wifi/wpa2_test.rs`.
 3. Wi-Fi tests using `mac80211_hwsim` and `shuli-ap` directly.
 
-Rust integration tests use `rstest` as a dev-dependency for named,
-composable fixtures and parameterized cases. Test orchestration lives in
-the dev-only `zyri-testlib` crate. It provides scoped guards for
-temporary state, `zyri` and `zyrid` processes, network namespaces,
-`mac80211_hwsim`, and `shuli-ap`.
+The `integ_tests` package is outside the production workspace. It uses
+`rstest` for named fixtures and parameterized cases. Shared fixtures live
+in `integ_tests/src/fixtures.rs` and provide scoped guards for temporary
+state, daemon processes, network namespaces, veth pairs, dummy links,
+privileged execution, and `shuli-ap`.
 
-Use function-scoped fixtures by default and RAII for teardown. Serialize
-access to global kernel resources across test processes. Run `shuli-ap`
-in a dedicated current-thread Tokio runtime inside the test network
-namespace. Do not depend on the `shuli-apd` or `shuli-apctl` binaries.
-Pytest is not part of the test framework.
+Use function-scoped fixtures by default and RAII for teardown. The
+`netns` fixture re-executes a test inside a private network and mount
+namespace; the `root` fixture re-executes a host-namespace test as root.
+Unit tests are run with:
+
+```console
+make unit-test
+```
+
+Integration tests are run single-threaded and include ignored cases:
+
+```console
+make integ-test
+```
+
+The integration suite requires passwordless sudo, `dnsmasq`, a working
+OVS kernel datapath, and `mac80211_hwsim` for the live cases. Do not depend
+on the `shuli-apd` or `shuli-apctl` binaries. Pytest is not part of the
+Rust test framework; Python policy helpers use the standard-library
+`unittest` runner. `make check` runs both unit and integration tests.
 
 Port relevant nipart tests as behavioral tests rather than preserving its
 internal module structure.
@@ -1523,9 +1542,9 @@ Required fields per entry:
 Implemented outcomes:
 
 - Created a virtual Cargo workspace with model, protocol, client, engine,
-  Linux, Wi-Fi, DNS, OVS, MACsec, IPsec, testlib, CLI, and daemon packages.
+  Linux, Wi-Fi, DNS, OVS, MACsec, IPsec, CLI, and daemon packages.
 - Added exactly two binary targets: `zyri` and `zyrid`. Installation checks
-  reject helper executables and production use of `zyri-testlib`.
+  reject helper executables and production use of `zyri-integ-tests`.
 - Added serializable error codes, typed operation context, retryability,
   deterministic I/O classification, optional underlying causes, and
   transaction/job identifiers in `zyri-model`.
@@ -1574,9 +1593,9 @@ including rejection tests for forbidden dependencies and invalid layouts.
 It executes `zyri` and `zyrid` runtime contracts, including `zyrid` under
 default, empty, and embedded features, and checks their version and
 capability output.
-Targeted checks are `make test`, `make feature-matrix`,
-`make binary-layout`, `make dependencies`, and `make deny`. The feature
-matrix includes the documented embedded command:
+Targeted checks are `make unit-test`, `make integ-test`,
+`make feature-matrix`, `make binary-layout`, `make dependencies`, and
+`make deny`. The feature matrix includes the documented embedded command:
 
 ```console
 cargo build --package zyrid --no-default-features \

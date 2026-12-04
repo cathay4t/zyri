@@ -117,3 +117,7 @@ fn install_signal(signal: libc::c_int) -> std::io::Result<()> {
 extern "C" fn handle_shutdown_signal(_signal: libc::c_int) {
     SIGNAL_REQUESTED.store(true, Ordering::Release);
 }
+
+#[cfg(test)]
+#[path = "unit_tests/workspace_contract.rs"]
+mod workspace_contract_tests;

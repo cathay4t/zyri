@@ -1,74 +1,64 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    env, fs,
-    os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command as ProcessCommand, Stdio},
     sync::atomic::Ordering,
     thread,
     time::{Duration, Instant},
 };
 
+use rstest::rstest;
+use zyri_integ_tests::support::{Root, TestDirectory, root, test_directory};
 use zyri_ipc::{
     Client, Command, JobId, JobState, NetworkState as IpcNetworkState,
     ReplyPayload, RestorePolicy,
 };
 use zyrid::{Daemon, DaemonConfig};
 
-const CHILD_ENV: &str = "ZYRI_M13_APPLY_CHILD";
-const TEST_NAME: &str = "ovs_bridge_apply_and_remove";
+#[rstest]
+#[ignore = "requires a working Open vSwitch kernel datapath"]
+fn ovs_bridge_apply_and_remove(root: Root, test_directory: TestDirectory) {
+    root.run("ovs_bridge_apply_and_remove", || {
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let bridge = format!("zyrib{}", std::process::id());
+        let port = format!("zyrip{}", std::process::id());
+        let (stop, thread) = start_daemon(&socket, &state_directory);
+        wait_for_socket(&socket);
+        let mut client = Client::connect(&socket).expect("connect");
 
-#[test]
-fn ovs_bridge_apply_and_remove() {
-    if env::var_os(CHILD_ENV).is_none() {
-        run_as_root();
-        return;
-    }
-    let directory =
-        PathBuf::from(format!("/tmp/zyri-m13-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&directory);
-    fs::create_dir(&directory).expect("create test directory");
-    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
-        .expect("set permissions");
-    let socket = directory.join("control.sock");
-    let state_directory = directory.join("state");
-    let bridge = format!("zyrib{}", std::process::id());
-    let port = format!("zyrip{}", std::process::id());
-    let (stop, thread) = start_daemon(&socket, &state_directory);
-    wait_for_socket(&socket);
-    let mut client = Client::connect(&socket).expect("connect");
+        let job_id = start_apply(&mut client, configuration(&bridge, &port));
+        let job = wait_for_job(&mut client, job_id);
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        assert!(ip_show(&bridge));
+        assert!(ip_show(&port));
+        let ReplyPayload::Status { status } = client
+            .execute(
+                Command::Status {
+                    include_secrets: false,
+                    fresh: false,
+                },
+                1_000,
+            )
+            .expect("status")
+        else {
+            panic!("unexpected status");
+        };
+        assert!(
+            status.ovs.bridges.iter().any(|item| item.name == bridge),
+            "{:?}",
+            status.ovs
+        );
 
-    let job_id = start_apply(&mut client, configuration(&bridge, &port));
-    let job = wait_for_job(&mut client, job_id);
-    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
-    assert!(ip_show(&bridge));
-    assert!(ip_show(&port));
-    let ReplyPayload::Status { status } = client
-        .execute(
-            Command::Status {
-                include_secrets: false,
-                fresh: false,
-            },
-            1_000,
-        )
-        .expect("status")
-    else {
-        panic!("unexpected status");
-    };
-    assert!(
-        status.ovs.bridges.iter().any(|item| item.name == bridge),
-        "{:?}",
-        status.ovs
-    );
-
-    let job_id = start_nipart_apply(&mut client, IpcNetworkState::empty());
-    let job = wait_for_job(&mut client, job_id);
-    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
-    assert!(!ip_show(&bridge));
-    stop.store(true, Ordering::Release);
-    thread.join().expect("join daemon");
-    let _ = fs::remove_dir_all(directory);
+        let job_id = start_nipart_apply(&mut client, IpcNetworkState::empty());
+        let job = wait_for_job(&mut client, job_id);
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        assert!(!ip_show(&bridge));
+        stop.store(true, Ordering::Release);
+        thread.join().expect("join daemon");
+    });
 }
 
 fn configuration(bridge: &str, port: &str) -> IpcNetworkState {
@@ -166,29 +156,4 @@ fn wait_for_socket(path: &Path) {
         thread::sleep(Duration::from_millis(20));
     }
     panic!("control socket {} did not appear", path.display());
-}
-
-fn run_as_root() {
-    if effective_uid() == 0 {
-        return;
-    }
-    let executable = env::current_exe().expect("current test executable");
-    let status = ProcessCommand::new("sudo")
-        .args([
-            "-n",
-            "env",
-            "ZYRI_M13_APPLY_CHILD=1",
-            executable.to_str().expect("UTF-8 test executable"),
-            "--exact",
-            TEST_NAME,
-            "--nocapture",
-        ])
-        .status()
-        .expect("launch OVS test");
-    assert!(status.success(), "OVS test failed with {status}");
-}
-
-fn effective_uid() -> u32 {
-    // SAFETY: `geteuid` has no preconditions and does not mutate process state.
-    unsafe { libc::geteuid() }
 }

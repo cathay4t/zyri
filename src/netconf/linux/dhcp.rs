@@ -1130,5 +1130,5 @@ fn io_error(operation: &str, error: &io::Error) -> Error {
 }
 
 #[cfg(test)]
-#[path = "unit_tests/dhcp.rs"]
+#[path = "../unit_tests/linux/dhcp.rs"]
 mod tests;

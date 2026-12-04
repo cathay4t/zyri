@@ -263,5 +263,5 @@ fn duration_seconds(duration: Duration) -> u32 {
 }
 
 #[cfg(test)]
-#[path = "unit_tests/cache.rs"]
+#[path = "../unit_tests/dns/cache.rs"]
 mod tests;

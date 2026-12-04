@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-#![cfg(all(feature = "dns-cache", feature = "core-network"))]
-
 use std::{
-    env, fs,
+    fs,
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket},
-    os::unix::fs::{PermissionsExt, symlink},
-    path::{Path, PathBuf},
-    process::Command as ProcessCommand,
+    os::unix::fs::symlink,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -17,142 +14,145 @@ use std::{
     time::{Duration, Instant},
 };
 
+use rstest::rstest;
 use zyri::{
     DnsCacheDesired, DnsGroupDesired, DnsUpstreamDesired, InterfaceKind,
     InterfaceProfile, LinkSelector, NETWORK_STATE_VERSION, NetworkState,
     ResolverDesired,
+};
+use zyri_integ_tests::support::{
+    NetworkNamespace, TestDirectory, netns, test_directory,
 };
 use zyri_ipc::{
     Client, Command, JobState, NetworkState as NipartNetworkState, ReplyPayload,
 };
 use zyrid::{Daemon, DaemonConfig};
 
-const CHILD_ENV: &str = "ZYRI_M12_DNS_CHILD";
-const TEST_NAME: &str = "resolver_and_cache_lifecycle";
+#[rstest]
+fn resolver_and_cache_lifecycle(
+    netns: NetworkNamespace,
+    test_directory: TestDirectory,
+) {
+    netns.run("resolver_and_cache_lifecycle", || {
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let original = directory.join("original-resolv.conf");
+        fs::write(&original, "nameserver 203.0.113.53\n")
+            .expect("write original resolver");
+        symlink(&original, &resolver).expect("create resolver symlink");
 
-#[test]
-fn resolver_and_cache_lifecycle() {
-    if env::var_os(CHILD_ENV).is_none() {
-        run_in_network_namespace();
-        return;
-    }
-    let directory =
-        PathBuf::from(format!("/tmp/zyri-m12-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&directory);
-    fs::create_dir(&directory).expect("create test directory");
-    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
-        .expect("set test directory permissions");
-    let socket = directory.join("control.sock");
-    let state_directory = directory.join("state");
-    let resolver = directory.join("resolv.conf");
-    let original = directory.join("original-resolv.conf");
-    fs::write(&original, "nameserver 203.0.113.53\n")
-        .expect("write original resolver");
-    symlink(&original, &resolver).expect("create resolver symlink");
+        let daemon = Daemon::bind(
+            DaemonConfig {
+                socket_path: socket.clone(),
+                state_directory,
+                resolver_path: resolver.clone(),
+                restore_policy: zyri_ipc::RestorePolicy::Degraded,
+                ..DaemonConfig::default()
+            },
+            zyrid::enabled_features(),
+        )
+        .expect("bind daemon");
+        let stop = daemon.stop_handle();
+        let daemon_thread =
+            thread::spawn(move || daemon.run().expect("daemon"));
+        wait_for_socket(&socket);
+        let mut client = Client::connect(&socket).expect("connect client");
 
-    let daemon = Daemon::bind(
-        DaemonConfig {
-            socket_path: socket.clone(),
-            state_directory,
-            resolver_path: resolver.clone(),
-            restore_policy: zyri_ipc::RestorePolicy::Degraded,
-            ..DaemonConfig::default()
-        },
-        zyrid::enabled_features(),
-    )
-    .expect("bind daemon");
-    let stop = daemon.stop_handle();
-    let daemon_thread = thread::spawn(move || daemon.run().expect("daemon"));
-    wait_for_socket(&socket);
-    let mut client = Client::connect(&socket).expect("connect client");
+        // Static resolver ownership replaces the symlink.
+        let mut desired = NetworkState {
+            version: NETWORK_STATE_VERSION,
+            profiles: vec![loopback_profile()],
+            wifi: Vec::new(),
+            virtual_links: Vec::new(),
+            routes: Vec::new(),
+            rules: Vec::new(),
+            resolver: Some(ResolverDesired {
+                servers: vec!["192.0.2.53".parse().expect("server")],
+                search_domains: vec!["example.test".to_owned()],
+                options: vec!["ndots:2".to_owned()],
+            }),
+            cache: None,
+        };
+        apply(&mut client, desired.clone());
+        assert!(!resolver.is_symlink(), "resolver symlink was not replaced");
+        let content = fs::read_to_string(&resolver).expect("read resolver");
+        assert!(content.contains("nameserver 192.0.2.53\n"));
+        assert!(content.contains("search example.test\n"));
+        assert!(content.contains("options ndots:2\n"));
+        let status = status_of(&mut client);
+        assert!(status.resolver_file.managed);
+        assert!(status.dns_cache.groups.is_empty());
+        assert!(!status.dns_cache.enabled);
 
-    // Static resolver ownership replaces the symlink.
-    let mut desired = NetworkState {
-        version: NETWORK_STATE_VERSION,
-        profiles: vec![loopback_profile()],
-        wifi: Vec::new(),
-        virtual_links: Vec::new(),
-        routes: Vec::new(),
-        rules: Vec::new(),
-        resolver: Some(ResolverDesired {
+        // Disabling resolver management restores the captured symlink.
+        let mut disabled = desired.clone();
+        disabled.resolver = None;
+        apply(&mut client, disabled);
+        assert!(resolver.is_symlink(), "restored resolver is not a symlink");
+        assert_eq!(
+            fs::read_link(&resolver).expect("resolver target"),
+            original
+        );
+
+        // The cache binds locally and the resolver file points only at it.
+        let upstream = TestDnsUpstream::start();
+        desired.resolver = Some(ResolverDesired {
             servers: vec!["192.0.2.53".parse().expect("server")],
-            search_domains: vec!["example.test".to_owned()],
-            options: vec!["ndots:2".to_owned()],
-        }),
-        cache: None,
-    };
-    apply(&mut client, desired.clone());
-    assert!(!resolver.is_symlink(), "resolver symlink was not replaced");
-    let content = fs::read_to_string(&resolver).expect("read resolver");
-    assert!(content.contains("nameserver 192.0.2.53\n"));
-    assert!(content.contains("search example.test\n"));
-    assert!(content.contains("options ndots:2\n"));
-    let status = status_of(&mut client);
-    assert!(status.resolver_file.managed);
-    assert!(status.dns_cache.groups.is_empty());
-    assert!(!status.dns_cache.enabled);
+            search_domains: Vec::new(),
+            options: Vec::new(),
+        });
+        desired.cache = Some(cache_config(upstream.address));
+        apply(&mut client, desired.clone());
+        let content = fs::read_to_string(&resolver).expect("read resolver");
+        assert_eq!(
+            content
+                .lines()
+                .filter(|line| line.starts_with("nameserver "))
+                .collect::<Vec<_>>(),
+            ["nameserver 127.0.0.1"]
+        );
+        let status = status_of(&mut client);
+        assert!(status.dns_cache.enabled);
+        assert_eq!(status.dns_cache.groups.len(), 1);
+        assert!(!status.dns_cache.groups[0].dirty);
+        assert!(status.dns_cache.groups[0].path_generation >= 2);
+        assert!(status.dns_cache.groups[0].upstreams[0].path.is_some());
 
-    // Disabling resolver management restores the captured symlink.
-    let mut disabled = desired.clone();
-    disabled.resolver = None;
-    apply(&mut client, disabled);
-    assert!(resolver.is_symlink(), "restored resolver is not a symlink");
-    assert_eq!(fs::read_link(&resolver).expect("resolver target"), original);
+        let query = query_packet("example.test", 1);
+        let response = udp_query((Ipv4Addr::LOCALHOST, 53).into(), &query);
+        assert_eq!(zyri_dns_response_rcode(&response), 0);
+        assert_eq!(upstream.queries(), 1);
+        let _ = udp_query(
+            (Ipv4Addr::LOCALHOST, 53).into(),
+            &query_packet("example.test", 2),
+        );
+        assert_eq!(upstream.queries(), 1, "second query must hit the cache");
+        let status = status_of(&mut client);
+        assert!(status.dns_cache.hits >= 1);
 
-    // The cache binds locally and the resolver file points only at it.
-    let upstream = TestDnsUpstream::start();
-    desired.resolver = Some(ResolverDesired {
-        servers: vec!["192.0.2.53".parse().expect("server")],
-        search_domains: Vec::new(),
-        options: Vec::new(),
+        // Disabling the cache restores the configured resolver servers while
+        // resolver ownership remains enabled.
+        let mut without_cache = desired.clone();
+        without_cache.cache = None;
+        apply(&mut client, without_cache);
+        let content = fs::read_to_string(&resolver).expect("read resolver");
+        assert!(content.contains("nameserver 192.0.2.53\n"));
+        assert!(!content.contains("nameserver 127.0.0.1\n"));
+        let status = status_of(&mut client);
+        assert!(!status.dns_cache.enabled);
+
+        drop(client);
+        stop.store(true, Ordering::Release);
+        daemon_thread.join().expect("daemon lifecycle");
+        // Graceful shutdown restores the original symlink.
+        assert!(resolver.is_symlink(), "shutdown did not restore symlink");
+        assert_eq!(
+            fs::read_link(&resolver).expect("resolver target"),
+            original
+        );
     });
-    desired.cache = Some(cache_config(upstream.address));
-    apply(&mut client, desired.clone());
-    let content = fs::read_to_string(&resolver).expect("read resolver");
-    assert_eq!(
-        content
-            .lines()
-            .filter(|line| line.starts_with("nameserver "))
-            .collect::<Vec<_>>(),
-        ["nameserver 127.0.0.1"]
-    );
-    let status = status_of(&mut client);
-    assert!(status.dns_cache.enabled);
-    assert_eq!(status.dns_cache.groups.len(), 1);
-    assert!(!status.dns_cache.groups[0].dirty);
-    assert!(status.dns_cache.groups[0].path_generation >= 2);
-    assert!(status.dns_cache.groups[0].upstreams[0].path.is_some());
-
-    let query = query_packet("example.test", 1);
-    let response = udp_query((Ipv4Addr::LOCALHOST, 53).into(), &query);
-    assert_eq!(zyri_dns_response_rcode(&response), 0);
-    assert_eq!(upstream.queries(), 1);
-    let _ = udp_query(
-        (Ipv4Addr::LOCALHOST, 53).into(),
-        &query_packet("example.test", 2),
-    );
-    assert_eq!(upstream.queries(), 1, "second query must hit the cache");
-    let status = status_of(&mut client);
-    assert!(status.dns_cache.hits >= 1);
-
-    // Disabling the cache restores the configured resolver servers while
-    // resolver ownership remains enabled.
-    let mut without_cache = desired.clone();
-    without_cache.cache = None;
-    apply(&mut client, without_cache);
-    let content = fs::read_to_string(&resolver).expect("read resolver");
-    assert!(content.contains("nameserver 192.0.2.53\n"));
-    assert!(!content.contains("nameserver 127.0.0.1\n"));
-    let status = status_of(&mut client);
-    assert!(!status.dns_cache.enabled);
-
-    drop(client);
-    stop.store(true, Ordering::Release);
-    daemon_thread.join().expect("daemon lifecycle");
-    // Graceful shutdown restores the original symlink.
-    assert!(resolver.is_symlink(), "shutdown did not restore symlink");
-    assert_eq!(fs::read_link(&resolver).expect("resolver target"), original);
-    let _ = fs::remove_dir_all(directory);
 }
 
 fn loopback_profile() -> InterfaceProfile {
@@ -248,48 +248,6 @@ fn wait_for_socket(path: &Path) {
         thread::sleep(Duration::from_millis(20));
     }
     panic!("control socket {} did not appear", path.display());
-}
-
-fn run_in_network_namespace() {
-    let executable = env::current_exe().expect("current test executable");
-    let mut command = if effective_uid() == 0 {
-        let mut command = ProcessCommand::new("unshare");
-        command.env(CHILD_ENV, "1");
-        command.args([
-            "--net",
-            "--fork",
-            executable.to_str().expect("UTF-8 test executable"),
-            "--exact",
-            TEST_NAME,
-            "--nocapture",
-        ]);
-        command
-    } else {
-        let mut command = ProcessCommand::new("sudo");
-        command.args([
-            "-n",
-            "env",
-            "ZYRI_M12_DNS_CHILD=1",
-            "unshare",
-            "--net",
-            "--fork",
-            executable.to_str().expect("UTF-8 test executable"),
-            "--exact",
-            TEST_NAME,
-            "--nocapture",
-        ]);
-        command
-    };
-    let status = command.status().expect("launch network-namespace test");
-    assert!(
-        status.success(),
-        "network-namespace child failed with {status}"
-    );
-}
-
-fn effective_uid() -> u32 {
-    // SAFETY: `geteuid` has no preconditions and does not mutate process state.
-    unsafe { libc::geteuid() }
 }
 
 fn query_packet(name: &str, id: u16) -> Vec<u8> {

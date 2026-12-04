@@ -49,8 +49,3 @@ udev = { workspace = true, optional = true }
 zyri.workspace = true
 zyri-ipc.workspace = true
 
-[dev-dependencies]
-libc.workspace = true
-nl-macsec.workspace = true
-rstest = "0.27"
-shuli-ap.workspace = true

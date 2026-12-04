@@ -649,5 +649,5 @@ pub(crate) fn response_matches_query(
 }
 
 #[cfg(test)]
-#[path = "unit_tests/codec.rs"]
+#[path = "../unit_tests/dns/codec.rs"]
 mod tests;

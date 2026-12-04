@@ -244,5 +244,5 @@ pub fn apply_wifi_overlay(
 }
 
 #[cfg(test)]
-#[path = "unit_tests/state.rs"]
+#[path = "../unit_tests/wifi/state.rs"]
 mod tests;

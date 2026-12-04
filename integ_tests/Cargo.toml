@@ -1,0 +1,117 @@
+[package]
+name = "zyri-integ-tests"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+publish = false
+autotests = false
+
+[lib]
+name = "zyri_integ_tests"
+path = "src/lib.rs"
+
+[dependencies]
+libc = "0.2"
+rstest = "0.27"
+
+[dev-dependencies]
+nl-macsec = { path = "../../netlink/nl-macsec" }
+nl-wireguard = { path = "../../netlink/nl-wireguard" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+shuli-ap = { path = "../../shuli/src/ap" }
+tokio = { version = "1", features = ["macros", "rt", "time"] }
+zyri = { path = "../src/lib" }
+zyri-daemon = { path = "../src/daemon" }
+zyri-ipc = { path = "../src/ipc" }
+zyri-netconf = { path = "../src/netconf", default-features = false, features = [
+  "core-network",
+  "virtual-l2",
+  "virtual-l3",
+  "wifi",
+  "dns-cache",
+  "ovs",
+  "macsec",
+  "ipsec",
+] }
+
+[[test]]
+name = "daemon_apply"
+path = "daemon/apply_test.rs"
+
+[[test]]
+name = "daemon_dns"
+path = "daemon/dns_test.rs"
+
+[[test]]
+name = "daemon_hardening"
+path = "daemon/hardening_test.rs"
+
+[[test]]
+name = "daemon_ipc"
+path = "daemon/ipc_test.rs"
+
+[[test]]
+name = "dns_route"
+path = "dns/route_test.rs"
+
+[[test]]
+name = "ip_dhcpv4"
+path = "ip/dhcpv4_test.rs"
+
+[[test]]
+name = "ip_ipv6"
+path = "ip/ipv6_test.rs"
+
+[[test]]
+name = "ip_observed_state"
+path = "ip/observed_state_test.rs"
+
+[[test]]
+name = "ip_static"
+path = "ip/static_test.rs"
+
+[[test]]
+name = "link_virtual_l2"
+path = "link/virtual_l2_test.rs"
+
+[[test]]
+name = "link_virtual_l2_daemon"
+path = "link/virtual_l2_daemon_test.rs"
+
+[[test]]
+name = "link_virtual_l3"
+path = "link/virtual_l3_test.rs"
+
+[[test]]
+name = "link_virtual_l3_daemon"
+path = "link/virtual_l3_daemon_test.rs"
+
+[[test]]
+name = "macsec_mka"
+path = "macsec/mka_test.rs"
+
+[[test]]
+name = "macsec_daemon"
+path = "macsec/daemon_test.rs"
+
+[[test]]
+name = "ovs_bridge"
+path = "ovs/bridge_test.rs"
+
+[[test]]
+name = "ovs_daemon"
+path = "ovs/daemon_test.rs"
+
+[[test]]
+name = "wifi_wpa2"
+path = "wifi/wpa2_test.rs"
+
+[patch."https://github.com/rust-netlink/netlink-packet-wireguard"]
+netlink-packet-wireguard = { path = "../../netlink/netlink-packet-wireguard" }
+
+[patch."https://github.com/rust-netlink/nl-macsec.git"]
+nl-macsec = { path = "../../netlink/nl-macsec" }
+
+[patch."https://github.com/rust-netlink/netlink-packet-macsec"]
+netlink-packet-macsec = { path = "../../netlink/netlink-packet-macsec" }

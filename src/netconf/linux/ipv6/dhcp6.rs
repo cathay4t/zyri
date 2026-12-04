@@ -1135,5 +1135,5 @@ fn unix_time_ms() -> u64 {
 }
 
 #[cfg(test)]
-#[path = "../unit_tests/ipv6_dhcp6.rs"]
+#[path = "../../unit_tests/linux/ipv6_dhcp6.rs"]
 mod tests;

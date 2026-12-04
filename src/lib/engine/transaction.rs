@@ -330,5 +330,5 @@ fn profile_error(profile: Option<&str>, error: Error) -> Error {
 }
 
 #[cfg(test)]
-#[path = "unit_tests/transaction.rs"]
+#[path = "../unit_tests/engine/transaction.rs"]
 mod tests;

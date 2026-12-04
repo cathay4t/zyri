@@ -57,6 +57,24 @@ The complete gate is:
 rustup run stable make check
 ```
 
+Unit tests run with plain `cargo test` and do not require root:
+
+```console
+make unit-test
+```
+
+The integration suite lives in `integ_tests/` and runs serially, including
+tests marked ignored for optional host resources. It requires passwordless
+sudo, `dnsmasq`, a working Open vSwitch datapath, and `mac80211_hwsim` for
+the live cases:
+
+```console
+make integ-test
+```
+
+`make check` runs formatting, Clippy, unit tests, integration tests, and
+the repository policy checks.
+
 Latency and idle-resource measurements:
 
 ```console

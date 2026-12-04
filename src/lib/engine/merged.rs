@@ -61,5 +61,5 @@ impl MergedNetworkState {
 }
 
 #[cfg(test)]
-#[path = "unit_tests/merged.rs"]
+#[path = "../unit_tests/engine/merged.rs"]
 mod tests;

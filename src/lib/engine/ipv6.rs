@@ -931,5 +931,5 @@ fn sha256(input: &[u8]) -> [u8; 32] {
 }
 
 #[cfg(test)]
-#[path = "unit_tests/ipv6.rs"]
+#[path = "../unit_tests/engine/ipv6.rs"]
 mod tests;

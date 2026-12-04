@@ -1,75 +1,70 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    env, fs,
-    os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command as ProcessCommand, Stdio},
     sync::atomic::Ordering,
     thread,
     time::{Duration, Instant},
 };
 
+use rstest::rstest;
+use zyri_integ_tests::support::{
+    NetworkNamespace, TestDirectory, netns, test_directory,
+};
 use zyri_ipc::{
     Client, Command, JobId, JobState, NetworkState as IpcNetworkState,
     ReplyPayload, RestorePolicy,
 };
 use zyrid::{Daemon, DaemonConfig};
 
-const CHILD_ENV: &str = "ZYRI_M07_APPLY_CHILD";
-const TEST_NAME: &str = "virtual_l3_apply_and_remove";
 const PRIVATE_KEY: &str = "6LTHiAM4vgKEgi5vm30f/EBIEWFDmySkTc9EWCcIqEs=";
 const PEER_KEY: &str = "8bdQrVLqiw3ZoHCucNh1YfH0iCWuyStniRr8t7H24Fk=";
 
-#[test]
-fn virtual_l3_apply_and_remove() {
-    if env::var_os(CHILD_ENV).is_none() {
-        run_in_network_namespace();
-        return;
-    }
-    let directory =
-        PathBuf::from(format!("/tmp/zyri-m07-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&directory);
-    fs::create_dir(&directory).expect("create test directory");
-    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
-        .expect("set permissions");
-    let socket = directory.join("control.sock");
-    let state_directory = directory.join("state");
-    let (stop, thread) = start_daemon(&socket, &state_directory);
-    wait_for_socket(&socket);
-    let mut client = Client::connect(&socket).expect("connect");
+#[rstest]
+fn virtual_l3_apply_and_remove(
+    netns: NetworkNamespace,
+    test_directory: TestDirectory,
+) {
+    netns.run("virtual_l3_apply_and_remove", || {
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let (stop, thread) = start_daemon(&socket, &state_directory);
+        wait_for_socket(&socket);
+        let mut client = Client::connect(&socket).expect("connect");
 
-    let desired = configuration();
-    let job_id = start_apply(&mut client, desired);
-    let job = wait_for_job(&mut client, job_id);
-    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
-    for name in [
-        "m07base",
-        "m07vlan",
-        "m07ipvlan",
-        "m07vrf",
-        "m07vxlan",
-        "m07wg",
-    ] {
-        assert!(ip_show(name), "missing {name}");
-    }
-    let empty = IpcNetworkState::empty();
-    let job_id = start_nipart_apply(&mut client, empty);
-    let job = wait_for_job(&mut client, job_id);
-    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
-    for name in [
-        "m07base",
-        "m07vlan",
-        "m07ipvlan",
-        "m07vrf",
-        "m07vxlan",
-        "m07wg",
-    ] {
-        assert!(!ip_show(name), "leftover {name}");
-    }
-    stop.store(true, Ordering::Release);
-    thread.join().expect("join daemon");
-    let _ = fs::remove_dir_all(directory);
+        let desired = configuration();
+        let job_id = start_apply(&mut client, desired);
+        let job = wait_for_job(&mut client, job_id);
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        for name in [
+            "m07base",
+            "m07vlan",
+            "m07ipvlan",
+            "m07vrf",
+            "m07vxlan",
+            "m07wg",
+        ] {
+            assert!(ip_show(name), "missing {name}");
+        }
+        let empty = IpcNetworkState::empty();
+        let job_id = start_nipart_apply(&mut client, empty);
+        let job = wait_for_job(&mut client, job_id);
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        for name in [
+            "m07base",
+            "m07vlan",
+            "m07ipvlan",
+            "m07vrf",
+            "m07vxlan",
+            "m07wg",
+        ] {
+            assert!(!ip_show(name), "leftover {name}");
+        }
+        stop.store(true, Ordering::Release);
+        thread.join().expect("join daemon");
+    });
 }
 
 fn configuration() -> IpcNetworkState {
@@ -194,46 +189,4 @@ fn wait_for_socket(path: &Path) {
         thread::sleep(Duration::from_millis(20));
     }
     panic!("control socket {} did not appear", path.display());
-}
-
-fn run_in_network_namespace() {
-    let executable = env::current_exe().expect("current test executable");
-    let mut command = if effective_uid() == 0 {
-        let mut command = ProcessCommand::new("unshare");
-        command.env(CHILD_ENV, "1");
-        command.args([
-            "--net",
-            "--fork",
-            executable.to_str().expect("UTF-8 test executable"),
-            "--exact",
-            TEST_NAME,
-            "--nocapture",
-        ]);
-        command
-    } else {
-        let mut command = ProcessCommand::new("sudo");
-        command.args([
-            "-n",
-            "env",
-            "ZYRI_M07_APPLY_CHILD=1",
-            "unshare",
-            "--net",
-            "--fork",
-            executable.to_str().expect("UTF-8 test executable"),
-            "--exact",
-            TEST_NAME,
-            "--nocapture",
-        ]);
-        command
-    };
-    let status = command.status().expect("launch network-namespace test");
-    assert!(
-        status.success(),
-        "network-namespace child failed with {status}"
-    );
-}
-
-fn effective_uid() -> u32 {
-    // SAFETY: `geteuid` has no preconditions and does not mutate process state.
-    unsafe { libc::geteuid() }
 }

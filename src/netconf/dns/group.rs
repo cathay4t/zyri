@@ -111,5 +111,5 @@ impl Group {
 }
 
 #[cfg(test)]
-#[path = "unit_tests/group.rs"]
+#[path = "../unit_tests/dns/group.rs"]
 mod tests;

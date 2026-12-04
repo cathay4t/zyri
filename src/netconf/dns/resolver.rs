@@ -681,5 +681,5 @@ fn state_error(message: impl Into<String>) -> Error {
 }
 
 #[cfg(test)]
-#[path = "unit_tests/resolver.rs"]
+#[path = "../unit_tests/dns/resolver.rs"]
 mod tests;

@@ -1,55 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    fs,
     io::Write,
-    os::unix::{fs::PermissionsExt, net::UnixStream},
+    os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::{Command as ProcessCommand, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     thread,
     time::{Duration, Instant},
 };
 
+use rstest::rstest;
 use zyri::{ContractVersion, ErrorCode};
+use zyri_integ_tests::support::{Binary, TestDirectory, test_directory};
 use zyri_ipc::{
     Client, ClientHello, Command, ConnectionFailure, JobState, MAX_FRAME_BYTES,
     ReplyPayload, ReplyResult, Request, RequestId, ServerHello, read_frame,
     write_frame,
 };
 use zyrid::{Daemon, DaemonConfig};
-
-static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-struct TestDirectory {
-    path: PathBuf,
-}
-
-impl TestDirectory {
-    fn new() -> Self {
-        let sequence = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir()
-            .join(format!("zyri-m02-{}-{sequence}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir(&path).expect("create test directory");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
-            .expect("set test directory permissions");
-        Self { path }
-    }
-
-    fn socket(&self) -> PathBuf {
-        self.path.join("zyri.sock")
-    }
-}
-
-impl Drop for TestDirectory {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
 
 struct RunningDaemon {
     _directory: TestDirectory,
@@ -69,13 +41,13 @@ impl RunningDaemon {
         directory: TestDirectory,
         max_clients: usize,
     ) -> Self {
-        let state_directory = directory.path.join("state");
+        let state_directory = directory.join("state");
         let daemon = Daemon::bind(
             DaemonConfig {
                 socket_path: socket.clone(),
                 state_directory,
                 config_directory: None,
-                resolver_path: directory.path.join("resolv.conf"),
+                resolver_path: directory.join("resolv.conf"),
                 restore_policy: zyri_ipc::RestorePolicy::Degraded,
                 job_workers: 2,
                 job_queue_capacity: 8,
@@ -108,14 +80,15 @@ impl Drop for RunningDaemon {
     }
 }
 
-fn start_daemon() -> RunningDaemon {
-    let directory = TestDirectory::new();
+fn start_daemon(directory: TestDirectory) -> RunningDaemon {
     let socket = directory.socket();
     RunningDaemon::start(socket, directory)
 }
 
-fn start_daemon_with_client_limit(max_clients: usize) -> RunningDaemon {
-    let directory = TestDirectory::new();
+fn start_daemon_with_client_limit(
+    directory: TestDirectory,
+    max_clients: usize,
+) -> RunningDaemon {
     let socket = directory.socket();
     RunningDaemon::start_with_client_limit(socket, directory, max_clients)
 }
@@ -128,9 +101,9 @@ fn wait_for_path(path: &Path, timeout: Duration) {
     }
 }
 
-#[test]
-fn client_commands_and_non_root_redaction_work() {
-    let daemon = start_daemon();
+#[rstest]
+fn client_commands_and_non_root_redaction_work(test_directory: TestDirectory) {
+    let daemon = start_daemon(test_directory);
     let mut client = Client::connect(&daemon.socket).expect("connect");
 
     assert!(matches!(
@@ -201,9 +174,11 @@ fn client_commands_and_non_root_redaction_work() {
     ));
 }
 
-#[test]
-fn protocol_version_mismatch_is_typed_and_connection_is_closed() {
-    let daemon = start_daemon();
+#[rstest]
+fn protocol_version_mismatch_is_typed_and_connection_is_closed(
+    test_directory: TestDirectory,
+) {
+    let daemon = start_daemon(test_directory);
     let error = Client::connect_with_hello(
         &daemon.socket,
         ClientHello {
@@ -220,9 +195,11 @@ fn protocol_version_mismatch_is_typed_and_connection_is_closed() {
     client.execute(Command::Ping, 1_000).expect("ping");
 }
 
-#[test]
-fn saturated_client_limit_returns_a_typed_handshake_error() {
-    let daemon = start_daemon_with_client_limit(1);
+#[rstest]
+fn saturated_client_limit_returns_a_typed_handshake_error(
+    test_directory: TestDirectory,
+) {
+    let daemon = start_daemon_with_client_limit(test_directory, 1);
     let _idle_client =
         UnixStream::connect(&daemon.socket).expect("hold client slot");
 
@@ -231,9 +208,11 @@ fn saturated_client_limit_returns_a_typed_handshake_error() {
     assert_eq!(error.code(), ErrorCode::DependencyUnavailable);
 }
 
-#[test]
-fn oversized_malformed_and_truncated_frames_fail_cleanly() {
-    let daemon = start_daemon();
+#[rstest]
+fn oversized_malformed_and_truncated_frames_fail_cleanly(
+    test_directory: TestDirectory,
+) {
+    let daemon = start_daemon(test_directory);
 
     let mut oversized = UnixStream::connect(&daemon.socket).expect("connect");
     oversized
@@ -264,9 +243,11 @@ fn oversized_malformed_and_truncated_frames_fail_cleanly() {
     client.execute(Command::Ping, 1_000).expect("ping");
 }
 
-#[test]
-fn request_deadline_times_out_without_cancelling_job() {
-    let daemon = start_daemon();
+#[rstest]
+fn request_deadline_times_out_without_cancelling_job(
+    test_directory: TestDirectory,
+) {
+    let daemon = start_daemon(test_directory);
     let job = daemon
         .daemon
         .start_control_job(40, 2_000)
@@ -285,9 +266,9 @@ fn request_deadline_times_out_without_cancelling_job() {
     assert_eq!(completed.state, zyri_ipc::JobState::Succeeded);
 }
 
-#[test]
-fn client_disconnect_detaches_running_job() {
-    let daemon = start_daemon();
+#[rstest]
+fn client_disconnect_detaches_running_job(test_directory: TestDirectory) {
+    let daemon = start_daemon(test_directory);
     let job = daemon
         .daemon
         .start_control_job(35, 2_000)
@@ -304,9 +285,9 @@ fn client_disconnect_detaches_running_job() {
     assert_eq!(completed.state, zyri_ipc::JobState::Succeeded);
 }
 
-#[test]
-fn daemon_stop_interrupts_active_wait() {
-    let daemon = start_daemon();
+#[rstest]
+fn daemon_stop_interrupts_active_wait(test_directory: TestDirectory) {
+    let daemon = start_daemon(test_directory);
     let job = daemon
         .daemon
         .start_control_job(500, 5_000)
@@ -327,9 +308,11 @@ fn daemon_stop_interrupts_active_wait() {
     assert!(started.elapsed() < Duration::from_secs(1));
 }
 
-#[test]
-fn raw_request_ids_are_echoed_and_zero_is_rejected() {
-    let daemon = start_daemon();
+#[rstest]
+fn raw_request_ids_are_echoed_and_zero_is_rejected(
+    test_directory: TestDirectory,
+) {
+    let daemon = start_daemon(test_directory);
     let mut stream = UnixStream::connect(&daemon.socket).expect("connect");
     stream
         .set_read_timeout(Some(Duration::from_secs(1)))
@@ -355,13 +338,15 @@ fn raw_request_ids_are_echoed_and_zero_is_rejected() {
     assert_eq!(error.code(), ErrorCode::InvalidRequest);
 }
 
-#[test]
-fn sigterm_stops_foreground_daemon_and_removes_socket() {
-    let directory = TestDirectory::new();
+#[rstest]
+fn sigterm_stops_foreground_daemon_and_removes_socket(
+    test_directory: TestDirectory,
+) {
+    let directory = test_directory;
     let socket = directory.socket();
-    let state_directory = directory.path.join("state");
-    let config_directory = directory.path.join("config");
-    let binary = env!("CARGO_BIN_EXE_zyrid");
+    let state_directory = directory.join("state");
+    let config_directory = directory.join("config");
+    let binary = Binary::Zyrid.path();
     let mut child = ProcessCommand::new(binary)
         .args([
             "--socket",
@@ -392,7 +377,7 @@ fn sigterm_stops_foreground_daemon_and_removes_socket() {
     assert!(!socket.exists(), "daemon did not remove its socket");
 }
 
-#[test]
+#[rstest]
 fn root_peer_probe_child() {
     let Ok(socket) = std::env::var("ZYRI_ROOT_PEER_SOCKET") else {
         return;
@@ -450,8 +435,10 @@ fn root_peer_probe_child() {
     ));
 }
 
-#[test]
-fn actual_root_peer_credentials_authorize_secrets_and_mutation() {
+#[rstest]
+fn actual_root_peer_credentials_authorize_secrets_and_mutation(
+    test_directory: TestDirectory,
+) {
     if std::env::var_os("ZYRI_ROOT_PEER_SOCKET").is_some() {
         return;
     }
@@ -468,7 +455,7 @@ fn actual_root_peer_credentials_authorize_secrets_and_mutation() {
         );
     }
 
-    let daemon = start_daemon();
+    let daemon = start_daemon(test_directory);
     let executable = std::env::current_exe().expect("current test executable");
     let mut command = if is_effective_root() {
         ProcessCommand::new(executable)

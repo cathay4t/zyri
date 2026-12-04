@@ -1,81 +1,77 @@
 // SPDX-License-Identifier: Apache-2.0
 
-#![cfg(feature = "macsec")]
-
 use std::{
-    env,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     process::{Command, ExitStatus, Stdio},
     time::{Duration, Instant},
 };
 
+use rstest::rstest;
+use zyri_integ_tests::support::{NetworkNamespace, netns};
 use zyri_netconf::macsec::{
     MacsecInterfaceConfig, MacsecRuntimeStatus, MacsecService,
 };
 
-const CHILD_ENV: &str = "ZYRI_M14_NETNS_CHILD";
-const TEST_NAME: &str = "macsec_mka_workers_secure_data_and_recover";
 const FIRST_CAK: [u8; 16] = [0x11; 16];
 const ROTATED_CAK: [u8; 16] = [0x33; 16];
 const CKN: &[u8] = b"zyri-m14";
 
-#[test]
-fn macsec_mka_workers_secure_data_and_recover() {
-    if env::var_os(CHILD_ENV).is_none() {
-        run_in_network_namespace();
-        return;
-    }
-    // `shuli-wired` resolves interfaces through sysfs. A fresh sysfs mount
-    // is required for the new network namespace to expose its devices.
-    sh_ok("mount --make-rprivate /");
-    sh_ok("mount -t sysfs sysfs /sys");
-    let _veth = VethPair::setup("m14a", "m14b");
-    let first = config("m14mac0", "m14a", FIRST_CAK, 0x10, true, 32);
-    let second = config("m14mac1", "m14b", FIRST_CAK, 0xff, false, 32);
-    let mut server = MacsecService::start(vec![first.clone()])
-        .expect("start key server worker");
-    let mut peer =
-        MacsecService::start(vec![second.clone()]).expect("start peer worker");
+#[rstest]
+fn macsec_mka_workers_secure_data_and_recover(netns: NetworkNamespace) {
+    netns.run("macsec_mka_workers_secure_data_and_recover", || {
+        // `shuli-wired` resolves interfaces through sysfs. A fresh sysfs mount
+        // is required for the new network namespace to expose its devices.
+        sh_ok("mount --make-rprivate /");
+        sh_ok("mount -t sysfs sysfs /sys");
+        let _veth = VethPair::setup("m14a", "m14b");
+        let first = config("m14mac0", "m14a", FIRST_CAK, 0x10, true, 32);
+        let second = config("m14mac1", "m14b", FIRST_CAK, 0xff, false, 32);
+        let mut server = MacsecService::start(vec![first.clone()])
+            .expect("start key server worker");
+        let mut peer = MacsecService::start(vec![second.clone()])
+            .expect("start peer worker");
 
-    wait_connected(&server, &peer);
-    assert!(link_exists("m14mac0"), "missing m14mac0");
-    assert!(link_exists("m14mac1"), "missing m14mac1");
-    assert_macsec_config("m14mac0", 32, true);
-    assert_macsec_config("m14mac1", 32, true);
-    assert_data_path();
+        wait_connected(&server, &peer);
+        assert!(link_exists("m14mac0"), "missing m14mac0");
+        assert!(link_exists("m14mac1"), "missing m14mac1");
+        assert_macsec_config("m14mac0", 32, true);
+        assert_macsec_config("m14mac1", 32, true);
+        assert_data_path();
 
-    // Changing the CAK must restart the worker and re-establish MKA with
-    // the new connectivity association.
-    let rotated = config("m14mac0", "m14a", ROTATED_CAK, 0x10, true, 32);
-    server
-        .configure(vec![rotated.clone()])
-        .expect("rotate server CAK");
-    assert!(
-        !is_connected(&server),
-        "rotated key server must reauthenticate"
-    );
-    let rotated_peer = config("m14mac1", "m14b", ROTATED_CAK, 0xff, false, 32);
-    peer.configure(vec![rotated_peer.clone()])
-        .expect("rotate peer CAK");
-    wait_connected(&server, &peer);
-    assert_data_path();
+        // Changing the CAK must restart the worker and re-establish MKA with
+        // the new connectivity association.
+        let rotated = config("m14mac0", "m14a", ROTATED_CAK, 0x10, true, 32);
+        server
+            .configure(vec![rotated.clone()])
+            .expect("rotate server CAK");
+        assert!(
+            !is_connected(&server),
+            "rotated key server must reauthenticate"
+        );
+        let rotated_peer =
+            config("m14mac1", "m14b", ROTATED_CAK, 0xff, false, 32);
+        peer.configure(vec![rotated_peer.clone()])
+            .expect("rotate peer CAK");
+        wait_connected(&server, &peer);
+        assert_data_path();
 
-    // Peer loss expires the live peer and reports an unsecured session.
-    peer.configure(Vec::new()).expect("stop peer worker");
-    assert!(!link_exists("m14mac1"), "peer netdev was not removed");
-    wait_state(&server, "securing", Duration::from_secs(12));
-    assert!(!is_connected(&server), "key server must report peer loss");
+        // Peer loss expires the live peer and reports an unsecured session.
+        peer.configure(Vec::new()).expect("stop peer worker");
+        assert!(!link_exists("m14mac1"), "peer netdev was not removed");
+        wait_state(&server, "securing", Duration::from_secs(12));
+        assert!(!is_connected(&server), "key server must report peer loss");
 
-    // Peer recovery re-runs MKA and restores the secured data path.
-    peer.configure(vec![rotated_peer])
-        .expect("restart peer worker");
-    wait_connected(&server, &peer);
-    assert_data_path();
+        // Peer recovery re-runs MKA and restores the secured data path.
+        peer.configure(vec![rotated_peer])
+            .expect("restart peer worker");
+        wait_connected(&server, &peer);
+        assert_data_path();
 
-    server.shutdown();
-    peer.shutdown();
-    assert!(!link_exists("m14mac0"), "server netdev was not removed");
-    assert!(!link_exists("m14mac1"), "peer netdev was not removed");
+        server.shutdown();
+        peer.shutdown();
+        assert!(!link_exists("m14mac0"), "server netdev was not removed");
+        assert!(!link_exists("m14mac1"), "peer netdev was not removed");
+    });
 }
 
 fn config(
@@ -396,48 +392,4 @@ fn assert_output_success(
         status.success(),
         "{program} {arguments:?} failed with {status}"
     );
-}
-
-fn run_in_network_namespace() {
-    let executable = env::current_exe().expect("current test executable");
-    let mut command = if effective_uid() == 0 {
-        let mut command = Command::new("unshare");
-        command.env(CHILD_ENV, "1");
-        command.args([
-            "--net",
-            "--mount",
-            "--fork",
-            executable.to_str().expect("UTF-8 test executable"),
-            "--exact",
-            TEST_NAME,
-            "--nocapture",
-        ]);
-        command
-    } else {
-        let mut command = Command::new("sudo");
-        command.args([
-            "-n",
-            "env",
-            "ZYRI_M14_NETNS_CHILD=1",
-            "unshare",
-            "--net",
-            "--mount",
-            "--fork",
-            executable.to_str().expect("UTF-8 test executable"),
-            "--exact",
-            TEST_NAME,
-            "--nocapture",
-        ]);
-        command
-    };
-    let status = command.status().expect("launch network-namespace test");
-    assert!(
-        status.success(),
-        "network-namespace child failed with {status}"
-    );
-}
-
-fn effective_uid() -> u32 {
-    // SAFETY: `geteuid` has no preconditions and does not mutate process state.
-    unsafe { libc::geteuid() }
 }

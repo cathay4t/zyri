@@ -10,7 +10,7 @@ use std::{
 
 use futures_util::TryStreamExt;
 use rtnetlink::{
-    Handle, IpVersion, RouteMessageBuilder, new_connection,
+    Handle, RouteMessageBuilder, new_connection,
     packet_route::{
         AddressFamily,
         address::{AddressAttribute, AddressMessage, AddressScope},
@@ -411,11 +411,10 @@ async fn read_routes(
     warnings: &mut Vec<ObservationWarning>,
 ) -> Result<Vec<ObservedRoute>, Error> {
     let mut routes = Vec::new();
-    for version in [IpVersion::V4, IpVersion::V6] {
-        let request = match version {
-            IpVersion::V4 => RouteMessageBuilder::<Ipv4Addr>::new().build(),
-            IpVersion::V6 => RouteMessageBuilder::<Ipv6Addr>::new().build(),
-        };
+    for request in [
+        RouteMessageBuilder::<Ipv4Addr>::new().build(),
+        RouteMessageBuilder::<Ipv6Addr>::new().build(),
+    ] {
         let mut stream = handle.route().get(request).execute();
         while let Some(message) = stream
             .try_next()
@@ -534,8 +533,8 @@ async fn read_rules(
     warnings: &mut Vec<ObservationWarning>,
 ) -> Result<Vec<ObservedRule>, Error> {
     let mut rules = Vec::new();
-    for version in [IpVersion::V4, IpVersion::V6] {
-        let mut stream = handle.rule().get(version).execute();
+    for family in [AddressFamily::Inet, AddressFamily::Inet6] {
+        let mut stream = handle.rule().get().match_family(family).execute();
         while let Some(message) = stream
             .try_next()
             .await
@@ -939,5 +938,5 @@ fn netlink_error(operation: &str, error: impl std::fmt::Display) -> Error {
 }
 
 #[cfg(test)]
-#[path = "../unit_tests/observer_dump.rs"]
+#[path = "../../unit_tests/linux/observer_dump.rs"]
 mod tests;

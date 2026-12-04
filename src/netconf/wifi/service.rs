@@ -738,5 +738,5 @@ pub fn unix_time_ms() -> u64 {
 }
 
 #[cfg(test)]
-#[path = "unit_tests/service.rs"]
+#[path = "../unit_tests/wifi/service.rs"]
 mod tests;

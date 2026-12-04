@@ -340,5 +340,5 @@ fn protocol_error(message: String) -> Error {
 }
 
 #[cfg(test)]
-#[path = "unit_tests/upstream.rs"]
+#[path = "../unit_tests/dns/upstream.rs"]
 mod tests;

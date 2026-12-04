@@ -121,5 +121,5 @@ impl Drop for ResourceLease {
 }
 
 #[cfg(test)]
-#[path = "unit_tests/leases.rs"]
+#[path = "../unit_tests/engine/leases.rs"]
 mod tests;

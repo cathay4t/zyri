@@ -93,5 +93,5 @@ impl ActivationTracker {
 }
 
 #[cfg(test)]
-#[path = "unit_tests/activation.rs"]
+#[path = "../unit_tests/engine/activation.rs"]
 mod tests;

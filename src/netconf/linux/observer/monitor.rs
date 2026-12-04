@@ -258,5 +258,5 @@ fn next_reconnect_delay(current: Duration, maximum: Duration) -> Duration {
 }
 
 #[cfg(test)]
-#[path = "../unit_tests/observer_monitor.rs"]
+#[path = "../../unit_tests/linux/observer_monitor.rs"]
 mod tests;

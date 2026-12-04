@@ -639,5 +639,5 @@ async fn refresh_once(
 }
 
 #[cfg(test)]
-#[path = "../unit_tests/observer_mod.rs"]
+#[path = "../../unit_tests/linux/observer_mod.rs"]
 mod tests;

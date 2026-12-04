@@ -143,5 +143,5 @@ fn readiness_state(initialized: bool, name_matches: bool) -> UdevState {
 }
 
 #[cfg(test)]
-#[path = "../unit_tests/observer_udev.rs"]
+#[path = "../../unit_tests/linux/observer_udev.rs"]
 mod tests;

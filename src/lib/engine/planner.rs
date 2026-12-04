@@ -1706,5 +1706,5 @@ pub(crate) fn mac_equal(left: &str, right: &str) -> bool {
 }
 
 #[cfg(test)]
-#[path = "unit_tests/planner.rs"]
+#[path = "../unit_tests/engine/planner.rs"]
 mod tests;

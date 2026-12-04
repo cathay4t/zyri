@@ -60,5 +60,5 @@ pub fn highest_priority_network(
 }
 
 #[cfg(test)]
-#[path = "unit_tests/config.rs"]
+#[path = "../unit_tests/wifi/config.rs"]
 mod tests;

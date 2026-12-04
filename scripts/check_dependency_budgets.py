@@ -174,8 +174,10 @@ def check_architecture(cli_packages, daemon_packages, embedded_packages):
     missing = sorted(DEFAULT_DAEMON_FEATURES - daemon_names)
     if missing:
         raise SystemExit(f"default zyrid graph is missing feature crates: {missing}")
-    if "zyri-testlib" in daemon_names:
-        raise SystemExit("zyri-testlib must not enter the production daemon graph")
+    if "zyri-integ-tests" in daemon_names:
+        raise SystemExit(
+            "zyri-integ-tests must not enter the production daemon graph"
+        )
 
     embedded_names = {name for name, _ in embedded_packages}
     missing = sorted(EMBEDDED_DAEMON_FEATURES - embedded_names)

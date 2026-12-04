@@ -86,7 +86,7 @@ async fn execute_with_handle(
 ) -> Result<(), Error> {
     match operation {
         NetworkOperation::SetAdminState { link, up } => {
-            let builder = LinkUnspec::new_with_index(link.ifindex);
+            let builder = LinkUnspec::new_with_ifindex(link.ifindex);
             let message = if *up {
                 builder.up().build()
             } else {
@@ -101,7 +101,7 @@ async fn execute_with_handle(
         }
         NetworkOperation::SetMtu { link, mtu } => {
             let message =
-                LinkUnspec::new_with_index(link.ifindex).mtu(*mtu).build();
+                LinkUnspec::new_with_ifindex(link.ifindex).mtu(*mtu).build();
             handle
                 .link()
                 .set(message)
@@ -111,7 +111,7 @@ async fn execute_with_handle(
         }
         NetworkOperation::SetMacAddress { link, address } => {
             let octets = parse_mac_address(address)?;
-            let message = LinkUnspec::new_with_index(link.ifindex)
+            let message = LinkUnspec::new_with_ifindex(link.ifindex)
                 .address(octets.to_vec())
                 .build();
             handle
@@ -235,14 +235,14 @@ async fn execute_with_handle(
             };
             handle
                 .link()
-                .del_iface(index)
+                .del_ifindex(index)
                 .execute()
                 .await
                 .map_err(netlink_error)
                 .or_else(ignore_missing)
         }
         NetworkOperation::SetController { port, controller } => {
-            let builder = LinkUnspec::new_with_index(port.ifindex);
+            let builder = LinkUnspec::new_with_ifindex(port.ifindex);
             let message = match controller {
                 Some(controller) => {
                     builder.controller(controller.ifindex).build()
@@ -535,7 +535,7 @@ async fn link_name(
     handle: &rtnetlink::Handle,
     ifindex: u32,
 ) -> Result<String, Error> {
-    let mut stream = handle.link().get().match_index(ifindex).execute();
+    let mut stream = handle.link().get().match_ifindex(ifindex).execute();
     match stream.try_next().await {
         Ok(Some(message)) => message
             .attributes
@@ -574,11 +574,11 @@ fn io_error(error: impl std::fmt::Display) -> std::io::Error {
 fn address_message(id: &AddressId) -> AddressMessage {
     match id.address {
         IpAddr::V4(address) => AddressMessageBuilder::<Ipv4Addr>::new()
-            .index(id.link.ifindex)
+            .ifindex(id.link.ifindex)
             .address(address, id.prefix_len)
             .build(),
         IpAddr::V6(address) => AddressMessageBuilder::<Ipv6Addr>::new()
-            .index(id.link.ifindex)
+            .ifindex(id.link.ifindex)
             .address(address, id.prefix_len)
             .build(),
     }
@@ -821,5 +821,5 @@ fn invalid(message: impl Into<String>) -> Error {
 }
 
 #[cfg(test)]
-#[path = "unit_tests/executor.rs"]
+#[path = "../unit_tests/linux/executor.rs"]
 mod tests;

@@ -69,5 +69,5 @@ impl IncarnationTracker {
 }
 
 #[cfg(test)]
-#[path = "../unit_tests/observer_incarnation.rs"]
+#[path = "../../unit_tests/linux/observer_incarnation.rs"]
 mod tests;

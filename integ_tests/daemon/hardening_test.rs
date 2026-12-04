@@ -10,6 +10,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use rstest::rstest;
+use zyri_integ_tests::support::{Binary, Root, root};
 use zyri_ipc::{Client, Command as ControlCommand, ReplyPayload};
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -57,7 +59,7 @@ fn spawn_daemon(
     socket: &Path,
     notify: &Path,
 ) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_zyrid"))
+    Command::new(Binary::Zyrid.path())
         .args([
             "--socket",
             socket.to_str().expect("socket path"),
@@ -95,8 +97,7 @@ fn wait_control(socket: &Path, child: &mut Child) {
 }
 
 fn cli_binary() -> Option<PathBuf> {
-    let executable = std::env::current_exe().ok()?;
-    let candidate = executable.parent()?.parent()?.join("zyri");
+    let candidate = Binary::Zyri.path();
     candidate.is_file().then_some(candidate)
 }
 
@@ -125,82 +126,89 @@ fn stop(child: &mut Child) {
     }
 }
 
-#[test]
-fn readiness_crash_restart_and_clean_shutdown_are_observable() {
-    let directory = TestDirectory::new();
-    let socket = directory.path.join("zyri.sock");
-    let (notify, notify_path) = notify_socket(&directory);
-    let mut daemon = spawn_daemon(&directory, &socket, &notify_path);
-    wait_notify(&notify, "READY=1");
-    wait_control(&socket, &mut daemon);
+#[rstest]
+fn readiness_crash_restart_and_clean_shutdown_are_observable(root: Root) {
+    root.run(
+        "readiness_crash_restart_and_clean_shutdown_are_observable",
+        || {
+            let directory = TestDirectory::new();
+            let socket = directory.path.join("zyri.sock");
+            let (notify, notify_path) = notify_socket(&directory);
+            let mut daemon = spawn_daemon(&directory, &socket, &notify_path);
+            wait_notify(&notify, "READY=1");
+            wait_control(&socket, &mut daemon);
 
-    let applied =
-        if let (Some(wrapper), Some(cli)) = (root_wrapper(), cli_binary()) {
-            let config = directory.path.join("empty.yml");
-            fs::write(&config, "version: 1\ninterfaces: []\n").expect("config");
-            let mut command = if wrapper.is_empty() {
-                Command::new(&cli)
+            let applied = if let (Some(wrapper), Some(cli)) =
+                (root_wrapper(), cli_binary())
+            {
+                let config = directory.path.join("empty.yml");
+                fs::write(&config, "version: 1\ninterfaces: []\n")
+                    .expect("config");
+                let mut command = if wrapper.is_empty() {
+                    Command::new(&cli)
+                } else {
+                    let mut command = Command::new("sudo");
+                    command.args(["-n", cli.to_str().expect("CLI path")]);
+                    command
+                };
+                let status = command
+                    .args([
+                        "--socket",
+                        socket.to_str().expect("socket path"),
+                        "apply",
+                        "--file",
+                        config.to_str().expect("config path"),
+                        "--wait",
+                    ])
+                    .stdout(Stdio::null())
+                    .status()
+                    .expect("run apply");
+                status.success()
             } else {
-                let mut command = Command::new("sudo");
-                command.args(["-n", cli.to_str().expect("CLI path")]);
-                command
+                false
             };
-            let status = command
-                .args([
-                    "--socket",
-                    socket.to_str().expect("socket path"),
-                    "apply",
-                    "--file",
-                    config.to_str().expect("config path"),
-                    "--wait",
-                ])
-                .stdout(Stdio::null())
-                .status()
-                .expect("run apply");
-            status.success()
-        } else {
-            false
-        };
 
-    daemon.kill().expect("kill daemon");
-    let _ = daemon.wait().expect("reap daemon");
-    let logs = {
-        use std::io::Read;
-        let mut logs = String::new();
-        daemon
-            .stderr
-            .take()
-            .expect("stderr")
-            .read_to_string(&mut logs)
-            .expect("read logs");
-        logs
-    };
-    assert!(logs.contains("event=\"daemon_start\""));
-    assert!(logs.contains("event=\"apply_start\"") || !applied);
-    assert!(logs.contains("event=\"apply_commit\"") || !applied);
+            daemon.kill().expect("kill daemon");
+            let _ = daemon.wait().expect("reap daemon");
+            let logs = {
+                use std::io::Read;
+                let mut logs = String::new();
+                daemon
+                    .stderr
+                    .take()
+                    .expect("stderr")
+                    .read_to_string(&mut logs)
+                    .expect("read logs");
+                logs
+            };
+            assert!(logs.contains("event=\"daemon_start\""));
+            assert!(logs.contains("event=\"apply_start\"") || !applied);
+            assert!(logs.contains("event=\"apply_commit\"") || !applied);
 
-    let mut restarted = spawn_daemon(&directory, &socket, &notify_path);
-    wait_notify(&notify, "READY=1");
-    wait_control(&socket, &mut restarted);
-    if applied {
-        let mut client = Client::connect(&socket).expect("connect");
-        let ReplyPayload::Status { status } = client
-            .execute(
-                ControlCommand::Status {
-                    include_secrets: false,
-                    fresh: false,
-                },
-                1_000,
-            )
-            .expect("status")
-        else {
-            panic!("unexpected status");
-        };
-        assert_eq!(
-            status.persistence.source,
-            zyri_ipc::PersistenceSource::Primary
-        );
-    }
-    stop(&mut restarted);
-    assert!(!socket.exists(), "daemon did not remove its socket");
+            let mut restarted = spawn_daemon(&directory, &socket, &notify_path);
+            wait_notify(&notify, "READY=1");
+            wait_control(&socket, &mut restarted);
+            if applied {
+                let mut client = Client::connect(&socket).expect("connect");
+                let ReplyPayload::Status { status } = client
+                    .execute(
+                        ControlCommand::Status {
+                            include_secrets: false,
+                            fresh: false,
+                        },
+                        1_000,
+                    )
+                    .expect("status")
+                else {
+                    panic!("unexpected status");
+                };
+                assert_eq!(
+                    status.persistence.source,
+                    zyri_ipc::PersistenceSource::Primary
+                );
+            }
+            stop(&mut restarted);
+            assert!(!socket.exists(), "daemon did not remove its socket");
+        },
+    );
 }

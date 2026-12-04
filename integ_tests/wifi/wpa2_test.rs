@@ -17,8 +17,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use rstest::rstest;
 use shuli_ap::{ApConfig, ApDaemon, BssConfig, RadioConfig, SecurityConfig};
 use zyri::{ErrorCode, WifiProfile, WifiSecurity};
+use zyri_integ_tests::support::{Root, root};
 use zyri_netconf::wifi::{WifiInterfaceConfig, WifiRuntimeLink, WifiService};
 
 const PROFILE: &str = "wlan";
@@ -237,70 +239,78 @@ fn phy_name(interface: &str) -> Option<String> {
         })
 }
 
-#[test]
+#[rstest]
 #[ignore = "requires root, mac80211_hwsim, and shuli-ap"]
-fn live_open_wpa2_wpa3_hidden_wrong_password_and_reconnect() {
-    let mut env = WifiTestEnv::start();
+fn live_open_wpa2_wpa3_hidden_wrong_password_and_reconnect(root: Root) {
+    root.run(
+        "live_open_wpa2_wpa3_hidden_wrong_password_and_reconnect",
+        || {
+            let mut env = WifiTestEnv::start();
 
-    let wpa2 = network(
-        "Zyri-WPA2",
-        WifiSecurity::Wpa2Psk,
-        Some("correct horse battery"),
-        false,
-    );
-    env.start_ap(&wpa2, true);
+            let wpa2 = network(
+                "Zyri-WPA2",
+                WifiSecurity::Wpa2Psk,
+                Some("correct horse battery"),
+                false,
+            );
+            env.start_ap(&wpa2, true);
 
-    let mut wrong = wpa2.clone();
-    wrong.password = Some("definitely wrong".to_owned());
-    let service = WifiService::start(vec![env.client_config(wrong)])
-        .expect("start Wi-Fi");
-    wait_for_auth_failure(&service);
+            let mut wrong = wpa2.clone();
+            wrong.password = Some("definitely wrong".to_owned());
+            let service = WifiService::start(vec![env.client_config(wrong)])
+                .expect("start Wi-Fi");
+            wait_for_auth_failure(&service);
 
-    service
-        .configure(vec![env.client_config(wpa2.clone())])
-        .expect("configure correct WPA2 credentials");
-    let first = wait_for_association(&service, "Zyri-WPA2");
-    assert_eq!(
-        first.observed.expect("WPA2 observation").security,
-        WifiSecurity::Wpa2Psk
-    );
-    let first_generation = first.association_generation;
-    let first_key = first.network_key.expect("network key");
+            service
+                .configure(vec![env.client_config(wpa2.clone())])
+                .expect("configure correct WPA2 credentials");
+            let first = wait_for_association(&service, "Zyri-WPA2");
+            assert_eq!(
+                first.observed.expect("WPA2 observation").security,
+                WifiSecurity::Wpa2Psk
+            );
+            let first_generation = first.association_generation;
+            let first_key = first.network_key.expect("network key");
 
-    env.stop_ap();
-    wait_for_offline(&service);
+            env.stop_ap();
+            wait_for_offline(&service);
 
-    env.start_ap(&wpa2, false);
-    let reconnected = wait_for_association(&service, "Zyri-WPA2");
-    assert!(reconnected.association_generation > first_generation);
-    assert_eq!(reconnected.network_key.as_deref(), Some(first_key.as_str()));
+            env.start_ap(&wpa2, false);
+            let reconnected = wait_for_association(&service, "Zyri-WPA2");
+            assert!(reconnected.association_generation > first_generation);
+            assert_eq!(
+                reconnected.network_key.as_deref(),
+                Some(first_key.as_str())
+            );
 
-    let wpa3_hidden = network(
-        "Zyri-WPA3-Hidden",
-        WifiSecurity::Wpa3Psk,
-        Some("correct horse battery"),
-        true,
-    );
-    env.start_ap(&wpa3_hidden, false);
-    service
-        .configure(vec![env.client_config(wpa3_hidden.clone())])
-        .expect("configure WPA3");
-    let wpa3 = wait_for_association(&service, "Zyri-WPA3-Hidden");
-    assert_eq!(
-        wpa3.observed.expect("WPA3 observation").security,
-        WifiSecurity::Wpa3Psk
-    );
-    assert_ne!(wpa3.network_key, Some(first_key));
+            let wpa3_hidden = network(
+                "Zyri-WPA3-Hidden",
+                WifiSecurity::Wpa3Psk,
+                Some("correct horse battery"),
+                true,
+            );
+            env.start_ap(&wpa3_hidden, false);
+            service
+                .configure(vec![env.client_config(wpa3_hidden.clone())])
+                .expect("configure WPA3");
+            let wpa3 = wait_for_association(&service, "Zyri-WPA3-Hidden");
+            assert_eq!(
+                wpa3.observed.expect("WPA3 observation").security,
+                WifiSecurity::Wpa3Psk
+            );
+            assert_ne!(wpa3.network_key, Some(first_key));
 
-    let open = network("Zyri-Open", WifiSecurity::Open, None, false);
-    env.start_ap(&open, false);
-    service
-        .configure(vec![env.client_config(open.clone())])
-        .expect("configure open network");
-    let open = wait_for_association(&service, "Zyri-Open");
-    assert_eq!(
-        open.observed.expect("open observation").security,
-        WifiSecurity::Open
+            let open = network("Zyri-Open", WifiSecurity::Open, None, false);
+            env.start_ap(&open, false);
+            service
+                .configure(vec![env.client_config(open.clone())])
+                .expect("configure open network");
+            let open = wait_for_association(&service, "Zyri-Open");
+            assert_eq!(
+                open.observed.expect("open observation").security,
+                WifiSecurity::Open
+            );
+        },
     );
 }
 

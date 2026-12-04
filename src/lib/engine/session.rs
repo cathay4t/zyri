@@ -136,5 +136,5 @@ impl<I: SessionIdentity> SessionGenerationTracker<I> {
 }
 
 #[cfg(test)]
-#[path = "unit_tests/session.rs"]
+#[path = "../unit_tests/engine/session.rs"]
 mod tests;

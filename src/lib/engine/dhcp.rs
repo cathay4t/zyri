@@ -160,5 +160,5 @@ fn invalid(message: impl Into<String>) -> Error {
 }
 
 #[cfg(test)]
-#[path = "unit_tests/dhcp.rs"]
+#[path = "../unit_tests/engine/dhcp.rs"]
 mod tests;
