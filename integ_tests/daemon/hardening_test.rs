@@ -102,7 +102,7 @@ fn cli_binary() -> Option<PathBuf> {
 }
 
 fn root_wrapper() -> Option<Vec<&'static str>> {
-    if unsafe { libc::geteuid() } == 0 {
+    if nix::unistd::geteuid().is_root() {
         return Some(Vec::new());
     }
     let status = Command::new("sudo")

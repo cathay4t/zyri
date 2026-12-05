@@ -951,8 +951,7 @@ fn request_timeout(operation: &str) -> Error {
 }
 
 fn effective_uid() -> u32 {
-    // SAFETY: `geteuid` has no preconditions and does not mutate process state.
-    unsafe { libc::geteuid() }
+    nix::unistd::geteuid().as_raw()
 }
 
 fn send_connection_failure(

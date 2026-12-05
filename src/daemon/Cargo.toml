@@ -17,6 +17,7 @@ path = "main.rs"
 
 [dependencies]
 libc.workspace = true
+nix.workspace = true
 serde.workspace = true
 zyri.workspace = true
 zyri-ipc.workspace = true

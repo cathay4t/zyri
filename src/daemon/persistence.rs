@@ -1941,8 +1941,7 @@ fn hash(bytes: &[u8]) -> u64 {
 }
 
 fn effective_uid() -> u32 {
-    // SAFETY: `geteuid` has no preconditions and does not mutate process state.
-    unsafe { libc::geteuid() }
+    nix::unistd::geteuid().as_raw()
 }
 
 #[cfg(test)]

@@ -483,6 +483,5 @@ fn actual_root_peer_credentials_authorize_secrets_and_mutation(
 }
 
 fn is_effective_root() -> bool {
-    // SAFETY: geteuid has no preconditions and does not mutate process state.
-    unsafe { libc::geteuid() == 0 }
+    nix::unistd::geteuid().is_root()
 }

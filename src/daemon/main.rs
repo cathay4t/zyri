@@ -21,8 +21,7 @@ fn run() -> Result<(), zyri::Error> {
         .unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET_PATH));
     let defaults = DaemonConfig::default();
     let mut state_directory = defaults.state_directory.clone();
-    // SAFETY: geteuid has no preconditions and does not access memory.
-    let mut config_directory = (unsafe { libc::geteuid() } == 0)
+    let mut config_directory = nix::unistd::geteuid().is_root()
         .then(|| PathBuf::from(zyrid::DEFAULT_CONFIG_DIRECTORY));
     let mut restore_policy = defaults.restore_policy;
     let mut args = std::env::args_os().skip(1);

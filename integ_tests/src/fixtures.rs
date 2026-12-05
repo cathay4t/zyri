@@ -10,7 +10,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use libc::geteuid;
 use rstest::fixture;
 
 static DIRECTORY_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -348,8 +347,7 @@ impl Binary {
 
 #[must_use]
 pub fn effective_uid() -> u32 {
-    // SAFETY: `geteuid` has no preconditions and does not mutate process state.
-    unsafe { geteuid() }
+    nix::unistd::geteuid().as_raw()
 }
 
 pub fn run_ip(arguments: &[&str]) {
