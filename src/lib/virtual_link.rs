@@ -337,6 +337,9 @@ pub struct WireguardPeer {
 impl WireguardPeer {
     fn validate(&self) -> Result<(), Error> {
         validate_wireguard_key(&self.public_key)?;
+        if self.endpoint.is_none() {
+            return Err(invalid("WireGuard peer endpoint is required"));
+        }
         if let Some(key) = &self.preshared_key
             && !key.is_redacted()
         {

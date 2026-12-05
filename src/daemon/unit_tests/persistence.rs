@@ -156,6 +156,7 @@ fn wireguard_private_material_is_written_only_to_the_secret_sidecar() {
                 "listen-port": 51820,
                 "peers": [{
                     "public-key": public_key,
+                    "endpoint": "192.0.2.1:51820",
                     "preshared-key": "JKossUAjywXuJ2YVcaeD6PaHs+afPmIthDuqEVlspwA="
                 }]
             }

@@ -47,6 +47,30 @@ fn documented_wireguard_examples_parse() {
     }
 }
 
+#[test]
+fn documented_endpoint_is_required() {
+    let yaml = format!(
+        r#"
+version: 1
+interfaces:
+- name: wg0
+  type: wireguard
+  state: up
+  wireguard:
+    private-key: {PRIVATE_KEY}
+    peers:
+    - public-key: {PEER_KEY}
+      allowed-ips:
+      - ip: 10.200.0.0
+        prefix-length: 24
+"#
+    );
+    let state = zyri_schema::from_yaml::<NetworkState>(yaml.as_bytes())
+        .expect("parse WireGuard peer without endpoint");
+    let error = state.validate().expect_err("endpoint must be required");
+    assert!(error.to_string().contains("endpoint"), "{error}");
+}
+
 #[rstest]
 fn documented_host_to_host_tunnel_applies(
     netns: NetworkNamespace,
