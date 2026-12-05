@@ -952,6 +952,7 @@ impl ConfigurationService {
             .map_err(|error| with_job(error, context.id()))?;
         let (base_revision, previous) = self.show();
         let mut resolved_desired = desired.clone();
+        resolved_desired.clear_wireguard_query_values();
         if let Some(previous) = previous.as_ref() {
             resolved_desired.inherit_wireguard_saved_values(previous);
         }

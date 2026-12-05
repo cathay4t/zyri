@@ -6,6 +6,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use super::BaseInterface;
 
+/// Redaction marker used for WireGuard secret values.
+pub const REDACTED_WIREGUARD_SECRET: &str = "<_hidden_>";
+
 /// WireGuard interface.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -20,6 +23,8 @@ pub struct WireguardInterface {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct WireguardConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
     #[serde(
         default,
         deserialize_with = "deserialize_optional_secret",
@@ -51,6 +56,14 @@ pub struct WireguardPeer {
     pub allowed_ips: Option<Vec<WireguardIpAddress>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persistent_keepalive: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_handshake: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rx_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<u32>,
 }
 
 /// One IP prefix allowed for a WireGuard peer.
@@ -59,6 +72,21 @@ pub struct WireguardPeer {
 pub struct WireguardIpAddress {
     pub ip: IpAddr,
     pub prefix_length: u8,
+}
+
+impl WireguardConfig {
+    /// Removes query-only properties before applying or saving the state.
+    pub fn clear_query_values(&mut self) {
+        self.public_key = None;
+        if let Some(peers) = self.peers.as_mut() {
+            for peer in peers {
+                peer.last_handshake = None;
+                peer.rx_bytes = None;
+                peer.tx_bytes = None;
+                peer.protocol_version = None;
+            }
+        }
+    }
 }
 
 fn deserialize_optional_secret<'de, D>(
@@ -72,5 +100,5 @@ where
 }
 
 fn is_hidden_secret(value: &str) -> bool {
-    value == crate::REDACTED_WIFI_SECRET || value == "<_hidden_>"
+    value == crate::REDACTED_WIFI_SECRET || value == REDACTED_WIREGUARD_SECRET
 }

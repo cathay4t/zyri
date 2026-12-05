@@ -22,7 +22,9 @@ fn non_root_can_query_redacted_state() {
         Command::WaitForJob {
             job_id: JobId::new(1),
         },
-        Command::ShowConfig,
+        Command::ShowConfig {
+            include_secrets: false,
+        },
         Command::ShowRunning,
         Command::WifiScan {
             interface: None,
@@ -41,6 +43,9 @@ fn non_root_cannot_request_secrets_or_mutate() {
         Command::Status {
             include_secrets: true,
             fresh: false,
+        },
+        Command::ShowConfig {
+            include_secrets: true,
         },
         Command::Cancel {
             job_id: JobId::new(1),
@@ -102,7 +107,12 @@ fn root_can_use_every_command() {
             job_deadline_ms: 100,
             options: zyri_ipc::ApplyOptions::default(),
         },
-        Command::ShowConfig,
+        Command::ShowConfig {
+            include_secrets: false,
+        },
+        Command::ShowConfig {
+            include_secrets: true,
+        },
         Command::ShowRunning,
         Command::WifiScan {
             interface: None,

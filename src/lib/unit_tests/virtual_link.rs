@@ -359,7 +359,7 @@ fn virtual_l3_types_validate_ordering_and_redaction() {
     let redacted = state.redacted();
     let encoded = serde_json::to_string(&redacted).expect("serialize");
     assert!(!encoded.contains(&wireguard_key(7)));
-    assert!(encoded.contains("[redacted]"));
+    assert!(encoded.contains(crate::REDACTED_WIREGUARD_SECRET));
 
     let mut invalid = state.clone();
     let Interface::Vlan(vlan) = invalid.interfaces.get_mut("vlan").unwrap()
@@ -382,6 +382,10 @@ fn virtual_l3_types_validate_ordering_and_redaction() {
             endpoint: None,
             allowed_ips: Some(Vec::new()),
             persistent_keepalive: None,
+            last_handshake: None,
+            rx_bytes: None,
+            tx_bytes: None,
+            protocol_version: None,
         }]);
     assert!(invalid.validate().is_err());
 }

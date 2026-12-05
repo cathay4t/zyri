@@ -1044,7 +1044,12 @@ impl Session {
 
     fn show_config(&self) -> String {
         match self
-            .execute(Command::ShowConfig, 30_000)
+            .execute(
+                Command::ShowConfig {
+                    include_secrets: false,
+                },
+                30_000,
+            )
             .expect("show saved configuration")
         {
             ReplyPayload::DesiredConfiguration {

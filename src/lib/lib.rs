@@ -45,11 +45,11 @@ pub use ifaces::{
     InterfaceType, Interfaces, IpAddrConfig, IpVlanConfig, IpVlanInterface,
     Ipv4, Ipv6, LinkState, LinuxBridgeInterface, LoopbackInterface,
     MacsecConfig, MacsecInterface, MergedInterface, MergedInterfaces,
-    MergedNetworkState, OvsBridgeInterface, UnknownInterface, VethConfig,
-    VethInterface, VlanConfig, VlanInterface, VrfConfig, VrfInterface, VrfPort,
-    VxlanConfig, VxlanInterface, WifiAuthType, WifiCfgInterface,
-    WifiNetworkConfig, WifiPhyInterface, WifiState, WireguardConfig,
-    WireguardInterface, WireguardIpAddress,
+    MergedNetworkState, OvsBridgeInterface, REDACTED_WIREGUARD_SECRET,
+    UnknownInterface, VethConfig, VethInterface, VlanConfig, VlanInterface,
+    VrfConfig, VrfInterface, VrfPort, VxlanConfig, VxlanInterface,
+    WifiAuthType, WifiCfgInterface, WifiNetworkConfig, WifiPhyInterface,
+    WifiState, WireguardConfig, WireguardInterface, WireguardIpAddress,
 };
 pub use ipv6::{
     Dhcp6Address, Dhcp6DelegatedPrefix, Dhcp6Mode, DhcpLease6,

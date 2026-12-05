@@ -134,9 +134,9 @@ route-rules:
 - Unknown keys are rejected rather than ignored.
 - Interface names, route destinations, and addresses are case-sensitive
   except for MAC-address matching, which is case-insensitive.
-- Secret values are shown as `<_hidden_>` in ordinary status output. Only an
-  authorized root client may request secret material with
-  `zyri status --secrets`.
+- Secret values are shown as `<_hidden_>` in ordinary status and saved-config
+  output. Only an authorized root client may request secret material with
+  `zyri status --secrets` or `zyri show --saved --secrets`.
 
 ## Apply semantics
 

@@ -711,6 +711,18 @@ impl NetworkState {
         }
     }
 
+    /// Removes query-only WireGuard properties from a desired document.
+    pub fn clear_wireguard_query_values(&mut self) {
+        for interface in self.interfaces.iter_mut() {
+            let Interface::Wireguard(wireguard) = interface else {
+                continue;
+            };
+            if let Some(config) = wireguard.wireguard.as_mut() {
+                config.clear_query_values();
+            }
+        }
+    }
+
     /// Validates all schema-level and cross-resource constraints.
     pub fn validate(&self) -> Result<(), Error> {
         if self.version != NETWORK_STATE_VERSION {

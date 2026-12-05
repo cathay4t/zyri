@@ -286,7 +286,7 @@ pub struct WireguardSecret(String);
 
 impl fmt::Debug for WireguardSecret {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("[redacted]")
+        formatter.write_str(crate::REDACTED_WIREGUARD_SECRET)
     }
 }
 
@@ -301,7 +301,7 @@ impl WireguardSecret {
     /// Returns the redaction marker used in non-root queries.
     #[must_use]
     pub fn redacted() -> Self {
-        Self(crate::REDACTED_WIFI_SECRET.to_owned())
+        Self(crate::REDACTED_WIREGUARD_SECRET.to_owned())
     }
 
     /// Returns the serialized key material.
@@ -315,7 +315,8 @@ impl WireguardSecret {
     /// Returns whether this key has been replaced by the redaction marker.
     #[must_use]
     pub fn is_redacted(&self) -> bool {
-        self.0 == crate::REDACTED_WIFI_SECRET
+        self.0 == crate::REDACTED_WIREGUARD_SECRET
+            || self.0 == crate::REDACTED_WIFI_SECRET
     }
 }
 

@@ -762,14 +762,18 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
                     .map(|job| ReplyPayload::Job { job })
             }
         }
-        Command::ShowConfig => {
+        Command::ShowConfig { include_secrets } => {
             let (revision, configuration) = configuration.show_saved();
-            visible_configuration(peer.is_root(), configuration).map(
-                |configuration_yaml| ReplyPayload::DesiredConfiguration {
+            visible_configuration(
+                include_secrets && peer.is_root(),
+                configuration,
+            )
+            .map(|configuration_yaml| {
+                ReplyPayload::DesiredConfiguration {
                     revision,
                     configuration_yaml,
-                },
-            )
+                }
+            })
         }
         Command::ShowRunning => {
             let remaining =
@@ -950,13 +954,13 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
 }
 
 fn visible_configuration(
-    root: bool,
+    include_secrets: bool,
     configuration: Option<NetworkState>,
 ) -> Result<Option<String>, Error> {
     let Some(configuration) = configuration else {
         return Ok(None);
     };
-    let configuration = if root {
+    let configuration = if include_secrets {
         configuration
     } else {
         configuration.redacted()

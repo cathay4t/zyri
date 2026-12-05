@@ -124,7 +124,10 @@ pub enum Command {
         options: ApplyOptions,
     },
     /// Returns the current durable desired configuration.
-    ShowConfig,
+    ShowConfig {
+        #[serde(default)]
+        include_secrets: bool,
+    },
     /// Returns the current running network state using the public schema.
     ShowRunning,
     /// Scans for or dumps Wi-Fi scan results.
@@ -180,6 +183,8 @@ impl Command {
             Self::Status {
                 include_secrets: true,
                 ..
+            } | Self::ShowConfig {
+                include_secrets: true,
             } | Self::Cancel { .. }
                 | Self::Apply { .. }
                 | Self::WifiScan { dump: false, .. }
@@ -201,7 +206,7 @@ impl Command {
             Self::WaitForJob { .. } => "wait_for_job",
             Self::Cancel { .. } => "cancel",
             Self::Apply { .. } => "apply",
-            Self::ShowConfig => "show_config",
+            Self::ShowConfig { .. } => "show_config",
             Self::ShowRunning => "show_running",
             Self::WifiScan { .. } => "wifi_scan",
             Self::WifiControl { .. } => "wifi_control",

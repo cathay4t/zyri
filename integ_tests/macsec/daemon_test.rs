@@ -239,7 +239,12 @@ fn assert_status_keeps_secrets(client: &mut Client, cak: &str) {
     assert!(!encoded.contains(cak), "status leaked the MACsec CAK");
     assert!(!encoded.contains("6c6162"), "status leaked the MACsec CKN");
     let configuration = match client
-        .execute(Command::ShowConfig, 30_000)
+        .execute(
+            Command::ShowConfig {
+                include_secrets: false,
+            },
+            30_000,
+        )
         .expect("show config")
     {
         ReplyPayload::DesiredConfiguration {

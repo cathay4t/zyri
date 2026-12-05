@@ -301,13 +301,14 @@ fn parse_args(
                 }
             };
             let saved = matches.get_flag("saved");
+            let include_secrets = matches.get_flag("secrets");
             output_mode = OutputMode::Show(ShowQuery {
                 saved,
                 all: matches.get_flag("all"),
                 selection,
             });
             if saved {
-                Command::ShowConfig
+                Command::ShowConfig { include_secrets }
             } else {
                 Command::ShowRunning
             }
@@ -572,6 +573,15 @@ fn cli() -> clap::Command {
                         .visible_alias("config")
                         .action(clap::ArgAction::SetTrue)
                         .help("Show the durable saved configuration"),
+                )
+                .arg(
+                    clap::Arg::new("secrets")
+                        .long("secrets")
+                        .action(clap::ArgAction::SetTrue)
+                        .requires("saved")
+                        .help(
+                            "Include authorized secret material with --saved",
+                        ),
                 ),
         )
         .subcommand(wifi_command())
@@ -682,9 +692,12 @@ fn render_show(
         if query.all || !matches!(query.selection, ShowSelection::All) {
             running
         } else {
-            let saved = desired_state(
-                client.execute(Command::ShowConfig, deadline_ms)?,
-            )?;
+            let saved = desired_state(client.execute(
+                Command::ShowConfig {
+                    include_secrets: false,
+                },
+                deadline_ms,
+            )?)?;
             brief_state(&saved, &running)
         }
     };

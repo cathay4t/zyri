@@ -51,7 +51,12 @@ fn show_saved_accepts_short_and_legacy_flags() {
         &["show", "--config"],
     ] {
         let options = options(arguments);
-        assert_eq!(options.command, Command::ShowConfig);
+        assert_eq!(
+            options.command,
+            Command::ShowConfig {
+                include_secrets: false,
+            }
+        );
         assert_eq!(
             options.output_mode,
             OutputMode::Show(ShowQuery {
@@ -61,6 +66,17 @@ fn show_saved_accepts_short_and_legacy_flags() {
             })
         );
     }
+}
+
+#[test]
+fn show_saved_can_request_secret_material() {
+    let options = options(&["show", "--saved", "--secrets"]);
+    assert_eq!(
+        options.command,
+        Command::ShowConfig {
+            include_secrets: true,
+        }
+    );
 }
 
 #[test]
@@ -96,7 +112,12 @@ fn show_parses_interface_and_section_selection() {
     );
 
     let saved = options(&["show", "eth1", "-s"]);
-    assert_eq!(saved.command, Command::ShowConfig);
+    assert_eq!(
+        saved.command,
+        Command::ShowConfig {
+            include_secrets: false,
+        }
+    );
     assert_eq!(
         saved.output_mode,
         OutputMode::Show(ShowQuery {

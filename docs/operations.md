@@ -48,8 +48,9 @@ cache state, and observation health.
 observation. `zyri capabilities` reports the compiled feature groups, interface
 types, and commands available to the connected user.
 
-Non-root status output is redacted. Only an authorized root client can request
-secret material with `zyri status --secrets`.
+Status and saved-config output are redacted by default. Only an authorized
+root client can request secret material with `zyri status --secrets` or
+`zyri show --saved --secrets`.
 
 ## Configuration and jobs
 

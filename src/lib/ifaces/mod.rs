@@ -52,6 +52,7 @@ pub use self::{
         WifiState,
     },
     wireguard::{
-        WireguardConfig, WireguardInterface, WireguardIpAddress, WireguardPeer,
+        REDACTED_WIREGUARD_SECRET, WireguardConfig, WireguardInterface,
+        WireguardIpAddress, WireguardPeer,
     },
 };

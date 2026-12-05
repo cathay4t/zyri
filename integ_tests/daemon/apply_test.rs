@@ -48,7 +48,12 @@ fn apply_is_transactional_and_idempotent(
             zyri::ErrorCode::DependencyUnavailable
         );
         assert_eq!(
-            execute(&mut client, Command::ShowConfig),
+            execute(
+                &mut client,
+                Command::ShowConfig {
+                    include_secrets: false,
+                },
+            ),
             ReplyPayload::DesiredConfiguration {
                 revision: 0,
                 configuration_yaml: None,
@@ -71,7 +76,12 @@ fn apply_is_transactional_and_idempotent(
             ]
         );
 
-        let shown = execute(&mut client, Command::ShowConfig);
+        let shown = execute(
+            &mut client,
+            Command::ShowConfig {
+                include_secrets: false,
+            },
+        );
         let ReplyPayload::DesiredConfiguration {
             revision,
             configuration_yaml: Some(shown_yaml),
@@ -93,7 +103,12 @@ fn apply_is_transactional_and_idempotent(
             "idempotent apply failed: {:?}",
             repeated.error
         );
-        let (revision, _) = match execute(&mut client, Command::ShowConfig) {
+        let (revision, _) = match execute(
+            &mut client,
+            Command::ShowConfig {
+                include_secrets: false,
+            },
+        ) {
             ReplyPayload::DesiredConfiguration {
                 revision,
                 configuration_yaml,
@@ -162,7 +177,12 @@ fn apply_is_transactional_and_idempotent(
         let ReplyPayload::DesiredConfiguration {
             revision,
             configuration_yaml: Some(restored_yaml),
-        } = execute(&mut client, Command::ShowConfig)
+        } = execute(
+            &mut client,
+            Command::ShowConfig {
+                include_secrets: false,
+            },
+        )
         else {
             panic!("restarted daemon did not load configured state");
         };

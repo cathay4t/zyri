@@ -91,9 +91,9 @@ interfaces:
 ### `private-key`: Private key
 
 Base64 encoded private key. Required when creating a new WireGuard interface.
-Will be displayed as `[redacted]` in debug/display output.
+Will be displayed as `<_hidden_>` in debug/display output.
 
-Set to `[redacted]` when applying to an existing interface to keep the current
+Set to `<_hidden_>` when applying to an existing interface to keep the current
 private key unchanged.
 
 ### `public-key`: Public key
@@ -126,9 +126,9 @@ Base64 encoded public key of the peer. Used to identify the peer.
 #### `preshared-key`: Preshared key
 
 Base64 encoded preshared key for additional security via symmetric key
-encryption. Displayed as `[redacted]` in debug/display output.
+encryption. Displayed as `<_hidden_>` in debug/display output.
 
-Set to `[redacted]` when applying to an existing interface to keep the current
+Set to `<_hidden_>` when applying to an existing interface to keep the current
 preshared key unchanged.
 
 #### `persistent-keepalive`: Persistent keepalive

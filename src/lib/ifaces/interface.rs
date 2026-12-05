@@ -541,12 +541,13 @@ impl Interface {
                 if let Some(config) = iface.wireguard.as_mut() {
                     if config.private_key.is_some() {
                         config.private_key =
-                            Some(crate::REDACTED_WIFI_SECRET.to_owned());
+                            Some(crate::REDACTED_WIREGUARD_SECRET.to_owned());
                     }
                     for peer in config.peers.as_mut().into_iter().flatten() {
                         if peer.preshared_key.is_some() {
-                            peer.preshared_key =
-                                Some(crate::REDACTED_WIFI_SECRET.to_owned());
+                            peer.preshared_key = Some(
+                                crate::REDACTED_WIREGUARD_SECRET.to_owned(),
+                            );
                         }
                     }
                 }

@@ -73,6 +73,111 @@ interfaces:
 }
 
 #[rstest]
+fn nipart_static_ip_fixture_applies(
+    netns: NetworkNamespace,
+    test_directory: TestDirectory,
+) {
+    netns.run("nipart_static_ip_fixture_applies", || {
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let (stop, daemon_thread) = start_daemon(&socket, &state_directory);
+        wait_for_socket(&socket);
+        let mut client = Client::connect(&socket).expect("connect");
+
+        let fixture = format!(
+            r#"
+version: 1
+interfaces:
+- name: wg0
+  type: wireguard
+  state: up
+  ipv4:
+    enabled: true
+    dhcp: false
+    address:
+    - ip: 192.0.2.3
+      prefix-length: 24
+  wireguard:
+    public-key: JKossUAjywXuJ2YVcaeD6PaHs+afPmIthDuqEVlspwA=
+    private-key: {PRIVATE_KEY}
+    listen-port: 51820
+    peers:
+    - endpoint: 192.0.2.0:51820
+      public-key: {PEER_KEY}
+      preshared-key: {PRESHARED_KEY}
+      persistent-keepalive: 0
+      allowed-ips:
+      - ip: 0.0.0.0
+        prefix-length: 0
+      - ip: '::'
+        prefix-length: 0
+      protocol-version: 1
+"#
+        );
+        let job = start_apply(&mut client, &fixture);
+        let job = wait_for_job(&mut client, job);
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        assert!(ip_show("wg0"), "nipart fixture did not create wg0");
+        let addresses =
+            command_output("ip", &["-4", "addr", "show", "dev", "wg0"]);
+        assert!(
+            addresses.contains("192.0.2.3/24"),
+            "missing fixture address: {addresses}"
+        );
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let (connection, mut handle, _) =
+                nl_wireguard::new_connection().expect("WireGuard connection");
+            tokio::spawn(connection);
+            let config =
+                handle.get_by_name("wg0").await.expect("WireGuard query");
+            assert_eq!(config.listen_port, Some(51820));
+            let peers = config.peers.expect("peers");
+            assert_eq!(peers.len(), 1);
+            assert_eq!(peers[0].public_key.as_deref(), Some(PEER_KEY));
+            assert_eq!(
+                peers[0].preshared_key.as_deref(),
+                Some(PRESHARED_KEY)
+            );
+        });
+
+        let shown = match client
+            .execute(
+                Command::ShowConfig {
+                    include_secrets: false,
+                },
+                30_000,
+            )
+            .expect("show saved")
+        {
+            ReplyPayload::DesiredConfiguration {
+                configuration_yaml: Some(yaml),
+                ..
+            } => yaml,
+            _ => panic!("unexpected show config reply"),
+        };
+        assert!(!shown.contains("protocol-version"), "{shown}");
+        assert!(!shown.contains("public-key: JKoss"), "{shown}");
+
+        let cleanup = start_public_apply(&mut client, NetworkState::empty());
+        let cleanup = wait_for_job(&mut client, cleanup);
+        assert_eq!(
+            cleanup.state,
+            JobState::Succeeded,
+            "cleanup failed: {:?}",
+            cleanup.error
+        );
+        stop.store(true, Ordering::Release);
+        daemon_thread.join().expect("daemon lifecycle");
+    });
+}
+
+#[rstest]
 fn documented_host_to_host_tunnel_applies(
     netns: NetworkNamespace,
     test_directory: TestDirectory,
@@ -305,7 +410,12 @@ interfaces:
         });
 
         let shown = match client
-            .execute(Command::ShowConfig, 30_000)
+            .execute(
+                Command::ShowConfig {
+                    include_secrets: false,
+                },
+                30_000,
+            )
             .expect("show config")
         {
             ReplyPayload::DesiredConfiguration {
@@ -405,7 +515,12 @@ interfaces:
         });
 
         let shown = match client
-            .execute(Command::ShowConfig, 30_000)
+            .execute(
+                Command::ShowConfig {
+                    include_secrets: true,
+                },
+                30_000,
+            )
             .expect("show config")
         {
             ReplyPayload::DesiredConfiguration {
@@ -416,6 +531,87 @@ interfaces:
         };
         assert!(shown.contains(PRIVATE_KEY), "{shown}");
         assert!(shown.contains(PRESHARED_KEY), "{shown}");
+
+        let cleanup = start_public_apply(&mut client, NetworkState::empty());
+        let cleanup = wait_for_job(&mut client, cleanup);
+        assert_eq!(
+            cleanup.state,
+            JobState::Succeeded,
+            "cleanup failed: {:?}",
+            cleanup.error
+        );
+        stop.store(true, Ordering::Release);
+        daemon_thread.join().expect("daemon lifecycle");
+    });
+}
+
+#[rstest]
+fn shown_saved_wireguard_redacts_keys_and_reapplies(
+    netns: NetworkNamespace,
+    test_directory: TestDirectory,
+) {
+    netns.run("shown_saved_wireguard_redacts_keys_and_reapplies", || {
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let (stop, daemon_thread) = start_daemon(&socket, &state_directory);
+        wait_for_socket(&socket);
+        let mut client = Client::connect(&socket).expect("connect");
+
+        let initial = format!(
+            r#"
+version: 1
+interfaces:
+- name: wg0
+  type: wireguard
+  state: up
+  wireguard:
+    private-key: {PRIVATE_KEY}
+    listen-port: 51820
+"#
+        );
+        let job = start_apply(&mut client, &initial);
+        let job = wait_for_job(&mut client, job);
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+
+        let shown = match client
+            .execute(
+                Command::ShowConfig {
+                    include_secrets: false,
+                },
+                30_000,
+            )
+            .expect("show saved")
+        {
+            ReplyPayload::DesiredConfiguration {
+                configuration_yaml: Some(yaml),
+                ..
+            } => yaml,
+            _ => panic!("unexpected show config reply"),
+        };
+        assert!(!shown.contains(PRIVATE_KEY), "{shown}");
+        assert!(shown.contains("<_hidden_>"), "{shown}");
+
+        let job = start_apply(&mut client, &shown);
+        let job = wait_for_job(&mut client, job);
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+
+        let shown = match client
+            .execute(
+                Command::ShowConfig {
+                    include_secrets: true,
+                },
+                30_000,
+            )
+            .expect("show saved secrets")
+        {
+            ReplyPayload::DesiredConfiguration {
+                configuration_yaml: Some(yaml),
+                ..
+            } => yaml,
+            _ => panic!("unexpected show config reply"),
+        };
+        assert!(shown.contains(PRIVATE_KEY), "{shown}");
 
         let cleanup = start_public_apply(&mut client, NetworkState::empty());
         let cleanup = wait_for_job(&mut client, cleanup);

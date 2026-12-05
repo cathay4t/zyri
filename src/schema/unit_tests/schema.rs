@@ -129,3 +129,55 @@ interfaces:
         Some("correct horse")
     );
 }
+
+#[test]
+fn wireguard_nipart_query_properties_parse_and_are_cleared() {
+    let yaml = r#"
+version: 1
+interfaces:
+- name: wg0
+  type: wireguard
+  state: up
+  wireguard:
+    public-key: JKossUAjywXuJ2YVcaeD6PaHs+afPmIthDuqEVlspwA=
+    private-key: 6LTHiAM4vgKEgi5vm30f/EBIEWFDmySkTc9EWCcIqEs=
+    listen-port: 51820
+    peers:
+    - endpoint: 192.0.2.1:51820
+      public-key: 8bdQrVLqiw3ZoHCucNh1YfH0iCWuyStniRr8t7H24Fk=
+      last-handshake: 32 seconds ago
+      rx-bytes: 1024
+      tx-bytes: 2048
+      protocol-version: 1
+"#;
+    let mut state: NetworkState = from_yaml(yaml.as_bytes()).expect("parse");
+    let crate::Interface::Wireguard(wireguard) =
+        state.interfaces.get("wg0").expect("wg0")
+    else {
+        panic!("wg0 is not WireGuard");
+    };
+    let wireguard = wireguard.wireguard.as_ref().expect("wireguard section");
+    assert_eq!(
+        wireguard.public_key.as_deref(),
+        Some("JKossUAjywXuJ2YVcaeD6PaHs+afPmIthDuqEVlspwA=")
+    );
+    let peer = &wireguard.peers.as_ref().expect("peers")[0];
+    assert_eq!(peer.last_handshake.as_deref(), Some("32 seconds ago"));
+    assert_eq!(peer.rx_bytes, Some(1024));
+    assert_eq!(peer.tx_bytes, Some(2048));
+    assert_eq!(peer.protocol_version, Some(1));
+
+    state.clear_wireguard_query_values();
+    let crate::Interface::Wireguard(wireguard) =
+        state.interfaces.get("wg0").expect("wg0")
+    else {
+        panic!("wg0 is not WireGuard");
+    };
+    let wireguard = wireguard.wireguard.as_ref().expect("wireguard section");
+    assert!(wireguard.public_key.is_none());
+    let peer = &wireguard.peers.as_ref().expect("peers")[0];
+    assert!(peer.last_handshake.is_none());
+    assert!(peer.rx_bytes.is_none());
+    assert!(peer.tx_bytes.is_none());
+    assert!(peer.protocol_version.is_none());
+}
