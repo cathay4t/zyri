@@ -3,8 +3,7 @@
 //! nipart-compatible Wi-Fi scan results and terminal table rendering.
 
 use serde::{Deserialize, Serialize};
-
-use crate::{Error, ErrorCode, Retryability};
+use zyri::{Error, ErrorCode, Retryability};
 
 const WIFI_TABLE_HEADERS: [&str; 8] = [
     "IN-USE", "BSSID", "SSID", "CHAN", "BAND", "SIGNAL", "BARS", "SECURITY",

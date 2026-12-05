@@ -3,9 +3,8 @@
 #![forbid(unsafe_code)]
 //! Pure planning, resource leasing, activation, and transaction execution.
 
-use crate::ContractVersion;
-
 mod activation;
+mod contract;
 pub mod dhcp;
 pub mod ipv6;
 pub mod leases;
@@ -16,6 +15,7 @@ pub mod transaction;
 pub mod virtual_links;
 
 pub use activation::{ActivationCandidate, ActivationTracker};
+pub use contract::MODEL_CONTRACT_VERSION;
 pub use dhcp::{
     Dhcp4GenerationTracker, Dhcp4SessionIdentity, Dhcp4SessionSelection,
     dhcp4_network_key, dhcp4_profile_generation, dhcp4_session_identity,
@@ -49,6 +49,3 @@ pub use virtual_links::{
     plan_controller_phase, plan_virtual_link_phase, plan_wireguard_phase,
     virtual_link_order,
 };
-
-/// Model contract consumed by the engine.
-pub const MODEL_CONTRACT_VERSION: ContractVersion = ContractVersion::CURRENT;

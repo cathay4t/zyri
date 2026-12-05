@@ -1,4 +1,3 @@
-- The `lib.rs` and `mod.rs` should not hold real code.
 - Use mdbook to create document. Mimic nipart document but keep English only.
 
 ## Event Rewrite Checklist

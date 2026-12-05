@@ -10,15 +10,15 @@ use std::{
 use serde::{Deserialize, Serialize};
 use zyri::{
     BondMode as ZyriBondMode, BondOptions, BridgeOptions, Dhcp4Config,
-    Dhcp6Mode, DnsCacheDesired, DnsGroupDesired, DnsUpstreamDesired,
-    InterfaceKind, InterfaceProfile, IpFamily, Ipv6Config, LinkId,
+    Dhcp6Mode, DnsCacheDesired, DnsGroupDesired, DnsUpstreamDesired, Error,
+    ErrorCode, InterfaceKind, InterfaceProfile, IpFamily, Ipv6Config, LinkId,
     LinkSelector, NetworkState as ZyriNetworkState, ObservedAddress,
     ObservedLink, ObservedRoute, ObservedSnapshot, ResolverDesired,
-    StaticRoute, StaticRule, VirtualLinkConfig, VirtualLinkDesired,
-    WifiDesired, WifiLinkState, WifiProfile, WifiSecurity,
+    Retryability, StaticRoute, StaticRule, VirtualLinkConfig,
+    VirtualLinkDesired, WifiDesired, WifiLinkState, WifiProfile, WifiSecurity,
 };
 
-use crate::{Error, ErrorCode, Retryability, WifiStatus};
+use crate::WifiStatus;
 
 /// Network-state schema version emitted and accepted by Zyri.
 pub const NETWORK_STATE_VERSION: u32 = 1;

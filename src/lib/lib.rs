@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 //! Shared network state, errors, and pure planning for Zyri.
 
+mod contract_version;
 mod dhcp;
 mod dns;
 mod error;
@@ -16,6 +17,7 @@ mod wifi;
 
 pub mod engine;
 
+pub use contract_version::ContractVersion;
 pub use dhcp::{
     DHCP4_DEFAULT_ROUTE_METRIC, Dhcp4Config, Dhcp4Route, DhcpLease4,
     dhcp4_route_table,
@@ -58,7 +60,6 @@ pub use resolver::{
     ResolverFacts, ResolverProfileFacts, ResolverSearchDomain, ResolverServer,
     ResolverSource, ResolverStatus, ipv6_resolver_address,
 };
-use serde::{Deserialize, Serialize};
 pub use virtual_link::{
     BondMode, BondOptions, BridgeOptions, IpVlanMode, MacsecCkn, MacsecSecret,
     OvsBond, OvsPort, OvsVlan, OvsVlanMode, VirtualLinkConfig,
@@ -69,45 +70,6 @@ pub use wifi::{
     WifiLinkState, WifiObserved, WifiProfile, WifiRfkillState, WifiSecurity,
     wifi_network_key,
 };
-
-/// Version of the shared model contract.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    Serialize,
-    Deserialize,
-)]
-#[serde(transparent)]
-pub struct ContractVersion(u16);
-
-impl ContractVersion {
-    /// The model contract implemented by this crate.
-    pub const CURRENT: Self = Self(1);
-
-    /// Constructs a contract version from its wire value.
-    #[must_use]
-    pub const fn new(value: u16) -> Self {
-        Self(value)
-    }
-
-    /// Returns the wire value.
-    #[must_use]
-    pub const fn get(self) -> u16 {
-        self.0
-    }
-}
-
-impl std::fmt::Display for ContractVersion {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(formatter)
-    }
-}
 
 #[cfg(test)]
 #[path = "unit_tests/lib.rs"]

@@ -8,16 +8,14 @@
 
 mod cache;
 mod codec;
+mod contract;
 mod group;
 mod resolver;
 mod route;
 mod server;
 mod upstream;
 
+pub use contract::MODEL_CONTRACT_VERSION;
 pub use resolver::{RESOLVER_MARKER, ResolverFile, ResolverSnapshot};
 pub use route::{DnsEnvironment, RoutePath};
 pub use server::{DnsServer, DnsServerOptions};
-use zyri::ContractVersion;
-
-/// Model contract consumed by the DNS feature.
-pub const MODEL_CONTRACT_VERSION: ContractVersion = ContractVersion::CURRENT;
