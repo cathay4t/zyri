@@ -525,6 +525,7 @@ impl VirtualLinkConfig {
                     mode: right_mode,
                 },
             ) => left_parent != right_parent || left_mode != right_mode,
+            (Self::WireGuard { .. }, Self::WireGuard { .. }) => false,
             _ => self != other,
         }
     }
