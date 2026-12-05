@@ -458,6 +458,11 @@ interfaces:
             "a failed apply must exit with a non-zero status"
         );
         assert!(
+            failed.stdout.is_empty(),
+            "a failed synchronous apply must not print job JSON: {}",
+            String::from_utf8_lossy(&failed.stdout)
+        );
+        assert!(
             String::from_utf8_lossy(&failed.stderr)
                 .contains("dependency_unavailable"),
             "failed apply must report its typed error: {}",

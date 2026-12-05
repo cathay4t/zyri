@@ -41,6 +41,14 @@ impl ManagedRouteProtocol {
             Self::Ra => "ra",
         }
     }
+
+    fn observed_protocol_matches(self, observation_name: &str) -> bool {
+        // Kernel boot routes are treated as static routes by the public
+        // schema, so an identical running boot route already satisfies a
+        // desired static route.
+        observation_name == self.observation_name()
+            || (self == Self::Static && observation_name == "boot")
+    }
 }
 
 impl ManagedRoute {
@@ -110,7 +118,9 @@ impl ManagedRoute {
             && observed.id.table == self.table
             && observed.id.priority == self.metric
             && observed.kind == "unicast"
-            && observed.protocol == self.protocol.observation_name()
+            && self
+                .protocol
+                .observed_protocol_matches(observed.protocol.as_str())
     }
 }
 

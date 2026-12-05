@@ -539,6 +539,63 @@ fn unresolved_pending_and_duplicate_links_fail_before_mutation() {
 }
 
 #[test]
+fn boot_route_satisfies_desired_static_route_and_verifies() {
+    let desired = desired();
+    let id = AddressId {
+        link: link_id(),
+        address: address().address,
+        prefix_len: 24,
+    };
+    let mut observed = snapshot(true);
+    observed.addresses.push(ObservedAddress {
+        id,
+        link: link_id(),
+        family: IpFamily::Ipv4,
+        address: address().address,
+        prefix_len: 24,
+        scope: "universe".to_owned(),
+        flags: 0,
+        label: None,
+        preferred_lifetime_seconds: None,
+        valid_lifetime_seconds: None,
+    });
+    observed.routes.push(ObservedRoute {
+        id: RouteId {
+            network_namespace: namespace(),
+            family: IpFamily::Ipv4,
+            destination: None,
+            table: 254,
+            priority: None,
+        },
+        destination: None,
+        gateway: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+        source: None,
+        output_link: Some(link_id()),
+        protocol: "boot".to_owned(),
+        scope: "universe".to_owned(),
+        kind: "unicast".to_owned(),
+        flags: 0,
+        lifetime_seconds: None,
+    });
+
+    let plan = plan_apply(&desired, None, &observed).expect("plan");
+    assert!(
+        plan.resources
+            .iter()
+            .all(|resource| resource.operations.is_empty())
+    );
+    assert!(plan.resources.iter().any(|resource| {
+        resource.expectations.iter().any(|expectation| {
+            matches!(
+                expectation,
+                NetworkExpectation::Route { present: true, .. }
+            )
+        })
+    }));
+    verify_plan(&plan, &observed).expect("running boot route must verify");
+}
+
+#[test]
 fn conflicting_preexisting_route_fails_before_replacement() {
     let mut observed = snapshot(true);
     observed.routes.push(ObservedRoute {
