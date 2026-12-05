@@ -106,7 +106,9 @@ interfaces:
     peers:
     - public-key: {PEER_KEY}
       endpoint: 192.0.2.1:51820
-      allowed-ips: [10.0.0.0/24]
+      allowed-ips:
+      - ip: 10.0.0.0
+        prefix-length: 24
 "#
     );
     zyri_schema::from_yaml(yaml.as_bytes()).expect("parse configuration")

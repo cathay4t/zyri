@@ -51,5 +51,7 @@ pub use self::{
         WifiAuthType, WifiCfgInterface, WifiNetworkConfig, WifiPhyInterface,
         WifiState,
     },
-    wireguard::{WireguardConfig, WireguardInterface, WireguardPeer},
+    wireguard::{
+        WireguardConfig, WireguardInterface, WireguardIpAddress, WireguardPeer,
+    },
 };

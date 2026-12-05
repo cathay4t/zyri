@@ -393,8 +393,13 @@ impl Interface {
                             allowed_ips: peer
                                 .allowed_ips
                                 .unwrap_or_default()
-                                .iter()
-                                .map(|prefix| parse_prefix(prefix))
+                                .into_iter()
+                                .map(|prefix| {
+                                    crate::IpPrefix::new(
+                                        prefix.ip,
+                                        prefix.prefix_length,
+                                    )
+                                })
                                 .collect::<Result<Vec<_>, _>>()?,
                             persistent_keepalive: peer.persistent_keepalive,
                         })
@@ -649,21 +654,6 @@ const fn internal_bond_mode(mode: super::BondMode) -> InternalBondMode {
         super::BondMode::BalanceTlb => InternalBondMode::BalanceTlb,
         super::BondMode::BalanceAlb => InternalBondMode::BalanceAlb,
     }
-}
-
-fn parse_prefix(value: &str) -> Result<crate::IpPrefix, Error> {
-    let (address, prefix) = value.split_once('/').unwrap_or((value, ""));
-    let address = address
-        .parse::<std::net::IpAddr>()
-        .map_err(|_| invalid(format!("invalid IP prefix {value:?}")))?;
-    let prefix_len = if prefix.is_empty() {
-        if address.is_ipv4() { 32 } else { 128 }
-    } else {
-        prefix
-            .parse::<u8>()
-            .map_err(|_| invalid(format!("invalid IP prefix {value:?}")))?
-    };
-    crate::IpPrefix::new(address, prefix_len)
 }
 
 /// Normalizes a configured MAC address.

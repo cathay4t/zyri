@@ -112,6 +112,10 @@ path = "wifi/service_use_cases_test.rs"
 name = "wifi_wpa2"
 path = "wifi/wpa2_test.rs"
 
+[[test]]
+name = "wireguard_document"
+path = "wireguard/document_test.rs"
+
 [patch."https://github.com/rust-netlink/netlink-packet-wireguard"]
 netlink-packet-wireguard = { path = "../../netlink/netlink-packet-wireguard" }
 

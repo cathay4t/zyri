@@ -49,7 +49,7 @@ pub use ifaces::{
     VethInterface, VlanConfig, VlanInterface, VrfConfig, VrfInterface, VrfPort,
     VxlanConfig, VxlanInterface, WifiAuthType, WifiCfgInterface,
     WifiNetworkConfig, WifiPhyInterface, WifiState, WireguardConfig,
-    WireguardInterface,
+    WireguardInterface, WireguardIpAddress,
 };
 pub use ipv6::{
     Dhcp6Address, Dhcp6DelegatedPrefix, Dhcp6Mode, DhcpLease6,

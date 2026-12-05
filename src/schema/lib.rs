@@ -27,7 +27,8 @@ pub use zyri::{
         UnknownInterface, VethConfig, VethInterface, VlanConfig, VlanInterface,
         VrfConfig, VrfInterface, VrfPort, VxlanConfig, VxlanInterface,
         WifiAuthType, WifiCfgInterface, WifiNetworkConfig, WifiPhyInterface,
-        WifiState, WireguardConfig, WireguardInterface, WireguardPeer,
+        WifiState, WireguardConfig, WireguardInterface, WireguardIpAddress,
+        WireguardPeer,
     },
     merge_network_states, network_state_section_to_yaml, network_state_to_yaml,
     wifi_signal_percent,
@@ -60,6 +61,7 @@ pub type NetworkVrfPort = VrfPort;
 pub type NetworkVxlanConfig = VxlanConfig;
 pub type NetworkWireguardConfig = WireguardConfig;
 pub type NetworkWireguardPeer = WireguardPeer;
+pub type NetworkWireguardIpAddress = WireguardIpAddress;
 pub type NetworkMacsecConfig = MacsecConfig;
 pub type NetworkWifiConfig = WifiNetworkConfig;
 pub type NetworkWifiState = WifiState;

@@ -335,7 +335,7 @@ fn virtual_l3_types_validate_ordering_and_redaction() {
                 "listen-port": 51820,
                 "peers": [{
                     "public-key": peer_key,
-                    "allowed-ips": ["10.0.0.0/24"],
+                    "allowed-ips": [{"ip": "10.0.0.0", "prefix-length": 24}],
                     "endpoint": "192.0.2.1:51820"
                 }]
              }}
