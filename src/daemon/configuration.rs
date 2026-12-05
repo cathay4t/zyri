@@ -1568,12 +1568,21 @@ impl ConfigurationService {
             hidden,
         )?;
         desired.validate()?;
+        let probe = wifi_connect_probe(&desired, &profile, &ssid);
         let service = Arc::clone(self);
         manager.start_job(
             job_deadline_ms,
             WIFI_CONNECT_JOB_STAGES,
             move |context| {
-                service.apply(context, &desired, ApplyOptions::default())?;
+                // Keep the requested SSID as the only candidate during the
+                // connection probe. Otherwise shuli may silently fall back
+                // to a previously saved network and hide an authentication
+                // failure of the requested one.
+                let probe_options = ApplyOptions {
+                    memory_only: true,
+                    ..ApplyOptions::default()
+                };
+                service.apply(context, &probe, probe_options)?;
                 context.stage("connect")?;
                 if let Err(error) =
                     service.wait_wifi_connected(context, &profile, &ssid)
@@ -1586,7 +1595,20 @@ impl ConfigurationService {
                     );
                     return Err(error);
                 }
-                Ok(())
+                // Persist the full policy, including the previously saved
+                // networks, now that the requested network is associated.
+                if let Err(error) =
+                    service.apply(context, &desired, ApplyOptions::default())
+                {
+                    let rollback = previous.unwrap_or_default();
+                    let _ = service.apply(
+                        context,
+                        &rollback,
+                        ApplyOptions::default(),
+                    );
+                    return Err(error);
+                }
+                service.wait_wifi_connected(context, &profile, &ssid)
             },
         )
     }
@@ -5622,6 +5644,49 @@ fn with_job(error: Error, job_id: JobId) -> Error {
         context = context.with_transaction_id(value);
     }
     error.with_context(context.with_job_id(job_id.to_string()))
+}
+
+/// Removes fallback Wi-Fi networks from the target PHY while probing one
+/// requested SSID.
+///
+/// The probe keeps every unrelated interface and every network on other
+/// Wi-Fi PHYs. A `wifi-cfg` without `base-iface` is treated as targeting the
+/// probe PHY because it is eligible for any PHY.
+fn wifi_connect_probe(
+    desired: &NetworkState,
+    target_profile: &str,
+    ssid: &str,
+) -> NetworkState {
+    let mut probe = desired.clone();
+    probe.interfaces.retain(|interface| {
+        let Interface::WifiCfg(cfg) = interface else {
+            return true;
+        };
+        let Some(wifi) = cfg.wifi.as_ref() else {
+            return true;
+        };
+        if wifi.ssid == ssid {
+            return true;
+        }
+        let targets_profile = wifi.base_iface.as_deref().is_none_or(|base| {
+            base == target_profile
+                || desired
+                    .profile(base)
+                    .is_some_and(|profile| profile.profile_id() == target_profile)
+        });
+        !targets_profile
+    });
+    for interface in probe.interfaces.iter_mut() {
+        let Interface::WifiPhy(phy) = interface else {
+            continue;
+        };
+        if phy.base.profile_id() == target_profile
+            && phy.wifi.as_ref().is_some_and(|wifi| wifi.ssid != ssid)
+        {
+            phy.wifi = None;
+        }
+    }
+    probe
 }
 
 fn prepare_wifi_connect(
