@@ -32,6 +32,7 @@ tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 udev = { version = "0.9.3", features = ["send"] }
 shuli-wifi = { version = "0.3.0", path = "../shuli/src/wifi", default-features = false }
 shuli-wired = { version = "0.3.0", path = "../shuli/src/wired" }
+nl-udev = { version = "0.1.0", path = "../netlink/nl-udev" }
 nl-wireguard = { version = "0.3.0", path = "../netlink/nl-wireguard", default-features = false, features = ["tokio_socket"] }
 
 zyri = { version = "0.1.0", path = "src/lib" }

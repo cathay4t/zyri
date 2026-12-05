@@ -473,10 +473,15 @@ async fn run_coordinator(
 ) -> Result<(), Error> {
     let startup_deadline = Instant::now() + config.startup_timeout;
     let udev_monitor = udev::open_monitor();
-    let udev_available = udev_monitor.is_some();
+    let udev_available = udev_monitor.is_ok();
     shared.set_udev_available(udev_available);
-    if let Some(monitor) = udev_monitor {
-        udev::spawn_watcher(Arc::clone(&shared), monitor);
+    match udev_monitor {
+        Ok(monitor) => udev::spawn_watcher(Arc::clone(&shared), monitor),
+        Err(error) => shared.fail(Error::new(
+            ErrorCode::DependencyUnavailable,
+            format!("open udev monitor failed: {error}"),
+            Retryability::AfterDelay,
+        )),
     }
 
     let session = monitor::connect_until(&shared, startup_deadline).await?;

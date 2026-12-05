@@ -2,7 +2,7 @@
 
 use zyri::{LinkUdevState, UdevState};
 
-use super::{probe, readiness_state};
+use super::{event_requires_refresh, probe, readiness_state};
 
 #[test]
 fn unavailable_udev_never_marks_a_link_ready() {
@@ -24,4 +24,12 @@ fn link_remains_pending_until_current_udev_processing_finishes() {
     assert_eq!(readiness_state(false, true), UdevState::Pending);
     assert_eq!(readiness_state(true, false), UdevState::Pending);
     assert_eq!(readiness_state(true, true), UdevState::Ready);
+}
+
+#[test]
+fn refreshes_links_for_network_events_and_reported_loss() {
+    assert!(event_requires_refresh(false, Some("net")));
+    assert!(event_requires_refresh(true, None));
+    assert!(!event_requires_refresh(false, Some("block")));
+    assert!(!event_requires_refresh(false, None));
 }

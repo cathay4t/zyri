@@ -16,6 +16,9 @@ jobs:
           git clone https://github.com/rust-netlink/wl-nl80211.git \
             ../netlink/wl-nl80211
           git -C ../netlink/wl-nl80211 checkout 0edceb6
+          git clone https://github.com/rust-netlink/nl-udev.git \
+            ../netlink/nl-udev
+          git -C ../netlink/nl-udev checkout 601e591
       - run: sudo apt-get update && sudo apt-get install -y libudev-dev
       - uses: dtolnay/rust-toolchain@1.96.0
         with:

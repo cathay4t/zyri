@@ -19,6 +19,7 @@ core-network = [
   "dep:libc",
   "dep:mozim",
   "dep:nix",
+  "dep:nl-udev",
   "dep:rtnetlink",
   "dep:socket2",
   "dep:tokio",
@@ -36,6 +37,7 @@ ipsec = []
 futures-channel = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
+nl-udev = { workspace = true, optional = true }
 nl-wireguard = { workspace = true, optional = true }
 mozim = { workspace = true, optional = true }
 nix = { workspace = true, optional = true }

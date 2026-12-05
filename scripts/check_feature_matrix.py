@@ -39,6 +39,7 @@ FEATURE_ISOLATION = {
         "present": {"zyri", "zyri-ipc"},
         "absent": {
             "nix",
+            "nl-udev",
             "rtnetlink",
             "shuli-core",
             "shuli-wifi",
@@ -51,16 +52,22 @@ FEATURE_ISOLATION = {
         },
     },
     "core-network": {
-        "present": {"nix", "rtnetlink", "socket2", "tokio", "udev"},
+        "present": {"nix", "nl-udev", "rtnetlink", "socket2", "tokio", "udev"},
         "absent": {"shuli-core", "shuli-wifi", "shuli-wired"},
     },
     "wifi": {
         "present": {"shuli-core", "shuli-wifi", "tokio"},
-        "absent": {"nix", "rtnetlink", "udev"},
+        "absent": {"nix", "nl-udev", "rtnetlink", "udev"},
     },
     "dns-cache": {
         "present": {"socket2"},
-        "absent": {"rtnetlink", "shuli-core", "shuli-wifi", "udev"},
+        "absent": {
+            "nl-udev",
+            "rtnetlink",
+            "shuli-core",
+            "shuli-wifi",
+            "udev",
+        },
     },
     "macsec": {
         "present": {
@@ -70,7 +77,13 @@ FEATURE_ISOLATION = {
             "netlink-packet-macsec",
             "tokio",
         },
-        "absent": {"shuli-ap", "shuli-wifi", "udev", "wl-nl80211"},
+        "absent": {
+            "nl-udev",
+            "shuli-ap",
+            "shuli-wifi",
+            "udev",
+            "wl-nl80211",
+        },
     },
 }
 
