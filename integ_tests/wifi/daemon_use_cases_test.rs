@@ -617,6 +617,7 @@ impl Session {
                 Command::Apply {
                     configuration: yaml.to_owned(),
                     job_deadline_ms: 60_000,
+                    options: zyri_ipc::ApplyOptions::default(),
                 },
                 30_000,
             )

@@ -121,6 +121,40 @@ where
     H: TransactionHooks + ?Sized,
     C: FnOnce() -> Result<(), Error>,
 {
+    execute_plan_with_verification(plan, adapter, leases, hooks, true, commit)
+}
+
+/// Executes and commits a plan without the post-apply verification stage.
+///
+/// Execution failures still trigger the normal inverse-operation rollback.
+pub fn execute_plan_without_verify<A, H, C>(
+    plan: &Plan,
+    adapter: &A,
+    leases: &ResourceLeaseManager,
+    hooks: &H,
+    commit: C,
+) -> Result<TransactionOutcome, Error>
+where
+    A: TransactionAdapter + ?Sized,
+    H: TransactionHooks + ?Sized,
+    C: FnOnce() -> Result<(), Error>,
+{
+    execute_plan_with_verification(plan, adapter, leases, hooks, false, commit)
+}
+
+fn execute_plan_with_verification<A, H, C>(
+    plan: &Plan,
+    adapter: &A,
+    leases: &ResourceLeaseManager,
+    hooks: &H,
+    verify: bool,
+    commit: C,
+) -> Result<TransactionOutcome, Error>
+where
+    A: TransactionAdapter + ?Sized,
+    H: TransactionHooks + ?Sized,
+    C: FnOnce() -> Result<(), Error>,
+{
     hooks.stage("prepare")?;
     check_active(hooks, "prepare")?;
 
@@ -209,20 +243,27 @@ where
         }
     }
 
-    if let Err(error) = hooks.stage("verify") {
-        return rollback_after_error(adapter, hooks, &mut applied, error);
-    }
-    if let Err(error) = check_active(hooks, "verify") {
-        return rollback_after_error(adapter, hooks, &mut applied, error);
-    }
-    let observed = match adapter.observe(hooks.deadline()) {
-        Ok(observed) => observed,
-        Err(error) => {
+    if verify {
+        if let Err(error) = hooks.stage("verify") {
             return rollback_after_error(adapter, hooks, &mut applied, error);
         }
-    };
-    if let Err(error) = verify_plan(plan, &observed) {
-        return rollback_after_error(adapter, hooks, &mut applied, error);
+        if let Err(error) = check_active(hooks, "verify") {
+            return rollback_after_error(adapter, hooks, &mut applied, error);
+        }
+        let observed = match adapter.observe(hooks.deadline()) {
+            Ok(observed) => observed,
+            Err(error) => {
+                return rollback_after_error(
+                    adapter,
+                    hooks,
+                    &mut applied,
+                    error,
+                );
+            }
+        };
+        if let Err(error) = verify_plan(plan, &observed) {
+            return rollback_after_error(adapter, hooks, &mut applied, error);
+        }
     }
 
     if let Err(error) = hooks.stage("finalize") {

@@ -10,7 +10,10 @@ use zyri::{
     StaticRoute, StaticRule, UdevState, WifiDesired, WifiProfile, WifiSecurity,
 };
 
-use super::{NetworkState, network_state_to_yaml};
+use super::{
+    NetworkState, NetworkStateSection, merge_network_states,
+    network_state_section_to_yaml, network_state_to_yaml,
+};
 use crate::{NetworkBondMode, NetworkInterfaceType, WifiStatus};
 
 #[test]
@@ -464,4 +467,99 @@ interfaces:
                 if key.expose() == cak
         )
     }));
+}
+
+#[test]
+fn apply_fragments_merge_interfaces_routes_and_dns() {
+    let base: NetworkState = crate::from_yaml(
+        br#"version: 1
+interfaces:
+- name: eth0
+  type: ethernet
+  state: up
+  ipv4:
+    enabled: true
+    address:
+    - ip: 192.0.2.10
+      prefix-length: 24
+routes:
+  config:
+  - destination: 10.0.0.0/8
+    next-hop-interface: eth0
+"#,
+    )
+    .expect("base configuration");
+    let fragment: NetworkState = crate::from_yaml(
+        br#"version: 1
+interfaces:
+- name: eth0
+  type: ethernet
+  state: up
+  mtu: 1400
+routes:
+  config:
+  - destination: 172.16.0.0/12
+    next-hop-interface: eth0
+dns-resolver:
+  config:
+    server:
+    - 192.0.2.53
+"#,
+    )
+    .expect("fragment");
+    let merged = merge_network_states(base, fragment).expect("merge");
+    let eth0 = merged
+        .interfaces
+        .iter()
+        .find(|interface| interface.name == "eth0")
+        .expect("eth0");
+    assert_eq!(eth0.mtu, Some(1400));
+    assert_eq!(
+        eth0.ipv4
+            .as_ref()
+            .and_then(|ipv4| ipv4.addresses.as_ref())
+            .map(Vec::len),
+        Some(1),
+        "fragment fields merge without dropping base properties"
+    );
+    assert_eq!(merged.routes.config.as_ref().map(Vec::len), Some(2));
+    assert!(
+        merged
+            .dns_resolver
+            .as_ref()
+            .and_then(|dns| dns.config.as_ref())
+            .is_some()
+    );
+}
+
+#[test]
+fn section_yaml_contains_only_the_requested_section() {
+    let state: NetworkState = crate::from_yaml(
+        br#"version: 1
+interfaces:
+- name: eth0
+  type: ethernet
+  state: up
+routes:
+  config:
+  - destination: 10.0.0.0/8
+    next-hop-interface: eth0
+dns-resolver:
+  config:
+    server:
+    - 192.0.2.53
+"#,
+    )
+    .expect("configuration");
+    let dns = network_state_section_to_yaml(&state, NetworkStateSection::Dns)
+        .expect("DNS section");
+    assert!(dns.contains("dns-resolver"));
+    assert!(!dns.contains("interfaces"));
+    assert!(!dns.contains("routes"));
+    let routes =
+        network_state_section_to_yaml(&state, NetworkStateSection::Route)
+            .expect("route section");
+    assert!(routes.contains("routes"));
+    assert!(!routes.contains("interfaces"));
+    assert!(!routes.contains("dns-resolver"));
 }

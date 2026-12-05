@@ -77,7 +77,12 @@ fn invalid_configuration_is_rejected_before_job_creation() {
     let mut invalid = NetworkState::empty();
     invalid.version = 99;
     let error = service
-        .start_apply(&manager, invalid, 2_000)
+        .start_apply(
+            &manager,
+            invalid,
+            2_000,
+            zyri_ipc::ApplyOptions::default(),
+        )
         .expect_err("invalid config");
     assert_eq!(error.code(), ErrorCode::InvalidRequest);
     assert!(manager.list().is_empty());
@@ -91,7 +96,7 @@ fn carrier_activation_commit_does_not_rewrite_saved_configuration() {
     let service = configuration(observation, persistence);
     let desired = NetworkState::empty();
     service
-        .commit_apply(0, &desired, 1)
+        .commit_apply(0, &desired, Some(1), true)
         .expect("initial configuration commit");
     assert_eq!(service.show(), (1, Some(desired.clone())));
 
@@ -288,7 +293,7 @@ fn shutdown_releases_persistence_for_an_active_saved_lease() {
         cache: None,
     };
     service
-        .commit_apply(0, &desired, 1)
+        .commit_apply(0, &desired, Some(1), true)
         .expect("commit DHCP profile");
     let identity = Dhcp4SessionIdentity {
         profile: "lan".to_owned(),

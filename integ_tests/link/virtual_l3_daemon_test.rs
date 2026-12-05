@@ -128,6 +128,7 @@ fn start_nipart_apply(
             Command::Apply {
                 configuration,
                 job_deadline_ms: 30_000,
+                options: zyri_ipc::ApplyOptions::default(),
             },
             30_000,
         )

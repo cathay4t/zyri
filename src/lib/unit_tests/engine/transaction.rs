@@ -9,7 +9,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{SimpleHooks, TransactionAdapter, TransactionHooks, execute_plan};
+use super::{
+    SimpleHooks, TransactionAdapter, TransactionHooks, execute_plan,
+    execute_plan_without_verify,
+};
 use crate::{
     Error, ErrorCode, InterfaceKind, InterfaceProfile, IpFamily, IpPrefix,
     LinkId, LinkIncarnation, LinkSelector, LinkUdevState, NetworkNamespaceId,
@@ -361,6 +364,19 @@ fn verification_failure_rolls_back_applied_operations() {
         operations.last(),
         Some(NetworkOperation::SetAdminState { up: false, .. })
     ));
+}
+
+#[test]
+fn no_verify_commits_without_observing_divergent_state() {
+    let initial = initial_snapshot();
+    let adapter = FakeAdapter::new(initial.clone());
+    adapter.ignore_operations.store(true, Ordering::Release);
+    let leases = ResourceLeaseManager::new();
+    let plan = plan_apply(&desired(&[1]), None, &initial).expect("plan");
+
+    execute_plan_without_verify(&plan, &adapter, &leases, &hooks(), || Ok(()))
+        .expect("no-verify transaction");
+    assert!(!adapter.operations().is_empty());
 }
 
 #[test]

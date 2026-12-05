@@ -43,7 +43,7 @@ pub use session::{
 };
 pub use transaction::{
     SimpleHooks, TransactionAdapter, TransactionHooks, TransactionOutcome,
-    execute_plan,
+    execute_plan, execute_plan_without_verify,
 };
 pub use virtual_links::{
     plan_controller_phase, plan_virtual_link_phase, plan_wireguard_phase,

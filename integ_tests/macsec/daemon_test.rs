@@ -48,6 +48,7 @@ fn macsec_apply_rotate_status_and_remove(
                     configuration: zyri_ipc::network_state_to_yaml(&invalid)
                         .expect("YAML"),
                     job_deadline_ms: 30_000,
+                    options: zyri_ipc::ApplyOptions::default(),
                 },
                 30_000,
             )
@@ -153,6 +154,7 @@ fn start_apply(client: &mut Client, configuration: IpcNetworkState) -> JobId {
             Command::Apply {
                 configuration,
                 job_deadline_ms: 30_000,
+                options: zyri_ipc::ApplyOptions::default(),
             },
             30_000,
         )

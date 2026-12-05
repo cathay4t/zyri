@@ -39,11 +39,12 @@ pub use network_state::{
     NetworkInterfaceState, NetworkInterfaceType, NetworkIpAddr, NetworkIpv4,
     NetworkIpv6, NetworkLinkState, NetworkRoute, NetworkRouteRule,
     NetworkRouteRuleAction, NetworkRouteRules, NetworkRouteType, NetworkRoutes,
-    NetworkState, NetworkVethConfig, NetworkWifiAuthType, NetworkWifiConfig,
-    NetworkWifiState, network_state_to_yaml, wifi_signal_percent,
+    NetworkState, NetworkStateSection, NetworkVethConfig, NetworkWifiAuthType,
+    NetworkWifiConfig, NetworkWifiState, merge_network_states,
+    network_state_section_to_yaml, network_state_to_yaml, wifi_signal_percent,
 };
 pub use reply::{Reply, ReplyPayload, ReplyResult};
-pub use request::{Command, JobId, Request, RequestId};
+pub use request::{ApplyOptions, Command, JobId, Request, RequestId};
 pub use secret::SecretValue;
 pub use status::{
     AccessInfo, BootActivationState, BootActivationStatus, Capabilities,

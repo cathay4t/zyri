@@ -27,14 +27,15 @@ use zyri::{
         SimpleHooks, TransactionAdapter, TransactionHooks, classify_profile,
         dhcp4_network_key, dhcp4_session_identity, dhcp6_iaid,
         dhcp6_kernel_state, dhcp6_onlink_prefixes, dhcp6_session_identity,
-        execute_plan, plan_apply, plan_boot_rules, plan_carrier_activation,
-        plan_controller_phase, plan_dhcp4_lease, plan_ipv6_kernel_state,
-        plan_profile_restore, plan_virtual_link_phase, plan_wireguard_phase,
-        ra_kernel_state, ra_session_identity, resolve_profile,
+        execute_plan, execute_plan_without_verify, plan_apply, plan_boot_rules,
+        plan_carrier_activation, plan_controller_phase, plan_dhcp4_lease,
+        plan_ipv6_kernel_state, plan_profile_restore, plan_virtual_link_phase,
+        plan_wireguard_phase, ra_kernel_state, ra_session_identity,
+        resolve_profile,
     },
 };
 use zyri_ipc::{
-    BootActivationState, BootActivationStatus, Dhcp4SessionState,
+    ApplyOptions, BootActivationState, BootActivationStatus, Dhcp4SessionState,
     Dhcp6SessionState, Ipv6Status, JobDetails, JobId, PersistenceStatus,
     RaSessionState,
 };
@@ -79,6 +80,8 @@ const DHCP6_JOB_STAGES: &[&str] = &[
 struct CommittedState {
     revision: u64,
     desired: Option<NetworkState>,
+    saved_revision: u64,
+    saved: Option<NetworkState>,
 }
 
 #[derive(Debug, Default)]
@@ -278,7 +281,9 @@ impl ConfigurationService {
         let state = loaded.map_or_else(CommittedState::default, |loaded| {
             CommittedState {
                 revision: loaded.revision,
-                desired: Some(loaded.desired),
+                desired: Some(loaded.desired.clone()),
+                saved_revision: loaded.revision,
+                saved: Some(loaded.desired),
             }
         });
         Self {
@@ -327,6 +332,18 @@ impl ConfigurationService {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         (state.revision, state.desired.clone())
+    }
+
+    /// Returns the durable saved configuration.
+    ///
+    /// Memory-only applies change the runtime desired state without updating
+    /// this snapshot.
+    pub(crate) fn show_saved(&self) -> (u64, Option<NetworkState>) {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (state.saved_revision, state.saved.clone())
     }
 
     /// Returns a stable status summary without secret material.
@@ -729,6 +746,7 @@ impl ConfigurationService {
         manager: &Arc<JobManager>,
         configuration: NetworkState,
         job_deadline_ms: u64,
+        options: ApplyOptions,
     ) -> Result<JobDetails, Error> {
         configuration.validate()?;
         if configuration.profiles.len() > LARGE_CONFIGURATION_INTERFACE_WARNING
@@ -745,7 +763,7 @@ impl ConfigurationService {
         )?;
         let service = Arc::clone(self);
         manager.start_job(job_deadline_ms, APPLY_JOB_STAGES, move |context| {
-            service.apply(context, &configuration)
+            service.apply(context, &configuration, options)
         })
     }
 
@@ -913,6 +931,7 @@ impl ConfigurationService {
         self: &Arc<Self>,
         context: &JobContext,
         desired: &NetworkState,
+        options: ApplyOptions,
     ) -> Result<(), Error> {
         let _apply_gate = self
             .apply_gate
@@ -931,7 +950,8 @@ impl ConfigurationService {
             &[("job_id", &job_id), ("revision", &base_revision_text)],
         );
         let transaction_id = context.id().get();
-        let journal_transaction = previous.as_ref() != Some(desired);
+        let journal_transaction =
+            previous.as_ref() != Some(desired) && !options.memory_only;
         if journal_transaction {
             self.persistence
                 .begin_transaction(transaction_id, base_revision, desired)
@@ -1102,12 +1122,33 @@ impl ConfigurationService {
             executor: &self.executor,
         };
         let hooks = JobHooks { context };
-        let mut result =
+        let mut result = if options.no_verify {
+            execute_plan_without_verify(
+                &plan,
+                &adapter,
+                &self.leases,
+                &hooks,
+                || {
+                    self.commit_apply(
+                        base_revision,
+                        desired,
+                        journal_transaction.then_some(transaction_id),
+                        !options.memory_only,
+                    )
+                },
+            )
+        } else {
             execute_plan(&plan, &adapter, &self.leases, &hooks, || {
-                self.commit_apply(base_revision, desired, transaction_id)
+                self.commit_apply(
+                    base_revision,
+                    desired,
+                    journal_transaction.then_some(transaction_id),
+                    !options.memory_only,
+                )
             })
-            .map(|_| ())
-            .map_err(|error| with_job(error, context.id()));
+        }
+        .map(|_| ())
+        .map_err(|error| with_job(error, context.id()));
         if result.is_err()
             && let Err(error) = self.compensate_plans(context, &compensation)
         {
@@ -1264,7 +1305,8 @@ impl ConfigurationService {
         &self,
         base_revision: u64,
         desired: &NetworkState,
-        transaction_id: u64,
+        transaction_id: Option<u64>,
+        persist: bool,
     ) -> Result<(), Error> {
         let _commit = self
             .commit_lock
@@ -1286,7 +1328,9 @@ impl ConfigurationService {
                     Retryability::AfterExternalChange,
                 ));
             }
-            if state.desired.as_ref() == Some(desired) {
+            if state.desired.as_ref() == Some(desired)
+                && (!persist || state.saved.as_ref() == Some(desired))
+            {
                 return Ok(());
             }
         }
@@ -1310,7 +1354,9 @@ impl ConfigurationService {
                 Retryability::AfterExternalChange,
             ));
         }
-        if state.desired.as_ref() == Some(desired) {
+        if state.desired.as_ref() == Some(desired)
+            && (!persist || state.saved.as_ref() == Some(desired))
+        {
             return Ok(());
         }
         let revision = state.revision.checked_add(1).ok_or_else(|| {
@@ -1320,16 +1366,22 @@ impl ConfigurationService {
                 Retryability::Never,
             )
         })?;
-        let previous = state.desired.as_ref().map(|desired| {
-            LoadedConfiguration::new(state.revision, desired.clone())
+        let previous = state.saved.as_ref().map(|saved| {
+            LoadedConfiguration::new(state.saved_revision, saved.clone())
         });
-        let current = LoadedConfiguration::new(revision, desired.clone());
-        self.persistence.commit(previous.as_ref(), &current)?;
+        if persist {
+            let current = LoadedConfiguration::new(revision, desired.clone());
+            self.persistence.commit(previous.as_ref(), &current)?;
+            state.saved_revision = revision;
+            state.saved = Some(desired.clone());
+        }
         state.revision = revision;
         state.desired = Some(desired.clone());
         drop(state);
         self.dns_environment.set_profiles(desired);
-        let _ = self.persistence.finish_transaction(transaction_id);
+        if let Some(transaction_id) = transaction_id {
+            let _ = self.persistence.finish_transaction(transaction_id);
+        }
         let mut boot = self
             .boot
             .lock()
@@ -1512,13 +1564,17 @@ impl ConfigurationService {
             job_deadline_ms,
             WIFI_CONNECT_JOB_STAGES,
             move |context| {
-                service.apply(context, &desired)?;
+                service.apply(context, &desired, ApplyOptions::default())?;
                 context.stage("connect")?;
                 if let Err(error) =
                     service.wait_wifi_connected(context, &profile, &ssid)
                 {
                     let rollback = previous.unwrap_or_default();
-                    let _ = service.apply(context, &rollback);
+                    let _ = service.apply(
+                        context,
+                        &rollback,
+                        ApplyOptions::default(),
+                    );
                     return Err(error);
                 }
                 Ok(())

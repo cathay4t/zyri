@@ -28,6 +28,10 @@ zyri-ipc = { path = "../src/ipc" }
 zyri-netconf = { path = "../src/netconf" }
 
 [[test]]
+name = "cli_quick_guide"
+path = "cli/quick_guide_test.rs"
+
+[[test]]
 name = "daemon_apply"
 path = "daemon/apply_test.rs"
 

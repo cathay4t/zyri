@@ -1168,6 +1168,179 @@ impl Default for NetworkState {
     }
 }
 
+/// One top-level network-state section selected by `zyri show`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkStateSection {
+    Dns,
+    Route,
+    RouteRules,
+}
+
+#[derive(Serialize)]
+struct DnsSection<'a> {
+    #[serde(rename = "dns-resolver")]
+    dns_resolver: &'a Option<NetworkDnsResolver>,
+}
+
+#[derive(Serialize)]
+struct RoutesSection<'a> {
+    routes: &'a NetworkRoutes,
+}
+
+#[derive(Serialize)]
+struct RouteRulesSection<'a> {
+    #[serde(rename = "route-rules")]
+    route_rules: &'a Option<NetworkRouteRules>,
+}
+
+/// Serializes only one top-level section so the output can be reused as an
+/// apply input fragment.
+pub fn network_state_section_to_yaml(
+    state: &NetworkState,
+    section: NetworkStateSection,
+) -> Result<String, Error> {
+    let result = match section {
+        NetworkStateSection::Dns => rmsd_yaml::to_string(&DnsSection {
+            dns_resolver: &state.dns_resolver,
+        }),
+        NetworkStateSection::Route => rmsd_yaml::to_string(&RoutesSection {
+            routes: &state.routes,
+        }),
+        NetworkStateSection::RouteRules => {
+            rmsd_yaml::to_string(&RouteRulesSection {
+                route_rules: &state.route_rules,
+            })
+        }
+    };
+    result.map_err(|error| {
+        Error::new(
+            ErrorCode::Internal,
+            format!("serialize network-state section as YAML: {error}"),
+            Retryability::Never,
+        )
+    })
+}
+
+/// Merges one desired-state fragment into another.
+///
+/// Interfaces are matched by profile name and deep-merged so a later file can
+/// override only the properties it defines. Route and rule lists are
+/// appended without duplicate entries, and later DNS sections override
+/// earlier ones.
+pub fn merge_network_states(
+    mut base: NetworkState,
+    next: NetworkState,
+) -> Result<NetworkState, Error> {
+    if next.version != base.version {
+        return Err(invalid(format!(
+            "cannot combine network state versions {} and {}",
+            base.version, next.version
+        )));
+    }
+    if next.description.is_some() {
+        base.description = next.description;
+    }
+    for interface in next.interfaces {
+        if let Some(existing) = base
+            .interfaces
+            .iter_mut()
+            .find(|existing| same_profile(existing, &interface))
+        {
+            *existing = merge_interface(existing, &interface)?;
+        } else {
+            base.interfaces.push(interface);
+        }
+    }
+    append_option_vec(&mut base.routes.config, next.routes.config);
+    if next.routes.running.is_some() {
+        base.routes.running = next.routes.running;
+    }
+    match (base.route_rules.as_mut(), next.route_rules) {
+        (Some(base_rules), Some(next_rules)) => {
+            append_option_vec(&mut base_rules.config, next_rules.config);
+        }
+        (None, next_rules) => base.route_rules = next_rules,
+        (Some(_), None) => {}
+    }
+    if let Some(next_dns) = next.dns_resolver {
+        let mut dns = base.dns_resolver.take().unwrap_or_default();
+        if next_dns.running.is_some() {
+            dns.running = next_dns.running;
+        }
+        if next_dns.config.is_some() {
+            dns.config = next_dns.config;
+        }
+        if next_dns.cache.is_some() {
+            dns.cache = next_dns.cache;
+        }
+        base.dns_resolver = Some(dns);
+    }
+    Ok(base)
+}
+
+fn same_profile(left: &NetworkInterface, right: &NetworkInterface) -> bool {
+    left.name == right.name
+        || left
+            .profile_name
+            .as_deref()
+            .is_some_and(|profile| profile == right.name)
+        || right
+            .profile_name
+            .as_deref()
+            .is_some_and(|profile| profile == left.name)
+}
+
+fn merge_interface(
+    existing: &NetworkInterface,
+    next: &NetworkInterface,
+) -> Result<NetworkInterface, Error> {
+    let old = serde_json::to_value(existing).map_err(|error| {
+        invalid(format!("serialize merged interface: {error}"))
+    })?;
+    let new = serde_json::to_value(next).map_err(|error| {
+        invalid(format!("serialize merged interface: {error}"))
+    })?;
+    serde_json::from_value(merge_json(old, new)).map_err(|error| {
+        invalid(format!("merge interface configuration: {error}"))
+    })
+}
+
+fn merge_json(
+    old: serde_json::Value,
+    new: serde_json::Value,
+) -> serde_json::Value {
+    match (old, new) {
+        (
+            serde_json::Value::Object(mut old),
+            serde_json::Value::Object(new),
+        ) => {
+            for (key, value) in new {
+                let merged = match old.remove(&key) {
+                    Some(old) => merge_json(old, value),
+                    None => value,
+                };
+                old.insert(key, merged);
+            }
+            serde_json::Value::Object(old)
+        }
+        (_, new) => new,
+    }
+}
+
+fn append_option_vec<T>(target: &mut Option<Vec<T>>, values: Option<Vec<T>>)
+where
+    T: PartialEq,
+{
+    if let Some(values) = values {
+        let target = target.get_or_insert_with(Vec::new);
+        for value in values {
+            if !target.contains(&value) {
+                target.push(value);
+            }
+        }
+    }
+}
+
 /// Serialize a network state as YAML.
 pub fn network_state_to_yaml(state: &NetworkState) -> Result<String, Error> {
     rmsd_yaml::to_string(state).map_err(|error| {

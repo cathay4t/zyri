@@ -12,8 +12,9 @@ use std::{
 
 use zyri::{Error, ErrorCode, Retryability};
 use zyri_ipc::{
-    Client, Command, DEFAULT_REQUEST_DEADLINE_MS, JobId, JobState,
-    MAX_FRAME_BYTES, MAX_REQUEST_DEADLINE_MS, ReplyPayload,
+    ApplyOptions, Client, Command, DEFAULT_REQUEST_DEADLINE_MS, JobId,
+    JobState, MAX_FRAME_BYTES, MAX_REQUEST_DEADLINE_MS, NetworkRouteRules,
+    NetworkState, ReplyPayload,
 };
 
 const DEFAULT_JOB_DEADLINE_MS: u64 = 30_000;
@@ -76,28 +77,28 @@ fn run() -> Result<(), Error> {
             println!("{json}");
             Ok(())
         }
-        OutputMode::ShowRunning => {
-            let ReplyPayload::RunningState { state } = payload else {
-                return Err(invalid_argument(
-                    "daemon returned an unexpected show reply",
-                ));
-            };
-            print!("{}", zyri_ipc::network_state_to_yaml(&state)?);
-            Ok(())
+        OutputMode::Show(query) => {
+            render_show(&query, &mut client, payload, deadline_ms)
         }
-        OutputMode::ShowConfig => {
-            let ReplyPayload::DesiredConfiguration { configuration, .. } =
-                payload
-            else {
+        OutputMode::Apply { wait } => {
+            let ReplyPayload::Job { job } = &payload else {
                 return Err(invalid_argument(
-                    "daemon returned an unexpected configuration reply",
+                    "daemon returned an unexpected apply reply",
                 ));
             };
-            let state = configuration
-                .map_or_else(zyri_ipc::NetworkState::empty, |configuration| {
-                    *configuration
-                });
-            print!("{}", zyri_ipc::network_state_to_yaml(&state)?);
+            let json = zyri_ipc::to_json_pretty(&payload).map_err(|error| {
+                invalid_argument(format!("serialize reply: {error}"))
+            })?;
+            println!("{json}");
+            if wait && job.state != JobState::Succeeded {
+                return Err(job.error.clone().unwrap_or_else(|| {
+                    Error::new(
+                        ErrorCode::Internal,
+                        format!("apply job ended in state {:?}", job.state),
+                        Retryability::AfterExternalChange,
+                    )
+                }));
+            }
             Ok(())
         }
         OutputMode::WifiScan { yaml } => {
@@ -162,14 +163,35 @@ struct Options {
     output_mode: OutputMode,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum OutputMode {
     Json,
-    ShowRunning,
-    ShowConfig,
+    Show(ShowQuery),
+    Apply { wait: bool },
     WifiScan { yaml: bool },
     WifiControl,
     WifiConnect,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ShowQuery {
+    saved: bool,
+    all: bool,
+    selection: ShowSelection,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ShowSelection {
+    All,
+    Iface(String),
+    Section(ShowSection),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShowSection {
+    Dns,
+    Route,
+    RouteRules,
 }
 
 fn parse_args(
@@ -230,29 +252,59 @@ fn parse_args(
             }
         }
         "apply" => {
-            let (configuration, job_deadline_ms) = load_apply_configuration(
-                matches
-                    .get_one::<PathBuf>("file")
-                    .expect("clap requires apply file"),
-                matches
-                    .get_one::<u64>("job-timeout-ms")
-                    .copied()
-                    .unwrap_or(DEFAULT_JOB_DEADLINE_MS),
-            )?;
-            if matches.get_flag("wait") {
+            let mut files = matches
+                .get_many::<PathBuf>("file")
+                .map(|values| values.cloned().collect::<Vec<_>>())
+                .unwrap_or_default();
+            if let Some(legacy) = matches.get_many::<PathBuf>("file-opt") {
+                files.extend(legacy.cloned());
+            }
+            let job_deadline_ms = matches
+                .get_one::<u64>("timeout")
+                .copied()
+                .or_else(|| matches.get_one::<u64>("job-timeout-ms").copied())
+                .unwrap_or(DEFAULT_JOB_DEADLINE_MS);
+            let (configuration, job_deadline_ms) =
+                load_apply_configuration(&files, job_deadline_ms)?;
+            let wait = !matches.get_flag("no-wait");
+            if wait {
                 wait_after_start = Some(job_deadline_ms);
             }
+            output_mode = OutputMode::Apply { wait };
             Command::Apply {
                 configuration,
                 job_deadline_ms,
+                options: ApplyOptions {
+                    no_verify: matches.get_flag("no-verify"),
+                    memory_only: matches.get_flag("memory-only"),
+                },
             }
         }
         "show" => {
-            if matches.get_flag("config") {
-                output_mode = OutputMode::ShowConfig;
+            let selection = if let Some(iface) =
+                matches.get_one::<String>("iface")
+            {
+                ShowSelection::Iface(iface.clone())
+            } else {
+                match matches.get_one::<String>("name").map(String::as_str) {
+                    Some("dns") => ShowSelection::Section(ShowSection::Dns),
+                    Some("route") => ShowSelection::Section(ShowSection::Route),
+                    Some("route-rule" | "route-rules") => {
+                        ShowSelection::Section(ShowSection::RouteRules)
+                    }
+                    Some(name) => ShowSelection::Iface(name.to_owned()),
+                    None => ShowSelection::All,
+                }
+            };
+            let saved = matches.get_flag("saved");
+            output_mode = OutputMode::Show(ShowQuery {
+                saved,
+                all: matches.get_flag("all"),
+                selection,
+            });
+            if saved {
                 Command::ShowConfig
             } else {
-                output_mode = OutputMode::ShowRunning;
                 Command::ShowRunning
             }
         }
@@ -409,23 +461,63 @@ fn cli() -> clap::Command {
                 .about("Apply a YAML network configuration")
                 .arg(
                     clap::Arg::new("file")
+                        .value_name("FILE")
+                        .num_args(1..)
+                        .action(clap::ArgAction::Append)
+                        .value_parser(clap::value_parser!(PathBuf))
+                        .help(
+                            "Network state YAML files combined into one apply",
+                        )
+                        .required_unless_present("file-opt"),
+                )
+                .arg(
+                    clap::Arg::new("file-opt")
                         .long("file")
                         .value_name("PATH")
-                        .required(true)
+                        .action(clap::ArgAction::Append)
                         .value_parser(clap::value_parser!(PathBuf))
+                        .hide(true)
                         .help("Network state YAML file"),
+                )
+                .arg(
+                    clap::Arg::new("no-verify")
+                        .long("no-verify")
+                        .action(clap::ArgAction::SetTrue)
+                        .help("Skip post-apply verification"),
+                )
+                .arg(
+                    clap::Arg::new("memory-only")
+                        .long("memory-only")
+                        .action(clap::ArgAction::SetTrue)
+                        .help("Apply without persisting the desired state"),
+                )
+                .arg(
+                    clap::Arg::new("timeout")
+                        .long("timeout")
+                        .value_name("DURATION")
+                        .value_parser(parse_duration_value)
+                        .help("Bound the apply job, for example 60s or 2m"),
                 )
                 .arg(
                     clap::Arg::new("wait")
                         .long("wait")
                         .action(clap::ArgAction::SetTrue)
-                        .help("Wait for the apply job to finish"),
+                        .hide(true)
+                        .help("Wait for the apply job to finish (default)"),
+                )
+                .arg(
+                    clap::Arg::new("no-wait")
+                        .long("no-wait")
+                        .action(clap::ArgAction::SetTrue)
+                        .conflicts_with("wait")
+                        .help("Return after the apply job is queued"),
                 )
                 .arg(
                     clap::Arg::new("job-timeout-ms")
                         .long("job-timeout-ms")
                         .value_name("N")
                         .value_parser(clap::value_parser!(u64))
+                        .hide(true)
                         .help("Apply job deadline in milliseconds"),
                 ),
         )
@@ -434,17 +526,48 @@ fn cli() -> clap::Command {
                 .visible_alias("s")
                 .about("Show network state")
                 .arg(
+                    clap::Arg::new("name")
+                        .value_name("IFNAME_OR_SECTION")
+                        .index(1)
+                        .help(
+                            "Show one interface/profile, or the `dns`, \
+                             `route`, or `route-rules` section",
+                        ),
+                )
+                .arg(
+                    clap::Arg::new("iface")
+                        .long("iface")
+                        .value_name("IFNAME")
+                        .conflicts_with("name")
+                        .help(
+                            "Show one interface/profile even when its name is \
+                             a section keyword",
+                        ),
+                )
+                .arg(
+                    clap::Arg::new("all")
+                        .long("all")
+                        .action(clap::ArgAction::SetTrue)
+                        .conflicts_with("saved")
+                        .conflicts_with("name")
+                        .conflicts_with("iface")
+                        .help("Show the complete running state"),
+                )
+                .arg(
                     clap::Arg::new("running")
                         .long("running")
                         .action(clap::ArgAction::SetTrue)
-                        .conflicts_with("config")
+                        .conflicts_with("saved")
+                        .hide(true)
                         .help("Show running state (default)"),
                 )
                 .arg(
-                    clap::Arg::new("config")
-                        .long("config")
+                    clap::Arg::new("saved")
+                        .short('s')
+                        .long("saved")
+                        .visible_alias("config")
                         .action(clap::ArgAction::SetTrue)
-                        .help("Show durable configuration"),
+                        .help("Show the durable saved configuration"),
                 ),
         )
         .subcommand(wifi_command())
@@ -542,32 +665,316 @@ fn parse_job_id_value(value: &str) -> Result<JobId, String> {
         .map_err(|_| format!("invalid job ID {value:?}"))
 }
 
+fn render_show(
+    query: &ShowQuery,
+    client: &mut Client,
+    payload: ReplyPayload,
+    deadline_ms: u64,
+) -> Result<(), Error> {
+    let state = if query.saved {
+        desired_state(payload)?
+    } else {
+        let running = running_state(payload)?;
+        if query.all || !matches!(query.selection, ShowSelection::All) {
+            running
+        } else {
+            let saved = desired_state(
+                client.execute(Command::ShowConfig, deadline_ms)?,
+            )?;
+            brief_state(&saved, &running)
+        }
+    };
+    match &query.selection {
+        ShowSelection::All => print_state_yaml(&state),
+        ShowSelection::Iface(name) => {
+            print_state_yaml(&filter_state(&state, name))
+        }
+        ShowSelection::Section(section) => print_section(&state, *section),
+    }
+}
+
+fn running_state(payload: ReplyPayload) -> Result<NetworkState, Error> {
+    let ReplyPayload::RunningState { state } = payload else {
+        return Err(invalid_argument(
+            "daemon returned an unexpected running-state reply",
+        ));
+    };
+    Ok(*state)
+}
+
+fn desired_state(payload: ReplyPayload) -> Result<NetworkState, Error> {
+    let ReplyPayload::DesiredConfiguration { configuration, .. } = payload
+    else {
+        return Err(invalid_argument(
+            "daemon returned an unexpected configuration reply",
+        ));
+    };
+    Ok(configuration
+        .map_or_else(NetworkState::empty, |configuration| *configuration))
+}
+
+fn print_state_yaml(state: &NetworkState) -> Result<(), Error> {
+    print!("{}", zyri_ipc::network_state_to_yaml(state)?);
+    Ok(())
+}
+
+fn print_section(
+    state: &NetworkState,
+    section: ShowSection,
+) -> Result<(), Error> {
+    let section = match section {
+        ShowSection::Dns => zyri_ipc::NetworkStateSection::Dns,
+        ShowSection::Route => zyri_ipc::NetworkStateSection::Route,
+        ShowSection::RouteRules => zyri_ipc::NetworkStateSection::RouteRules,
+    };
+    print!(
+        "{}",
+        zyri_ipc::network_state_section_to_yaml(state, section)?
+    );
+    Ok(())
+}
+
+fn filter_state(state: &NetworkState, name: &str) -> NetworkState {
+    let interfaces = state
+        .interfaces
+        .iter()
+        .filter(|interface| interface_matches(interface, name))
+        .cloned()
+        .collect::<Vec<_>>();
+    let names = interfaces
+        .iter()
+        .flat_map(|interface| {
+            [
+                Some(interface.name.as_str()),
+                (!interface.kernel_iface_name.is_empty())
+                    .then_some(interface.kernel_iface_name.as_str()),
+                interface.profile_name.as_deref(),
+            ]
+        })
+        .flatten()
+        .collect::<std::collections::BTreeSet<_>>();
+    let route_matches = |route: &zyri_ipc::NetworkRoute| {
+        route.next_hop_interface.as_deref().is_some_and(|next_hop| {
+            next_hop == name || names.contains(next_hop)
+        })
+    };
+    let mut routes = state.routes.clone();
+    routes.running = filter_routes(routes.running, &route_matches);
+    routes.config = filter_routes(routes.config, &route_matches);
+
+    let route_rules = state.route_rules.as_ref().and_then(|rules| {
+        filter_rules(rules.config.as_deref(), name, &names).map(|config| {
+            NetworkRouteRules {
+                config: Some(config),
+            }
+        })
+    });
+
+    NetworkState {
+        version: state.version,
+        description: state.description.clone(),
+        routes,
+        route_rules,
+        dns_resolver: None,
+        interfaces,
+    }
+}
+
+fn filter_routes(
+    routes: Option<Vec<zyri_ipc::NetworkRoute>>,
+    matches: &impl Fn(&zyri_ipc::NetworkRoute) -> bool,
+) -> Option<Vec<zyri_ipc::NetworkRoute>> {
+    let routes = routes?
+        .into_iter()
+        .filter(|route| matches(route))
+        .collect::<Vec<_>>();
+    (!routes.is_empty()).then_some(routes)
+}
+
+fn filter_rules(
+    rules: Option<&[zyri_ipc::NetworkRouteRule]>,
+    name: &str,
+    names: &std::collections::BTreeSet<&str>,
+) -> Option<Vec<zyri_ipc::NetworkRouteRule>> {
+    let rules = rules?
+        .iter()
+        .filter(|rule| {
+            rule.iif
+                .as_deref()
+                .is_some_and(|iif| iif == name || names.contains(iif))
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    (!rules.is_empty()).then_some(rules)
+}
+
+fn interface_matches(
+    interface: &zyri_ipc::NetworkInterface,
+    name: &str,
+) -> bool {
+    interface.name == name
+        || interface.kernel_iface_name == name
+        || interface.profile_name.as_deref() == Some(name)
+}
+
+fn brief_state(saved: &NetworkState, running: &NetworkState) -> NetworkState {
+    let mut state = saved.clone();
+    for running_interface in &running.interfaces {
+        if let Some(interface) = state
+            .interfaces
+            .iter_mut()
+            .find(|interface| same_interface(interface, running_interface))
+        {
+            merge_running_interface(interface, running_interface);
+        } else {
+            state.interfaces.push(running_interface.clone());
+        }
+    }
+    state.routes.running = None;
+    state
+}
+
+fn same_interface(
+    left: &zyri_ipc::NetworkInterface,
+    right: &zyri_ipc::NetworkInterface,
+) -> bool {
+    left.name == right.name
+        || (!left.kernel_iface_name.is_empty()
+            && left.kernel_iface_name == right.name)
+        || (!right.kernel_iface_name.is_empty()
+            && left.name == right.kernel_iface_name)
+        || left
+            .profile_name
+            .as_deref()
+            .is_some_and(|profile| profile == right.name)
+        || right
+            .profile_name
+            .as_deref()
+            .is_some_and(|profile| profile == left.name)
+}
+
+fn merge_running_interface(
+    interface: &mut zyri_ipc::NetworkInterface,
+    running: &zyri_ipc::NetworkInterface,
+) {
+    interface.state = running.state;
+    if running.link_state.is_some() {
+        interface.link_state = running.link_state;
+    }
+    if running.mtu.is_some() {
+        interface.mtu = running.mtu;
+    }
+    if running.mac_address.is_some() {
+        interface.mac_address = running.mac_address.clone();
+    }
+    if running.permanent_mac_address.is_some() {
+        interface.permanent_mac_address = running.permanent_mac_address.clone();
+    }
+    if running.ipv4.is_some() {
+        interface.ipv4 = running.ipv4.clone();
+    }
+    if running.ipv6.is_some() {
+        interface.ipv6 = running.ipv6.clone();
+    }
+    if running.wifi.is_some() {
+        interface.wifi = running.wifi.clone();
+    }
+}
+
+fn parse_duration_value(value: &str) -> Result<u64, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err("duration cannot be empty".to_owned());
+    }
+    let (number, multiplier) = if let Some(number) = value.strip_suffix("ms") {
+        (number, 1_u64)
+    } else if let Some(number) = value.strip_suffix('s') {
+        (number, 1_000)
+    } else if let Some(number) = value.strip_suffix('m') {
+        (number, 60_000)
+    } else if let Some(number) = value.strip_suffix('h') {
+        (number, 3_600_000)
+    } else {
+        (value, 1_000)
+    };
+    let amount = number
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| format!("invalid duration {value:?}"))?;
+    if amount == 0 {
+        return Err("duration must be greater than zero".to_owned());
+    }
+    amount
+        .checked_mul(multiplier)
+        .ok_or_else(|| format!("duration {value:?} is too large"))
+}
+
 fn load_apply_configuration(
-    file: &PathBuf,
+    files: &[PathBuf],
     job_deadline_ms: u64,
 ) -> Result<(String, u64), Error> {
-    let metadata = fs::metadata(file).map_err(|error| {
-        Error::from_io(
-            format!("inspect configuration {}", file.display()),
-            &error,
-        )
-    })?;
-    if metadata.len() > MAX_FRAME_BYTES as u64 {
-        return Err(invalid_argument(format!(
-            "configuration {} exceeds the {MAX_FRAME_BYTES}-byte limit",
-            file.display()
-        )));
+    if files.is_empty() {
+        return Err(invalid_argument("apply requires a YAML file"));
     }
-    let bytes = fs::read(file).map_err(|error| {
-        Error::from_io(format!("read configuration {}", file.display()), &error)
-    })?;
-    let configuration = String::from_utf8(bytes).map_err(|error| {
-        invalid_argument(format!(
-            "configuration {} is not UTF-8 YAML: {error}",
-            file.display()
-        ))
-    })?;
-    Ok((configuration, job_deadline_ms))
+    let mut total_bytes = 0_u64;
+    let mut configurations = Vec::with_capacity(files.len());
+    for file in files {
+        let metadata = fs::metadata(file).map_err(|error| {
+            Error::from_io(
+                format!("inspect configuration {}", file.display()),
+                &error,
+            )
+        })?;
+        if metadata.len() > MAX_FRAME_BYTES as u64 {
+            return Err(invalid_argument(format!(
+                "configuration {} exceeds the {MAX_FRAME_BYTES}-byte limit",
+                file.display()
+            )));
+        }
+        total_bytes = total_bytes.saturating_add(metadata.len());
+        if total_bytes > MAX_FRAME_BYTES as u64 {
+            return Err(invalid_argument(format!(
+                "combined configuration exceeds the {MAX_FRAME_BYTES}-byte \
+                 limit"
+            )));
+        }
+        let bytes = fs::read(file).map_err(|error| {
+            Error::from_io(
+                format!("read configuration {}", file.display()),
+                &error,
+            )
+        })?;
+        let configuration = String::from_utf8(bytes).map_err(|error| {
+            invalid_argument(format!(
+                "configuration {} is not UTF-8 YAML: {error}",
+                file.display()
+            ))
+        })?;
+        configurations.push((file.clone(), configuration));
+    }
+    if configurations.len() == 1 {
+        return Ok((
+            configurations.pop().expect("one configuration").1,
+            job_deadline_ms,
+        ));
+    }
+    let mut merged = None;
+    for (file, configuration) in configurations {
+        let state =
+            zyri_ipc::from_yaml::<NetworkState>(configuration.as_bytes())
+                .map_err(|error| {
+                    invalid_argument(format!(
+                        "parse configuration {}: {error}",
+                        file.display()
+                    ))
+                })?;
+        merged = Some(match merged {
+            Some(base) => zyri_ipc::merge_network_states(base, state)?,
+            None => state,
+        });
+    }
+    let merged = merged.expect("at least one configuration");
+    Ok((zyri_ipc::network_state_to_yaml(&merged)?, job_deadline_ms))
 }
 
 fn wait_for_job(

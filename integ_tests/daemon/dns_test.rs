@@ -200,6 +200,7 @@ fn apply(client: &mut Client, desired: NetworkState) {
                 )
                 .expect("configuration YAML"),
                 job_deadline_ms: 30_000,
+                options: zyri_ipc::ApplyOptions::default(),
             },
             30_000,
         )

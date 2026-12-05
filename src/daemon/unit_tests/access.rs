@@ -52,6 +52,7 @@ fn non_root_cannot_request_secrets_or_mutate() {
         Command::Apply {
             configuration: String::new(),
             job_deadline_ms: 100,
+            options: zyri_ipc::ApplyOptions::default(),
         },
         Command::WifiScan {
             interface: None,
@@ -99,6 +100,7 @@ fn root_can_use_every_command() {
         Command::Apply {
             configuration: String::new(),
             job_deadline_ms: 100,
+            options: zyri_ipc::ApplyOptions::default(),
         },
         Command::ShowConfig,
         Command::ShowRunning,

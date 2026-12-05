@@ -7,10 +7,10 @@ use std::{
 };
 
 use crate::{
-    ClientHello, Command, FrameError, MAX_FRAME_BYTES, Request, RequestId,
-    read_frame, read_frame_with_deadline, read_frame_with_deadline_and_cancel,
-    write_frame, write_frame_with_deadline,
-    write_frame_with_deadline_and_cancel,
+    ApplyOptions, ClientHello, Command, FrameError, MAX_FRAME_BYTES, Request,
+    RequestId, read_frame, read_frame_with_deadline,
+    read_frame_with_deadline_and_cancel, write_frame,
+    write_frame_with_deadline, write_frame_with_deadline_and_cancel,
 };
 
 struct SlowByteReader {
@@ -62,6 +62,7 @@ fn apply_configuration_round_trips_without_generic_json() {
         command: Command::Apply {
             configuration: "version: 1\ninterfaces: []\n".to_owned(),
             job_deadline_ms: 30_000,
+            options: ApplyOptions::default(),
         },
     };
     let mut bytes = Vec::new();

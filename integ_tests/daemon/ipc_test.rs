@@ -205,7 +205,7 @@ fn saturated_client_limit_returns_a_typed_handshake_error(
 
     let error = Client::connect(&daemon.socket)
         .expect_err("second client must be rejected");
-    assert_eq!(error.code(), ErrorCode::DependencyUnavailable);
+    assert_eq!(error.code(), ErrorCode::TooManyConnection);
 }
 
 #[rstest]

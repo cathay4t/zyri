@@ -120,6 +120,8 @@ pub enum Command {
         /// YAML network state using the nipart schema.
         configuration: String,
         job_deadline_ms: u64,
+        #[serde(default)]
+        options: ApplyOptions,
     },
     /// Returns the current durable desired configuration.
     ShowConfig,
@@ -153,6 +155,20 @@ pub enum Command {
         stage_delay_ms: u64,
         job_deadline_ms: u64,
     },
+}
+
+/// Optional behavior for one apply transaction.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ApplyOptions {
+    /// Skip the post-apply verification stage.
+    #[serde(default)]
+    pub no_verify: bool,
+    /// Apply the runtime state without updating durable configuration.
+    #[serde(default)]
+    pub memory_only: bool,
 }
 
 impl Command {

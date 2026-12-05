@@ -711,6 +711,7 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
         Command::Apply {
             configuration: configuration_yaml,
             job_deadline_ms,
+            options,
         } => {
             if !policy.privileged {
                 Err(Error::new(
@@ -749,14 +750,14 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
                 configuration.overlay_wifi(&mut observed);
                 match network_state.to_network_state(Some(&observed)) {
                     Ok(desired) => configuration
-                        .start_apply(manager, desired, job_deadline_ms)
+                        .start_apply(manager, desired, job_deadline_ms, options)
                         .map(|job| ReplyPayload::Job { job }),
                     Err(error) => Err(error),
                 }
             }
         }
         Command::ShowConfig => {
-            let (revision, configuration) = configuration.show();
+            let (revision, configuration) = configuration.show_saved();
             Ok(ReplyPayload::DesiredConfiguration {
                 revision,
                 configuration: visible_configuration(

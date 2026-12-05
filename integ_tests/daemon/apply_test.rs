@@ -390,6 +390,7 @@ fn start_apply(client: &mut Client, configuration: NetworkState) -> JobId {
             )
             .expect("configuration YAML"),
             job_deadline_ms: 30_000,
+            options: zyri_ipc::ApplyOptions::default(),
         },
     ) {
         ReplyPayload::Job { job } => job.id,
