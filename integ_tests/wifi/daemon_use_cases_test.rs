@@ -20,7 +20,9 @@ use zyri::{ErrorCode, WifiLinkState};
 use zyri_integ_tests::support::{
     Root, TestDirectory, root, test_directory, wait_for_socket,
 };
-use zyri_ipc::{Client, Command, Dhcp4SessionState, JobState, ReplyPayload};
+use zyri_ipc::{
+    Client, Command, Dhcp4SessionState, JobDetails, JobState, ReplyPayload,
+};
 use zyrid::{Daemon, DaemonConfig};
 
 #[path = "common.rs"]
@@ -44,6 +46,7 @@ const PRIORITY_SSID: &str = "Zyri-Priority";
 const FALLBACK_SSID: &str = "Zyri-Fallback";
 const PIN_SSID: &str = "Zyri-Pin";
 const LATE_SSID: &str = "Zyri-Later";
+const LONG_SSID: &str = "Zyri-Connect-Long-SSID-123456";
 
 #[rstest]
 fn live_static_ipv4_connects_and_unrelated_apply_keeps_link(
@@ -127,6 +130,99 @@ fn live_static_ipv4_connects_and_unrelated_apply_keeps_link(
             drop(hwsim);
         },
     );
+}
+
+#[rstest]
+fn live_wifi_connect_supports_a_long_ssid(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run("live_wifi_connect_supports_a_long_ssid", || {
+        let hwsim = Hwsim::start(2);
+        let client = hwsim.client().name.clone();
+        let ap = ApHandle::start(ApConfig {
+            control_socket: None,
+            radios: vec![ap_radio(
+                hwsim.ap(0),
+                1,
+                vec![wpa2_bss(LONG_SSID, PSK)],
+            )],
+        });
+        wait_for_scan_ready(&client, LONG_SSID);
+
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let mut daemon =
+            DaemonHandle::start(&socket, &state_directory, &resolver);
+        wait_for_socket(&socket);
+        let session = Session::new(&socket);
+
+        let job = session
+            .connect(LONG_SSID, Some(PSK), false, 60_000)
+            .expect("start Wi-Fi connect");
+        let job = session.wait_job(job.id, 30_000);
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+
+        wait_for_wifi(&session, LONG_SSID);
+        assert_eq!(connected_ssid(&client).as_deref(), Some(LONG_SSID));
+        let saved = session.show_config();
+        assert!(saved.contains(LONG_SSID), "{saved}");
+
+        session.apply(EMPTY_CONFIGURATION);
+        daemon.stop();
+        drop(ap);
+        drop(hwsim);
+    });
+}
+
+#[rstest]
+fn live_wifi_connect_is_rejected_while_wifi_is_off(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run("live_wifi_connect_is_rejected_while_wifi_is_off", || {
+        let hwsim = Hwsim::start(1);
+        let _client = hwsim.client().name.clone();
+
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let mut daemon =
+            DaemonHandle::start(&socket, &state_directory, &resolver);
+        wait_for_socket(&socket);
+        let session = Session::new(&socket);
+
+        match session
+            .execute(Command::WifiControl { enabled: false }, 30_000)
+            .expect("disable Wi-Fi")
+        {
+            ReplyPayload::WifiControl { enabled: false } => {}
+            reply => panic!("unexpected Wi-Fi control reply: {reply:?}"),
+        }
+        let started = std::time::Instant::now();
+        let error = session
+            .connect(SSID, Some(PSK), false, 2_000)
+            .expect_err("Wi-Fi connect must fail while Wi-Fi is off");
+        assert_eq!(error.code(), ErrorCode::Conflict, "{error:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "Wi-Fi connect did not fail fast while Wi-Fi was off"
+        );
+        assert!(session.show_config().is_empty());
+
+        match session
+            .execute(Command::WifiControl { enabled: true }, 30_000)
+            .expect("enable Wi-Fi")
+        {
+            ReplyPayload::WifiControl { enabled: true } => {}
+            reply => panic!("unexpected Wi-Fi control reply: {reply:?}"),
+        }
+        daemon.stop();
+        drop(hwsim);
+    });
 }
 
 #[rstest]
@@ -639,6 +735,50 @@ impl Session {
             "apply failed: {:?}",
             job.error
         );
+    }
+
+    fn connect(
+        &self,
+        ssid: &str,
+        password: Option<&str>,
+        hidden: bool,
+        job_deadline_ms: u64,
+    ) -> Result<JobDetails, zyri::Error> {
+        match self.execute(
+            Command::WifiConnect {
+                ssid: ssid.to_owned(),
+                password: password.map(str::to_owned),
+                hidden,
+                job_deadline_ms,
+            },
+            30_000,
+        )? {
+            ReplyPayload::Job { job } => Ok(job),
+            reply => panic!("Wi-Fi connect returned {reply:?}"),
+        }
+    }
+
+    fn wait_job(&self, job_id: zyri_ipc::JobId, deadline_ms: u64) -> JobDetails {
+        match self
+            .execute(Command::WaitForJob { job_id }, deadline_ms)
+            .expect("wait for job")
+        {
+            ReplyPayload::Job { job } => job,
+            reply => panic!("wait returned {reply:?}"),
+        }
+    }
+
+    fn show_config(&self) -> String {
+        match self
+            .execute(Command::ShowConfig, 30_000)
+            .expect("show saved configuration")
+        {
+            ReplyPayload::DesiredConfiguration {
+                configuration_yaml,
+                ..
+            } => configuration_yaml.unwrap_or_default(),
+            reply => panic!("show config returned {reply:?}"),
+        }
     }
 
     fn status(&self) -> Box<zyri_ipc::Status> {

@@ -903,6 +903,16 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
             hidden,
             job_deadline_ms,
         } => {
+            if !configuration.wifi_enabled() {
+                return Reply::error(
+                    request_id,
+                    Error::new(
+                        ErrorCode::Conflict,
+                        "WIFI is off",
+                        Retryability::AfterExternalChange,
+                    ),
+                );
+            }
             let mut observed = match observation.cached() {
                 Some((snapshot, _)) => snapshot,
                 None => {
