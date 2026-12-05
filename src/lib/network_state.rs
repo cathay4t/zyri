@@ -223,33 +223,26 @@ impl NetworkState {
     /// declared PHY that is currently observed, then any observed PHY that is
     /// not excluded by a desired profile, and finally a declared PHY or the
     /// `wlan0` fallback when no observation is available.
-    fn unbound_wifi_phy(
-        &self,
-        observed: Option<&ObservedSnapshot>,
-    ) -> String {
+    fn unbound_wifi_phy(&self, observed: Option<&ObservedSnapshot>) -> String {
         let eligible = |interface: &Interface| {
             interface.iface_type() == InterfaceType::WifiPhy
                 && interface.base().state == InterfaceState::Up
         };
         let observed_links = observed
             .map(|snapshot| {
-                snapshot
-                    .links
-                    .iter()
-                    .filter(|link| link.wifi_phy.is_some())
+                snapshot.links.iter().filter(|link| link.wifi_phy.is_some())
             })
             .into_iter()
             .flatten();
         let observed_links = observed_links.collect::<Vec<_>>();
         if !observed_links.is_empty() {
-            for interface in self.profiles().filter(|interface| eligible(interface)) {
+            for interface in
+                self.profiles().filter(|interface| eligible(interface))
+            {
                 let Ok(selector) = interface.selector() else {
                     continue;
                 };
-                if observed_links
-                    .iter()
-                    .any(|link| selector.matches(link))
-                {
+                if observed_links.iter().any(|link| selector.matches(link)) {
                     return interface.profile_id().to_owned();
                 }
             }
@@ -274,7 +267,8 @@ impl NetworkState {
         {
             return link.name.clone();
         }
-        if let Some(interface) = self.profiles().find(|interface| eligible(interface))
+        if let Some(interface) =
+            self.profiles().find(|interface| eligible(interface))
         {
             return interface.profile_id().to_owned();
         }

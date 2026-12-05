@@ -225,7 +225,10 @@ fn suite_name(suite: [u8; 4]) -> String {
         11 => "BIP-GMAC-128".to_owned(),
         12 => "BIP-GMAC-256".to_owned(),
         13 => "BIP-CMAC-256".to_owned(),
-        _ => format!("0x{:02x}{:02x}{:02x}{:02x}", suite[0], suite[1], suite[2], suite[3]),
+        _ => format!(
+            "0x{:02x}{:02x}{:02x}{:02x}",
+            suite[0], suite[1], suite[2], suite[3]
+        ),
     }
 }
 
@@ -262,7 +265,10 @@ fn akm_name(suite: [u8; 4]) -> String {
         23 => "802.1X-SHA384".to_owned(),
         24 => "SAE-GROUP-HASH".to_owned(),
         25 => "FT-SAE-GROUP-HASH".to_owned(),
-        _ => format!("0x{:02x}{:02x}{:02x}{:02x}", suite[0], suite[1], suite[2], suite[3]),
+        _ => format!(
+            "0x{:02x}{:02x}{:02x}{:02x}",
+            suite[0], suite[1], suite[2], suite[3]
+        ),
     }
 }
 

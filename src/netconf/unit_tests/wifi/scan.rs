@@ -39,10 +39,7 @@ fn rsn_sae_reports_sae_and_ccmp() {
     assert_eq!(cipher, vec!["CCMP"]);
 
     let detail = auth_type(&bss(8, SecurityType::Sae));
-    assert_eq!(
-        detail.auth_type,
-        zyri_ipc::WifiAuthType::Wpa3Psk
-    );
+    assert_eq!(detail.auth_type, zyri_ipc::WifiAuthType::Wpa3Psk);
     assert_eq!(detail.akm, vec!["SAE"]);
     assert_eq!(detail.cipher, vec!["CCMP"]);
 }

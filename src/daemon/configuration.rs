@@ -5670,9 +5670,9 @@ fn wifi_connect_probe(
         }
         let targets_profile = wifi.base_iface.as_deref().is_none_or(|base| {
             base == target_profile
-                || desired
-                    .profile(base)
-                    .is_some_and(|profile| profile.profile_id() == target_profile)
+                || desired.profile(base).is_some_and(|profile| {
+                    profile.profile_id() == target_profile
+                })
         });
         !targets_profile
     });

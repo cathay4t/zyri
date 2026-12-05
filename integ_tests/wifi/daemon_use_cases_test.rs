@@ -350,75 +350,79 @@ fn live_failed_wifi_connect_restores_previous_saved_network(
     root: Root,
     test_directory: TestDirectory,
 ) {
-    root.run("live_failed_wifi_connect_restores_previous_saved_network", || {
-        let hwsim = Hwsim::start(3);
-        let client = hwsim.client().name.clone();
-        let ap = ApHandle::start(ApConfig {
-            control_socket: None,
-            radios: vec![
-                ap_radio(
-                    hwsim.ap(0),
-                    1,
-                    vec![wpa2_bss(ROLLBACK_SSID, PSK)],
-                ),
-                ap_radio(
-                    hwsim.ap(1),
-                    6,
-                    vec![wpa2_bss(REJECTED_SSID, PSK)],
-                ),
-            ],
-        });
-        wait_for_scan_ready(&client, ROLLBACK_SSID);
-        wait_for_scan_ready(&client, REJECTED_SSID);
+    root.run(
+        "live_failed_wifi_connect_restores_previous_saved_network",
+        || {
+            let hwsim = Hwsim::start(3);
+            let client = hwsim.client().name.clone();
+            let ap = ApHandle::start(ApConfig {
+                control_socket: None,
+                radios: vec![
+                    ap_radio(
+                        hwsim.ap(0),
+                        1,
+                        vec![wpa2_bss(ROLLBACK_SSID, PSK)],
+                    ),
+                    ap_radio(
+                        hwsim.ap(1),
+                        6,
+                        vec![wpa2_bss(REJECTED_SSID, PSK)],
+                    ),
+                ],
+            });
+            wait_for_scan_ready(&client, ROLLBACK_SSID);
+            wait_for_scan_ready(&client, REJECTED_SSID);
 
-        let directory = test_directory.path();
-        let socket = directory.join("control.sock");
-        let state_directory = directory.join("state");
-        let resolver = directory.join("resolv.conf");
-        let mut daemon =
-            DaemonHandle::start(&socket, &state_directory, &resolver);
-        wait_for_socket(&socket);
-        let session = Session::new(&socket);
+            let directory = test_directory.path();
+            let socket = directory.join("control.sock");
+            let state_directory = directory.join("state");
+            let resolver = directory.join("resolv.conf");
+            let mut daemon =
+                DaemonHandle::start(&socket, &state_directory, &resolver);
+            wait_for_socket(&socket);
+            let session = Session::new(&socket);
 
-        let job = session
-            .connect(ROLLBACK_SSID, Some(PSK), false, 60_000)
-            .expect("start first Wi-Fi connect");
-        let job = session.wait_job(job.id, 30_000);
-        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
-        wait_for_wifi(&session, ROLLBACK_SSID);
+            let job = session
+                .connect(ROLLBACK_SSID, Some(PSK), false, 60_000)
+                .expect("start first Wi-Fi connect");
+            let job = session.wait_job(job.id, 30_000);
+            assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+            wait_for_wifi(&session, ROLLBACK_SSID);
 
-        let job = session
-            .connect(REJECTED_SSID, Some("definitely wrong"), false, 60_000)
-            .expect("start rejected Wi-Fi connect");
-        let job = session.wait_job_terminal(job.id, Duration::from_secs(90));
-        let status = session.status();
-        assert_eq!(
-            job.state,
-            JobState::Failed,
-            "{job:?} wifi={:?}",
-            status.wifi
-        );
-        assert_eq!(
-            job.error.as_ref().map(zyri::Error::code),
-            Some(ErrorCode::AuthenticationFailed),
-            "{job:?} wifi={:?}",
-            status.wifi
-        );
+            let job = session
+                .connect(REJECTED_SSID, Some("definitely wrong"), false, 60_000)
+                .expect("start rejected Wi-Fi connect");
+            let job =
+                session.wait_job_terminal(job.id, Duration::from_secs(90));
+            let status = session.status();
+            assert_eq!(
+                job.state,
+                JobState::Failed,
+                "{job:?} wifi={:?}",
+                status.wifi
+            );
+            assert_eq!(
+                job.error.as_ref().map(zyri::Error::code),
+                Some(ErrorCode::AuthenticationFailed),
+                "{job:?} wifi={:?}",
+                status.wifi
+            );
 
-        wait_for(
-            &format!("{ROLLBACK_SSID} to reconnect after rollback"),
-            Duration::from_secs(60),
-            || connected_ssid(&client).as_deref() == Some(ROLLBACK_SSID),
-        );
-        let saved = session.show_config();
-        assert!(saved.contains(ROLLBACK_SSID), "{saved}");
-        assert!(!saved.contains(REJECTED_SSID), "{saved}");
+            wait_for(
+                &format!("{ROLLBACK_SSID} to reconnect after rollback"),
+                Duration::from_secs(60),
+                || connected_ssid(&client).as_deref() == Some(ROLLBACK_SSID),
+            );
+            let saved = session.show_config();
+            assert!(saved.contains(ROLLBACK_SSID), "{saved}");
+            assert!(!saved.contains(REJECTED_SSID), "{saved}");
 
-        session.apply(EMPTY_CONFIGURATION);
-        daemon.stop();
-        drop(ap);
-        drop(hwsim);
-    });
+            session.apply(EMPTY_CONFIGURATION);
+            daemon.stop();
+            drop(ap);
+            drop(hwsim);
+        },
+    );
 }
 
 #[rstest]
@@ -985,7 +989,11 @@ impl Session {
         }
     }
 
-    fn wait_job(&self, job_id: zyri_ipc::JobId, deadline_ms: u64) -> JobDetails {
+    fn wait_job(
+        &self,
+        job_id: zyri_ipc::JobId,
+        deadline_ms: u64,
+    ) -> JobDetails {
         match self
             .execute(Command::WaitForJob { job_id }, deadline_ms)
             .expect("wait for job")
@@ -1026,7 +1034,8 @@ impl Session {
                 ReplyPayload::Job { job } => job,
                 reply => panic!("job status returned {reply:?}"),
             };
-            if job.state.is_terminal() || std::time::Instant::now() >= deadline {
+            if job.state.is_terminal() || std::time::Instant::now() >= deadline
+            {
                 return job;
             }
             thread::sleep(Duration::from_millis(200));
@@ -1039,8 +1048,7 @@ impl Session {
             .expect("show saved configuration")
         {
             ReplyPayload::DesiredConfiguration {
-                configuration_yaml,
-                ..
+                configuration_yaml, ..
             } => configuration_yaml.unwrap_or_default(),
             reply => panic!("show config returned {reply:?}"),
         }
