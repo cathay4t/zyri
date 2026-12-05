@@ -47,6 +47,7 @@ const FALLBACK_SSID: &str = "Zyri-Fallback";
 const PIN_SSID: &str = "Zyri-Pin";
 const LATE_SSID: &str = "Zyri-Later";
 const LONG_SSID: &str = "Zyri-Connect-Long-SSID-123456";
+const UNBOUND_SSID: &str = "Zyri-Unbound";
 
 #[rstest]
 fn live_static_ipv4_connects_and_unrelated_apply_keeps_link(
@@ -221,6 +222,74 @@ fn live_wifi_connect_is_rejected_while_wifi_is_off(
             reply => panic!("unexpected Wi-Fi control reply: {reply:?}"),
         }
         daemon.stop();
+        drop(hwsim);
+    });
+}
+
+#[rstest]
+fn live_unbound_wifi_cfg_skips_ignored_phy(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run("live_unbound_wifi_cfg_skips_ignored_phy", || {
+        let hwsim = Hwsim::start(3);
+        let ignored = hwsim.client().name.clone();
+        let usable = hwsim.interfaces[1].name.clone();
+        let ignored_mac = hwsim.client().permanent_mac.to_ascii_uppercase();
+        let ap = ApHandle::start(ApConfig {
+            control_socket: None,
+            radios: vec![ap_radio(
+                hwsim.ap(1),
+                1,
+                vec![wpa2_bss(UNBOUND_SSID, PSK)],
+            )],
+        });
+        wait_for_scan_ready(&usable, UNBOUND_SSID);
+
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let mut daemon =
+            DaemonHandle::start(&socket, &state_directory, &resolver);
+        wait_for_socket(&socket);
+        let session = Session::new(&socket);
+
+        session.apply(&unbound_configuration_with_ignored_phy(
+            &ignored_mac,
+            UNBOUND_SSID,
+            PSK,
+        ));
+        wait_for(
+            &format!("unbound {UNBOUND_SSID} to associate"),
+            Duration::from_secs(30),
+            || {
+                session.status().wifi.links.iter().any(|link| {
+                    link.observed
+                        .as_ref()
+                        .is_some_and(|observed| observed.ssid == UNBOUND_SSID)
+                })
+            },
+        );
+        wait_for_address(&usable, STATIC_ADDRESS);
+        assert_eq!(connected_ssid(&usable).as_deref(), Some(UNBOUND_SSID));
+        assert!(connected_ssid(&ignored).is_none());
+        let link = session
+            .status()
+            .wifi
+            .links
+            .into_iter()
+            .find(|link| {
+                link.observed
+                    .as_ref()
+                    .is_some_and(|observed| observed.ssid == UNBOUND_SSID)
+            })
+            .expect("unbound Wi-Fi status");
+        assert_eq!(link.interface, usable);
+
+        session.apply(EMPTY_CONFIGURATION);
+        daemon.stop();
+        drop(ap);
         drop(hwsim);
     });
 }
@@ -489,6 +558,37 @@ fn live_bssid_pin_connects_to_selected_ap(
         drop(ap);
         drop(hwsim);
     });
+}
+
+fn unbound_configuration_with_ignored_phy(
+    ignored_mac: &str,
+    ssid: &str,
+    password: &str,
+) -> String {
+    format!(
+        r#"---
+version: 1
+interfaces:
+  - name: ignored-wifi
+    type: wifi-phy
+    identifier: mac-address
+    mac-address: {ignored_mac}
+    state: ignore
+  - name: unbound-network
+    type: wifi-cfg
+    state: up
+    auto-connect: true
+    ipv4:
+      enabled: true
+      dhcp: false
+      address:
+        - ip: 192.0.2.99
+          prefix-length: 24
+    wifi:
+      ssid: {ssid}
+      password: {password}
+"#
+    )
 }
 
 fn wait_for_dhcp_bound(session: &Session, profile: &str) {

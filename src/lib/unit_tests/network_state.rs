@@ -89,3 +89,83 @@ fn pinned_wifi_cfg_materializes_a_phy_profile_from_observation() {
             .any(|network| network.ssid == "Zyri-Pin")
     );
 }
+fn wifi_link(name: &str, mac: &str, index: u32) -> ObservedLink {
+    let namespace = NetworkNamespaceId::new(1, 2);
+    ObservedLink {
+        id: LinkId::new(namespace, 7 + index, LinkIncarnation::new(3)),
+        name: name.to_owned(),
+        alternative_names: Vec::new(),
+        kind: Some("wlan".to_owned()),
+        controller: None,
+        mtu: Some(1500),
+        hardware_address: Some(mac.to_owned()),
+        permanent_mac: Some(mac.to_owned()),
+        sysfs_path: None,
+        admin_up: true,
+        carrier: false,
+        running: false,
+        oper_state: "DOWN".to_owned(),
+        udev: crate::LinkUdevState {
+            state: crate::UdevState::Ready,
+            identity: None,
+            initialized_usec: None,
+        },
+        wifi_phy: Some(WifiPhyObservation {
+            name: format!("phy{index}"),
+            index: Some(index),
+            device_path: None,
+            mac_address: Some(mac.to_owned()),
+        }),
+        address_network_key: None,
+        phy_authorized: true,
+    }
+}
+
+#[test]
+fn unbound_wifi_cfg_skips_ignored_phy() {
+    let mut state: NetworkState = serde_json::from_value(json!({
+        "version": 1,
+        "interfaces": [
+            {
+                "name": "ignored-wifi",
+                "type": "wifi-phy",
+                "identifier": "mac-address",
+                "mac-address": "02:00:00:00:00:01",
+                "state": "ignore"
+            },
+            {
+                "name": "unbound",
+                "type": "wifi-cfg",
+                "state": "up",
+                "wifi": {
+                    "ssid": "Home",
+                    "password": "12345678"
+                }
+            }
+        ]
+    }))
+    .expect("state");
+    let observed = ObservedSnapshot {
+        links: vec![
+            wifi_link("wlan0", "02:00:00:00:00:01", 0),
+            wifi_link("wlan1", "02:00:00:00:00:02", 1),
+        ],
+        ..snapshot_with_wifi("wlan0")
+    };
+    state.materialize_wifi_profiles(Some(&observed));
+    state.validate().expect("materialized state");
+
+    let cfg = state
+        .interfaces
+        .wifi_profiles()
+        .next()
+        .expect("unbound profile");
+    assert_eq!(
+        cfg.wifi().and_then(|wifi| wifi.base_iface.as_deref()),
+        Some("wlan1")
+    );
+    assert!(state.profile("wlan1").is_some());
+    let wifi = state.wifi_for_profile("wlan1").expect("wifi policy");
+    assert_eq!(wifi.networks[0].ssid, "Home");
+    assert!(state.wifi_for_profile("ignored-wifi").is_none());
+}

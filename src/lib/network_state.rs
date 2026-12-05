@@ -217,6 +217,70 @@ impl NetworkState {
         Some(config)
     }
 
+    /// Selects the PHY used by an unbound `wifi-cfg`.
+    ///
+    /// Explicitly ignored, absent, or down PHYs are not eligible. Prefer a
+    /// declared PHY that is currently observed, then any observed PHY that is
+    /// not excluded by a desired profile, and finally a declared PHY or the
+    /// `wlan0` fallback when no observation is available.
+    fn unbound_wifi_phy(
+        &self,
+        observed: Option<&ObservedSnapshot>,
+    ) -> String {
+        let eligible = |interface: &Interface| {
+            interface.iface_type() == InterfaceType::WifiPhy
+                && interface.base().state == InterfaceState::Up
+        };
+        let observed_links = observed
+            .map(|snapshot| {
+                snapshot
+                    .links
+                    .iter()
+                    .filter(|link| link.wifi_phy.is_some())
+            })
+            .into_iter()
+            .flatten();
+        let observed_links = observed_links.collect::<Vec<_>>();
+        if !observed_links.is_empty() {
+            for interface in self.profiles().filter(|interface| eligible(interface)) {
+                let Ok(selector) = interface.selector() else {
+                    continue;
+                };
+                if observed_links
+                    .iter()
+                    .any(|link| selector.matches(link))
+                {
+                    return interface.profile_id().to_owned();
+                }
+            }
+        }
+        let ineligible_links = self
+            .profiles()
+            .filter(|interface| {
+                interface.iface_type() == InterfaceType::WifiPhy
+                    && !eligible(interface)
+            })
+            .filter_map(|interface| interface.selector().ok())
+            .flat_map(|selector| {
+                observed_links
+                    .iter()
+                    .filter(move |link| selector.matches(link))
+                    .map(|link| link.name.as_str())
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        if let Some(link) = observed_links
+            .iter()
+            .find(|link| !ineligible_links.contains(link.name.as_str()))
+        {
+            return link.name.clone();
+        }
+        if let Some(interface) = self.profiles().find(|interface| eligible(interface))
+        {
+            return interface.profile_id().to_owned();
+        }
+        "wlan0".to_owned()
+    }
+
     /// Materializes implicit Wi-Fi physical profiles referenced by `wifi-cfg`
     /// documents.
     ///
@@ -227,20 +291,7 @@ impl NetworkState {
         &mut self,
         observed: Option<&ObservedSnapshot>,
     ) {
-        let first_phy = self
-            .profiles()
-            .find(|interface| interface.iface_type() == InterfaceType::WifiPhy)
-            .map(|interface| interface.profile_id().to_owned())
-            .or_else(|| {
-                observed.and_then(|snapshot| {
-                    snapshot
-                        .links
-                        .iter()
-                        .find(|link| link.wifi_phy.is_some())
-                        .map(|link| link.name.clone())
-                })
-            })
-            .unwrap_or_else(|| "wlan0".to_owned());
+        let first_phy = self.unbound_wifi_phy(observed);
         let mut aliases = self.profile_aliases();
         let mut cfg_indices = self
             .interfaces
