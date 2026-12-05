@@ -8,6 +8,13 @@
 - `MergedNetworkState` only provides per-resource `for_apply` views for
   interfaces. Routes, route rules, and DNS are still applied from whole
   document lists.
+- `zyri up <profile>` and `zyri down <profile>` are documented but not
+  implemented in the CLI; changing activation currently requires a complete
+  apply.
+- Omitted `auto-connect` currently behaves as `false`, while
+  `docs/features/conditional-activation.md` documents a default of `true`.
+- Running-state Wi-Fi `generation`, `rx-bitrate-mb`, and `tx-bitrate-mb` are
+  not populated.
 
 ## Event Rewrite Checklist
 
