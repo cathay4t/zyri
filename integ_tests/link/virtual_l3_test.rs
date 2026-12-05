@@ -97,7 +97,7 @@ fn virtual_l3_and_wireguard_are_created_and_configured(
                         .expect("private key"),
                     listen_port: Some(51820),
                     fwmark: None,
-                    peers: vec![WireguardPeer {
+                    peers: Some(vec![WireguardPeer {
                         public_key: PEER_KEY.to_owned(),
                         preshared_key: None,
                         endpoint: Some(SocketAddr::new(
@@ -112,7 +112,7 @@ fn virtual_l3_and_wireguard_are_created_and_configured(
                             .expect("allowed IP"),
                         ],
                         persistent_keepalive: Some(25),
-                    }],
+                    }]),
                 },
             );
             for item in [&base, &vrf, &vlan, &ipvlan, &vxlan, &wireguard] {

@@ -446,38 +446,45 @@ async fn set_wireguard(
     };
     let name = link_name(handle, link.ifindex).await?;
     let peers = peers
-        .iter()
-        .map(|peer| {
-            let mut parsed = WireguardPeerParsed::default();
-            parsed.public_key = Some(peer.public_key.clone());
-            parsed.preshared_key = peer
-                .preshared_key
-                .as_ref()
-                .map(|key| key.expose().to_owned());
-            parsed.endpoint = peer.endpoint;
-            parsed.persistent_keepalive = peer.persistent_keepalive;
-            parsed.allowed_ips = Some(
-                peer.allowed_ips
-                    .iter()
-                    .map(|prefix| WireguardIpAddress {
-                        ip_addr: prefix.address,
-                        prefix_length: prefix.prefix_len,
-                        flags: None,
-                    })
-                    .collect(),
-            );
-            parsed.flags =
-                Some(vec![WireguardParsedPeerFlags::ReplaceAllowedIps]);
-            Ok(parsed)
+        .as_ref()
+        .map(|peers| {
+            peers
+                .iter()
+                .map(|peer| {
+                    let mut parsed = WireguardPeerParsed::default();
+                    parsed.public_key = Some(peer.public_key.clone());
+                    parsed.preshared_key = peer
+                        .preshared_key
+                        .as_ref()
+                        .map(|key| key.expose().to_owned());
+                    parsed.endpoint = peer.endpoint;
+                    parsed.persistent_keepalive = peer.persistent_keepalive;
+                    parsed.allowed_ips = Some(
+                        peer.allowed_ips
+                            .iter()
+                            .map(|prefix| WireguardIpAddress {
+                                ip_addr: prefix.address,
+                                prefix_length: prefix.prefix_len,
+                                flags: None,
+                            })
+                            .collect(),
+                    );
+                    parsed.flags =
+                        Some(vec![WireguardParsedPeerFlags::ReplaceAllowedIps]);
+                    Ok(parsed)
+                })
+                .collect::<Result<Vec<_>, Error>>()
         })
-        .collect::<Result<Vec<_>, Error>>()?;
+        .transpose()?;
     let mut config = WireguardParsed::default();
     config.iface_name = Some(name);
     config.private_key = Some(private_key.expose().to_owned());
     config.listen_port = *listen_port;
     config.fwmark = *fwmark;
-    config.peers = Some(peers);
-    config.flags = Some(vec![WireguardParsedDeviceFlags::ReplacePeers]);
+    if peers.is_some() {
+        config.flags = Some(vec![WireguardParsedDeviceFlags::ReplacePeers]);
+    }
+    config.peers = peers;
     let (connection, mut wireguard, _) = nl_wireguard::new_connection()
         .map_err(|error| {
             Error::from_io(

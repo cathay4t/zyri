@@ -380,31 +380,35 @@ impl Interface {
                 let peers = config
                     .peers
                     .clone()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|peer| {
-                        Ok(WireguardPeer {
-                            public_key: peer.public_key,
-                            preshared_key: peer
-                                .preshared_key
-                                .map(WireguardSecret::new)
-                                .transpose()?,
-                            endpoint: peer.endpoint,
-                            allowed_ips: peer
-                                .allowed_ips
-                                .unwrap_or_default()
-                                .into_iter()
-                                .map(|prefix| {
-                                    crate::IpPrefix::new(
-                                        prefix.ip,
-                                        prefix.prefix_length,
-                                    )
+                    .map(|peers| {
+                        peers
+                            .into_iter()
+                            .map(|peer| {
+                                Ok(WireguardPeer {
+                                    public_key: peer.public_key,
+                                    preshared_key: peer
+                                        .preshared_key
+                                        .map(WireguardSecret::new)
+                                        .transpose()?,
+                                    endpoint: peer.endpoint,
+                                    allowed_ips: peer
+                                        .allowed_ips
+                                        .unwrap_or_default()
+                                        .into_iter()
+                                        .map(|prefix| {
+                                            crate::IpPrefix::new(
+                                                prefix.ip,
+                                                prefix.prefix_length,
+                                            )
+                                        })
+                                        .collect::<Result<Vec<_>, _>>()?,
+                                    persistent_keepalive: peer
+                                        .persistent_keepalive,
                                 })
-                                .collect::<Result<Vec<_>, _>>()?,
-                            persistent_keepalive: peer.persistent_keepalive,
-                        })
+                            })
+                            .collect::<Result<Vec<_>, Error>>()
                     })
-                    .collect::<Result<Vec<_>, Error>>()?;
+                    .transpose()?;
                 Some(VirtualLinkConfig::WireGuard {
                     private_key,
                     listen_port: config.listen_port,

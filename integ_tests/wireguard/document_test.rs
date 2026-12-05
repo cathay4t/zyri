@@ -206,6 +206,92 @@ interfaces:
     );
 }
 
+#[rstest]
+fn omitted_peers_preserve_existing_wireguard_peers(
+    netns: NetworkNamespace,
+    test_directory: TestDirectory,
+) {
+    netns.run("omitted_peers_preserve_existing_wireguard_peers", || {
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let (stop, daemon_thread) = start_daemon(&socket, &state_directory);
+        wait_for_socket(&socket);
+        let mut client = Client::connect(&socket).expect("connect");
+
+        let initial = format!(
+            r#"
+version: 1
+interfaces:
+- name: wg0
+  type: wireguard
+  state: up
+  wireguard:
+    private-key: {PRIVATE_KEY}
+    listen-port: 51820
+    peers:
+    - public-key: {PEER_KEY}
+      endpoint: 198.51.100.20:51820
+      allowed-ips:
+      - ip: 10.200.0.0
+        prefix-length: 24
+"#
+        );
+        let job = start_apply(&mut client, &initial);
+        let job = wait_for_job(&mut client, job);
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+
+        let without_peers = format!(
+            r#"
+version: 1
+interfaces:
+- name: wg0
+  type: wireguard
+  state: up
+  wireguard:
+    private-key: {PRIVATE_KEY}
+    listen-port: 51821
+"#
+        );
+        let job = start_apply(&mut client, &without_peers);
+        let job = wait_for_job(&mut client, job);
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let (connection, mut handle, _) =
+                nl_wireguard::new_connection().expect("WireGuard connection");
+            tokio::spawn(connection);
+            let config =
+                handle.get_by_name("wg0").await.expect("WireGuard query");
+            assert_eq!(config.listen_port, Some(51821));
+            assert_eq!(
+                config.peers.as_ref().map(Vec::len),
+                Some(1),
+                "omitting peers removed the existing peer"
+            );
+            assert_eq!(
+                config.peers.as_ref().unwrap()[0].public_key.as_deref(),
+                Some(PEER_KEY)
+            );
+        });
+
+        let cleanup = start_public_apply(&mut client, NetworkState::empty());
+        let cleanup = wait_for_job(&mut client, cleanup);
+        assert_eq!(
+            cleanup.state,
+            JobState::Succeeded,
+            "cleanup failed: {:?}",
+            cleanup.error
+        );
+        stop.store(true, Ordering::Release);
+        daemon_thread.join().expect("daemon lifecycle");
+    });
+}
+
 fn start_apply(client: &mut Client, yaml: &str) -> JobId {
     match client
         .execute(

@@ -84,8 +84,8 @@ pub enum VirtualLinkConfig {
         listen_port: Option<u16>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fwmark: Option<u32>,
-        #[serde(default)]
-        peers: Vec<WireguardPeer>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peers: Option<Vec<WireguardPeer>>,
     },
     /// An Open vSwitch bridge and its ports.
     #[serde(rename = "ovs-bridge")]
@@ -413,7 +413,9 @@ impl VirtualLinkConfig {
                 private_key: WireguardSecret::redacted(),
                 listen_port: *listen_port,
                 fwmark: *fwmark,
-                peers: peers.iter().map(WireguardPeer::redacted).collect(),
+                peers: peers.as_ref().map(|peers| {
+                    peers.iter().map(WireguardPeer::redacted).collect()
+                }),
             },
             Self::Macsec {
                 parent,
@@ -753,19 +755,21 @@ impl VirtualLinkDesired {
                         "WireGuard listen port must be greater than zero",
                     ));
                 }
-                if peers.len() > 128 {
-                    return Err(invalid(
-                        "WireGuard interface has too many peers",
-                    ));
-                }
-                let mut keys = HashSet::new();
-                for peer in peers {
-                    peer.validate()?;
-                    if !keys.insert(peer.public_key.as_str()) {
-                        return Err(invalid(format!(
-                            "WireGuard interface has duplicate peer {:?}",
-                            peer.public_key
-                        )));
+                if let Some(peers) = peers {
+                    if peers.len() > 128 {
+                        return Err(invalid(
+                            "WireGuard interface has too many peers",
+                        ));
+                    }
+                    let mut keys = HashSet::new();
+                    for peer in peers {
+                        peer.validate()?;
+                        if !keys.insert(peer.public_key.as_str()) {
+                            return Err(invalid(format!(
+                                "WireGuard interface has duplicate peer {:?}",
+                                peer.public_key
+                            )));
+                        }
                     }
                 }
             }
