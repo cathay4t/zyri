@@ -90,7 +90,7 @@ fn merge_scan_results(
             Some(signal_dbm),
             Some(signal_dbm_to_percent(signal_dbm)),
             wifi_generation(bss),
-            vec![auth_type(bss.security)],
+            vec![auth_type(bss)],
         );
         if let Some(existing) = results.get_mut(&ssid) {
             if !existing.auth_types.contains(&result.auth_types[0]) {
@@ -126,45 +126,143 @@ fn extract_ssid(ies: &[u8]) -> Option<String> {
     None
 }
 
-fn auth_type(security: SecurityType) -> WifiAuthTypeDetailed {
-    match security {
-        SecurityType::Open => WifiAuthTypeDetailed::new(
-            WifiAuthType::Open,
-            Vec::new(),
-            Vec::new(),
-        ),
+fn auth_type(bss: &BssInfo) -> WifiAuthTypeDetailed {
+    let (akm, cipher) = rsn_suites(&bss.ap_rsne);
+    let auth_type = match bss.security {
+        SecurityType::Open => WifiAuthType::Open,
         SecurityType::Wpa2Psk
         | SecurityType::Wpa2PskSha256
-        | SecurityType::FtPsk => WifiAuthTypeDetailed::new(
-            WifiAuthType::Wpa2Psk,
-            Vec::new(),
-            Vec::new(),
-        ),
+        | SecurityType::FtPsk => WifiAuthType::Wpa2Psk,
         SecurityType::Sae
         | SecurityType::SaeExtKey
         | SecurityType::FtSae
-        | SecurityType::FtSaeExtKey => WifiAuthTypeDetailed::new(
-            WifiAuthType::Wpa3Psk,
-            Vec::new(),
-            Vec::new(),
-        ),
-        SecurityType::Owe => WifiAuthTypeDetailed::new(
-            WifiAuthType::Unknown,
-            vec!["OWE".to_owned()],
-            Vec::new(),
-        ),
+        | SecurityType::FtSaeExtKey => WifiAuthType::Wpa3Psk,
+        SecurityType::Owe => WifiAuthType::Unknown,
         SecurityType::Wpa2Ent | SecurityType::Wpa2EntSha256 => {
-            WifiAuthTypeDetailed::new(
-                WifiAuthType::Unknown,
-                vec!["802.1X".to_owned()],
-                Vec::new(),
-            )
+            WifiAuthType::Unknown
         }
-        _ => WifiAuthTypeDetailed::new(
-            WifiAuthType::Unknown,
-            Vec::new(),
-            Vec::new(),
-        ),
+        _ => WifiAuthType::Unknown,
+    };
+    WifiAuthTypeDetailed::new(auth_type, akm, cipher)
+}
+
+/// Extracts the AKM and cipher suite names from one AP RSNE.
+///
+/// `rsne` is the complete information element, including the element ID and
+/// length bytes. Malformed or truncated elements yield empty suite lists.
+fn rsn_suites(rsne: &[u8]) -> (Vec<String>, Vec<String>) {
+    let mut akm = Vec::new();
+    let mut cipher = Vec::new();
+    if rsne.len() < 2 || rsne[0] != 48 {
+        return (akm, cipher);
+    }
+    let length = usize::from(rsne[1]);
+    let Some(body) = rsne.get(2..2 + length) else {
+        return (akm, cipher);
+    };
+    let mut offset = 2;
+    let Some(group) = read_suite(body, &mut offset) else {
+        return (akm, cipher);
+    };
+    push_unique(&mut cipher, suite_name(group));
+    let Some(pairwise_count) = read_u16(body, &mut offset) else {
+        return (akm, cipher);
+    };
+    for _ in 0..pairwise_count {
+        let Some(suite) = read_suite(body, &mut offset) else {
+            return (akm, cipher);
+        };
+        push_unique(&mut cipher, suite_name(suite));
+    }
+    let Some(akm_count) = read_u16(body, &mut offset) else {
+        return (akm, cipher);
+    };
+    for _ in 0..akm_count {
+        let Some(suite) = read_suite(body, &mut offset) else {
+            return (akm, cipher);
+        };
+        push_unique(&mut akm, akm_name(suite));
+    }
+    (akm, cipher)
+}
+
+fn read_u16(body: &[u8], offset: &mut usize) -> Option<u16> {
+    let bytes = body.get(*offset..*offset + 2)?;
+    *offset += 2;
+    Some(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+fn read_suite(body: &[u8], offset: &mut usize) -> Option<[u8; 4]> {
+    let bytes = body.get(*offset..*offset + 4)?;
+    *offset += 4;
+    Some([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+fn push_unique(names: &mut Vec<String>, name: String) {
+    if name != "UNKNOWN" && !names.contains(&name) {
+        names.push(name);
+    }
+}
+
+fn suite_name(suite: [u8; 4]) -> String {
+    if suite[..3] != [0x00, 0x0f, 0xac] {
+        return format!(
+            "0x{:02x}{:02x}{:02x}{:02x}",
+            suite[0], suite[1], suite[2], suite[3]
+        );
+    }
+    match suite[3] {
+        0 => "USE-GROUP".to_owned(),
+        1 => "WEP-40".to_owned(),
+        2 => "TKIP".to_owned(),
+        4 => "CCMP".to_owned(),
+        5 => "WEP-104".to_owned(),
+        6 => "BIP-CMAC-128".to_owned(),
+        7 => "GAT-NOT-ALLOWED".to_owned(),
+        8 => "GCMP".to_owned(),
+        9 => "GCMP-256".to_owned(),
+        10 => "CCMP-256".to_owned(),
+        11 => "BIP-GMAC-128".to_owned(),
+        12 => "BIP-GMAC-256".to_owned(),
+        13 => "BIP-CMAC-256".to_owned(),
+        _ => format!("0x{:02x}{:02x}{:02x}{:02x}", suite[0], suite[1], suite[2], suite[3]),
+    }
+}
+
+fn akm_name(suite: [u8; 4]) -> String {
+    if suite[..3] != [0x00, 0x0f, 0xac] {
+        return format!(
+            "0x{:02x}{:02x}{:02x}{:02x}",
+            suite[0], suite[1], suite[2], suite[3]
+        );
+    }
+    match suite[3] {
+        1 => "802.1X".to_owned(),
+        2 => "PSK".to_owned(),
+        3 => "FT-802.1X".to_owned(),
+        4 => "FT-PSK".to_owned(),
+        5 => "802.1X-SHA256".to_owned(),
+        6 => "PSK-SHA256".to_owned(),
+        7 => "TDLS".to_owned(),
+        8 => "SAE".to_owned(),
+        9 => "FT-SAE".to_owned(),
+        10 => "AP-PEER-KEY".to_owned(),
+        11 => "802.1X-SUITE-B".to_owned(),
+        12 => "802.1X-CNSA".to_owned(),
+        13 => "FT-802.1X-SHA384".to_owned(),
+        14 => "FILS-SHA256".to_owned(),
+        15 => "FILS-SHA384".to_owned(),
+        16 => "FT-FILS-SHA256".to_owned(),
+        17 => "FT-FILS-SHA384".to_owned(),
+        18 => "OWE".to_owned(),
+        19 => "FT-PSK-SHA384".to_owned(),
+        20 => "PSK-SHA384".to_owned(),
+        21 => "PASN".to_owned(),
+        22 => "FT-802.1X-SHA384".to_owned(),
+        23 => "802.1X-SHA384".to_owned(),
+        24 => "SAE-GROUP-HASH".to_owned(),
+        25 => "FT-SAE-GROUP-HASH".to_owned(),
+        _ => format!("0x{:02x}{:02x}{:02x}{:02x}", suite[0], suite[1], suite[2], suite[3]),
     }
 }
 
@@ -181,3 +279,7 @@ fn wifi_generation(bss: &BssInfo) -> Option<u32> {
         None
     }
 }
+
+#[cfg(test)]
+#[path = "../unit_tests/wifi/scan.rs"]
+mod tests;

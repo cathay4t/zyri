@@ -22,6 +22,7 @@ use zyri_integ_tests::support::{
 };
 use zyri_ipc::{
     Client, Command, Dhcp4SessionState, JobDetails, JobState, ReplyPayload,
+    WifiAuthType, WifiScanResult,
 };
 use zyrid::{Daemon, DaemonConfig};
 
@@ -288,6 +289,54 @@ fn live_unbound_wifi_cfg_skips_ignored_phy(
         assert_eq!(link.interface, usable);
 
         session.apply(EMPTY_CONFIGURATION);
+        daemon.stop();
+        drop(ap);
+        drop(hwsim);
+    });
+}
+
+#[rstest]
+fn live_scan_reports_wpa2_akm_and_cipher_suites(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run("live_scan_reports_wpa2_akm_and_cipher_suites", || {
+        let hwsim = Hwsim::start(2);
+        let client = hwsim.client().name.clone();
+        let ap = ApHandle::start(ApConfig {
+            control_socket: None,
+            radios: vec![ap_radio(hwsim.ap(0), 1, vec![wpa2_bss(SSID, PSK)])],
+        });
+        wait_for_scan_ready(&client, SSID);
+
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let mut daemon =
+            DaemonHandle::start(&socket, &state_directory, &resolver);
+        wait_for_socket(&socket);
+        let session = Session::new(&socket);
+
+        let results = session.scan(Some(&client));
+        let entry = results
+            .iter()
+            .find(|result| result.ssid == SSID)
+            .unwrap_or_else(|| panic!("{SSID} missing from scan: {results:?}"));
+        let detail = entry
+            .auth_types
+            .first()
+            .unwrap_or_else(|| panic!("{SSID} has no auth types: {entry:?}"));
+        assert_eq!(detail.auth_type, WifiAuthType::Wpa2Psk);
+        assert!(
+            detail.akm.iter().any(|suite| suite == "PSK"),
+            "missing PSK AKM: {detail:?}"
+        );
+        assert!(
+            detail.cipher.iter().any(|suite| suite == "CCMP"),
+            "missing CCMP cipher: {detail:?}"
+        );
+
         daemon.stop();
         drop(ap);
         drop(hwsim);
@@ -865,6 +914,23 @@ impl Session {
         {
             ReplyPayload::Job { job } => job,
             reply => panic!("wait returned {reply:?}"),
+        }
+    }
+
+    fn scan(&self, interface: Option<&str>) -> Vec<WifiScanResult> {
+        match self
+            .execute(
+                Command::WifiScan {
+                    interface: interface.map(str::to_owned),
+                    hidden_ssids: Vec::new(),
+                    dump: false,
+                },
+                30_000,
+            )
+            .expect("scan Wi-Fi")
+        {
+            ReplyPayload::WifiScan { results, .. } => results,
+            reply => panic!("scan returned {reply:?}"),
         }
     }
 
