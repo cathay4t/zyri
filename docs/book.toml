@@ -1,0 +1,9 @@
+[book]
+title = "Zyri Document"
+authors = ["Gris Ge"]
+description = "Zyri network management documentation"
+language = "en"
+src = "./"
+
+[rust]
+edition = "2024"

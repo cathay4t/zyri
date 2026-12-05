@@ -11,10 +11,6 @@
 - `wifi connect` has no PHY selector. With multiple Wi-Fi PHYs it creates the
   profile on the first Wi-Fi PHY in the observed snapshot.
 
-## Documentation
-
-- Use mdbook to create document. Mimic nipart document but keep English only.
-
 ## Event Rewrite Checklist
 
 - [ ] Replace the remaining per-domain mutexes with the single global state

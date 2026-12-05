@@ -5,7 +5,7 @@ FORMAT_PACKAGES = $(addprefix --package ,\
   zyri zyri-ipc zyri-netconf zyri-cli zyri-daemon)
 
 .PHONY: check fmt lint unit-test integ-test binary-layout dependencies deny \
-  benchmark soak packaging
+  benchmark soak packaging docs doc-serv
 
 check: fmt lint unit-test integ-test binary-layout dependencies deny
 
@@ -44,3 +44,9 @@ soak:
 	$(PYTHON) scripts/soak.py --duration $(SOAK_SECONDS) --apply
 
 packaging: binary-layout
+
+docs:
+	mdbook build docs
+
+doc-serv:
+	mdbook serve --open docs

@@ -1,0 +1,152 @@
+# Service Operations
+
+## Contents
+
+- [Service lifecycle](#service-lifecycle)
+- [Status and capabilities](#status-and-capabilities)
+- [Configuration and jobs](#configuration-and-jobs)
+- [Access control](#access-control)
+- [Persistence and recovery](#persistence-and-recovery)
+- [Boot activation](#boot-activation)
+- [Diagnostics](#diagnostics)
+
+Zyri runs as one daemon, `zyrid`, and one command-line client, `zyri`. This
+page covers service lifecycle, status inspection, jobs, access control, and
+recovery.
+
+## Service lifecycle
+
+The packaged service is `zyri.service`.
+
+```bash
+sudo systemctl enable --now zyri.service
+systemctl status zyri.service
+sudo systemctl restart zyri.service
+sudo systemctl stop zyri.service
+```
+
+The packaged unit starts `zyrid` after `network-pre.target` and
+`systemd-udevd.service`, and before `network.target`. Readiness is sent after
+the control socket, feature workers, and the initial network observation are
+available. A physical NIC that has not appeared yet does not block readiness.
+
+## Status and capabilities
+
+```bash
+zyri ping
+zyri status
+zyri status --fresh
+zyri capabilities
+```
+
+`zyri ping` checks only the control connection. `zyri status` reports daemon
+version, protocol version, uptime, configuration revision, queue health, jobs,
+persistence state, DHCP and IPv6 sessions, Wi-Fi state, resolver state, DNS
+cache state, and observation health.
+
+`zyri status --fresh` queries the kernel instead of using only the cached
+observation. `zyri capabilities` reports the compiled feature groups, interface
+types, and commands available to the connected user.
+
+Non-root status output is redacted. Only an authorized root client can request
+secret material with `zyri status --secrets`.
+
+## Configuration and jobs
+
+```bash
+sudo zyri apply host.yml
+zyri show --all
+zyri show -s
+zyri jobs
+zyri job status <job-id>
+zyri job status <job-id> --wait
+zyri cancel <job-id>
+```
+
+An apply is a complete desired document. It replaces the complete committed
+configuration, validates it, schedules a job, applies changes in dependency
+order, verifies the result, and commits or rolls back.
+
+`zyri apply` runs the mutation through a job. Use `zyri jobs` and
+`zyri job status` to inspect recent jobs. A client disconnect does not cancel
+an already running job.
+
+## Access control
+
+Read-only commands are available to non-root clients:
+
+```bash
+zyri ping
+zyri status
+zyri show
+zyri show --all
+zyri show -s
+zyri jobs
+zyri job status <job-id>
+zyri capabilities
+```
+
+Mutation requires root privileges:
+
+```bash
+sudo zyri apply host.yml
+sudo zyri wifi connect ExampleNetwork
+sudo zyri wifi off
+sudo zyri cancel <job-id>
+```
+
+Denied mutations return a typed permission error and do not change kernel or
+resolver state.
+
+## Persistence and recovery
+
+Zyri stores durable state under `/var/lib/zyri` and configuration under
+`/etc/zyri`. The default control socket is `/run/zyri/zyri.sock`.
+
+On restart, Zyri restores the saved configuration. A pending transaction found
+after a crash is either completed safely or rolled back. Corrupt or unreadable
+state files are quarantined and reported in status. The last known good
+configuration remains available when recovery falls back to it.
+
+The daemon can run in degraded recovery mode or fail-closed mode depending on
+the configured restore policy. Degraded mode keeps the control plane available
+with the last usable configuration.
+
+## Boot activation
+
+Saved profiles are activated according to `auto-connect`:
+
+- `true`: physical interfaces follow carrier state, virtual interfaces activate
+  at boot or apply time.
+- `false`: the profile is not activated by boot or link events.
+- `{wifi: SSID}` and `{wifi-not: SSID}`: Wi-Fi association controls activation.
+
+`zyri status` reports boot activation state for each saved profile, including
+interfaces that are waiting for udev, carrier, or a device to appear.
+
+## Diagnostics
+
+Useful checks:
+
+```bash
+zyri status --fresh
+zyri show --all
+zyri show -s
+zyri jobs
+ip link show
+ip address show
+ip route show
+ip rule show
+cat /etc/resolv.conf
+```
+
+Daemon lifecycle and transaction records are written as key-value lines on
+standard error, for example:
+
+```text
+zyrid event="apply_start" job_id="7" revision="12"
+zyrid event="apply_commit" job_id="7" revision="12"
+```
+
+The journal correlates apply records with the job and configuration revision
+without logging secret material.
