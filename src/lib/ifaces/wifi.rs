@@ -1,11 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use serde::{Deserialize, Serialize};
+use zyri_derive::{DebugHideSecrets, JsonDisplayHideSecrets};
 
 use super::BaseInterface;
 
 /// Wi-Fi physical interface.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    JsonDisplayHideSecrets,
+)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct WifiPhyInterface {
     #[serde(flatten)]
@@ -15,7 +25,16 @@ pub struct WifiPhyInterface {
 }
 
 /// Userspace-only Wi-Fi profile.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    JsonDisplayHideSecrets,
+)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct WifiCfgInterface {
     #[serde(flatten)]
@@ -49,7 +68,15 @@ pub enum WifiAuthType {
 }
 
 /// Wi-Fi details attached to one `wifi-phy` or `wifi-cfg` interface.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Clone,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    DebugHideSecrets,
+    JsonDisplayHideSecrets,
+)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct WifiNetworkConfig {
     #[serde(default)]
@@ -82,4 +109,31 @@ pub struct WifiNetworkConfig {
     pub signal_dbm: Option<i16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal_percent: Option<u8>,
+}
+
+impl WifiNetworkConfig {
+    /// Replaces the configured passphrase with the public redaction marker.
+    pub fn hide_secrets(&mut self) {
+        if self.password.is_some() {
+            self.password = Some(crate::HIDE_SECRET_STR.to_owned());
+        }
+    }
+}
+
+impl WifiPhyInterface {
+    /// Replaces the configured passphrase with the public redaction marker.
+    pub fn hide_secrets(&mut self) {
+        if let Some(wifi) = self.wifi.as_mut() {
+            wifi.hide_secrets();
+        }
+    }
+}
+
+impl WifiCfgInterface {
+    /// Replaces the configured passphrase with the public redaction marker.
+    pub fn hide_secrets(&mut self) {
+        if let Some(wifi) = self.wifi.as_mut() {
+            wifi.hide_secrets();
+        }
+    }
 }

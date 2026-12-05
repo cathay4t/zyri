@@ -634,6 +634,9 @@ fn merge_json(old: Value, new: Value) -> Value {
             }
             Value::Object(old)
         }
+        (old, new) if new.as_str().is_some_and(crate::is_hide_secret_str) => {
+            old
+        }
         (_, new) => new,
     }
 }

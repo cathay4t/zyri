@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use serde::{Deserialize, Serialize};
+use zyri_derive::JsonDisplayHideSecrets;
 
 use super::{
     BaseInterface, BondInterface, DummyInterface, EthernetInterface,
@@ -18,7 +19,9 @@ use crate::{
 };
 
 /// One kernel or userspace network interface.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonDisplayHideSecrets,
+)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum Interface {
     Loopback(LoopbackInterface),
@@ -532,8 +535,8 @@ impl Interface {
         Ok(())
     }
 
-    /// Replaces secret material with the redaction marker.
-    pub fn redact(&mut self) {
+    /// Replaces all secret material with the public redaction marker.
+    pub fn hide_secrets(&mut self) {
         match self {
             Self::WifiPhy(iface) => redact_wifi(&mut iface.wifi),
             Self::WifiCfg(iface) => redact_wifi(&mut iface.wifi),
@@ -560,6 +563,11 @@ impl Interface {
             }
             _ => {}
         }
+    }
+
+    /// Replaces secret material with the redaction marker.
+    pub fn redact(&mut self) {
+        self.hide_secrets();
     }
 }
 

@@ -3,6 +3,7 @@ resolver = "3"
 exclude = ["integ_tests"]
 members = [
   "src/cli",
+  "src/derive",
   "src/ipc",
   "src/schema",
   "src/daemon",
@@ -24,11 +25,13 @@ futures-util = "0.3"
 libc = "0.2"
 mozim = { version = "0.3.4", default-features = false }
 nix = { version = "0.32", features = ["net", "poll", "socket", "uio", "user"] }
+quote = "1.0"
 rmsd_yaml = "0.2"
 rtnetlink = { version = "0.24.0", git = "https://github.com/rust-netlink/rtnetlink.git" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 socket2 = { version = "0.6", features = ["all"] }
+syn = { version = "3.0", default-features = false, features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 udev = { version = "0.9.3", features = ["send"] }
 shuli-wifi = { version = "0.3.0", path = "../shuli/src/wifi", default-features = false }
@@ -37,6 +40,7 @@ nl-udev = { version = "0.1.0", path = "../netlink/nl-udev" }
 nl-wireguard = { version = "0.3.0", path = "../netlink/nl-wireguard", default-features = false, features = ["tokio_socket"] }
 
 zyri = { version = "0.1.0", path = "src/lib" }
+zyri-derive = { version = "0.1.0", path = "src/derive" }
 zyri-ipc = { version = "0.1.0", path = "src/ipc" }
 zyri-schema = { version = "0.1.0", path = "src/schema" }
 zyri-netconf = { version = "0.1.0", path = "src/netconf" }

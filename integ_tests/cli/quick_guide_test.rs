@@ -2,6 +2,7 @@
 
 use std::{
     fs,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command as ProcessCommand, Output},
     sync::{
@@ -196,6 +197,10 @@ dns-resolver:
                 .and_then(|dns| dns.config.as_ref())
                 .is_some()
         );
+
+        let saved_with_secrets =
+            zyri_state(&socket, &["show", "--show-secrets"]);
+        assert_eq!(saved_with_secrets.interfaces.len(), 2);
 
         let saved_iface = zyri_state(&socket, &["show", "qg0", "-s"]);
         assert_eq!(
@@ -413,6 +418,126 @@ interfaces:
     });
 }
 
+#[rstest]
+fn quick_guide_edit_updates_only_the_selected_profile(
+    netns: NetworkNamespace,
+    test_directory: TestDirectory,
+) {
+    netns.run("quick_guide_edit_updates_only_the_selected_profile", || {
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let _daemon =
+            RunningDaemon::start(&socket, &state_directory, &resolver);
+
+        let host = write_config(
+            directory,
+            "edit-host.yml",
+            r#"version: 1
+interfaces:
+- name: qgedit0
+  type: dummy
+  state: up
+  ipv4:
+    enabled: true
+    dhcp: false
+    address:
+    - ip: 192.0.2.30
+      prefix-length: 24
+- name: qgkeep0
+  type: dummy
+  state: up
+  ipv4:
+    enabled: true
+    dhcp: false
+    address:
+    - ip: 198.51.100.40
+      prefix-length: 24
+"#,
+        );
+        let job = zyri_apply(&socket, &[path(&host), "--timeout", "60s"]);
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+
+        let editor = directory.join("edit-qg0.sh");
+        fs::write(
+            &editor,
+            "#!/bin/sh\nsleep 6\nsed -i 's/192.0.2.30/192.0.2.31/' \"$1\"\n",
+        )
+        .expect("write editor script");
+        fs::set_permissions(&editor, fs::Permissions::from_mode(0o755))
+            .expect("make editor script executable");
+
+        let output =
+            zyri_edit_output(&socket, &["edit", "qgedit0"], Some(&editor));
+        assert!(
+            output.status.success(),
+            "zyri edit failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("Changes applied"),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+
+        let saved = zyri_state(&socket, &["show", "-s"]);
+        assert_eq!(
+            saved
+                .interfaces
+                .iter()
+                .find(|interface| interface.name() == "qgedit0")
+                .expect("edited profile")
+                .addresses()
+                .into_iter()
+                .map(|address| address.to_string())
+                .collect::<Vec<_>>(),
+            ["192.0.2.31/24"]
+        );
+        assert_eq!(
+            saved
+                .interfaces
+                .iter()
+                .find(|interface| interface.name() == "qgkeep0")
+                .expect("unselected profile")
+                .addresses()
+                .into_iter()
+                .map(|address| address.to_string())
+                .collect::<Vec<_>>(),
+            ["198.51.100.40/24"]
+        );
+        let unchanged = zyri_edit_output(
+            &socket,
+            &["edit", "qgedit0"],
+            Some(Path::new("true")),
+        );
+        assert!(
+            unchanged.status.success(),
+            "no-op edit failed: {}",
+            String::from_utf8_lossy(&unchanged.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&unchanged.stdout)
+                .contains("Nothing changed"),
+            "{}",
+            String::from_utf8_lossy(&unchanged.stdout)
+        );
+
+        let missing = zyri_edit_output(
+            &socket,
+            &["edit", "no-such-profile"],
+            Some(Path::new("true")),
+        );
+        assert!(!missing.status.success());
+        assert!(
+            String::from_utf8_lossy(&missing.stderr)
+                .contains("No interface or profile 'no-such-profile'"),
+            "{}",
+            String::from_utf8_lossy(&missing.stderr)
+        );
+    });
+}
+
 fn path(path: &Path) -> &str {
     path.to_str().expect("UTF-8 path")
 }
@@ -430,6 +555,24 @@ fn zyri_output(socket: &Path, arguments: &[&str]) -> Output {
         .args(arguments)
         .output()
         .expect("run zyri")
+}
+
+fn zyri_edit_output(
+    socket: &Path,
+    arguments: &[&str],
+    editor: Option<&Path>,
+) -> Output {
+    let mut command = ProcessCommand::new(Binary::Zyri.path());
+    command
+        .arg("--socket")
+        .arg(socket)
+        .args(arguments)
+        .env_remove("VISUAL");
+    match editor {
+        Some(editor) => command.env("EDITOR", editor),
+        None => command.env_remove("EDITOR"),
+    };
+    command.output().expect("run zyri edit")
 }
 
 fn zyri_state(socket: &Path, arguments: &[&str]) -> NetworkState {

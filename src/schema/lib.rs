@@ -10,7 +10,7 @@ mod encoding;
 
 pub use encoding::{from_yaml, to_yaml};
 pub use zyri::{
-    MergedInterface, MergedInterfaces, MergedNetworkState,
+    HIDE_SECRET_STR, MergedInterface, MergedInterfaces, MergedNetworkState,
     NETWORK_STATE_VERSION, NetworkAddressFamily, NetworkDnsCache,
     NetworkDnsClient, NetworkDnsDoh, NetworkDnsFallback, NetworkDnsGroup,
     NetworkDnsResolver, NetworkRoute, NetworkRouteRule, NetworkRouteRuleAction,

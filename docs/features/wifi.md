@@ -290,7 +290,9 @@ When omitted, any AP advertising the SSID may be selected.
 ### `password`: Pre-shared key
 
 The password or pre-shared key for WPA2-PSK or WPA3-PSK authentication. The
-value is redacted as `[redacted]` in ordinary status and query output.
+value is redacted as `<_hidden_>` in ordinary status and query output. Use
+`sudo zyri show --show-secrets` when the saved value must be reviewed
+explicitly.
 
 Omit the field for an open network. Do not use an empty string as a substitute
 for an open network.

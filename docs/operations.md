@@ -49,8 +49,9 @@ observation. `zyri capabilities` reports the compiled feature groups, interface
 types, and commands available to the connected user.
 
 Status and saved-config output are redacted by default. Only an authorized
-root client can request secret material with `zyri status --secrets` or
-`zyri show --saved --secrets`.
+root client can reveal saved profile secrets with `zyri show --show-secrets`.
+`zyri status --secrets` reveals only the persistence secret sentinel; it does
+not reveal profile passwords or keys.
 
 ## Configuration and jobs
 
@@ -58,6 +59,7 @@ root client can request secret material with `zyri status --secrets` or
 sudo zyri apply host.yml
 zyri show --all
 zyri show -s
+sudo zyri edit eth1
 zyri jobs
 zyri job status <job-id>
 zyri job status <job-id> --wait
@@ -92,6 +94,7 @@ Mutation requires root privileges:
 
 ```bash
 sudo zyri apply host.yml
+sudo zyri edit eth1
 sudo zyri wifi connect ExampleNetwork
 sudo zyri wifi off
 sudo zyri cancel <job-id>

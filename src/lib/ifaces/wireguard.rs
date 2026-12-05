@@ -3,14 +3,24 @@
 use std::net::{IpAddr, SocketAddr};
 
 use serde::{Deserialize, Deserializer, Serialize};
+use zyri_derive::{DebugHideSecrets, JsonDisplayHideSecrets};
 
 use super::BaseInterface;
 
 /// Redaction marker used for WireGuard secret values.
-pub const REDACTED_WIREGUARD_SECRET: &str = "<_hidden_>";
+pub const REDACTED_WIREGUARD_SECRET: &str = crate::HIDE_SECRET_STR;
 
 /// WireGuard interface.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    JsonDisplayHideSecrets,
+)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct WireguardInterface {
     #[serde(flatten)]
@@ -20,7 +30,16 @@ pub struct WireguardInterface {
 }
 
 /// WireGuard device and peer configuration.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Clone,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    DebugHideSecrets,
+    JsonDisplayHideSecrets,
+)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct WireguardConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -40,7 +59,15 @@ pub struct WireguardConfig {
 }
 
 /// One WireGuard peer in public schema form.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Clone,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    DebugHideSecrets,
+    JsonDisplayHideSecrets,
+)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct WireguardPeer {
     pub public_key: String,
@@ -75,6 +102,16 @@ pub struct WireguardIpAddress {
 }
 
 impl WireguardConfig {
+    /// Replaces WireGuard secret material with the public redaction marker.
+    pub fn hide_secrets(&mut self) {
+        if self.private_key.is_some() {
+            self.private_key = Some(crate::HIDE_SECRET_STR.to_owned());
+        }
+        for peer in self.peers.as_mut().into_iter().flatten() {
+            peer.hide_secrets();
+        }
+    }
+
     /// Removes query-only properties before applying or saving the state.
     pub fn clear_query_values(&mut self) {
         self.public_key = None;
@@ -85,6 +122,24 @@ impl WireguardConfig {
                 peer.tx_bytes = None;
                 peer.protocol_version = None;
             }
+        }
+    }
+}
+
+impl WireguardPeer {
+    /// Replaces the preshared key with the public redaction marker.
+    pub fn hide_secrets(&mut self) {
+        if self.preshared_key.is_some() {
+            self.preshared_key = Some(crate::HIDE_SECRET_STR.to_owned());
+        }
+    }
+}
+
+impl WireguardInterface {
+    /// Replaces WireGuard secret material with the public redaction marker.
+    pub fn hide_secrets(&mut self) {
+        if let Some(config) = self.wireguard.as_mut() {
+            config.hide_secrets();
         }
     }
 }
@@ -100,5 +155,5 @@ where
 }
 
 fn is_hidden_secret(value: &str) -> bool {
-    value == crate::REDACTED_WIFI_SECRET || value == REDACTED_WIREGUARD_SECRET
+    crate::is_hide_secret_str(value)
 }

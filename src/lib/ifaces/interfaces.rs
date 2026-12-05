@@ -1,15 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use serde::{Deserialize, Serialize};
+use zyri_derive::JsonDisplayHideSecrets;
 
 use super::{Interface, InterfaceType};
 
 /// Ordered collection of interfaces.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    JsonDisplayHideSecrets,
+)]
 #[serde(transparent)]
 pub struct Interfaces(Vec<Interface>);
 
 impl Interfaces {
+    /// Replaces all secret material with the public redaction marker.
+    pub fn hide_secrets(&mut self) {
+        for interface in self.iter_mut() {
+            interface.hide_secrets();
+        }
+    }
+
     /// Creates an empty collection.
     #[must_use]
     pub const fn new() -> Self {

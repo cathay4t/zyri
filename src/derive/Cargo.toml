@@ -1,0 +1,17 @@
+[package]
+name = "zyri-derive"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "zyri_derive"
+path = "lib.rs"
+proc-macro = true
+
+[dependencies]
+quote.workspace = true
+syn.workspace = true

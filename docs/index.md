@@ -108,9 +108,11 @@ zyri show eth1
 zyri show dns
 zyri show route
 zyri show -s
+sudo zyri show --show-secrets
 
 # Configuration
 sudo zyri apply <file.yml> [file2.yml ...]
+sudo zyri edit <profile-or-interface>
 
 # Wi-Fi
 zyri wifi

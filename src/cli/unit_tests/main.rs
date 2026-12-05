@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::ffi::OsString;
+use std::{ffi::OsString, os::unix::fs::PermissionsExt};
 
+use zyri::HIDE_SECRET_STR;
 use zyri_ipc::{Command, MAX_REQUEST_DEADLINE_MS};
+use zyri_schema::{NetworkState, from_yaml, network_state_to_yaml};
 
 use super::{
-    OutputMode, ShowQuery, ShowSection, ShowSelection, parse_args,
-    parse_duration_value,
+    DEFAULT_JOB_DEADLINE_MS, OutputMode, ShowQuery, ShowSection, ShowSelection,
+    create_edit_file, filter_edit_state, parse_args, parse_duration_value,
 };
 
 fn options(arguments: &[&str]) -> super::Options {
@@ -70,12 +72,28 @@ fn show_saved_accepts_short_and_legacy_flags() {
 
 #[test]
 fn show_saved_can_request_secret_material() {
-    let options = options(&["show", "--saved", "--secrets"]);
+    let legacy = options(&["show", "--saved", "--secrets"]);
     assert_eq!(
-        options.command,
+        legacy.command,
         Command::ShowConfig {
             include_secrets: true,
         }
+    );
+
+    let show_secrets = options(&["show", "--show-secrets"]);
+    assert_eq!(
+        show_secrets.command,
+        Command::ShowConfig {
+            include_secrets: true,
+        }
+    );
+    assert_eq!(
+        show_secrets.output_mode,
+        OutputMode::Show(ShowQuery {
+            saved: true,
+            all: false,
+            selection: ShowSelection::All,
+        })
     );
 }
 
@@ -126,6 +144,242 @@ fn show_parses_interface_and_section_selection() {
             selection: ShowSelection::Iface("eth1".to_owned()),
         })
     );
+}
+
+#[test]
+fn edit_requires_a_name_and_reads_redacted_saved_config() {
+    let options = options(&["edit", "eth1"]);
+    assert_eq!(
+        options.command,
+        Command::ShowConfig {
+            include_secrets: false,
+        }
+    );
+    assert_eq!(
+        options.output_mode,
+        OutputMode::Edit {
+            name: "eth1".to_owned(),
+            job_deadline_ms: DEFAULT_JOB_DEADLINE_MS,
+        }
+    );
+
+    let error = parse_args([OsString::from("edit")].into_iter())
+        .expect_err("edit without a name must fail");
+    assert!(error.to_string().contains("IFNAME_OR_PROFILE"), "{error}");
+}
+
+#[test]
+fn edit_filter_keeps_selected_interface_routes_and_rules() {
+    let state = from_yaml::<NetworkState>(
+        br#"version: 1
+interfaces:
+- name: eth0
+  type: dummy
+  state: up
+- name: eth1
+  type: dummy
+  state: up
+routes:
+  config:
+  - destination: 192.0.2.0/24
+    next-hop-interface: eth0
+  - destination: 198.51.100.0/24
+    next-hop-interface: eth1
+route-rules:
+  config:
+  - family: ipv4
+    iif: eth0
+    priority: 100
+    table-id: 100
+  - family: ipv4
+    iif: eth1
+    priority: 200
+    table-id: 200
+"#,
+    )
+    .expect("parse state");
+
+    let filtered = filter_edit_state(&state, "eth0").expect("filtered state");
+    assert_eq!(
+        filtered
+            .interfaces
+            .iter()
+            .map(|interface| interface.name())
+            .collect::<Vec<_>>(),
+        ["eth0"]
+    );
+    assert_eq!(
+        filtered
+            .routes
+            .config
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|route| route.destination.as_deref())
+            .collect::<Vec<_>>(),
+        ["192.0.2.0/24"]
+    );
+    assert_eq!(
+        filtered
+            .route_rules
+            .as_ref()
+            .and_then(|rules| rules.config.as_deref())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|rule| rule.iif.as_deref())
+            .collect::<Vec<_>>(),
+        ["eth0"]
+    );
+}
+
+#[test]
+fn edit_filter_matches_profile_name_and_rejects_missing_names() {
+    let state = from_yaml::<NetworkState>(
+        br#"version: 1
+interfaces:
+- name: eth0
+  type: dummy
+  state: up
+  profile-name: office
+"#,
+    )
+    .expect("parse state");
+
+    let filtered =
+        filter_edit_state(&state, "office").expect("profile should match");
+    assert_eq!(filtered.interfaces.len(), 1);
+    assert_eq!(filtered.interfaces.iter().next().unwrap().name(), "eth0");
+
+    let error = filter_edit_state(&state, "missing")
+        .expect_err("missing profile must fail");
+    assert!(
+        error
+            .to_string()
+            .contains("No interface or profile 'missing' found in saved state"),
+        "{error}"
+    );
+}
+
+#[test]
+fn edit_filter_includes_wifi_profiles_for_a_phy() {
+    let state = from_yaml::<NetworkState>(
+        br#"version: 1
+interfaces:
+- name: wlan0
+  type: wifi-phy
+  state: up
+- name: HomeWiFi
+  type: wifi-cfg
+  state: up
+  wifi:
+    ssid: Home
+    base-iface: wlan0
+- name: GuestWiFi
+  type: wifi-cfg
+  state: up
+  wifi:
+    ssid: Guest
+    base-iface: wlan1
+- name: AnyWiFi
+  type: wifi-cfg
+  state: up
+  wifi:
+    ssid: Any
+"#,
+    )
+    .expect("parse state");
+
+    let filtered = filter_edit_state(&state, "wlan0").expect("filtered state");
+    assert_eq!(
+        filtered
+            .interfaces
+            .iter()
+            .map(|interface| interface.name())
+            .collect::<Vec<_>>(),
+        ["wlan0", "HomeWiFi", "AnyWiFi"]
+    );
+}
+
+#[test]
+fn edit_yaml_never_contains_a_saved_wifi_password() {
+    let secret = "correct horse battery staple";
+    let state = from_yaml::<NetworkState>(
+        format!(
+            r#"version: 1
+interfaces:
+- name: HomeWiFi
+  type: wifi-cfg
+  state: up
+  wifi:
+    ssid: Home
+    password: {secret}
+"#
+        )
+        .as_bytes(),
+    )
+    .expect("parse state");
+    let edit_state = filter_edit_state(&state, "HomeWiFi")
+        .expect("filtered state")
+        .redacted();
+    let yaml =
+        network_state_to_yaml(&edit_state).expect("serialize edit state");
+
+    assert!(!yaml.contains(secret), "{yaml}");
+    assert!(yaml.contains(HIDE_SECRET_STR), "{yaml}");
+}
+
+#[test]
+fn edit_filter_falls_back_to_wifi_profiles_bound_to_a_phy() {
+    let state = from_yaml::<NetworkState>(
+        br#"version: 1
+interfaces:
+- name: HomeWiFi
+  type: wifi-cfg
+  state: up
+  wifi:
+    ssid: Home
+    base-iface: wlan0
+routes:
+  config:
+  - destination: 192.0.2.0/24
+    next-hop-interface: wlan0
+"#,
+    )
+    .expect("parse state");
+
+    let filtered = filter_edit_state(&state, "wlan0").expect("filtered state");
+    assert_eq!(
+        filtered
+            .interfaces
+            .iter()
+            .map(|interface| interface.name())
+            .collect::<Vec<_>>(),
+        ["HomeWiFi"]
+    );
+    assert_eq!(
+        filtered
+            .routes
+            .config
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|route| route.destination.as_deref())
+            .collect::<Vec<_>>(),
+        ["192.0.2.0/24"]
+    );
+}
+
+#[test]
+fn edit_temp_file_is_owner_only() {
+    let path = create_edit_file("version: 1\ninterfaces: []\n")
+        .expect("create edit file");
+    let mode = std::fs::metadata(&path)
+        .expect("edit file metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    std::fs::remove_file(path).expect("remove edit file");
+    assert_eq!(mode, 0o600);
 }
 
 #[test]

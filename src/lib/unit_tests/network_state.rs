@@ -3,9 +3,61 @@
 use serde_json::json;
 
 use crate::{
-    InterfaceIdentifier, LinkId, LinkIncarnation, NetworkNamespaceId,
-    NetworkState, ObservedLink, ObservedSnapshot, WifiPhyObservation,
+    HIDE_SECRET_STR, Interface, InterfaceIdentifier, LinkId, LinkIncarnation,
+    NetworkNamespaceId, NetworkState, ObservedLink, ObservedSnapshot,
+    WifiPhyObservation, merge_network_states,
 };
+
+fn wifi_password(state: &NetworkState) -> Option<&str> {
+    state
+        .interfaces
+        .iter()
+        .find_map(|interface| match interface {
+            Interface::WifiPhy(interface) => interface.wifi.as_ref(),
+            Interface::WifiCfg(interface) => interface.wifi.as_ref(),
+            _ => None,
+        })
+        .and_then(|wifi| wifi.password.as_deref())
+}
+
+fn wifi_state(password: &str) -> NetworkState {
+    serde_json::from_value(json!({
+        "version": 1,
+        "interfaces": [{
+            "name": "wlan0",
+            "type": "wifi-phy",
+            "state": "up",
+            "wifi": {
+                "ssid": "Home",
+                "password": password
+            }
+        }]
+    }))
+    .expect("Wi-Fi state")
+}
+
+#[test]
+fn wifi_password_is_hidden_from_formatting_and_public_yaml() {
+    let secret = "correct horse battery staple";
+    let state = wifi_state(secret);
+    let redacted_yaml =
+        crate::network_state_to_yaml(&state.redacted()).expect("redacted YAML");
+
+    for output in [format!("{state:?}"), format!("{state}"), redacted_yaml] {
+        assert!(!output.contains(secret), "{output}");
+        assert!(output.contains(HIDE_SECRET_STR), "{output}");
+    }
+}
+
+#[test]
+fn hidden_wifi_password_preserves_the_saved_secret_when_merged() {
+    let secret = "correct horse battery staple";
+    let saved = wifi_state(secret);
+    let edited = wifi_state(HIDE_SECRET_STR);
+    let merged = merge_network_states(saved, edited).expect("merge state");
+
+    assert_eq!(wifi_password(&merged), Some(secret));
+}
 
 fn snapshot_with_wifi(interface: &str) -> ObservedSnapshot {
     let namespace = NetworkNamespaceId::new(1, 2);

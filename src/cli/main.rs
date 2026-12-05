@@ -3,11 +3,14 @@
 #![forbid(unsafe_code)]
 
 use std::{
+    ffi::OsString,
     fs,
     io::{self, IsTerminal, Write},
-    path::PathBuf,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
     process::ExitCode,
-    time::{Duration, Instant},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use zyri::{Error, ErrorCode, Retryability};
@@ -23,6 +26,8 @@ use zyri_schema::{
 
 const DEFAULT_JOB_DEADLINE_MS: u64 = 30_000;
 const DEFAULT_WIFI_CONNECT_DEADLINE_MS: u64 = 120_000;
+
+static EDIT_TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn main() -> ExitCode {
     match run() {
@@ -54,12 +59,13 @@ fn run() -> Result<(), Error> {
         output_mode,
     } = options;
     let mut client = Client::connect(&socket)?;
-    let mut payload = match command {
+    let payload_result = match command {
         Command::WaitForJob { job_id } => {
-            wait_for_job(&mut client, job_id, deadline_ms)?
+            wait_for_job(&mut client, job_id, deadline_ms)
         }
-        command => client.execute(command, deadline_ms)?,
+        command => client.execute(command, deadline_ms),
     };
+    let mut payload = payload_result?;
     if let Some(wait_deadline_ms) = wait_after_start {
         match &payload {
             ReplyPayload::Job { job } if !job.state.is_terminal() => {
@@ -105,6 +111,17 @@ fn run() -> Result<(), Error> {
             }
             Ok(())
         }
+        OutputMode::Edit {
+            name,
+            job_deadline_ms,
+        } => render_edit(
+            &name,
+            &mut client,
+            &socket,
+            payload,
+            deadline_ms,
+            job_deadline_ms,
+        ),
         OutputMode::WifiScan { yaml } => {
             let ReplyPayload::WifiScan {
                 results,
@@ -172,6 +189,7 @@ enum OutputMode {
     Json,
     Show(ShowQuery),
     Apply { wait: bool },
+    Edit { name: String, job_deadline_ms: u64 },
     WifiScan { yaml: bool },
     WifiControl,
     WifiConnect,
@@ -300,8 +318,9 @@ fn parse_args(
                     None => ShowSelection::All,
                 }
             };
-            let saved = matches.get_flag("saved");
-            let include_secrets = matches.get_flag("secrets");
+            let show_secrets = matches.get_flag("show-secrets");
+            let saved = matches.get_flag("saved") || show_secrets;
+            let include_secrets = matches.get_flag("secrets") || show_secrets;
             output_mode = OutputMode::Show(ShowQuery {
                 saved,
                 all: matches.get_flag("all"),
@@ -311,6 +330,19 @@ fn parse_args(
                 Command::ShowConfig { include_secrets }
             } else {
                 Command::ShowRunning
+            }
+        }
+        "edit" => {
+            let name = matches
+                .get_one::<String>("ifname-or-profile")
+                .expect("clap requires interface or profile name")
+                .clone();
+            output_mode = OutputMode::Edit {
+                name,
+                job_deadline_ms: DEFAULT_JOB_DEADLINE_MS,
+            };
+            Command::ShowConfig {
+                include_secrets: false,
             }
         }
         "wifi" => match matches.subcommand() {
@@ -527,6 +559,17 @@ fn cli() -> clap::Command {
                 ),
         )
         .subcommand(
+            clap::Command::new("edit")
+                .about("Edit a saved interface or profile and apply it")
+                .arg(
+                    clap::Arg::new("ifname-or-profile")
+                        .value_name("IFNAME_OR_PROFILE")
+                        .index(1)
+                        .required(true)
+                        .help("Saved interface or profile name"),
+                ),
+        )
+        .subcommand(
             clap::Command::new("show")
                 .visible_alias("s")
                 .about("Show network state")
@@ -579,8 +622,20 @@ fn cli() -> clap::Command {
                         .long("secrets")
                         .action(clap::ArgAction::SetTrue)
                         .requires("saved")
+                        .hide(true)
                         .help(
                             "Include authorized secret material with --saved",
+                        ),
+                )
+                .arg(
+                    clap::Arg::new("show-secrets")
+                        .long("show-secrets")
+                        .action(clap::ArgAction::SetTrue)
+                        .conflicts_with("all")
+                        .conflicts_with("running")
+                        .help(
+                            "Show saved configuration with authorized secret \
+                             material",
                         ),
                 ),
         )
@@ -595,6 +650,300 @@ fn cli() -> clap::Command {
                         .help("Job identifier"),
                 ),
         )
+}
+
+fn render_edit(
+    name: &str,
+    client: &mut Client,
+    socket: &Path,
+    payload: ReplyPayload,
+    deadline_ms: u64,
+    job_deadline_ms: u64,
+) -> Result<(), Error> {
+    let saved_state = desired_state(payload)?;
+    let status = client.execute(
+        Command::Status {
+            include_secrets: false,
+            fresh: false,
+        },
+        deadline_ms,
+    )?;
+    let ReplyPayload::Status { status } = status else {
+        return Err(invalid_argument(
+            "daemon returned an unexpected status reply",
+        ));
+    };
+    if !status.access.privileged {
+        return Err(invalid_argument("zyri edit requires root permission"));
+    }
+
+    let edit_state = filter_edit_state(&saved_state, name)?.redacted();
+    let original_yaml = network_state_to_yaml(&edit_state)?;
+    let edit_path = create_edit_file(&original_yaml)?;
+    let editor = select_editor();
+    let editor_name = editor.to_string_lossy();
+
+    let status = std::process::Command::new(&editor)
+        .arg(&edit_path)
+        .status()
+        .map_err(|error| {
+            preserve_edit_file(
+                &edit_path,
+                &format!("Failed to launch editor '{editor_name}'"),
+                &error,
+            );
+            Error::from_io(format!("launch editor '{editor_name}'"), &error)
+        })?;
+    if !status.success() {
+        std::fs::remove_file(&edit_path).ok();
+        return Err(invalid_argument(format!(
+            "Editor '{editor_name}' exited with error"
+        )));
+    }
+
+    let edited_content = fs::read_to_string(&edit_path).map_err(|error| {
+        preserve_edit_file(
+            &edit_path,
+            "Failed to read edited configuration",
+            &error,
+        );
+        Error::from_io("read edited configuration", &error)
+    })?;
+    if edited_content.trim().is_empty() {
+        std::fs::remove_file(&edit_path).ok();
+        println!("Nothing changed");
+        return Ok(());
+    }
+
+    let edited_state =
+        match from_yaml::<NetworkState>(edited_content.as_bytes()) {
+            Ok(state) => state,
+            Err(error) => {
+                eprintln!("Failed to parse YAML: {error}");
+                eprintln!(
+                    "Your edited configuration is preserved at: {}",
+                    edit_path.display()
+                );
+                return Err(invalid_argument(format!(
+                    "invalid edited YAML: {error}"
+                )));
+            }
+        };
+    if edited_state == edit_state || edited_state.is_empty() {
+        std::fs::remove_file(&edit_path).ok();
+        println!("Nothing changed");
+        return Ok(());
+    }
+
+    let configuration_yaml = match network_state_to_yaml(&edited_state) {
+        Ok(yaml) => yaml,
+        Err(error) => {
+            preserve_edit_file(
+                &edit_path,
+                "Failed to serialize edited state",
+                &error,
+            );
+            return Err(error);
+        }
+    };
+    // The daemon closes idle control connections. Editing can take longer
+    // than that timeout, so reconnect before submitting the apply request.
+    let mut apply_client = Client::connect(socket).inspect_err(|error| {
+        preserve_edit_file(&edit_path, "Failed to reconnect to zyri", error);
+    })?;
+    let reply = apply_client
+        .execute(
+            Command::Apply {
+                configuration_yaml,
+                job_deadline_ms,
+                options: ApplyOptions::default(),
+            },
+            deadline_ms,
+        )
+        .inspect_err(|error| {
+            preserve_edit_file(
+                &edit_path,
+                "Failed to apply network state",
+                error,
+            );
+        })?;
+    let ReplyPayload::Job { job } = reply else {
+        std::fs::remove_file(&edit_path).ok();
+        return Err(invalid_argument(
+            "daemon returned an unexpected apply reply",
+        ));
+    };
+    let job = if job.state.is_terminal() {
+        job
+    } else {
+        let reply =
+            match wait_for_job(&mut apply_client, job.id, job_deadline_ms) {
+                Ok(reply) => reply,
+                Err(error) => {
+                    preserve_edit_file(
+                        &edit_path,
+                        "Failed to wait for apply job",
+                        &error,
+                    );
+                    return Err(error);
+                }
+            };
+        let ReplyPayload::Job { job } = reply else {
+            std::fs::remove_file(&edit_path).ok();
+            return Err(invalid_argument(
+                "daemon returned an unexpected wait reply",
+            ));
+        };
+        job
+    };
+    if job.state != JobState::Succeeded {
+        let error = job.error.unwrap_or_else(|| {
+            Error::new(
+                ErrorCode::Internal,
+                format!("apply job ended in state {:?}", job.state),
+                Retryability::AfterExternalChange,
+            )
+        });
+        preserve_edit_file(&edit_path, "Failed to apply network state", &error);
+        return Err(error);
+    }
+
+    std::fs::remove_file(&edit_path).ok();
+    println!("Changes applied");
+    Ok(())
+}
+
+fn filter_edit_state(
+    state: &NetworkState,
+    name: &str,
+) -> Result<NetworkState, Error> {
+    let mut interfaces = state
+        .interfaces
+        .iter()
+        .filter(|interface| interface_matches(interface, name))
+        .cloned()
+        .collect::<Vec<_>>();
+    if interfaces.is_empty() {
+        interfaces = state
+            .interfaces
+            .iter()
+            .filter(|interface| wifi_cfg_base_iface(interface) == Some(name))
+            .cloned()
+            .collect::<Vec<_>>();
+        if interfaces.is_empty() {
+            return Err(invalid_argument(format!(
+                "No interface or profile '{name}' found in saved state"
+            )));
+        }
+        return Ok(filter_state_with_interfaces(state, interfaces, &[name]));
+    }
+
+    let wifi_phys = interfaces
+        .iter()
+        .filter(|interface| matches!(interface, NetworkInterface::WifiPhy(_)))
+        .cloned()
+        .collect::<Vec<_>>();
+    if !wifi_phys.is_empty() {
+        for wifi_cfg in state.interfaces.iter().filter(|interface| {
+            matches!(interface, NetworkInterface::WifiCfg(_))
+        }) {
+            if wifi_phys
+                .iter()
+                .any(|phy| wifi_cfg_applies_to_iface(wifi_cfg, phy))
+                && !interfaces.contains(wifi_cfg)
+            {
+                interfaces.push(wifi_cfg.clone());
+            }
+        }
+    }
+
+    Ok(filter_state_with_interfaces(state, interfaces, &[name]))
+}
+
+fn wifi_cfg_base_iface(interface: &NetworkInterface) -> Option<&str> {
+    let NetworkInterface::WifiCfg(wifi_cfg) = interface else {
+        return None;
+    };
+    wifi_cfg
+        .wifi
+        .as_ref()
+        .and_then(|wifi| wifi.base_iface.as_deref())
+        .filter(|base_iface| !base_iface.is_empty())
+}
+
+fn wifi_cfg_applies_to_iface(
+    wifi_cfg: &NetworkInterface,
+    phy_iface: &NetworkInterface,
+) -> bool {
+    let Some(base_iface) = wifi_cfg_base_iface(wifi_cfg) else {
+        return matches!(wifi_cfg, NetworkInterface::WifiCfg(_));
+    };
+    base_iface == phy_iface.name()
+        || base_iface == phy_iface.base().kernel_iface_name
+        || phy_iface.base().profile_name.as_deref() == Some(base_iface)
+        || phy_iface.profile_id() == base_iface
+}
+
+fn create_edit_file(content: &str) -> Result<PathBuf, Error> {
+    for _ in 0..128 {
+        let counter = EDIT_TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "zyri-edit-{}-{timestamp}-{counter}.yml",
+            std::process::id()
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(content.as_bytes()) {
+                    std::fs::remove_file(&path).ok();
+                    return Err(Error::from_io(
+                        "write temporary edit configuration",
+                        &error,
+                    ));
+                }
+                return Ok(path);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(Error::from_io(
+                    "create temporary edit configuration",
+                    &error,
+                ));
+            }
+        }
+    }
+    Err(invalid_argument(
+        "failed to create a unique temporary edit configuration",
+    ))
+}
+
+fn select_editor() -> OsString {
+    ["VISUAL", "EDITOR"]
+        .into_iter()
+        .find_map(|name| {
+            std::env::var_os(name).filter(|value| !value.is_empty())
+        })
+        .unwrap_or_else(|| OsString::from("vim"))
+}
+
+fn preserve_edit_file(
+    path: &std::path::Path,
+    message: &str,
+    error: &dyn std::fmt::Display,
+) {
+    eprintln!("{message}: {error}");
+    eprintln!(
+        "Your edited configuration is preserved at: {}",
+        path.display()
+    );
 }
 
 fn wifi_command() -> clap::Command {
@@ -765,6 +1114,14 @@ fn filter_state(state: &NetworkState, name: &str) -> NetworkState {
         .filter(|interface| interface_matches(interface, name))
         .cloned()
         .collect::<Vec<_>>();
+    filter_state_with_interfaces(state, interfaces, &[name])
+}
+
+fn filter_state_with_interfaces(
+    state: &NetworkState,
+    interfaces: Vec<NetworkInterface>,
+    extra_names: &[&str],
+) -> NetworkState {
     let names = interfaces
         .iter()
         .flat_map(|interface| {
@@ -776,18 +1133,20 @@ fn filter_state(state: &NetworkState, name: &str) -> NetworkState {
             ]
         })
         .flatten()
+        .chain(extra_names.iter().map(|name| (*name).to_owned()))
         .collect::<std::collections::BTreeSet<_>>();
     let route_matches = |route: &NetworkRoute| {
-        route.next_hop_interface.as_deref().is_some_and(|next_hop| {
-            next_hop == name || names.contains(next_hop)
-        })
+        route
+            .next_hop_interface
+            .as_deref()
+            .is_some_and(|next_hop| names.contains(next_hop))
     };
     let mut routes = state.routes.clone();
     routes.running = filter_routes(routes.running, &route_matches);
     routes.config = filter_routes(routes.config, &route_matches);
 
     let route_rules = state.route_rules.as_ref().and_then(|rules| {
-        filter_rules(rules.config.as_deref(), name, &names).map(|config| {
+        filter_rules(rules.config.as_deref(), &names).map(|config| {
             NetworkRouteRules {
                 config: Some(config),
             }
@@ -817,15 +1176,12 @@ fn filter_routes(
 
 fn filter_rules(
     rules: Option<&[NetworkRouteRule]>,
-    name: &str,
     names: &std::collections::BTreeSet<String>,
 ) -> Option<Vec<NetworkRouteRule>> {
     let rules = rules?
         .iter()
         .filter(|rule| {
-            rule.iif
-                .as_deref()
-                .is_some_and(|iif| iif == name || names.contains(iif))
+            rule.iif.as_deref().is_some_and(|iif| names.contains(iif))
         })
         .cloned()
         .collect::<Vec<_>>();

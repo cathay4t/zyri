@@ -425,7 +425,7 @@ fn macsec_configuration_is_validated_and_redacted() {
     let redacted = state.redacted();
     let encoded = serde_json::to_string(&redacted).expect("serialize");
     assert!(!encoded.contains(&cak));
-    assert!(encoded.contains("[redacted]"));
+    assert!(encoded.contains(crate::HIDE_SECRET_STR));
 
     let mut invalid = state;
     let Interface::Macsec(macsec) =

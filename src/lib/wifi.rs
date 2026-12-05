@@ -10,7 +10,7 @@ use crate::{Error, ErrorCode, Retryability, parse_mac_address};
 pub const WIFI_DEFAULT_ROAM_THRESHOLD_DBM: i32 = -70;
 
 /// Marker used when a Wi-Fi credential is intentionally omitted from a reply.
-pub const REDACTED_WIFI_SECRET: &str = "[redacted]";
+pub const REDACTED_WIFI_SECRET: &str = crate::HIDE_SECRET_STR;
 
 const MAX_WIFI_NETWORKS: usize = 64;
 const MAX_SSID_BYTES: usize = 32;

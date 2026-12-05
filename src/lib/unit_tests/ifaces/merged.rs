@@ -182,6 +182,37 @@ fn save_only_interface_has_no_apply_or_verify_view() {
 }
 
 #[test]
+fn hidden_wifi_password_preserves_saved_for_save_value() {
+    let saved = serde_json::from_value(serde_json::json!({
+        "name": "wlan0",
+        "type": "wifi-phy",
+        "state": "up",
+        "wifi": {
+            "ssid": "Home",
+            "password": "correct horse battery staple"
+        }
+    }))
+    .expect("saved Wi-Fi interface");
+    let desired = serde_json::from_value(serde_json::json!({
+        "name": "wlan0",
+        "type": "wifi-phy",
+        "state": "up",
+        "wifi": {
+            "ssid": "Home",
+            "password": crate::HIDE_SECRET_STR
+        }
+    }))
+    .expect("desired Wi-Fi interface");
+    let merged = crate::MergedInterface::new(Some(desired), None, Some(saved))
+        .expect("merged interface");
+    let for_save = merged.for_save.expect("for_save interface");
+    assert_eq!(
+        for_save.wifi().and_then(|wifi| wifi.password.as_deref()),
+        Some("correct horse battery staple")
+    );
+}
+
+#[test]
 fn changed_mtu_keeps_full_ip_config_in_for_apply() {
     let mut desired = desired();
     let mut current = desired.clone();

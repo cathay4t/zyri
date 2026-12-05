@@ -6,6 +6,7 @@
 - [Show full running state](#show-full-running-state)
 - [Show one interface or section](#show-one-interface-or-section)
 - [Show saved state](#show-saved-state)
+- [Edit a saved interface or profile](#edit-a-saved-interface-or-profile)
 - [Apply desired state](#apply-desired-state)
   - [Verification and rollback](#verification-and-rollback)
 
@@ -68,10 +69,41 @@ zyri show eth1 -s
 
 # Show only the saved DNS configuration
 zyri show dns -s
+
+# Explicitly reveal saved secret material (root only)
+sudo zyri show --show-secrets
 ```
 
 `-s` selects the durable saved configuration. Without `-s`, `zyri show` reads
 current running state, subject to the brief-output limitation described above.
+`--show-secrets` implies `--saved` and requires root authorization.
+
+## Edit a saved interface or profile
+
+```bash
+sudo zyri edit eth1
+sudo zyri edit office-wifi
+```
+
+`zyri edit` loads the selected saved interface or profile into `$VISUAL`,
+`$EDITOR`, or `vim` when neither variable is set. The temporary YAML file is
+created with owner-only permissions. Secret values are always replaced by
+`<_hidden_>`; they are never written to the editor file. After the editor
+exits successfully, the edited document is applied. Leaving `<_hidden_>` in
+place preserves the saved secret. If the document is unchanged, Zyri prints
+`Nothing changed` and does not start an apply.
+
+The selection accepts the interface name, kernel interface name, or saved
+profile name. Editing a Wi-Fi PHY also includes the `wifi-cfg` profiles bound
+to that PHY. Routes and route rules associated with the selected profile are
+included in the editable document.
+
+Edit is a partial apply. To remove an interface, route, or route rule, set its
+`state` to `absent`; deleting the entry from the edited file without `absent`
+preserves the saved resource. The command requires root privileges. If YAML
+parsing or apply fails, the edited file is preserved and its path is printed.
+Use `sudo zyri show --show-secrets` only when the secret values must be
+reviewed explicitly.
 
 ## Apply desired state
 

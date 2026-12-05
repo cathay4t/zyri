@@ -4,10 +4,11 @@ use std::{env, path::PathBuf, process::Command};
 
 use serde_json::Value;
 
-const PACKAGES: [&str; 6] = [
+const PACKAGES: [&str; 7] = [
     "zyri",
     "zyri-cli",
     "zyri-daemon",
+    "zyri-derive",
     "zyri-ipc",
     "zyri-netconf",
     "zyri-schema",

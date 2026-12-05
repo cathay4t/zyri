@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 //! Shared network state, errors, and pure planning for Zyri.
 
+pub use zyri_derive::{DebugHideSecrets, JsonDisplay, JsonDisplayHideSecrets};
+
 mod contract_version;
 mod dhcp;
 mod dns;
@@ -93,6 +95,13 @@ pub use wifi::{
     WifiLinkState, WifiObserved, WifiProfile, WifiRfkillState, WifiSecurity,
     wifi_network_key,
 };
+
+/// Marker used in public output in place of secret material.
+pub const HIDE_SECRET_STR: &str = "<_hidden_>";
+
+pub(crate) fn is_hide_secret_str(value: &str) -> bool {
+    value == HIDE_SECRET_STR || value == "[redacted]"
+}
 
 #[cfg(test)]
 #[path = "unit_tests/lib.rs"]

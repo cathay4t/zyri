@@ -146,7 +146,7 @@ does not advertise a supported offload mode.
   connected. Zyri must not report the link as healthy in that case.
 - MKA key rotation updates the secure association without exposing keys in
   ordinary status output.
-- Only an authorized root client can request secret material with
-  `zyri status --secrets`.
+- Only an authorized root client can reveal saved MACsec keys with
+  `zyri show --show-secrets`.
 - Removing the MACsec profile removes the protected link while leaving the
   parent interface in place.

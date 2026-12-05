@@ -8,6 +8,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use zyri_derive::JsonDisplayHideSecrets;
 
 use crate::{
     BaseInterface, BondConfig, BridgeConfig, BridgePort, DnsCacheDesired,
@@ -39,7 +40,9 @@ pub struct WifiLinkView<'a> {
 }
 
 /// Public version 1 network-state document.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonDisplayHideSecrets,
+)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkState {
     #[serde(default = "network_state_version")]
@@ -75,6 +78,9 @@ impl Default for NetworkState {
 }
 
 impl NetworkState {
+    /// Marker used in public output in place of secret material.
+    pub const HIDE_SECRET_STR: &'static str = crate::HIDE_SECRET_STR;
+
     /// Creates an empty current-version network state.
     #[must_use]
     pub const fn empty() -> Self {
@@ -619,10 +625,13 @@ impl NetworkState {
     #[must_use]
     pub fn redacted(&self) -> Self {
         let mut state = self.clone();
-        for interface in state.interfaces.iter_mut() {
-            interface.redact();
-        }
+        state.hide_secrets();
         state
+    }
+
+    /// Replaces all secret material with the public redaction marker.
+    pub fn hide_secrets(&mut self) {
+        self.interfaces.hide_secrets();
     }
 
     /// Removes secrets from this state and returns a state containing only the
@@ -1687,6 +1696,9 @@ fn merge_json(
                 old.insert(key, merged);
             }
             serde_json::Value::Object(old)
+        }
+        (old, new) if new.as_str().is_some_and(crate::is_hide_secret_str) => {
+            old
         }
         (_, new) => new,
     }

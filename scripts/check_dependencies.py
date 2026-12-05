@@ -49,6 +49,7 @@ CLI_ALLOWED_PACKAGES = {
     "unicode-ident",
     "zmij",
     "zyri",
+    "zyri-derive",
     "zyri-ipc",
     "zyri-schema",
 }

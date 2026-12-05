@@ -149,7 +149,8 @@ route-rules:
   except for MAC-address matching, which is case-insensitive.
 - Secret values are shown as `<_hidden_>` in ordinary status and saved-config
   output. Only an authorized root client may request secret material with
-  `zyri status --secrets` or `zyri show --saved --secrets`.
+  `zyri show --show-secrets`. The legacy `zyri show --saved --secrets` form is
+  still accepted.
 
 ## Apply semantics
 
