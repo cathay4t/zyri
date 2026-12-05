@@ -667,6 +667,50 @@ impl NetworkState {
         Ok(())
     }
 
+    /// Fills omitted WireGuard values from the saved configuration.
+    pub fn inherit_wireguard_saved_values(&mut self, saved: &Self) {
+        for interface in self.interfaces.iter_mut() {
+            let Interface::Wireguard(desired) = interface else {
+                continue;
+            };
+            let Some(desired_config) = desired.wireguard.as_mut() else {
+                continue;
+            };
+            let Some(Interface::Wireguard(saved)) =
+                saved.profile(desired.base.profile_id())
+            else {
+                continue;
+            };
+            let Some(saved_config) = saved.wireguard.as_ref() else {
+                continue;
+            };
+            if desired_config.private_key.is_none() {
+                desired_config.private_key = saved_config.private_key.clone();
+            }
+            if desired_config.peers.is_none() {
+                desired_config.peers = saved_config.peers.clone();
+            }
+            let Some(desired_peers) = desired_config.peers.as_mut() else {
+                continue;
+            };
+            for desired_peer in desired_peers {
+                if desired_peer.preshared_key.is_some() {
+                    continue;
+                }
+                if let Some(saved_peer) =
+                    saved_config.peers.as_ref().and_then(|peers| {
+                        peers.iter().find(|saved_peer| {
+                            saved_peer.public_key == desired_peer.public_key
+                        })
+                    })
+                {
+                    desired_peer.preshared_key =
+                        saved_peer.preshared_key.clone();
+                }
+            }
+        }
+    }
+
     /// Validates all schema-level and cross-resource constraints.
     pub fn validate(&self) -> Result<(), Error> {
         if self.version != NETWORK_STATE_VERSION {

@@ -951,6 +951,11 @@ impl ConfigurationService {
             .fresh(context.deadline())
             .map_err(|error| with_job(error, context.id()))?;
         let (base_revision, previous) = self.show();
+        let mut resolved_desired = desired.clone();
+        if let Some(previous) = previous.as_ref() {
+            resolved_desired.inherit_wireguard_saved_values(previous);
+        }
+        let desired = &resolved_desired;
         let job_id = context.id().to_string();
         let base_revision_text = base_revision.to_string();
         crate::logging::event(

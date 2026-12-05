@@ -454,8 +454,11 @@ fn wireguard_config_matches(
     else {
         return false;
     };
-    desired_key == previous_key
-        && desired_port == previous_port
+    (match (desired_key, previous_key) {
+        (None, _) => true,
+        (Some(desired), Some(previous)) => desired == previous,
+        (Some(_), None) => false,
+    }) && desired_port == previous_port
         && desired_mark == previous_mark
         && match (desired_peers, previous_peers) {
             (None, _) => true,

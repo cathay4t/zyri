@@ -370,13 +370,8 @@ impl Interface {
                 let private_key = config
                     .private_key
                     .clone()
-                    .ok_or_else(|| {
-                        invalid(format!(
-                            "WireGuard interface {:?} has no private-key",
-                            iface.base.name
-                        ))
-                    })
-                    .and_then(WireguardSecret::new)?;
+                    .map(WireguardSecret::new)
+                    .transpose()?;
                 let peers = config
                     .peers
                     .clone()

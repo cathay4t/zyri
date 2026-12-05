@@ -2,7 +2,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::BaseInterface;
 
@@ -20,7 +20,11 @@ pub struct WireguardInterface {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct WireguardConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_secret",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub private_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listen_port: Option<u16>,
@@ -35,7 +39,11 @@ pub struct WireguardConfig {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct WireguardPeer {
     pub public_key: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_secret",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub preshared_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<SocketAddr>,
@@ -51,4 +59,18 @@ pub struct WireguardPeer {
 pub struct WireguardIpAddress {
     pub ip: IpAddr,
     pub prefix_length: u8,
+}
+
+fn deserialize_optional_secret<'de, D>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    Ok(value.filter(|value| !is_hidden_secret(value)))
+}
+
+fn is_hidden_secret(value: &str) -> bool {
+    value == crate::REDACTED_WIFI_SECRET || value == "<_hidden_>"
 }

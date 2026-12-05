@@ -18,6 +18,7 @@ use zyrid::{Daemon, DaemonConfig};
 
 const PRIVATE_KEY: &str = "6LTHiAM4vgKEgi5vm30f/EBIEWFDmySkTc9EWCcIqEs=";
 const PEER_KEY: &str = "8bdQrVLqiw3ZoHCucNh1YfH0iCWuyStniRr8t7H24Fk=";
+const PRESHARED_KEY: &str = "TqIkTsTSxWJ1vSnhUW2oXFAtB5l9hRFWdgn2BrKX3ik=";
 
 const WIREGUARD_DOC: &str = include_str!("../../docs/features/wireguard.md");
 
@@ -302,6 +303,119 @@ interfaces:
                 Some(PEER_KEY)
             );
         });
+
+        let shown = match client
+            .execute(Command::ShowConfig, 30_000)
+            .expect("show config")
+        {
+            ReplyPayload::DesiredConfiguration {
+                configuration_yaml: Some(yaml),
+                ..
+            } => yaml,
+            _ => panic!("unexpected show config reply"),
+        };
+        assert!(shown.contains(PEER_KEY), "{shown}");
+
+        let cleanup = start_public_apply(&mut client, NetworkState::empty());
+        let cleanup = wait_for_job(&mut client, cleanup);
+        assert_eq!(
+            cleanup.state,
+            JobState::Succeeded,
+            "cleanup failed: {:?}",
+            cleanup.error
+        );
+        stop.store(true, Ordering::Release);
+        daemon_thread.join().expect("daemon lifecycle");
+    });
+}
+
+#[rstest]
+fn redacted_wireguard_keys_preserve_existing_values(
+    netns: NetworkNamespace,
+    test_directory: TestDirectory,
+) {
+    netns.run("redacted_wireguard_keys_preserve_existing_values", || {
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let (stop, daemon_thread) = start_daemon(&socket, &state_directory);
+        wait_for_socket(&socket);
+        let mut client = Client::connect(&socket).expect("connect");
+
+        let initial = format!(
+            r#"
+version: 1
+interfaces:
+- name: wg0
+  type: wireguard
+  state: up
+  wireguard:
+    private-key: {PRIVATE_KEY}
+    listen-port: 51820
+    peers:
+    - public-key: {PEER_KEY}
+      preshared-key: {PRESHARED_KEY}
+      endpoint: 198.51.100.20:51820
+      allowed-ips:
+      - ip: 10.200.0.0
+        prefix-length: 24
+"#
+        );
+        let job = start_apply(&mut client, &initial);
+        let job = wait_for_job(&mut client, job);
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+
+        let redacted = format!(
+            r#"
+version: 1
+interfaces:
+- name: wg0
+  type: wireguard
+  state: up
+  wireguard:
+    private-key: "[redacted]"
+    listen-port: 51821
+    peers:
+    - public-key: {PEER_KEY}
+      preshared-key: "[redacted]"
+      endpoint: 198.51.100.20:51820
+      allowed-ips:
+      - ip: 10.200.0.0
+        prefix-length: 24
+"#
+        );
+        let job = start_apply(&mut client, &redacted);
+        let job = wait_for_job(&mut client, job);
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let (connection, mut handle, _) =
+                nl_wireguard::new_connection().expect("WireGuard connection");
+            tokio::spawn(connection);
+            let config =
+                handle.get_by_name("wg0").await.expect("WireGuard query");
+            assert_eq!(config.listen_port, Some(51821));
+            assert_eq!(config.private_key.as_deref(), Some(PRIVATE_KEY));
+            let peer = &config.peers.as_ref().expect("peers")[0];
+            assert_eq!(peer.preshared_key.as_deref(), Some(PRESHARED_KEY));
+        });
+
+        let shown = match client
+            .execute(Command::ShowConfig, 30_000)
+            .expect("show config")
+        {
+            ReplyPayload::DesiredConfiguration {
+                configuration_yaml: Some(yaml),
+                ..
+            } => yaml,
+            _ => panic!("unexpected show config reply"),
+        };
+        assert!(shown.contains(PRIVATE_KEY), "{shown}");
+        assert!(shown.contains(PRESHARED_KEY), "{shown}");
 
         let cleanup = start_public_apply(&mut client, NetworkState::empty());
         let cleanup = wait_for_job(&mut client, cleanup);

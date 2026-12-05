@@ -421,13 +421,61 @@ fn merge_interface(
             crate::Retryability::Never,
         )
     })?;
-    serde_json::from_value(merge_json(old, new)).map_err(|error| {
-        Error::new(
-            crate::ErrorCode::Internal,
-            format!("merge interface configuration: {error}"),
-            crate::Retryability::Never,
-        )
-    })
+    let mut merged: Interface = serde_json::from_value(merge_json(old, new))
+        .map_err(|error| {
+            Error::new(
+                crate::ErrorCode::Internal,
+                format!("merge interface configuration: {error}"),
+                crate::Retryability::Never,
+            )
+        })?;
+    preserve_wireguard_secrets(saved, desired, &mut merged);
+    Ok(merged)
+}
+
+fn preserve_wireguard_secrets(
+    saved: &Interface,
+    desired: &Interface,
+    merged: &mut Interface,
+) {
+    let (
+        Interface::Wireguard(saved),
+        Interface::Wireguard(desired),
+        Interface::Wireguard(merged),
+    ) = (saved, desired, merged)
+    else {
+        return;
+    };
+    let (Some(saved), Some(desired), Some(merged)) = (
+        saved.wireguard.as_ref(),
+        desired.wireguard.as_ref(),
+        merged.wireguard.as_mut(),
+    ) else {
+        return;
+    };
+    if desired.private_key.is_none() {
+        merged.private_key = saved.private_key.clone();
+    }
+    let (Some(desired_peers), Some(merged_peers)) =
+        (desired.peers.as_ref(), merged.peers.as_mut())
+    else {
+        return;
+    };
+    for merged_peer in merged_peers {
+        let desired_peer = desired_peers
+            .iter()
+            .find(|peer| peer.public_key == merged_peer.public_key);
+        if !desired_peer.is_some_and(|peer| peer.preshared_key.is_none()) {
+            continue;
+        }
+        if let Some(saved_peer) = saved.peers.as_ref().and_then(|peers| {
+            peers
+                .iter()
+                .find(|peer| peer.public_key == merged_peer.public_key)
+        }) {
+            merged_peer.preshared_key = saved_peer.preshared_key.clone();
+        }
+    }
 }
 
 fn merge_json(old: Value, new: Value) -> Value {

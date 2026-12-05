@@ -79,7 +79,8 @@ pub enum VirtualLinkConfig {
     /// A WireGuard interface and its peers.
     #[serde(rename = "wireguard")]
     WireGuard {
-        private_key: WireguardSecret,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        private_key: Option<WireguardSecret>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         listen_port: Option<u16>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -408,12 +409,14 @@ impl VirtualLinkConfig {
     pub fn redacted(&self) -> Self {
         match self {
             Self::WireGuard {
-                private_key: _,
+                private_key,
                 listen_port,
                 fwmark,
                 peers,
             } => Self::WireGuard {
-                private_key: WireguardSecret::redacted(),
+                private_key: private_key
+                    .as_ref()
+                    .map(|_| WireguardSecret::redacted()),
                 listen_port: *listen_port,
                 fwmark: *fwmark,
                 peers: peers.as_ref().map(|peers| {
@@ -750,7 +753,9 @@ impl VirtualLinkDesired {
                 peers,
                 ..
             } => {
-                if !private_key.is_redacted() {
+                if let Some(private_key) = private_key
+                    && !private_key.is_redacted()
+                {
                     validate_wireguard_key(private_key.expose())?;
                 }
                 if *listen_port == Some(0) {

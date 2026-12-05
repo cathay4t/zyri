@@ -445,6 +445,35 @@ async fn set_wireguard(
         ));
     };
     let name = link_name(handle, link.ifindex).await?;
+    let (connection, mut wireguard, _) = nl_wireguard::new_connection()
+        .map_err(|error| {
+            Error::from_io(
+                "open WireGuard generic netlink socket",
+                &io_error(error),
+            )
+        })?;
+    tokio::spawn(connection);
+    let current = wireguard.get_by_name(&name).await.map_err(|error| {
+        Error::new(
+            ErrorCode::Io,
+            format!("query WireGuard configuration failed: {error}"),
+            Retryability::AfterExternalChange,
+        )
+    })?;
+    let private_key = match private_key {
+        Some(key) if !key.is_redacted() => Some(key.expose().to_owned()),
+        _ => current.private_key.clone(),
+    }
+    .ok_or_else(|| {
+        Error::new(
+            ErrorCode::InvalidRequest,
+            format!(
+                "WireGuard interface {name:?} has no private key; set \
+                 `private-key` to create it"
+            ),
+            Retryability::Never,
+        )
+    })?;
     let peers = peers
         .as_ref()
         .map(|peers| {
@@ -453,10 +482,21 @@ async fn set_wireguard(
                 .map(|peer| {
                     let mut parsed = WireguardPeerParsed::default();
                     parsed.public_key = Some(peer.public_key.clone());
-                    parsed.preshared_key = peer
-                        .preshared_key
-                        .as_ref()
-                        .map(|key| key.expose().to_owned());
+                    parsed.preshared_key = match peer.preshared_key.as_ref() {
+                        Some(key) if !key.is_redacted() => {
+                            Some(key.expose().to_owned())
+                        }
+                        _ => current
+                            .peers
+                            .as_ref()
+                            .and_then(|peers| {
+                                peers.iter().find(|current| {
+                                    current.public_key.as_deref()
+                                        == Some(peer.public_key.as_str())
+                                })
+                            })
+                            .and_then(|peer| peer.preshared_key.clone()),
+                    };
                     parsed.endpoint = peer.endpoint;
                     parsed.persistent_keepalive = peer.persistent_keepalive;
                     parsed.allowed_ips = Some(
@@ -478,21 +518,13 @@ async fn set_wireguard(
         .transpose()?;
     let mut config = WireguardParsed::default();
     config.iface_name = Some(name);
-    config.private_key = Some(private_key.expose().to_owned());
+    config.private_key = Some(private_key);
     config.listen_port = *listen_port;
     config.fwmark = *fwmark;
     if peers.is_some() {
         config.flags = Some(vec![WireguardParsedDeviceFlags::ReplacePeers]);
     }
     config.peers = peers;
-    let (connection, mut wireguard, _) = nl_wireguard::new_connection()
-        .map_err(|error| {
-            Error::from_io(
-                "open WireGuard generic netlink socket",
-                &io_error(error),
-            )
-        })?;
-    tokio::spawn(connection);
     wireguard.set(config).await.map_err(|error| {
         Error::new(
             ErrorCode::Io,

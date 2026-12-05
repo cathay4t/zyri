@@ -93,8 +93,9 @@ fn virtual_l3_and_wireguard_are_created_and_configured(
                 InterfaceKind::WireGuard,
                 None,
                 VirtualLinkConfig::WireGuard {
-                    private_key: WireguardSecret::new(PRIVATE_KEY)
-                        .expect("private key"),
+                    private_key: Some(
+                        WireguardSecret::new(PRIVATE_KEY).expect("private key"),
+                    ),
                     listen_port: Some(51820),
                     fwmark: None,
                     peers: Some(vec![WireguardPeer {
