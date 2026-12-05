@@ -17,6 +17,7 @@ core-network = [
   "dep:futures-channel",
   "dep:futures-util",
   "dep:libc",
+  "dep:mozim",
   "dep:nix",
   "dep:rtnetlink",
   "dep:socket2",
@@ -36,6 +37,7 @@ futures-channel = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
 nl-wireguard = { workspace = true, optional = true }
+mozim = { workspace = true, optional = true }
 nix = { workspace = true, optional = true }
 rmsd_yaml = { workspace = true, optional = true }
 rtnetlink = { workspace = true, optional = true }

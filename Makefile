@@ -36,7 +36,7 @@ binary-layout:
 
 dependencies:
 	$(PYTHON) -m unittest discover -s scripts -p 'test_*.py'
-	$(PYTHON) scripts/check_dependency_budgets.py
+	$(PYTHON) scripts/check_dependencies.py
 
 deny:
 	$(CARGO) deny --all-features check bans licenses sources

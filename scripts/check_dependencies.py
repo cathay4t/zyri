@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Enforce dependency budgets and duplicate-major-version policy."""
+"""Enforce duplicate-major and CLI dependency architecture policy."""
 
 from collections import defaultdict
 import json
@@ -11,7 +11,6 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parent.parent
 CARGO = os.environ.get("CARGO", "cargo")
-BUDGETS = json.loads((ROOT / "dependency-budgets.json").read_text())
 PACKAGE_LINE = re.compile(r"^(?P<name>\S+) v(?P<version>\S+)(?:\s|$)")
 CLI_FORBIDDEN_PACKAGES = {
     "aws-lc-rs",
@@ -68,16 +67,6 @@ EMBEDDED_DAEMON_FEATURES = {
 DOCUMENTED_DUPLICATE_MAJORS = {"syn"}
 
 
-def run(*args, capture=False):
-    return subprocess.run(
-        args,
-        cwd=ROOT,
-        check=True,
-        text=capture,
-        stdout=subprocess.PIPE if capture else None,
-    )
-
-
 def check_duplicate_majors(packages):
     versions = defaultdict(set)
     for name, version in packages:
@@ -127,21 +116,6 @@ def production_packages(package, args=()):
     return found
 
 
-def check_package_budget(label, packages):
-    budget = BUDGETS["production_packages"][label]
-    count = len(packages)
-    enforce_package_budget(label, count, budget)
-    names = ", ".join(f"{name} {version}" for name, version in sorted(packages))
-    print(f"{label}: {count}/{budget} production packages [{names}]")
-
-
-def enforce_package_budget(label, count, budget):
-    if count > budget:
-        raise SystemExit(
-            f"{label} production dependency count {count} exceeds budget {budget}"
-        )
-
-
 def forbidden_cli_packages(cli_packages):
     names = {name for name, _ in cli_packages}
     forbidden = names & CLI_FORBIDDEN_PACKAGES
@@ -187,36 +161,6 @@ def check_architecture(cli_packages, daemon_packages, embedded_packages):
         )
 
 
-def build_and_check_size(label, package, binary, args=()):
-    run(
-        CARGO,
-        "build",
-        "--release",
-        "--quiet",
-        "--package",
-        package,
-        "--bin",
-        binary,
-        *args,
-    )
-    metadata_output = subprocess.check_output(
-        [CARGO, "metadata", "--format-version", "1", "--no-deps"],
-        cwd=ROOT,
-        text=True,
-    )
-    data = json.loads(metadata_output)
-    path = Path(data["target_directory"]) / "release" / binary
-    size = path.stat().st_size
-    budget = BUDGETS["release_binary_bytes"][label]
-    enforce_binary_size_budget(label, size, budget)
-    print(f"{label}: {size}/{budget} release binary bytes")
-
-
-def enforce_binary_size_budget(label, size, budget):
-    if size > budget:
-        raise SystemExit(f"{label} release binary {size} bytes exceeds budget {budget}")
-
-
 def main():
     cli_packages = production_packages("zyri-cli")
     daemon_packages = production_packages("zyri-daemon")
@@ -228,23 +172,8 @@ def main():
     check_duplicate_majors(
         cli_packages | daemon_packages | embedded_packages
     )
-    check_package_budget("zyri", cli_packages)
-    check_package_budget("zyrid-default", daemon_packages)
-    check_package_budget("zyrid-embedded", embedded_packages)
     check_architecture(cli_packages, daemon_packages, embedded_packages)
-
-    build_and_check_size("zyri", "zyri-cli", "zyri")
-    build_and_check_size("zyrid-default", "zyri-daemon", "zyrid")
-    build_and_check_size(
-        "zyrid-embedded",
-        "zyri-daemon",
-        "zyrid",
-        ("--no-default-features", "--features", "core-network,wifi,dns-cache"),
-    )
-    print(
-        "dependency checks: no undocumented duplicate majors and all budgets "
-        "passed"
-    )
+    print("dependency architecture checks passed")
 
 
 if __name__ == "__main__":

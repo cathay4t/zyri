@@ -27,8 +27,8 @@ changed.
 `make feature-matrix` builds the empty, per-feature, laptop, and full
 combinations. It also inspects the production dependency graph to ensure a
 disabled feature does not leak its implementation crates into a reduced
-build. `make dependencies` reports production package counts and release
-binary sizes against `dependency-budgets.json`.
+build. `make dependencies` validates the duplicate-major policy and the CLI
+dependency architecture boundary.
 
 The complete local gate is:
 

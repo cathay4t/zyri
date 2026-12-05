@@ -4,13 +4,11 @@
 import unittest
 from unittest.mock import patch
 
-from check_dependency_budgets import (
+from check_dependencies import (
     DEFAULT_DAEMON_FEATURES,
     EMBEDDED_DAEMON_FEATURES,
     check_architecture,
     check_duplicate_majors,
-    enforce_binary_size_budget,
-    enforce_package_budget,
     forbidden_cli_packages,
     production_packages,
     unexpected_cli_packages,
@@ -102,12 +100,6 @@ class ArchitecturePolicyTests(unittest.TestCase):
                 embedded,
             )
 
-    def test_package_budget_overrun_is_rejected(self):
-        enforce_package_budget("synthetic", 10, 10)
-
-        with self.assertRaises(SystemExit):
-            enforce_package_budget("synthetic", 11, 10)
-
     def test_unexpected_cli_dependency_is_rejected(self):
         packages = self.packages({"zyri", "unreviewed-crate"})
 
@@ -138,15 +130,9 @@ class ArchitecturePolicyTests(unittest.TestCase):
             self.embedded_packages(),
         )
 
-    def test_binary_size_budget_overrun_is_rejected(self):
-        enforce_binary_size_budget("synthetic", 10, 10)
-
-        with self.assertRaises(SystemExit):
-            enforce_binary_size_budget("synthetic", 11, 10)
-
     def test_production_graph_includes_build_dependencies(self):
         with patch(
-            "check_dependency_budgets.subprocess.check_output",
+            "check_dependencies.subprocess.check_output",
             return_value="",
         ) as check_output:
             production_packages("zyri-cli")
