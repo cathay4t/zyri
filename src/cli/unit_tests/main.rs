@@ -397,7 +397,13 @@ fn apply_options_and_timeout_are_parsed() {
         "--memory-only",
     ]);
     std::fs::remove_file(&path).expect("remove configuration");
-    assert_eq!(options.output_mode, OutputMode::Apply { wait: true });
+    assert_eq!(
+        options.output_mode,
+        OutputMode::Apply {
+            wait: true,
+            memory_only: true,
+        }
+    );
     assert_eq!(options.wait_after_start, Some(60_000));
     let Command::Apply {
         job_deadline_ms,

@@ -71,6 +71,10 @@ configuration, validates the effective result, schedules a job, applies changes
 in dependency order, verifies the result, and commits or rolls back. Omitted
 resources keep their saved configuration.
 
+`zyri apply` and `zyri edit` print a `NetworkState` diff after a successful
+synchronous operation. Added and changed resources are shown in full; removed
+resources use `state: absent`. No-op operations print `Nothing changed`.
+
 `zyri apply` runs the mutation through a job. Use `zyri jobs` and
 `zyri job status` to inspect recent jobs. A client disconnect does not cancel
 an already running job.

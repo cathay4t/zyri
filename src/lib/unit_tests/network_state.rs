@@ -59,6 +59,59 @@ fn hidden_wifi_password_preserves_the_saved_secret_when_merged() {
     assert_eq!(wifi_password(&merged), Some(secret));
 }
 
+#[test]
+fn diff_contains_only_changed_resources() {
+    let previous: NetworkState = serde_json::from_value(json!({
+        "version": 1,
+        "interfaces": [
+            {
+                "name": "eth0",
+                "type": "dummy",
+                "state": "up",
+                "mtu": 1400
+            },
+            {
+                "name": "eth1",
+                "type": "dummy",
+                "state": "up"
+            }
+        ],
+        "routes": {
+            "config": [{
+                "destination": "198.51.100.0/24",
+                "next-hop-interface": "eth0"
+            }]
+        }
+    }))
+    .expect("previous state");
+    let mut current = previous.clone();
+    current.interfaces.get_mut("eth0").unwrap().base_mut().mtu = Some(1500);
+    current.interfaces.get_mut("eth1").unwrap().base_mut().state =
+        crate::InterfaceState::Absent;
+
+    let diff = current.diff(&previous);
+    assert_eq!(diff.interfaces.len(), 2);
+    let eth0 = diff
+        .interfaces
+        .iter()
+        .find(|interface| interface.name() == "eth0")
+        .expect("changed eth0");
+    assert_eq!(eth0.base().mtu, Some(1500));
+    let eth1 = diff
+        .interfaces
+        .iter()
+        .find(|interface| interface.name() == "eth1")
+        .expect("removed eth1");
+    assert_eq!(eth1.base().state, crate::InterfaceState::Absent);
+    assert!(diff.routes.config.is_none());
+}
+
+#[test]
+fn diff_of_equal_states_is_empty() {
+    let state = wifi_state("correct horse battery staple");
+    assert!(state.diff(&state).is_diff_empty());
+}
+
 fn snapshot_with_wifi(interface: &str) -> ObservedSnapshot {
     let namespace = NetworkNamespaceId::new(1, 2);
     ObservedSnapshot {

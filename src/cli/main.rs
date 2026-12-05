@@ -59,6 +59,17 @@ fn run() -> Result<(), Error> {
         output_mode,
     } = options;
     let mut client = Client::connect(&socket)?;
+    let apply_state_saved = match &output_mode {
+        OutputMode::Apply {
+            wait: true,
+            memory_only,
+        } => Some(!memory_only),
+        _ => None,
+    };
+    let pre_apply_state = match apply_state_saved {
+        Some(saved) => Some(query_state(&mut client, deadline_ms, saved)?),
+        None => None,
+    };
     let payload_result = match command {
         Command::WaitForJob { job_id } => {
             wait_for_job(&mut client, job_id, deadline_ms)
@@ -90,17 +101,21 @@ fn run() -> Result<(), Error> {
         OutputMode::Show(query) => {
             render_show(&query, &mut client, payload, deadline_ms)
         }
-        OutputMode::Apply { wait } => {
+        OutputMode::Apply { wait, memory_only } => {
             let ReplyPayload::Job { job } = &payload else {
                 return Err(invalid_argument(
                     "daemon returned an unexpected apply reply",
                 ));
             };
-            let json = zyri_ipc::to_json_pretty(&payload).map_err(|error| {
-                invalid_argument(format!("serialize reply: {error}"))
-            })?;
-            println!("{json}");
-            if wait && job.state != JobState::Succeeded {
+            if !wait {
+                let json =
+                    zyri_ipc::to_json_pretty(&payload).map_err(|error| {
+                        invalid_argument(format!("serialize reply: {error}"))
+                    })?;
+                println!("{json}");
+                return Ok(());
+            }
+            if job.state != JobState::Succeeded {
                 return Err(job.error.clone().unwrap_or_else(|| {
                     Error::new(
                         ErrorCode::Internal,
@@ -109,7 +124,14 @@ fn run() -> Result<(), Error> {
                     )
                 }));
             }
-            Ok(())
+            let post = query_state(&mut client, deadline_ms, !memory_only)?;
+            render_diff(
+                post.diff(
+                    pre_apply_state
+                        .as_ref()
+                        .expect("apply pre-state was captured"),
+                ),
+            )
         }
         OutputMode::Edit {
             name,
@@ -188,7 +210,7 @@ struct Options {
 enum OutputMode {
     Json,
     Show(ShowQuery),
-    Apply { wait: bool },
+    Apply { wait: bool, memory_only: bool },
     Edit { name: String, job_deadline_ms: u64 },
     WifiScan { yaml: bool },
     WifiControl,
@@ -292,13 +314,14 @@ fn parse_args(
             if wait {
                 wait_after_start = Some(job_deadline_ms);
             }
-            output_mode = OutputMode::Apply { wait };
+            let memory_only = matches.get_flag("memory-only");
+            output_mode = OutputMode::Apply { wait, memory_only };
             Command::Apply {
                 configuration_yaml: configuration,
                 job_deadline_ms,
                 options: ApplyOptions {
                     no_verify: matches.get_flag("no-verify"),
-                    memory_only: matches.get_flag("memory-only"),
+                    memory_only,
                 },
             }
         }
@@ -808,8 +831,41 @@ fn render_edit(
         return Err(error);
     }
 
+    let post_state = query_state(&mut apply_client, deadline_ms, true)?;
+    render_diff(post_state.diff(&saved_state))?;
     std::fs::remove_file(&edit_path).ok();
-    println!("Changes applied");
+    Ok(())
+}
+
+fn query_state(
+    client: &mut Client,
+    deadline_ms: u64,
+    saved: bool,
+) -> Result<NetworkState, Error> {
+    let payload = if saved {
+        client.execute(
+            Command::ShowConfig {
+                include_secrets: false,
+            },
+            deadline_ms,
+        )?
+    } else {
+        client.execute(Command::ShowRunning, deadline_ms)?
+    };
+    if saved {
+        desired_state(payload)
+    } else {
+        running_state(payload)
+    }
+}
+
+fn render_diff(mut diff: NetworkState) -> Result<(), Error> {
+    diff.hide_secrets();
+    if diff.is_diff_empty() {
+        println!("Nothing changed");
+    } else {
+        println!("Changed state:\n---\n{}", network_state_to_yaml(&diff)?);
+    }
     Ok(())
 }
 

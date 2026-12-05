@@ -196,6 +196,21 @@ impl NetworkState {
                 .is_none_or(|dns| dns.config.is_none() && dns.cache.is_none())
     }
 
+    /// Returns whether this document contains no desired or running changes.
+    #[must_use]
+    pub fn is_diff_empty(&self) -> bool {
+        self.interfaces.is_empty()
+            && self.description.is_none()
+            && self.routes.config.as_ref().is_none_or(Vec::is_empty)
+            && self.routes.running.as_ref().is_none_or(Vec::is_empty)
+            && self
+                .route_rules
+                .as_ref()
+                .and_then(|rules| rules.config.as_ref())
+                .is_none_or(Vec::is_empty)
+            && self.dns_resolver.is_none()
+    }
+
     /// Returns a list of virtual-link configurations derived from concrete
     /// interfaces and rewritten to profile identifiers.
     #[must_use]
@@ -627,6 +642,100 @@ impl NetworkState {
         let mut state = self.clone();
         state.hide_secrets();
         state
+    }
+
+    /// Returns the resource-level difference from `previous` to `self`.
+    ///
+    /// Added or changed interfaces, routes, and route rules are emitted in
+    /// full. Resources present only in `previous` are emitted with
+    /// `state: absent`. Callers must redact the result before display.
+    #[must_use]
+    pub fn diff(&self, previous: &Self) -> Self {
+        if self == previous {
+            return Self::empty();
+        }
+        let mut diff = Self::empty();
+        diff.version = self.version;
+        if self.description != previous.description {
+            diff.description = self.description.clone();
+        }
+
+        let mut matched_previous = vec![false; previous.interfaces.len()];
+        for interface in self.interfaces.iter() {
+            if let Some(index) = previous
+                .interfaces
+                .iter()
+                .position(|old| same_profile(old, interface))
+            {
+                matched_previous[index] = true;
+                if previous
+                    .interfaces
+                    .as_slice()
+                    .get(index)
+                    .is_some_and(|old| old != interface)
+                {
+                    diff.interfaces.push(interface.clone());
+                }
+            } else {
+                diff.interfaces.push(interface.clone());
+            }
+        }
+        for (index, old) in previous.interfaces.iter().enumerate() {
+            if matched_previous[index] {
+                continue;
+            }
+            let mut absent = old.clone();
+            absent.base_mut().state = InterfaceState::Absent;
+            diff.interfaces.push(absent);
+        }
+
+        diff.routes.config = diff_route_entries(
+            previous.routes.config.as_deref(),
+            self.routes.config.as_deref(),
+        );
+        diff.routes.running = diff_route_entries(
+            previous.routes.running.as_deref(),
+            self.routes.running.as_deref(),
+        );
+
+        let previous_rules = previous
+            .route_rules
+            .as_ref()
+            .and_then(|rules| rules.config.as_deref())
+            .unwrap_or_default();
+        let rules = self
+            .route_rules
+            .as_ref()
+            .and_then(|rules| rules.config.as_deref())
+            .unwrap_or_default();
+        for rule in rules {
+            if !previous_rules.contains(rule) {
+                diff.route_rules
+                    .get_or_insert_with(NetworkRouteRules::default)
+                    .config
+                    .get_or_insert_with(Vec::new)
+                    .push(rule.clone());
+            }
+        }
+        for rule in previous_rules {
+            if !rules.contains(rule) {
+                let mut absent = rule.clone();
+                absent.state = Some(NetworkRouteState::Absent);
+                diff.route_rules
+                    .get_or_insert_with(NetworkRouteRules::default)
+                    .config
+                    .get_or_insert_with(Vec::new)
+                    .push(absent);
+            }
+        }
+
+        if self.dns_resolver != previous.dns_resolver {
+            diff.dns_resolver = self.dns_resolver.clone();
+            if diff.dns_resolver.is_none() && previous.dns_resolver.is_some() {
+                diff.dns_resolver = Some(NetworkDnsResolver::default());
+            }
+        }
+        diff
     }
 
     /// Replaces all secret material with the public redaction marker.
@@ -1659,6 +1768,28 @@ fn same_profile(left: &Interface, right: &Interface) -> bool {
     left.name() == right.name()
         || left.profile_id() == right.name()
         || right.profile_id() == left.name()
+}
+
+fn diff_route_entries(
+    previous: Option<&[NetworkRoute]>,
+    current: Option<&[NetworkRoute]>,
+) -> Option<Vec<NetworkRoute>> {
+    let previous = previous.unwrap_or_default();
+    let current = current.unwrap_or_default();
+    let mut changed = Vec::new();
+    for route in current {
+        if !previous.contains(route) {
+            changed.push(route.clone());
+        }
+    }
+    for route in previous {
+        if !current.contains(route) {
+            let mut absent = route.clone();
+            absent.state = Some(NetworkRouteState::Absent);
+            changed.push(absent);
+        }
+    }
+    (!changed.is_empty()).then_some(changed)
 }
 
 fn merge_interface(

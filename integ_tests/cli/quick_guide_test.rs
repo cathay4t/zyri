@@ -265,6 +265,47 @@ dns-resolver:
         let job =
             zyri_apply(&socket, &[path(&host), path(&dns), "--timeout", "60s"]);
         assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+
+        let changed = write_config(
+            directory,
+            "changed.yml",
+            r#"version: 1
+interfaces:
+- name: qgsaved
+  type: dummy
+  state: up
+  ipv4:
+    enabled: true
+    dhcp: false
+    address:
+    - ip: 192.0.2.21
+      prefix-length: 24
+"#,
+        );
+        let output = zyri_output(
+            &socket,
+            &["apply", path(&changed), "--timeout", "60s"],
+        );
+        assert!(
+            output.status.success(),
+            "apply diff failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("Changed state"), "{stdout}");
+        assert!(stdout.contains("192.0.2.21"), "{stdout}");
+
+        let output = zyri_output(
+            &socket,
+            &["apply", path(&changed), "--timeout", "60s"],
+        );
+        assert!(output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("Nothing changed"),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+
         let saved = zyri_state(&socket, &["show", "-s"]);
         assert!(
             saved
@@ -328,11 +369,18 @@ interfaces:
   state: up
 "#,
         );
-        let job = zyri_apply(
+        let output = zyri_output(
             &socket,
-            &[path(&memory), "--memory-only", "--timeout", "60s"],
+            &["apply", path(&memory), "--memory-only", "--timeout", "60s"],
         );
-        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        assert!(
+            output.status.success(),
+            "memory-only apply failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("Changed state"), "{stdout}");
+        assert!(stdout.contains("qgmemory"), "{stdout}");
         let running = zyri_state(&socket, &["show", "--all"]);
         assert!(
             running
@@ -476,7 +524,12 @@ interfaces:
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(
-            String::from_utf8_lossy(&output.stdout).contains("Changes applied"),
+            String::from_utf8_lossy(&output.stdout).contains("Changed state"),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("192.0.2.31"),
             "{}",
             String::from_utf8_lossy(&output.stdout)
         );
@@ -591,7 +644,7 @@ fn zyri_state(socket: &Path, arguments: &[&str]) -> NetworkState {
 }
 
 fn zyri_apply(socket: &Path, arguments: &[&str]) -> zyri_ipc::JobDetails {
-    let mut command = vec!["apply"];
+    let mut command = vec!["apply", "--no-wait"];
     command.extend_from_slice(arguments);
     let output = zyri_output(socket, &command);
     assert!(
@@ -599,11 +652,29 @@ fn zyri_apply(socket: &Path, arguments: &[&str]) -> zyri_ipc::JobDetails {
         "zyri {command:?} failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    match serde_json::from_slice::<ReplyPayload>(&output.stdout) {
+    let job = match serde_json::from_slice::<ReplyPayload>(&output.stdout) {
         Ok(ReplyPayload::Job { job }) => job,
         Ok(other) => panic!("unexpected apply reply: {other:?}"),
         Err(error) => panic!(
             "parse apply reply: {error}\n{}",
+            String::from_utf8_lossy(&output.stdout)
+        ),
+    };
+    let job_id = job.id.to_string();
+    let output = zyri_output(
+        socket,
+        &["--timeout-ms", "30000", "job", "status", &job_id, "--wait"],
+    );
+    assert!(
+        output.status.success(),
+        "wait for apply job failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    match serde_json::from_slice::<ReplyPayload>(&output.stdout) {
+        Ok(ReplyPayload::Job { job }) => job,
+        Ok(other) => panic!("unexpected job reply: {other:?}"),
+        Err(error) => panic!(
+            "parse job reply: {error}\n{}",
             String::from_utf8_lossy(&output.stdout)
         ),
     }

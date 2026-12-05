@@ -91,7 +91,8 @@ created with owner-only permissions. Secret values are always replaced by
 `<_hidden_>`; they are never written to the editor file. After the editor
 exits successfully, the edited document is applied. Leaving `<_hidden_>` in
 place preserves the saved secret. If the document is unchanged, Zyri prints
-`Nothing changed` and does not start an apply.
+`Nothing changed` and does not start an apply. After a successful apply, Zyri
+prints a `NetworkState` diff under `Changed state:`.
 
 The selection accepts the interface name, kernel interface name, or saved
 profile name. Editing a Wi-Fi PHY also includes the `wifi-cfg` profiles bound
@@ -120,6 +121,14 @@ An apply is partial: resources and properties omitted from the supplied files
 keep their saved configuration, and an empty document is a no-op. Use
 `state: absent` to remove an interface, route, or route rule. Use an explicit
 empty `dns-resolver: {}` object to stop resolver ownership.
+
+After waiting for a successful apply, Zyri prints the difference between the
+pre-apply and post-apply state under `Changed state:`. The diff is a
+`NetworkState` containing only added or changed resources, plus `state: absent`
+entries for removed resources. A no-op apply prints `Nothing changed`.
+`--no-wait` returns the job JSON instead because the result is not yet known.
+For `--memory-only`, the diff is calculated from running state because durable
+configuration is intentionally unchanged.
 
 ### Verification and rollback
 
