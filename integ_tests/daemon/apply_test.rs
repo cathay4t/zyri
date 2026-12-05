@@ -13,8 +13,8 @@ use std::{
 
 use rstest::rstest;
 use zyri::{
-    DESIRED_STATE_VERSION, DesiredState, InterfaceKind, InterfaceProfile,
-    IpFamily, IpPrefix, LinkSelector, StaticRoute, StaticRule,
+    Interface, InterfaceState, IpFamily, IpPrefix, NetworkState, StaticRoute,
+    StaticRule,
 };
 use zyri_integ_tests::support::{
     NetworkNamespace, TestDirectory, netns, test_directory,
@@ -83,7 +83,7 @@ fn apply_is_transactional_and_idempotent(
             zyri_schema::from_yaml(shown_yaml.as_bytes())
                 .expect("parse shown configuration");
         assert_eq!(revision, 1);
-        assert_eq!(shown, PublicNetworkState::from_network_state(&desired));
+        assert_eq!(shown, desired);
 
         let repeated = start_apply(&mut client, desired.clone());
         let repeated = wait_for_job(&mut client, repeated);
@@ -140,10 +140,19 @@ fn apply_is_transactional_and_idempotent(
         daemon_thread.join().expect("daemon lifecycle");
 
         let mut interrupted = desired.clone();
-        interrupted.profiles[0].addresses.push(
+        let stale =
             IpPrefix::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 11)), 32)
-                .expect("stale address"),
-        );
+                .expect("stale address");
+        let interface = interrupted.interfaces.get_mut("loopback").unwrap();
+        let ipv4 = interface.base_mut().ipv4.as_mut().expect("ipv4");
+        ipv4.addresses
+            .get_or_insert_with(Vec::new)
+            .push(zyri::IpAddrConfig {
+                ip: stale.address,
+                prefix_length: stale.prefix_len,
+                valid_life_time: None,
+                preferred_life_time: None,
+            });
         write_pending_transaction(&state_directory, &interrupted);
         remove_managed_kernel_state();
         add_stale_transaction_state();
@@ -161,14 +170,14 @@ fn apply_is_transactional_and_idempotent(
             zyri_schema::from_yaml(restored_yaml.as_bytes())
                 .expect("parse restored configuration");
         assert_eq!(revision, 1);
-        assert_eq!(restored, PublicNetworkState::from_network_state(&desired));
+        assert_eq!(restored, desired);
         wait_for_restored_state(&mut client);
         assert!(
             !state_directory.join("pending/transaction-99.yml").exists(),
             "completed recovery journal was not removed"
         );
 
-        let empty = DesiredState::empty();
+        let empty = NetworkState::empty();
         let cleanup = start_apply(&mut client, empty.clone());
         let cleanup = wait_for_job(&mut client, cleanup);
         assert_eq!(
@@ -265,17 +274,17 @@ fn add_stale_transaction_state() {
     );
 }
 
-fn write_pending_transaction(state_directory: &Path, target: &DesiredState) {
+fn write_pending_transaction(state_directory: &Path, target: &NetworkState) {
     let path = state_directory.join("pending/transaction-99.yml");
     #[derive(serde::Serialize)]
     struct Pending<'a> {
         format_version: u16,
         transaction_id: u64,
         base_revision: u64,
-        target: &'a DesiredState,
+        target: &'a NetworkState,
     }
     let pending = Pending {
-        format_version: 1,
+        format_version: 2,
         transaction_id: 99,
         base_revision: 1,
         target,
@@ -328,68 +337,76 @@ fn wait_for_restored_state(client: &mut Client) {
     }
 }
 
-fn missing_configuration() -> DesiredState {
+fn missing_configuration() -> NetworkState {
     let mut desired = configuration();
-    desired.profiles[0].selector = LinkSelector::Name("m04missing".to_owned());
+    let interface = desired.interfaces.get_mut("loopback").expect("loopback");
+    interface.base_mut().name = "m04missing".to_owned();
+    interface.base_mut().kernel_iface_name = "m04missing".to_owned();
     desired
 }
 
-fn configuration() -> DesiredState {
+fn configuration() -> NetworkState {
     let address =
         IpPrefix::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)), 32)
             .expect("address");
     let destination =
         IpPrefix::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 0)), 24)
             .expect("destination");
-    DesiredState {
-        version: DESIRED_STATE_VERSION,
-        virtual_links: Vec::new(),
-        wifi: Vec::new(),
-        profiles: vec![InterfaceProfile {
-            id: "loopback".to_owned(),
-            selector: LinkSelector::Name("lo".to_owned()),
-            kind: InterfaceKind::Loopback,
-            up: true,
-            auto_connect: false,
-            mtu: None,
-            mac_address: None,
-            addresses: vec![address],
-            dhcp4: None,
-            ipv6: None,
-        }],
-        routes: vec![StaticRoute {
+    let mut state = NetworkState::from_interfaces(vec![Interface::Loopback(
+        zyri::LoopbackInterface {
+            base: zyri::BaseInterface {
+                name: "lo".to_owned(),
+                kernel_iface_name: "lo".to_owned(),
+                profile_name: Some("loopback".to_owned()),
+                state: InterfaceState::Up,
+                ipv4: Some(zyri::Ipv4 {
+                    enabled: Some(true),
+                    addresses: Some(vec![zyri::IpAddrConfig {
+                        ip: address.address,
+                        prefix_length: address.prefix_len,
+                        valid_life_time: None,
+                        preferred_life_time: None,
+                    }]),
+                    ..zyri::Ipv4::default()
+                }),
+                ipv6: Some(zyri::Ipv6 {
+                    enabled: Some(false),
+                    ..zyri::Ipv6::default()
+                }),
+                ..zyri::BaseInterface::default()
+            },
+        },
+    )]);
+    state
+        .set_configured_routes(vec![StaticRoute {
             profile: "loopback".to_owned(),
             destination: Some(destination),
             gateway: None,
             preferred_source: None,
             table: 100,
             metric: Some(42),
-        }],
-        rules: vec![StaticRule {
-            profile: Some("loopback".to_owned()),
-            family: IpFamily::Ipv4,
-            priority: Some(4242),
-            table: 100,
-            source: Some(destination),
-            destination: None,
-            iifname: None,
-            oifname: None,
-            fwmark: None,
-            fwmask: None,
-        }],
-        resolver: None,
-        cache: None,
-    }
+        }])
+        .expect("routes");
+    state.set_configured_rules(vec![StaticRule {
+        family: IpFamily::Ipv4,
+        priority: Some(4242),
+        table: 100,
+        source: Some(destination),
+        destination: None,
+        iifname: None,
+        oifname: None,
+        fwmark: None,
+        fwmask: None,
+    }]);
+    state
 }
 
-fn start_apply(client: &mut Client, configuration: DesiredState) -> JobId {
+fn start_apply(client: &mut Client, configuration: NetworkState) -> JobId {
     match execute(
         client,
         Command::Apply {
-            configuration_yaml: zyri_schema::to_yaml(
-                &PublicNetworkState::from_network_state(&configuration),
-            )
-            .expect("configuration YAML"),
+            configuration_yaml: zyri_schema::to_yaml(&configuration)
+                .expect("configuration YAML"),
             job_deadline_ms: 30_000,
             options: zyri_ipc::ApplyOptions::default(),
         },

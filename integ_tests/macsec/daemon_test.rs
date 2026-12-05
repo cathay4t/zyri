@@ -9,7 +9,7 @@ use std::{
 };
 
 use rstest::rstest;
-use zyri::{DesiredState as DesiredNetworkState, ErrorCode};
+use zyri::ErrorCode;
 use zyri_integ_tests::support::{
     NetworkNamespace, TestDirectory, netns, test_directory,
 };
@@ -126,8 +126,8 @@ interfaces:
   state: up
   macsec:
     base-iface: m14da
-    cak: {cak}
-    ckn: {ckn}
+    cak: "{cak}"
+    ckn: "{ckn}"
     key-server-priority: 10
     can-be-key-server: true
     replay-window: 32
@@ -137,8 +137,8 @@ interfaces:
   state: up
   macsec:
     base-iface: m14db
-    cak: {cak}
-    ckn: {ckn}
+    cak: "{cak}"
+    ckn: "{ckn}"
     key-server-priority: 255
     can-be-key-server: false
     replay-window: 32
@@ -251,9 +251,8 @@ fn assert_status_keeps_secrets(client: &mut Client, cak: &str) {
     let configuration: PublicNetworkState =
         zyri_schema::from_yaml(configuration.as_bytes())
             .expect("parse configuration");
-    let desired: DesiredNetworkState =
-        configuration.to_network_state(None).expect("configuration");
-    let encoded = serde_json::to_string(&desired.redacted()).expect("state");
+    let encoded =
+        serde_json::to_string(&configuration.redacted()).expect("state");
     assert!(
         !encoded.contains(cak),
         "redacted state leaked the MACsec CAK"

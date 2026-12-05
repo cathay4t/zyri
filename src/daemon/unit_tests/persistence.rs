@@ -13,10 +13,8 @@ use std::{
 };
 
 use zyri::{
-    DESIRED_STATE_VERSION, DesiredState, Dhcp4Route, DhcpLease4, ErrorCode,
-    InterfaceKind, InterfaceProfile, IpPrefix, LinkId, LinkIncarnation,
-    LinkSelector, NetworkNamespaceId, VirtualLinkConfig, VirtualLinkDesired,
-    WifiDesired, WifiProfile, WifiSecurity, WireguardPeer, WireguardSecret,
+    Dhcp4Route, DhcpLease4, ErrorCode, IpPrefix, LinkId, LinkIncarnation,
+    NetworkNamespaceId, NetworkState,
 };
 use zyri_ipc::{PersistenceSource, PersistenceState, RestorePolicy};
 
@@ -40,7 +38,7 @@ fn test_directory() -> PathBuf {
 }
 
 fn loaded(revision: u64) -> LoadedConfiguration {
-    LoadedConfiguration::new(revision, DesiredState::empty())
+    LoadedConfiguration::new(revision, NetworkState::empty())
 }
 
 fn secret_file(directory: &Path) -> PathBuf {
@@ -72,41 +70,15 @@ fn open_with_config(
     .expect("open persistence store with applied configuration")
 }
 
-fn wifi_desired() -> DesiredState {
-    DesiredState {
-        version: DESIRED_STATE_VERSION,
-        virtual_links: Vec::new(),
-        profiles: vec![InterfaceProfile {
-            id: "wlan".to_owned(),
-            selector: LinkSelector::Name("wlan0".to_owned()),
-            kind: InterfaceKind::Wifi,
-            up: true,
-            auto_connect: true,
-            mtu: None,
-            mac_address: None,
-            addresses: Vec::new(),
-            dhcp4: None,
-            ipv6: None,
-        }],
-        wifi: vec![WifiDesired {
-            profile: "wlan".to_owned(),
-            enabled: true,
-            networks: vec![WifiProfile {
-                ssid: "Home".to_owned(),
-                security: WifiSecurity::Wpa3Psk,
-                password: Some("correct horse".to_owned()),
-                priority: 1,
-                bssid: None,
-                hidden: false,
-                roaming: true,
-                roaming_threshold_dbm: -70,
-            }],
-        }],
-        routes: Vec::new(),
-        rules: Vec::new(),
-        resolver: None,
-        cache: None,
-    }
+fn wifi_desired() -> NetworkState {
+    crate::test_support::wifi_state(
+        "wlan",
+        "wlan0",
+        "Home",
+        Some("correct horse"),
+        "WPA3-PSK",
+        true,
+    )
 }
 
 #[test]
@@ -173,39 +145,22 @@ fn wireguard_private_material_is_written_only_to_the_secret_sidecar() {
     assert!(loaded.is_none());
     let private_key = "6LTHiAM4vgKEgi5vm30f/EBIEWFDmySkTc9EWCcIqEs=";
     let public_key = "8bdQrVLqiw3ZoHCucNh1YfH0iCWuyStniRr8t7H24Fk=";
-    let mut desired = DesiredState::empty();
-    desired.profiles.push(InterfaceProfile {
-        id: "wg0".to_owned(),
-        selector: LinkSelector::Name("wg0".to_owned()),
-        kind: InterfaceKind::WireGuard,
-        up: true,
-        auto_connect: false,
-        mtu: None,
-        mac_address: None,
-        addresses: Vec::new(),
-        dhcp4: None,
-        ipv6: None,
-    });
-    desired.virtual_links.push(VirtualLinkDesired {
-        profile: "wg0".to_owned(),
-        config: VirtualLinkConfig::WireGuard {
-            private_key: WireguardSecret::new(private_key).expect("key"),
-            listen_port: Some(51820),
-            fwmark: None,
-            peers: vec![WireguardPeer {
-                public_key: public_key.to_owned(),
-                preshared_key: Some(
-                    WireguardSecret::new(
-                        "JKossUAjywXuJ2YVcaeD6PaHs+afPmIthDuqEVlspwA=",
-                    )
-                    .expect("preshared key"),
-                ),
-                endpoint: None,
-                allowed_ips: Vec::new(),
-                persistent_keepalive: None,
-            }],
-        },
-    });
+    let desired = crate::test_support::state(serde_json::json!({
+        "version": 1,
+        "interfaces": [{
+            "name": "wg0",
+            "type": "wireguard",
+            "state": "up",
+            "wireguard": {
+                "private-key": private_key,
+                "listen-port": 51820,
+                "peers": [{
+                    "public-key": public_key,
+                    "preshared-key": "JKossUAjywXuJ2YVcaeD6PaHs+afPmIthDuqEVlspwA="
+                }]
+            }
+        }]
+    }));
     store
         .commit(None, &LoadedConfiguration::new(1, desired.clone()))
         .expect("commit applied configuration");
@@ -558,7 +513,7 @@ fn pending_transaction_round_trips_and_is_removed_after_finish() {
     let directory = test_directory();
     let (store, _) = open(&directory, RestorePolicy::Degraded);
     store
-        .begin_transaction(9, 0, &DesiredState::empty())
+        .begin_transaction(9, 0, &NetworkState::empty())
         .expect("begin transaction");
     let pending = store.pending_transactions().expect("pending transactions");
     assert_eq!(pending.len(), 1);
@@ -574,10 +529,10 @@ fn restarted_job_ids_do_not_overwrite_older_pending_transactions() {
     let directory = test_directory();
     let (store, _) = open(&directory, RestorePolicy::Degraded);
     store
-        .begin_transaction(9, 0, &DesiredState::empty())
+        .begin_transaction(9, 0, &NetworkState::empty())
         .expect("begin older transaction");
     store
-        .begin_transaction(9, 1, &DesiredState::empty())
+        .begin_transaction(9, 1, &NetworkState::empty())
         .expect("begin newer transaction");
     store
         .finish_transaction(9)

@@ -1,53 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use zyri::{
-    DESIRED_STATE_VERSION, DesiredState, InterfaceKind, InterfaceProfile,
-    LinkId, LinkIncarnation, LinkSelector, LinkUdevState, NetworkNamespaceId,
-    ObservationCounts, ObservedLink, ObservedSnapshot, UdevState, WifiDesired,
-    WifiLinkState, WifiPhyObservation, WifiProfile, WifiSecurity,
+    InterfaceState, InterfaceType, LinkId, LinkIncarnation, LinkUdevState,
+    NetworkNamespaceId, NetworkState, ObservationCounts, ObservedLink,
+    ObservedSnapshot, UdevState, WifiLinkState, WifiPhyObservation, WifiState,
 };
 
 use super::configs_from_network_state;
 
-fn profile() -> InterfaceProfile {
-    InterfaceProfile {
-        id: "wlan".to_owned(),
-        selector: LinkSelector::Name("wlan0".to_owned()),
-        kind: InterfaceKind::Wifi,
-        up: true,
-        auto_connect: true,
-        mtu: None,
-        mac_address: None,
-        addresses: Vec::new(),
-        dhcp4: None,
-        ipv6: None,
-    }
-}
-
-fn desired() -> DesiredState {
-    DesiredState {
-        version: DESIRED_STATE_VERSION,
-        virtual_links: Vec::new(),
-        profiles: vec![profile()],
-        wifi: vec![WifiDesired {
-            profile: "wlan".to_owned(),
-            enabled: true,
-            networks: vec![WifiProfile {
-                ssid: "Home".to_owned(),
-                security: WifiSecurity::Wpa2Psk,
-                password: Some("correct horse".to_owned()),
-                priority: 10,
-                bssid: None,
-                hidden: false,
-                roaming: true,
-                roaming_threshold_dbm: -70,
-            }],
-        }],
-        routes: Vec::new(),
-        rules: Vec::new(),
-        resolver: None,
-        cache: None,
-    }
+fn desired() -> NetworkState {
+    crate::test_support::wifi_state(
+        "wlan",
+        "wlan0",
+        "Home",
+        Some("correct horse"),
+        "WPA2-PSK",
+        true,
+    )
 }
 
 fn snapshot() -> ObservedSnapshot {
@@ -100,8 +69,9 @@ fn snapshot() -> ObservedSnapshot {
 #[test]
 fn missing_phy_is_reported_without_secret_material() {
     let mut desired = desired();
-    desired.profiles[0].selector =
-        LinkSelector::Name("wlan-missing".to_owned());
+    let wifi = desired.interfaces.get_mut("wlan").expect("wifi profile");
+    wifi.base_mut().name = "wlan-missing".to_owned();
+    wifi.base_mut().kernel_iface_name = "wlan-missing".to_owned();
     let snapshot = ObservedSnapshot {
         generation: 1,
         captured_at_unix_ms: 1,
@@ -141,12 +111,31 @@ fn desired_wifi_maps_to_one_worker_config_per_interface() {
 #[test]
 fn down_profile_or_disabled_wifi_stays_attached_but_disabled() {
     let mut desired = desired();
-    desired.profiles[0].up = false;
+    desired
+        .interfaces
+        .get_mut("wlan")
+        .expect("wifi profile")
+        .base_mut()
+        .state = InterfaceState::Down;
     let configs = configs_from_network_state(&desired, &snapshot());
     assert!(!configs[0].enabled);
 
-    desired.profiles[0].up = true;
-    desired.wifi[0].enabled = false;
+    desired
+        .interfaces
+        .get_mut("wlan")
+        .expect("wifi profile")
+        .base_mut()
+        .state = InterfaceState::Up;
+    for interface in desired.interfaces.iter_mut() {
+        if interface.iface_type() == InterfaceType::WifiCfg
+            && let Some(wifi) = match interface {
+                zyri::Interface::WifiCfg(wifi) => wifi.wifi.as_mut(),
+                _ => None,
+            }
+        {
+            wifi.state = Some(WifiState::Disconnected);
+        }
+    }
     let configs = configs_from_network_state(&desired, &snapshot());
     assert!(!configs[0].enabled);
 }
@@ -155,17 +144,11 @@ fn down_profile_or_disabled_wifi_stays_attached_but_disabled() {
 fn unrelated_profiles_do_not_change_wifi_configs() {
     let configs = configs_from_network_state(&desired(), &snapshot());
     let mut unrelated = desired();
-    unrelated.profiles.push(InterfaceProfile {
-        id: "lan".to_owned(),
-        selector: LinkSelector::Name("eth0".to_owned()),
-        kind: InterfaceKind::Ethernet,
-        up: true,
-        auto_connect: false,
-        mtu: None,
-        mac_address: None,
-        addresses: Vec::new(),
-        dhcp4: None,
-        ipv6: None,
-    });
+    unrelated.interfaces.push(
+        crate::test_support::ethernet_state("lan", "eth0")
+            .interfaces
+            .into_vec()
+            .remove(0),
+    );
     assert_eq!(configs, configs_from_network_state(&unrelated, &snapshot()));
 }

@@ -35,3 +35,7 @@ pub use zyri_netconf::{
 #[cfg(test)]
 #[path = "unit_tests/workspace_contract.rs"]
 mod workspace_contract_tests;
+
+#[cfg(test)]
+#[path = "unit_tests/support.rs"]
+mod test_support;

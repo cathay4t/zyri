@@ -6,10 +6,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use zyri::{
-    DESIRED_STATE_VERSION, DesiredState, ErrorCode, InterfaceKind,
-    InterfaceProfile, LinkSelector, WifiDesired, WifiProfile, WifiSecurity,
-};
+use zyri::ErrorCode;
 
 use super::{
     Daemon, DaemonConfig, SocketIdentity, UnixListener, cleanup_owned_socket,
@@ -20,40 +17,14 @@ static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[test]
 fn non_root_show_config_redacts_wifi_passphrases() {
-    let desired = DesiredState {
-        version: DESIRED_STATE_VERSION,
-        virtual_links: Vec::new(),
-        profiles: vec![InterfaceProfile {
-            id: "wlan".to_owned(),
-            selector: LinkSelector::Name("wlan0".to_owned()),
-            kind: InterfaceKind::Wifi,
-            up: true,
-            auto_connect: true,
-            mtu: None,
-            mac_address: None,
-            addresses: Vec::new(),
-            dhcp4: None,
-            ipv6: None,
-        }],
-        wifi: vec![WifiDesired {
-            profile: "wlan".to_owned(),
-            enabled: true,
-            networks: vec![WifiProfile {
-                ssid: "Home".to_owned(),
-                security: WifiSecurity::Wpa2Psk,
-                password: Some("correct horse".to_owned()),
-                priority: 0,
-                bssid: None,
-                hidden: false,
-                roaming: true,
-                roaming_threshold_dbm: -70,
-            }],
-        }],
-        routes: Vec::new(),
-        rules: Vec::new(),
-        resolver: None,
-        cache: None,
-    };
+    let desired = crate::test_support::wifi_state(
+        "wlan",
+        "wlan0",
+        "Home",
+        Some("correct horse"),
+        "WPA2-PSK",
+        true,
+    );
     let root_yaml = visible_configuration(true, Some(desired.clone()))
         .expect("root configuration")
         .expect("root YAML");
@@ -62,7 +33,7 @@ fn non_root_show_config_redacts_wifi_passphrases() {
     let root_wifi = root
         .interfaces
         .iter()
-        .find_map(|interface| interface.wifi.as_ref())
+        .find_map(|interface| interface.wifi())
         .expect("root Wi-Fi configuration");
     assert_eq!(root_wifi.password.as_deref(), Some("correct horse"));
     let unprivileged_yaml = visible_configuration(false, Some(desired))
@@ -74,7 +45,7 @@ fn non_root_show_config_redacts_wifi_passphrases() {
     let unprivileged_wifi = unprivileged
         .interfaces
         .iter()
-        .find_map(|interface| interface.wifi.as_ref())
+        .find_map(|interface| interface.wifi())
         .expect("non-root Wi-Fi configuration");
     assert_eq!(
         unprivileged_wifi.password.as_deref(),

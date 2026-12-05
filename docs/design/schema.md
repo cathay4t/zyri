@@ -2,7 +2,9 @@
 
 ## Status
 
-Draft for discussion.
+Implemented for the interface model. Route, route-rule, and DNS apply views
+are still aggregated at document level; remaining work is listed in
+`TODO.md`.
 
 ## Contents
 
@@ -38,8 +40,8 @@ schema split.
 - The public schema was a hand-written copy of an external schema.
 - The public schema already differed from the external schema in fields and
   optionality.
-- The apply context now stores resource-level stage views, but field-level
-  diffing against the observed state is still incomplete.
+- The previous internal `DesiredState` split interface configuration away from
+  the public schema and duplicated validation and conversion logic.
 
 This created three problems:
 
@@ -265,12 +267,10 @@ MergedNetworkState
     current: NetworkState
     saved: Option<NetworkState>
     ifaces: MergedInterfaces
-    routes: MergedRoutes
-    route_rules: MergedRouteRules
-    dns: MergedDnsResolver
+    observed: ObservedSnapshot
 ```
 
-Each resolved resource keeps the views needed by the transaction:
+Each merged interface keeps the views needed by the transaction:
 
 - `desired`: raw user input for this resource.
 - `current`: pre-apply observed state.
@@ -280,6 +280,11 @@ Each resolved resource keeps the views needed by the transaction:
 - `for_save`: durable desired state.
 - `for_revert`: state used to restore the previous configuration.
 
+Interface types live in `src/lib/ifaces/` as concrete `XxxInterface` types
+(`EthernetInterface`, `BondInterface`, `VlanInterface`, and so on) behind the
+`Interface` enum. `BaseInterface` owns the common fields, while each concrete
+type owns its schema section such as `bond`, `vlan`, `bridge`, or `wireguard`.
+
 Generated full documents:
 
 - `gen_state_for_apply()`
@@ -288,14 +293,16 @@ Generated full documents:
 - `gen_state_for_save()`
 - `generate_revert()`
 
-A diff is generated, not stored as another long-lived field. The per-resource
+A diff is generated, not stored as another long-lived field. The per-interface
 views are the source of truth for generating the apply, verify, diff, save,
 and revert documents.
 
 Important invariants:
 
-- If the desired state is already satisfied, `for_apply` must be empty.
-- `for_apply` must not contain unchanged properties.
+- If the desired interface state is already satisfied, `for_apply` must be
+  `None`.
+- `for_apply` must not contain unchanged properties, except that full section
+  context such as `ipv4` or `bond` is retained when another property changed.
 - `for_verify` must not contain save-only properties such as `description`.
 - `for_save` must include previously saved settings that remain desired.
 - `for_revert` must be generated before the kernel is changed.
@@ -304,9 +311,9 @@ Important invariants:
 - Ignored resources must appear in `for_save` but not in `for_apply`,
   `for_verify`, or `for_revert`.
 
-The apply context now exposes resource-level `for_apply`, `for_verify`,
-`for_save`, and `for_revert` views. The remaining work is to make the diff
-field-level and to compute it directly against observed kernel state.
+The interface apply context exposes field-level `for_apply`, `for_verify`,
+`for_save`, and `for_revert` views. The daemon derives the current
+`NetworkState` from `ObservedSnapshot` before building the merged context.
 
 ## No-plugin design
 
@@ -340,8 +347,9 @@ planner and workers
 Crate responsibilities:
 
 - `zyri-ipc`: transport contracts and opaque YAML documents.
-- `zyri-schema`: public schema.
-- `zyri`: merged state model, validation, planning, and apply context.
+- `zyri-schema`: YAML encoding plus re-exports of the public schema types.
+- `zyri`: public schema model, concrete interface types, merged state,
+  validation, planning, and apply context.
 - `zyri-netconf`: Linux and userspace network operations.
 - `zyri-daemon`: authoritative parsing, validation, persistence, and apply.
 - `zyri-cli`: command parsing, optional early validation, and output.
@@ -491,27 +499,27 @@ hand-written guesses.
 
 ## Migration plan
 
-1. Introduce one public schema layer.
-2. Remove the duplicate `NetworkState` from `zyri-ipc`.
-3. Change IPC apply and show payloads to opaque YAML strings.
-4. Parse and serialize YAML in the schema layer.
-5. Replace the placeholder `MergedNetworkState` with a real merged model.
-6. Implement per-resource `for_apply`, `for_verify`, `for_save`, and
-   `for_revert` views.
-7. Generate apply, verify, diff, save, and revert documents from the merged
-   model.
-8. Update daemon, persistence, and CLI to use the public schema.
-9. Add compatibility tests against external schema examples.
-10. Add idempotency tests for repeated apply, retries, and partial failures.
-11. Remove the internal parallel `NetworkState` once the merged model covers
-    all required apply semantics.
+Completed:
+
+- One public schema model is used for parsing, apply, verification,
+  persistence, and output.
+- `DesiredState` and `InterfaceProfile` were removed.
+- Concrete `XxxInterface` types live in `src/lib/ifaces/`.
+- `MergedNetworkState` provides per-interface merged views.
+- The daemon, persistence, CLI, schema crate, and tests use `NetworkState`.
+
+Remaining:
+
+1. Add per-resource merged views for routes, route rules, and DNS instead of
+   carrying whole desired lists in the apply state.
+2. Make route and route-rule application diffs field-level against the current
+   observation.
+3. Expand compatibility tests against external nipart/nmstate documents.
+4. Decide whether `wait-online` is accepted in the first compatibility set or
+   rejected explicitly.
 
 ## Open questions
 
-- Should the public schema live in `zyri`, a shared schema crate, or a
-  schema-only dependency?
-- Can the merged-state implementation use the public schema directly for all
-  resources?
 - Should `wait-online` be implemented or rejected as unsupported initially?
 - Should apply reject query-only `running` sections or ignore them?
 - Should multi-file merge stay in the CLI or move to the daemon?

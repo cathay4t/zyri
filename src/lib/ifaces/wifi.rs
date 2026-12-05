@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use serde::{Deserialize, Serialize};
+
+use super::BaseInterface;
+
+/// Wi-Fi physical interface.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct WifiPhyInterface {
+    #[serde(flatten)]
+    pub base: BaseInterface,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wifi: Option<WifiNetworkConfig>,
+}
+
+/// Userspace-only Wi-Fi profile.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct WifiCfgInterface {
+    #[serde(flatten)]
+    pub base: BaseInterface,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wifi: Option<WifiNetworkConfig>,
+}
+
+/// Query-only Wi-Fi state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WifiState {
+    Disconnected,
+    Scanning,
+    Connecting,
+    Completed,
+    Unknown,
+}
+
+/// Simplified Wi-Fi authentication type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WifiAuthType {
+    #[serde(rename = "OPEN")]
+    Open,
+    #[serde(rename = "WPA2-PSK")]
+    Wpa2Psk,
+    #[serde(rename = "WPA3-PSK")]
+    Wpa3Psk,
+    #[serde(rename = "unknown")]
+    Unknown,
+}
+
+/// Wi-Fi details attached to one `wifi-phy` or `wifi-cfg` interface.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct WifiNetworkConfig {
+    #[serde(default)]
+    pub ssid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<WifiState>,
+    #[serde(
+        default,
+        rename = "auth-type",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub auth_type: Option<WifiAuthType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bssid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_iface: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frequency_mhz: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rx_bitrate_mb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_bitrate_mb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_dbm: Option<i16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_percent: Option<u8>,
+}

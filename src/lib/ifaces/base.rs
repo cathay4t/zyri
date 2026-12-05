@@ -1,0 +1,561 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::net::IpAddr;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    DHCP4_DEFAULT_ROUTE_METRIC, Dhcp4Config, Dhcp6Mode, Error, ErrorCode,
+    IPV6_RA_DEFAULT_ROUTE_METRIC, IpFamily, IpPrefix, Ipv6Config, LinkSelector,
+    Retryability, format_mac_address, parse_mac_address,
+};
+
+/// Kernel-independent interface kind.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum InterfaceType {
+    Loopback,
+    #[default]
+    Ethernet,
+    WifiPhy,
+    WifiCfg,
+    Dummy,
+    Veth,
+    LinuxBridge,
+    Bond,
+    Vlan,
+    #[serde(rename = "ipvlan")]
+    IpVlan,
+    Vrf,
+    Vxlan,
+    Wireguard,
+    #[serde(rename = "macsec")]
+    Macsec,
+    OvsBridge,
+    Tun,
+    Unknown,
+}
+
+impl InterfaceType {
+    /// Returns the nmstate YAML type name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Loopback => "loopback",
+            Self::Ethernet => "ethernet",
+            Self::WifiPhy => "wifi-phy",
+            Self::WifiCfg => "wifi-cfg",
+            Self::Dummy => "dummy",
+            Self::Veth => "veth",
+            Self::LinuxBridge => "linux-bridge",
+            Self::Bond => "bond",
+            Self::Vlan => "vlan",
+            Self::IpVlan => "ipvlan",
+            Self::Vrf => "vrf",
+            Self::Vxlan => "vxlan",
+            Self::Wireguard => "wireguard",
+            Self::Macsec => "macsec",
+            Self::OvsBridge => "ovs-bridge",
+            Self::Tun => "tun",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Interface administrative state.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum InterfaceState {
+    #[default]
+    Up,
+    Down,
+    Absent,
+    Ignore,
+    UpIgnore,
+    DownIgnore,
+}
+
+impl InterfaceState {
+    /// Returns whether the desired state brings the interface up.
+    #[must_use]
+    pub const fn is_up(self) -> bool {
+        matches!(self, Self::Up)
+    }
+
+    /// Returns whether the interface is absent.
+    #[must_use]
+    pub const fn is_absent(self) -> bool {
+        matches!(self, Self::Absent)
+    }
+
+    /// Returns whether the interface is explicitly unmanaged.
+    #[must_use]
+    pub const fn is_ignore(self) -> bool {
+        matches!(self, Self::Ignore | Self::UpIgnore | Self::DownIgnore)
+    }
+
+    /// Returns whether this state is persisted but not applied.
+    #[must_use]
+    pub const fn is_save_only(self) -> bool {
+        matches!(self, Self::Ignore | Self::UpIgnore | Self::DownIgnore)
+    }
+}
+
+/// Interface matching method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InterfaceIdentifier {
+    Name,
+    MacAddress,
+}
+
+/// Link carrier state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LinkState {
+    Up,
+    Dormant,
+    Down,
+    LowerLayerDown,
+    Testing,
+    Unknown,
+}
+
+/// `auto-connect` value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AutoConnect {
+    Bool(bool),
+    Wifi {
+        wifi: String,
+    },
+    WifiNot {
+        #[serde(rename = "wifi-not")]
+        wifi_not: String,
+    },
+}
+
+impl AutoConnect {
+    /// Returns the current boolean activation policy.
+    #[must_use]
+    pub const fn enabled(&self) -> bool {
+        matches!(self, Self::Bool(true))
+    }
+}
+
+/// IPv4 interface configuration in nmstate form.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Ipv4 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dhcp: Option<bool>,
+    #[serde(
+        default,
+        rename = "address",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub addresses: Option<Vec<IpAddrConfig>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_gateway: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_dns: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_dns_priority: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_route_metric: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dhcp_client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dhcp_hostname: Option<String>,
+}
+
+impl Default for Ipv4 {
+    fn default() -> Self {
+        Self {
+            enabled: Some(false),
+            dhcp: None,
+            addresses: None,
+            auto_gateway: None,
+            auto_dns: None,
+            auto_dns_priority: None,
+            auto_route_metric: None,
+            dhcp_client_id: None,
+            dhcp_hostname: None,
+        }
+    }
+}
+
+impl Ipv4 {
+    /// Returns the DHCPv4 client policy represented by this section.
+    #[must_use]
+    pub fn dhcp4(&self) -> Option<Dhcp4Config> {
+        if self.enabled == Some(false) || self.dhcp != Some(true) {
+            return None;
+        }
+        Some(Dhcp4Config {
+            client_identifier: self.dhcp_client_id.clone(),
+            hostname: self.dhcp_hostname.clone(),
+            route_metric: self
+                .auto_route_metric
+                .and_then(|metric| u32::try_from(metric).ok())
+                .filter(|metric| *metric != 0)
+                .unwrap_or(DHCP4_DEFAULT_ROUTE_METRIC),
+        })
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        if self.enabled == Some(false)
+            && (self.dhcp == Some(true)
+                || self.addresses.as_ref().is_some_and(|a| !a.is_empty()))
+        {
+            return Err(invalid(
+                "IPv4 is disabled but still requests DHCP or addresses",
+            ));
+        }
+        for address in self.addresses.as_deref().unwrap_or_default() {
+            address.validate(false)?;
+        }
+        if let Some(config) = self.dhcp4() {
+            config.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// IPv6 interface configuration in nmstate form.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Ipv6 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dhcp: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autoconf: Option<bool>,
+    #[serde(
+        default,
+        rename = "address",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub addresses: Option<Vec<IpAddrConfig>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_route_metric: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dhcp_request_prefix_delegation: Option<bool>,
+}
+
+impl Default for Ipv6 {
+    fn default() -> Self {
+        Self {
+            enabled: Some(false),
+            dhcp: None,
+            autoconf: None,
+            addresses: None,
+            auto_route_metric: None,
+            dhcp_request_prefix_delegation: None,
+        }
+    }
+}
+
+impl Ipv6 {
+    /// Returns the IPv6 autoconfiguration policy represented by this section.
+    #[must_use]
+    pub fn ipv6_config(&self) -> Option<Ipv6Config> {
+        if self.enabled == Some(false) {
+            return None;
+        }
+        let ra = self.autoconf.unwrap_or(false);
+        let dhcp6 = if self.dhcp == Some(true) {
+            Dhcp6Mode::Stateful
+        } else {
+            Dhcp6Mode::Off
+        };
+        if !ra && dhcp6 == Dhcp6Mode::Off {
+            return None;
+        }
+        Some(Ipv6Config {
+            ra,
+            dhcp6,
+            request_prefix_delegation: self
+                .dhcp_request_prefix_delegation
+                .unwrap_or(false),
+            route_metric: self
+                .auto_route_metric
+                .and_then(|metric| u32::try_from(metric).ok())
+                .filter(|metric| *metric != 0)
+                .unwrap_or(IPV6_RA_DEFAULT_ROUTE_METRIC),
+        })
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        if self.enabled == Some(false)
+            && (self.dhcp == Some(true)
+                || self.autoconf == Some(true)
+                || self.addresses.as_ref().is_some_and(|a| !a.is_empty()))
+        {
+            return Err(invalid(
+                "IPv6 is disabled but still requests DHCP, autoconf, or \
+                 addresses",
+            ));
+        }
+        for address in self.addresses.as_deref().unwrap_or_default() {
+            address.validate(true)?;
+        }
+        if let Some(config) = self.ipv6_config() {
+            config.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// One IPv4 or IPv6 address entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct IpAddrConfig {
+    pub ip: IpAddr,
+    pub prefix_length: u8,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "valid-left",
+        alias = "valid-lft"
+    )]
+    pub valid_life_time: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "preferred-left",
+        alias = "preferred-lft"
+    )]
+    pub preferred_life_time: Option<String>,
+}
+
+impl IpAddrConfig {
+    fn validate(&self, allow_loopback: bool) -> Result<(), Error> {
+        IpPrefix::new(self.ip, self.prefix_length)?;
+        if self.ip.is_unspecified()
+            || self.ip.is_multicast()
+            || (!allow_loopback && self.ip.is_loopback())
+        {
+            return Err(invalid(format!(
+                "{} is not a valid configured address",
+                self.ip
+            )));
+        }
+        Ok(())
+    }
+
+    /// Returns whether this address is persistent Zyri-managed state rather
+    /// than a dynamic lifetime-derived observation.
+    #[must_use]
+    pub fn is_static(&self) -> bool {
+        self.valid_life_time
+            .as_deref()
+            .is_none_or(|value| value.is_empty() || value == "forever")
+    }
+}
+
+/// Fields shared by every interface kind.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct BaseInterface {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kernel_iface_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identifier: Option<InterfaceIdentifier>,
+    #[serde(default)]
+    pub state: InterfaceState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_connect: Option<AutoConnect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_state: Option<LinkState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtu: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permanent_mac_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv4: Option<Ipv4>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6: Option<Ipv6>,
+}
+
+impl BaseInterface {
+    /// Stable profile identifier. It defaults to the interface name.
+    #[must_use]
+    pub fn profile_id(&self) -> &str {
+        self.profile_name
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .unwrap_or(&self.name)
+    }
+
+    /// Returns whether the interface should be administratively up.
+    #[must_use]
+    pub fn up(&self) -> bool {
+        self.state.is_up()
+    }
+
+    /// Returns whether an auto-connect policy is enabled.
+    #[must_use]
+    pub fn auto_connect(&self) -> bool {
+        self.auto_connect.as_ref().is_some_and(AutoConnect::enabled)
+    }
+
+    /// Returns the configured MTU in the driver-facing range.
+    pub fn mtu_value(&self) -> Result<Option<u32>, Error> {
+        self.mtu
+            .map(|value| {
+                u32::try_from(value).map_err(|_| {
+                    invalid(format!("MTU {value} exceeds the supported range"))
+                })
+            })
+            .transpose()
+    }
+
+    /// Resolves the durable selector used to find the live link.
+    pub fn selector(&self) -> Result<LinkSelector, Error> {
+        match self.identifier {
+            Some(InterfaceIdentifier::MacAddress) => {
+                let address = self
+                    .mac_address
+                    .as_deref()
+                    .or(self.permanent_mac_address.as_deref())
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "interface {:?} uses MAC identifier without a MAC \
+                             address",
+                            self.name
+                        ))
+                    })?;
+                let octets = parse_mac_address(address)?;
+                Ok(LinkSelector::PermanentMac(format_mac_address(octets)))
+            }
+            Some(InterfaceIdentifier::Name) | None => {
+                let name = if self.kernel_iface_name.is_empty() {
+                    &self.name
+                } else {
+                    &self.kernel_iface_name
+                };
+                Ok(LinkSelector::Name(name.clone()))
+            }
+        }
+    }
+
+    /// Returns the static addresses represented by this interface.
+    #[must_use]
+    pub fn addresses(&self) -> Vec<IpPrefix> {
+        self.ipv4
+            .as_ref()
+            .and_then(|ipv4| ipv4.addresses.as_deref())
+            .unwrap_or_default()
+            .iter()
+            .chain(
+                self.ipv6
+                    .as_ref()
+                    .and_then(|ipv6| ipv6.addresses.as_deref())
+                    .unwrap_or_default(),
+            )
+            .filter(|address| address.is_static())
+            .filter_map(|address| {
+                IpPrefix::new(address.ip, address.prefix_length).ok()
+            })
+            .collect()
+    }
+
+    /// Returns the DHCPv4 client policy.
+    #[must_use]
+    pub fn dhcp4(&self) -> Option<Dhcp4Config> {
+        self.ipv4.as_ref().and_then(Ipv4::dhcp4)
+    }
+
+    /// Returns the IPv6 autoconfiguration policy.
+    #[must_use]
+    pub fn ipv6_config(&self) -> Option<Ipv6Config> {
+        self.ipv6.as_ref().and_then(Ipv6::ipv6_config)
+    }
+
+    /// Returns whether the IPv4 addresses differ from another base.
+    #[must_use]
+    pub fn ipv4_changed(&self, other: &Self) -> bool {
+        self.ipv4 != other.ipv4
+    }
+
+    /// Returns whether the IPv6 addresses differ from another base.
+    #[must_use]
+    pub fn ipv6_changed(&self, other: &Self) -> bool {
+        self.ipv6 != other.ipv6
+    }
+
+    /// Validates common identity and address configuration.
+    pub fn validate(&self) -> Result<(), Error> {
+        if self.name.is_empty()
+            || self.name.len() > 15
+            || self.name.chars().any(char::is_control)
+        {
+            return Err(invalid(
+                "interface name must contain 1 to 15 printable bytes",
+            ));
+        }
+        if let Some(profile) = &self.profile_name
+            && (profile.is_empty()
+                || profile.len() > 128
+                || profile.chars().any(char::is_control))
+        {
+            return Err(invalid(
+                "profile name must contain 1 to 128 printable bytes",
+            ));
+        }
+        if let Some(mtu) = self.mtu
+            && !(68..=65_536).contains(&mtu)
+        {
+            return Err(invalid(format!("MTU {mtu} is outside 68..=65536")));
+        }
+        if let Some(address) = &self.mac_address {
+            parse_mac_address(address)?;
+        }
+        if let Some(ipv4) = &self.ipv4 {
+            ipv4.validate()?;
+        }
+        if let Some(ipv6) = &self.ipv6 {
+            ipv6.validate()?;
+        }
+        self.selector()?;
+        Ok(())
+    }
+
+    /// Returns addresses that match one address family.
+    #[must_use]
+    pub fn addresses_for_family(&self, family: IpFamily) -> Vec<IpPrefix> {
+        self.addresses()
+            .into_iter()
+            .filter(|prefix| prefix.family() == family)
+            .collect()
+    }
+}
+
+pub(crate) fn invalid(message: impl Into<String>) -> Error {
+    Error::new(ErrorCode::InvalidRequest, message, Retryability::Never)
+}

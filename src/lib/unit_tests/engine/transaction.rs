@@ -14,14 +14,15 @@ use super::{
     execute_plan_without_verify,
 };
 use crate::{
-    DesiredState, Error, ErrorCode, InterfaceKind, InterfaceProfile, IpFamily,
-    IpPrefix, LinkId, LinkIncarnation, LinkSelector, LinkUdevState,
-    NetworkNamespaceId, ObservedAddress, ObservedLink, ObservedRoute,
+    Error, ErrorCode, Interface, InterfaceKind, IpFamily, IpPrefix, LinkId,
+    LinkIncarnation, LinkSelector, LinkUdevState, NetworkNamespaceId,
+    NetworkState, ObservedAddress, ObservedLink, ObservedRoute,
     ObservedSnapshot, Retryability, RouteId, StaticRoute, UdevState,
     engine::{
         leases::ResourceLeaseManager,
         planner::{NetworkOperation, plan_apply},
     },
+    tests::support::{interface, state},
 };
 
 fn namespace() -> NetworkNamespaceId {
@@ -74,28 +75,28 @@ fn initial_snapshot() -> ObservedSnapshot {
     }
 }
 
-fn profile(index: u32) -> InterfaceProfile {
-    InterfaceProfile {
-        id: format!("lan{index}"),
-        selector: LinkSelector::Name(format!("eth{}", index - 1)),
-        kind: InterfaceKind::Ethernet,
-        up: true,
-        auto_connect: false,
-        mtu: None,
-        mac_address: None,
-        addresses: vec![
+fn profile(index: u32) -> Interface {
+    interface(
+        &format!("lan{index}"),
+        LinkSelector::Name(format!("eth{}", index - 1)),
+        InterfaceKind::Ethernet,
+        true,
+        false,
+        None,
+        None,
+        vec![
             IpPrefix::new(
                 format!("192.0.2.{index}").parse().expect("address"),
                 24,
             )
             .expect("prefix"),
         ],
-        dhcp4: None,
-        ipv6: None,
-    }
+        None,
+        None,
+    )
 }
 
-fn desired(indices: &[u32]) -> DesiredState {
+fn desired(indices: &[u32]) -> NetworkState {
     let profiles = indices.iter().copied().map(profile).collect();
     let routes = indices
         .iter()
@@ -108,16 +109,7 @@ fn desired(indices: &[u32]) -> DesiredState {
             metric: None,
         })
         .collect();
-    DesiredState {
-        version: crate::DESIRED_STATE_VERSION,
-        wifi: Vec::new(),
-        virtual_links: Vec::new(),
-        profiles,
-        routes,
-        rules: Vec::new(),
-        resolver: None,
-        cache: None,
-    }
+    state(profiles, routes, Vec::new(), Vec::new())
 }
 
 struct FakeAdapter {

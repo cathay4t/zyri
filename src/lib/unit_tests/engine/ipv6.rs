@@ -8,16 +8,16 @@ use super::{
     slaac_address,
 };
 use crate::{
-    DesiredState, Dhcp6Address, Dhcp6Mode, DhcpLease6, InterfaceKind,
-    InterfaceProfile, IpPrefix, Ipv6Config, LinkId, LinkIncarnation,
-    LinkSelector, LinkUdevState, NetworkNamespaceId, ObservedLink,
-    ObservedRoute, ObservedSnapshot, RaDnsServer, RaMtu, RaPreference,
-    RaPrefix, RaRouter, RaSearchDomain, RouteId, RouterAdvertisementFacts,
-    UdevState,
+    Dhcp6Address, Dhcp6Mode, DhcpLease6, InterfaceKind, IpPrefix, Ipv6Config,
+    LinkId, LinkIncarnation, LinkSelector, LinkUdevState, NetworkNamespaceId,
+    ObservedLink, ObservedRoute, ObservedSnapshot, RaDnsServer, RaMtu,
+    RaPreference, RaPrefix, RaRouter, RaSearchDomain, RouteId,
+    RouterAdvertisementFacts, UdevState,
     engine::planner::{
         ManagedRoute, ManagedRouteProtocol, NetworkExpectation,
         NetworkOperation,
     },
+    tests::support::interface,
 };
 
 fn namespace() -> NetworkNamespaceId {
@@ -54,24 +54,24 @@ fn observed_link() -> ObservedLink {
     }
 }
 
-fn profile() -> InterfaceProfile {
-    InterfaceProfile {
-        id: "lan".to_owned(),
-        selector: LinkSelector::Name("eth0".to_owned()),
-        kind: InterfaceKind::Ethernet,
-        up: true,
-        auto_connect: true,
-        mtu: None,
-        mac_address: None,
-        addresses: Vec::new(),
-        dhcp4: None,
-        ipv6: Some(Ipv6Config {
+fn profile() -> crate::Interface {
+    interface(
+        "lan",
+        LinkSelector::Name("eth0".to_owned()),
+        InterfaceKind::Ethernet,
+        true,
+        true,
+        None,
+        None,
+        Vec::new(),
+        None,
+        Some(Ipv6Config {
             ra: true,
             dhcp6: Dhcp6Mode::Stateful,
             request_prefix_delegation: false,
             route_metric: 1024,
         }),
-    }
+    )
 }
 
 fn snapshot() -> ObservedSnapshot {
@@ -286,7 +286,8 @@ fn dad_failed_addresses_are_still_removed() {
 #[test]
 fn gateway_change_removes_the_old_route_before_adding_the_new_one() {
     let profile = profile();
-    let mut previous = Ipv6KernelState::empty(profile.id.clone(), link_id());
+    let mut previous =
+        Ipv6KernelState::empty(profile.profile_id().to_owned(), link_id());
     previous.routes.push(ManagedRoute {
         link: link_id(),
         family: crate::IpFamily::Ipv6,
@@ -298,7 +299,8 @@ fn gateway_change_removes_the_old_route_before_adding_the_new_one() {
         protocol: ManagedRouteProtocol::Ra,
         lifetime_seconds: Some(1800),
     });
-    let mut next = Ipv6KernelState::empty(profile.id.clone(), link_id());
+    let mut next =
+        Ipv6KernelState::empty(profile.profile_id().to_owned(), link_id());
     next.routes.push(ManagedRoute {
         gateway: Some(IpAddr::V6("fe80::2".parse().expect("router"))),
         ..previous.routes[0].clone()
@@ -354,8 +356,7 @@ fn identities_require_enabled_features() {
     let mut profile = profile();
     let link = observed_link();
     assert!(ra_session_identity(&profile, &link).is_ok());
-    profile.ipv6.as_mut().expect("IPv6 config").dhcp6 = Dhcp6Mode::Off;
+    profile.base_mut().ipv6.as_mut().expect("IPv6 config").dhcp = Some(false);
     assert!(super::dhcp6_session_identity(&profile, &link).is_err());
-    let _ = DesiredState::empty();
     let _ = Ipv4Addr::LOCALHOST;
 }

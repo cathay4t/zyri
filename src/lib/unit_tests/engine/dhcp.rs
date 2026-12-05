@@ -5,9 +5,9 @@ use super::{
     dhcp4_profile_generation, dhcp4_session_identity,
 };
 use crate::{
-    Dhcp4Config, InterfaceKind, InterfaceProfile, LinkId, LinkIncarnation,
-    LinkSelector, LinkUdevState, NetworkNamespaceId, ObservedLink, UdevState,
-    WifiPhyObservation,
+    Dhcp4Config, InterfaceKind, LinkId, LinkIncarnation, LinkSelector,
+    LinkUdevState, NetworkNamespaceId, ObservedLink, UdevState,
+    WifiPhyObservation, tests::support::interface,
 };
 
 fn link(name: &str, incarnation: u64) -> ObservedLink {
@@ -45,19 +45,19 @@ fn link(name: &str, incarnation: u64) -> ObservedLink {
     }
 }
 
-fn profile() -> InterfaceProfile {
-    InterfaceProfile {
-        id: "wifi".to_owned(),
-        selector: LinkSelector::Name("wlan0".to_owned()),
-        kind: InterfaceKind::Ethernet,
-        up: true,
-        auto_connect: true,
-        mtu: None,
-        mac_address: None,
-        addresses: Vec::new(),
-        dhcp4: Some(Dhcp4Config::default()),
-        ipv6: None,
-    }
+fn profile() -> crate::Interface {
+    interface(
+        "wifi",
+        LinkSelector::Name("wlan0".to_owned()),
+        InterfaceKind::Ethernet,
+        true,
+        true,
+        None,
+        None,
+        Vec::new(),
+        Some(Dhcp4Config::default()),
+        None,
+    )
 }
 
 fn identity() -> Dhcp4SessionIdentity {
@@ -132,9 +132,11 @@ fn wired_key_survives_incarnation_and_profile_generation_tracks_config() {
     assert_eq!(dhcp4_network_key(&observed).expect("same key"), first);
 
     let mut changed = profile();
-    changed.dhcp4 = Some(Dhcp4Config {
-        route_metric: 42,
-        ..Dhcp4Config::default()
+    changed.base_mut().ipv4 = Some(crate::Ipv4 {
+        enabled: Some(true),
+        dhcp: Some(true),
+        auto_route_metric: Some(42),
+        ..crate::Ipv4::default()
     });
     assert_ne!(
         dhcp4_profile_generation(&profile()),

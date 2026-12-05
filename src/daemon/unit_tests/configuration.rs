@@ -10,10 +10,9 @@ use std::{
 };
 
 use zyri::{
-    DESIRED_STATE_VERSION, DesiredState, Dhcp4Config, Dhcp4Route, DhcpLease4,
-    ErrorCode, InterfaceKind, InterfaceProfile, IpPrefix, LinkId,
-    LinkIncarnation, LinkSelector, LinkUdevState, NetworkNamespaceId,
-    ObservedLink, ObservedSnapshot, UdevState,
+    Dhcp4Route, DhcpLease4, ErrorCode, Interface, InterfaceKind, IpPrefix,
+    LinkId, LinkIncarnation, LinkSelector, LinkUdevState, NetworkNamespaceId,
+    NetworkState, ObservedLink, ObservedSnapshot, UdevState,
 };
 
 use crate::{
@@ -74,7 +73,7 @@ fn invalid_configuration_is_rejected_before_job_creation() {
     let (persistence, path) = persistence();
     let service = configuration(observation, persistence);
     let manager = Arc::new(JobManager::new(JobManagerConfig::default()));
-    let mut invalid = DesiredState::empty();
+    let mut invalid = NetworkState::empty();
     invalid.version = 99;
     let error = service
         .start_apply(
@@ -94,7 +93,7 @@ fn carrier_activation_commit_does_not_rewrite_saved_configuration() {
     let observation = Arc::new(ObservationService::start().expect("observer"));
     let (persistence, path) = persistence();
     let service = configuration(observation, persistence);
-    let desired = DesiredState::empty();
+    let desired = NetworkState::empty();
     service
         .commit_apply(0, &desired, Some(1), true)
         .expect("initial configuration commit");
@@ -147,27 +146,7 @@ fn absent_and_udev_pending_profiles_are_visible_without_jobs() {
         "zyri-boot-status-{}-{sequence}",
         std::process::id()
     ));
-    let desired = DesiredState {
-        version: DESIRED_STATE_VERSION,
-        virtual_links: Vec::new(),
-        wifi: Vec::new(),
-        profiles: vec![InterfaceProfile {
-            id: "lan".to_owned(),
-            selector: LinkSelector::Name("eth0".to_owned()),
-            kind: InterfaceKind::Ethernet,
-            up: true,
-            auto_connect: true,
-            mtu: None,
-            mac_address: None,
-            addresses: Vec::new(),
-            dhcp4: None,
-            ipv6: None,
-        }],
-        routes: Vec::new(),
-        rules: Vec::new(),
-        resolver: None,
-        cache: None,
-    };
+    let desired = crate::test_support::ethernet_state("lan", "eth0");
     let (store, _) =
         PersistenceStore::open(path.clone(), zyri_ipc::RestorePolicy::Degraded)
             .expect("persistence");
@@ -271,27 +250,17 @@ fn shutdown_releases_persistence_for_an_active_saved_lease() {
     let (persistence, path) = persistence();
     let observation = Arc::new(ObservationService::start().expect("observer"));
     let service = configuration(observation, Arc::clone(&persistence));
-    let desired = DesiredState {
-        version: DESIRED_STATE_VERSION,
-        virtual_links: Vec::new(),
-        wifi: Vec::new(),
-        profiles: vec![InterfaceProfile {
-            id: "lan".to_owned(),
-            selector: LinkSelector::Name("eth0".to_owned()),
-            kind: InterfaceKind::Ethernet,
-            up: true,
-            auto_connect: true,
-            mtu: None,
-            mac_address: None,
-            addresses: Vec::new(),
-            dhcp4: Some(Dhcp4Config::default()),
-            ipv6: None,
-        }],
-        routes: Vec::new(),
-        rules: Vec::new(),
-        resolver: None,
-        cache: None,
-    };
+    let desired = crate::test_support::state(serde_json::json!({
+        "version": 1,
+        "interfaces": [{
+            "name": "eth0",
+            "profile-name": "lan",
+            "type": "ethernet",
+            "state": "up",
+            "auto-connect": true,
+            "ipv4": {"enabled": true, "dhcp": true}
+        }]
+    }));
     service
         .commit_apply(0, &desired, Some(1), true)
         .expect("commit DHCP profile");
@@ -381,18 +350,20 @@ fn missing_dhcp_lease_resources_request_replan() {
 
     let namespace = NetworkNamespaceId::new(1, 2);
     let link_id = LinkId::new(namespace, 7, LinkIncarnation::new(8));
-    let profile = InterfaceProfile {
-        id: "lan".to_owned(),
-        selector: LinkSelector::Name("eth0".to_owned()),
-        kind: InterfaceKind::Ethernet,
-        up: true,
-        auto_connect: false,
-        mtu: None,
-        mac_address: None,
-        addresses: Vec::new(),
-        dhcp4: Some(Dhcp4Config::default()),
-        ipv6: None,
-    };
+    let profile: Interface = crate::test_support::state(serde_json::json!({
+        "version": 1,
+        "interfaces": [{
+            "name": "eth0",
+            "profile-name": "lan",
+            "type": "ethernet",
+            "state": "up",
+            "ipv4": {"enabled": true, "dhcp": true}
+        }]
+    }))
+    .interfaces
+    .get("lan")
+    .expect("lan")
+    .clone();
     let lease = DhcpLease4 {
         profile: "lan".to_owned(),
         link: link_id,
@@ -614,7 +585,7 @@ fn wifi_connect_builds_a_valid_persisted_profile() {
         truncated: Vec::new(),
         warnings: Vec::new(),
     };
-    let mut desired = DesiredState::empty();
+    let mut desired = NetworkState::empty();
     let profile = super::prepare_wifi_connect(
         &mut desired,
         &snapshot,
@@ -627,13 +598,13 @@ fn wifi_connect_builds_a_valid_persisted_profile() {
 
     assert_eq!(profile, "Home");
     let profile = desired.profile("Home").expect("Wi-Fi profile");
-    assert_eq!(profile.kind, InterfaceKind::Wifi);
+    assert_eq!(profile.kind().ok(), Some(InterfaceKind::Wifi));
     assert_eq!(
-        profile.selector,
+        profile.selector().expect("selector"),
         LinkSelector::PermanentMac("02:00:00:00:00:01".to_owned())
     );
-    assert!(profile.dhcp4.is_some());
-    let wifi = &desired.wifi[0];
+    assert!(profile.dhcp4().is_some());
+    let wifi = desired.wifi_for_profile("Home").expect("wifi policy");
     assert_eq!(wifi.profile, "Home");
     assert_eq!(wifi.networks[0].security, WifiSecurity::Wpa2Psk);
     assert!(wifi.networks[0].hidden);

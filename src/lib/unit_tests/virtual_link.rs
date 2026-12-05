@@ -2,20 +2,17 @@
 
 use serde_json::json;
 
-use super::{
-    BondMode, BondOptions, BridgeOptions, DesiredState, InterfaceKind,
-    VirtualLinkConfig, VirtualLinkDesired,
-};
+use super::{BondMode, BondOptions, InterfaceKind, VirtualLinkConfig};
 use crate::{
-    LinkId, LinkIncarnation, LinkSelector, LinkUdevState, NetworkNamespaceId,
-    ObservationCounts, ObservedLink, ObservedSnapshot, UdevState,
+    Interface, LinkId, LinkIncarnation, LinkUdevState, NetworkNamespaceId,
+    NetworkState, ObservationCounts, ObservedLink, ObservedSnapshot, UdevState,
     engine::{
         NetworkOperation, plan_controller_phase, plan_virtual_link_phase,
         virtual_link_order,
     },
 };
 
-fn state(value: serde_json::Value) -> DesiredState {
+fn state(value: serde_json::Value) -> NetworkState {
     serde_json::from_value(value).expect("valid state")
 }
 
@@ -69,32 +66,38 @@ fn snapshot(links: Vec<ObservedLink>) -> ObservedSnapshot {
     }
 }
 
-fn minimal_bridge_state() -> DesiredState {
+fn set_bridge_ports(state: &mut NetworkState, profile: &str, ports: Vec<&str>) {
+    let interface = state.interfaces.get_mut(profile).expect("bridge profile");
+    let Interface::LinuxBridge(bridge) = interface else {
+        panic!("{profile} is not a Linux bridge");
+    };
+    bridge.bridge.as_mut().expect("bridge config").ports = Some(
+        ports
+            .into_iter()
+            .map(|name| crate::BridgePort {
+                name: name.to_owned(),
+                vlan: None,
+                link_aggregation: None,
+                external_ids: None,
+            })
+            .collect(),
+    );
+}
+
+fn minimal_bridge_state() -> NetworkState {
     state(json!({
         "version": 1,
-        "profiles": [
+        "interfaces": [
             {
-                "id": "br0",
-                "selector": {"kind": "name", "value": "br0"},
-                "kind": "bridge",
-                "up": true
+                "name": "br0",
+                "type": "linux-bridge",
+                "state": "up",
+                "bridge": {"ports": [{"name": "port0"}]}
             },
             {
-                "id": "port0",
-                "selector": {"kind": "name", "value": "port0"},
-                "kind": "dummy",
-                "up": true
-            }
-        ],
-        "virtual_links": [
-            {
-                "profile": "br0",
-                "type": "bridge",
-                "ports": ["port0"]
-            },
-            {
-                "profile": "port0",
-                "type": "dummy"
+                "name": "port0",
+                "type": "dummy",
+                "state": "up"
             }
         ]
     }))
@@ -105,8 +108,11 @@ fn virtual_link_types_validate_and_round_trip() {
     let state = minimal_bridge_state();
     state.validate().expect("valid bridge graph");
     let encoded = serde_json::to_value(&state).expect("serialize");
-    assert_eq!(encoded["virtual_links"][0]["type"], "bridge");
-    assert_eq!(encoded["virtual_links"][0]["ports"][0], "port0");
+    assert_eq!(encoded["interfaces"][0]["type"], "linux-bridge");
+    assert_eq!(
+        encoded["interfaces"][0]["bridge"]["ports"][0]["name"],
+        "port0"
+    );
 
     let config = VirtualLinkConfig::Bond {
         ports: vec!["port0".to_owned()],
@@ -130,37 +136,31 @@ fn virtual_link_types_validate_and_round_trip() {
 #[test]
 fn missing_duplicate_and_cyclic_ports_are_rejected_before_mutation() {
     let mut missing = minimal_bridge_state();
-    missing.virtual_links[0].config = VirtualLinkConfig::Bridge {
-        ports: vec!["missing".to_owned()],
-        options: BridgeOptions::default(),
-    };
+    set_bridge_ports(&mut missing, "br0", vec!["missing"]);
     assert!(missing.validate().is_err());
 
     let mut duplicate = minimal_bridge_state();
-    duplicate.virtual_links[0].config = VirtualLinkConfig::Bridge {
-        ports: vec!["port0".to_owned(), "port0".to_owned()],
-        options: BridgeOptions::default(),
-    };
+    set_bridge_ports(&mut duplicate, "br0", vec!["port0", "port0"]);
     assert!(duplicate.validate().is_err());
 
     let cycle = state(json!({
         "version": 1,
-        "profiles": [
-            {"id": "a", "selector": {"kind": "name", "value": "a"}, "kind": "bridge", "up": true},
-            {"id": "b", "selector": {"kind": "name", "value": "b"}, "kind": "bridge", "up": true}
-        ],
-        "virtual_links": [
-            {"profile": "a", "type": "bridge", "ports": ["b"]},
-            {"profile": "b", "type": "bridge", "ports": ["a"]}
+        "interfaces": [
+            {
+                "name": "a",
+                "type": "linux-bridge",
+                "state": "up",
+                "bridge": {"ports": [{"name": "b"}]}
+            },
+            {
+                "name": "b",
+                "type": "linux-bridge",
+                "state": "up",
+                "bridge": {"ports": [{"name": "a"}]}
+            }
         ]
     }));
     assert!(cycle.validate().is_err());
-
-    let mut wrong_kind = minimal_bridge_state();
-    wrong_kind.virtual_links[1].config = VirtualLinkConfig::Veth {
-        peer: "peer0".to_owned(),
-    };
-    assert!(wrong_kind.validate().is_err());
 }
 
 #[test]
@@ -191,24 +191,19 @@ fn link_phase_creates_missing_links_and_deletes_removed_links() {
         NetworkOperation::CreateVirtualLink(link) if link.name == "br0"
     ));
 
-    let mut previous = state.clone();
-    previous.virtual_links[1].config = VirtualLinkConfig::Dummy;
+    let previous = state.clone();
     let mut observed = snapshot(vec![
         observed_link("port0", 10, "dummy"),
         observed_link("br0", 11, "bridge"),
     ]);
     observed.links[0].controller = Some(observed.links[1].id);
     let plan = plan_virtual_link_phase(&state, Some(&previous), &observed)
-        .expect("plan delete unchanged");
+        .expect("plan unchanged");
     assert!(plan.is_empty());
 
     let mut desired = previous.clone();
-    desired.virtual_links[0].config = VirtualLinkConfig::Bridge {
-        ports: Vec::new(),
-        options: BridgeOptions::default(),
-    };
-    desired.virtual_links.pop();
-    desired.profiles.pop();
+    set_bridge_ports(&mut desired, "br0", Vec::new());
+    desired.interfaces.remove("port0");
     let plan = plan_virtual_link_phase(&desired, Some(&previous), &observed)
         .expect("plan remove port");
     assert!(plan.resources.iter().any(|resource| {
@@ -247,10 +242,7 @@ fn controller_phase_attaches_moves_and_detaches_ports() {
     assert!(plan.is_empty());
 
     let mut empty = state;
-    empty.virtual_links[0].config = VirtualLinkConfig::Bridge {
-        ports: Vec::new(),
-        options: BridgeOptions::default(),
-    };
+    set_bridge_ports(&mut empty, "br0", Vec::new());
     let plan = plan_controller_phase(
         &empty,
         &snapshot(vec![attached_port, observed_link("br0", 11, "bridge")]),
@@ -266,21 +258,32 @@ fn controller_phase_attaches_moves_and_detaches_ports() {
 }
 
 #[test]
-fn virtual_link_desired_requires_matching_profile_name_selector() {
-    let desired = VirtualLinkDesired {
-        profile: "br0".to_owned(),
-        config: VirtualLinkConfig::Bridge {
-            ports: Vec::new(),
-            options: BridgeOptions::default(),
+fn virtual_link_requires_matching_profile_name_selector() {
+    let mut state = NetworkState::empty();
+    state.interfaces.push(Interface::LinuxBridge(
+        crate::LinuxBridgeInterface {
+            base: crate::BaseInterface {
+                name: "br0".to_owned(),
+                state: crate::InterfaceState::Up,
+                ..crate::BaseInterface::default()
+            },
+            bridge: Some(crate::BridgeConfig {
+                ports: Some(vec![crate::BridgePort {
+                    name: "missing".to_owned(),
+                    vlan: None,
+                    link_aggregation: None,
+                    external_ids: None,
+                }]),
+                ..crate::BridgeConfig::default()
+            }),
         },
-    };
-    let mut state = DesiredState::empty();
-    state.virtual_links.push(desired);
+    ));
     assert!(state.validate().is_err());
 
     let mut state = minimal_bridge_state();
-    state.profiles[0].selector =
-        LinkSelector::PermanentMac("02:00:00:00:00:01".to_owned());
+    let bridge = state.interfaces.get_mut("br0").expect("bridge");
+    bridge.base_mut().identifier = Some(crate::InterfaceIdentifier::MacAddress);
+    bridge.base_mut().mac_address = Some("02:00:00:00:00:01".to_owned());
     assert!(state.validate().is_err());
 }
 
@@ -316,22 +319,26 @@ fn virtual_l3_types_validate_ordering_and_redaction() {
     let peer_key = wireguard_key(9);
     let state = state(json!({
         "version": 1,
-        "profiles": [
-            {"id": "base", "selector": {"kind": "name", "value": "base0"}, "kind": "dummy", "up": true},
-            {"id": "vlan", "selector": {"kind": "name", "value": "vlan10"}, "kind": "vlan", "up": true},
-            {"id": "ipvlan", "selector": {"kind": "name", "value": "ipvl0"}, "kind": "ipvlan", "up": true},
-            {"id": "vrf", "selector": {"kind": "name", "value": "vrf10"}, "kind": "vrf", "up": true},
-            {"id": "vxlan", "selector": {"kind": "name", "value": "vxlan10"}, "kind": "vxlan", "up": true},
-            {"id": "wg", "selector": {"kind": "name", "value": "wg0"}, "kind": "wireguard", "up": true}
-        ],
-        "virtual_links": [
-            {"profile": "vxlan", "type": "vxlan", "id": 100, "parent": "base", "learning": true},
-            {"profile": "vlan", "type": "vlan", "id": 10, "parent": "base"},
-            {"profile": "base", "type": "dummy"},
-            {"profile": "vrf", "type": "vrf", "table": 100},
-            {"profile": "ipvlan", "type": "ipvlan", "parent": "base", "mode": "l3"},
-            {"profile": "wg", "type": "wireguard", "private_key": key, "listen_port": 51820,
-             "peers": [{"public_key": peer_key, "allowed_ips": [{"address": "10.0.0.0", "prefix_len": 24}], "endpoint": "192.0.2.1:51820"}]}
+        "interfaces": [
+            {"name": "base0", "profile-name": "base", "type": "dummy", "state": "up"},
+            {"name": "vlan10", "profile-name": "vlan", "type": "vlan", "state": "up",
+             "vlan": {"id": 10, "base-iface": "base"}},
+            {"name": "ipvl0", "profile-name": "ipvlan", "type": "ipvlan", "state": "up",
+             "ipvlan": {"base-iface": "base", "mode": "l3"}},
+            {"name": "vrf10", "profile-name": "vrf", "type": "vrf", "state": "up",
+             "vrf": {"table-id": 100}},
+            {"name": "vxlan10", "profile-name": "vxlan", "type": "vxlan", "state": "up",
+             "vxlan": {"id": 100, "base-iface": "base", "learning": true}},
+            {"name": "wg0", "profile-name": "wg", "type": "wireguard", "state": "up",
+             "wireguard": {
+                "private-key": key,
+                "listen-port": 51820,
+                "peers": [{
+                    "public-key": peer_key,
+                    "allowed-ips": ["10.0.0.0/24"],
+                    "endpoint": "192.0.2.1:51820"
+                }]
+             }}
         ]
     }));
     state.validate().expect("valid virtual L3 graph");
@@ -355,26 +362,27 @@ fn virtual_l3_types_validate_ordering_and_redaction() {
     assert!(encoded.contains("[redacted]"));
 
     let mut invalid = state.clone();
-    invalid.virtual_links[1].config = VirtualLinkConfig::Vlan {
-        id: 0,
-        parent: "base".to_owned(),
+    let Interface::Vlan(vlan) = invalid.interfaces.get_mut("vlan").unwrap()
+    else {
+        panic!("vlan");
     };
+    vlan.vlan.as_mut().unwrap().id = 0;
     assert!(invalid.validate().is_err());
 
     let mut invalid = state;
-    invalid.virtual_links[5].config = VirtualLinkConfig::WireGuard {
-        private_key: crate::WireguardSecret::new(wireguard_key(7))
-            .expect("key"),
-        listen_port: Some(51820),
-        fwmark: None,
-        peers: vec![crate::WireguardPeer {
+    let Interface::Wireguard(wireguard) =
+        invalid.interfaces.get_mut("wg").unwrap()
+    else {
+        panic!("wireguard");
+    };
+    wireguard.wireguard.as_mut().unwrap().peers =
+        Some(vec![crate::ifaces::WireguardPeer {
             public_key: "not-a-key".to_owned(),
             preshared_key: None,
             endpoint: None,
-            allowed_ips: Vec::new(),
+            allowed_ips: Some(Vec::new()),
             persistent_keepalive: None,
-        }],
-    };
+        }]);
     assert!(invalid.validate().is_err());
 }
 
@@ -383,31 +391,29 @@ fn macsec_configuration_is_validated_and_redacted() {
     let cak = "00".repeat(16);
     let state = state(json!({
         "version": 1,
-        "profiles": [
+        "interfaces": [
             {
-                "id": "base",
-                "selector": {"kind": "name", "value": "eth0"},
-                "kind": "ethernet",
-                "up": true
+                "name": "eth0",
+                "profile-name": "base",
+                "type": "ethernet",
+                "state": "up"
             },
             {
-                "id": "macsec0",
-                "selector": {"kind": "name", "value": "macsec0"},
-                "kind": "macsec",
-                "up": true
+                "name": "macsec0",
+                "profile-name": "macsec0",
+                "type": "macsec",
+                "state": "up",
+                "macsec": {
+                    "base-iface": "base",
+                    "cak": cak,
+                    "ckn": "6c6162",
+                    "key-server-priority": 10,
+                    "can-be-key-server": true,
+                    "replay-window": 32,
+                    "encrypt": true
+                }
             }
-        ],
-        "virtual_links": [{
-            "profile": "macsec0",
-            "type": "macsec",
-            "parent": "base",
-            "cak": cak,
-            "ckn": "6c6162",
-            "key_server_priority": 10,
-            "can_be_key_server": true,
-            "replay_window": 32,
-            "encrypt": true
-        }]
+        ]
     }));
     state.validate().expect("valid MACsec configuration");
     let encoded = serde_json::to_string(&state).expect("serialize");
@@ -417,44 +423,41 @@ fn macsec_configuration_is_validated_and_redacted() {
     assert!(!encoded.contains(&cak));
     assert!(encoded.contains("[redacted]"));
 
-    let mut invalid = state.clone();
-    invalid.virtual_links[0].config = serde_json::from_value(json!({
-        "type": "macsec",
-        "parent": "base",
-        "cak": "00",
-        "ckn": "6c6162"
-    }))
-    .expect("deserialize invalid CAK");
+    let mut invalid = state;
+    let Interface::Macsec(macsec) =
+        invalid.interfaces.get_mut("macsec0").unwrap()
+    else {
+        panic!("macsec");
+    };
+    macsec.macsec.as_mut().unwrap().cak = "00".to_owned();
     assert!(invalid.validate().is_err());
 }
 
 #[test]
 fn macsec_rejects_invalid_keys_and_missing_parent() {
     let cak = "00".repeat(16);
-    let with_link = |virtual_link: serde_json::Value| {
+    let with_link = |link: serde_json::Value| {
         state(json!({
             "version": 1,
-            "profiles": [
+            "interfaces": [
                 {
-                    "id": "base",
-                    "selector": {"kind": "name", "value": "eth0"},
-                    "kind": "ethernet",
-                    "up": true
+                    "name": "eth0",
+                    "profile-name": "base",
+                    "type": "ethernet",
+                    "state": "up"
                 },
                 {
-                    "id": "macsec0",
-                    "selector": {"kind": "name", "value": "macsec0"},
-                    "kind": "macsec",
-                    "up": true
+                    "name": "macsec0",
+                    "profile-name": "macsec0",
+                    "type": "macsec",
+                    "state": "up",
+                    "macsec": link
                 }
-            ],
-            "virtual_links": [virtual_link]
+            ]
         }))
     };
     let valid = json!({
-        "profile": "macsec0",
-        "type": "macsec",
-        "parent": "base",
+        "base-iface": "base",
         "cak": cak,
         "ckn": "6c6162"
     });
@@ -465,21 +468,21 @@ fn macsec_rejects_invalid_keys_and_missing_parent() {
         ("empty CKN", json!({"ckn": ""})),
         ("non-hex CKN", json!({"ckn": "zz"})),
         ("long CKN", json!({"ckn": "11".repeat(33)})),
-        ("empty parent", json!({"parent": ""})),
-        ("control parent", json!({"parent": "base\n"})),
-        ("invalid interface", json!({"macsec_iface": "bad name"})),
+        ("empty parent", json!({"base-iface": ""})),
+        ("control parent", json!({"base-iface": "base\n"})),
+        ("invalid interface", json!({"macsec-iface": "bad name"})),
     ] {
-        let mut virtual_link = valid.clone();
-        let object = virtual_link.as_object_mut().expect("object");
+        let mut link = valid.clone();
+        let object = link.as_object_mut().expect("object");
         object.extend(update.as_object().expect("object").clone());
-        let error = with_link(virtual_link)
+        let error = with_link(link)
             .validate()
             .expect_err(&format!("{name} must fail"));
         assert_eq!(error.code(), crate::ErrorCode::InvalidRequest, "{name}");
     }
 
     let mut missing_parent = valid;
-    missing_parent["parent"] = json!("absent");
+    missing_parent["base-iface"] = json!("absent");
     let error = with_link(missing_parent)
         .validate()
         .expect_err("missing parent must fail");
@@ -487,15 +490,15 @@ fn macsec_rejects_invalid_keys_and_missing_parent() {
 
     let missing_config = state(json!({
         "version": 1,
-        "profiles": [{
-            "id": "macsec0",
-            "selector": {"kind": "name", "value": "macsec0"},
-            "kind": "macsec",
-            "up": true
+        "interfaces": [{
+            "name": "macsec0",
+            "profile-name": "macsec0",
+            "type": "macsec",
+            "state": "up"
         }]
     }));
     let error = missing_config
         .validate()
-        .expect_err("MACsec profile without link configuration must fail");
+        .expect_err("MACsec profile without configuration must fail");
     assert_eq!(error.code(), crate::ErrorCode::InvalidRequest);
 }

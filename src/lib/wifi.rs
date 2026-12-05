@@ -183,7 +183,7 @@ impl WifiProfile {
     }
 }
 
-/// Wi-Fi policy attached to one `InterfaceProfile`.
+/// Wi-Fi policy derived for one managed Wi-Fi interface.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WifiDesired {

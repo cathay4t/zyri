@@ -16,15 +16,14 @@ use std::{
 
 use rstest::rstest;
 use zyri::{
-    DESIRED_STATE_VERSION, DesiredState, DnsCacheDesired, DnsGroupDesired,
-    DnsUpstreamDesired, InterfaceKind, InterfaceProfile, LinkSelector,
-    ResolverDesired,
+    BaseInterface, Interface, InterfaceState, LoopbackInterface,
+    NetworkDnsCache, NetworkDnsClient, NetworkDnsFallback, NetworkDnsGroup,
+    NetworkDnsResolver, NetworkState,
 };
 use zyri_integ_tests::support::{
     NetworkNamespace, TestDirectory, netns, test_directory,
 };
 use zyri_ipc::{Client, Command, JobState, ReplyPayload};
-use zyri_schema::NetworkState as PublicNetworkState;
 use zyrid::{Daemon, DaemonConfig};
 
 #[rstest]
@@ -60,20 +59,17 @@ fn resolver_and_cache_lifecycle(
         let mut client = Client::connect(&socket).expect("connect client");
 
         // Static resolver ownership replaces the symlink.
-        let mut desired = DesiredState {
-            version: DESIRED_STATE_VERSION,
-            profiles: vec![loopback_profile()],
-            wifi: Vec::new(),
-            virtual_links: Vec::new(),
-            routes: Vec::new(),
-            rules: Vec::new(),
-            resolver: Some(ResolverDesired {
-                servers: vec!["192.0.2.53".parse().expect("server")],
-                search_domains: vec!["example.test".to_owned()],
-                options: vec!["ndots:2".to_owned()],
+        let mut desired =
+            NetworkState::from_interfaces(vec![loopback_profile()]);
+        desired.dns_resolver = Some(NetworkDnsResolver {
+            running: None,
+            config: Some(NetworkDnsClient {
+                server: Some(vec!["192.0.2.53".to_owned()]),
+                search: Some(vec!["example.test".to_owned()]),
+                options: Some(vec!["ndots:2".to_owned()]),
             }),
             cache: None,
-        };
+        });
         apply(&mut client, desired.clone());
         assert!(!resolver.is_symlink(), "resolver symlink was not replaced");
         let content = fs::read_to_string(&resolver).expect("read resolver");
@@ -87,7 +83,7 @@ fn resolver_and_cache_lifecycle(
 
         // Disabling resolver management restores the captured symlink.
         let mut disabled = desired.clone();
-        disabled.resolver = None;
+        disabled.dns_resolver = None;
         apply(&mut client, disabled);
         assert!(resolver.is_symlink(), "restored resolver is not a symlink");
         assert_eq!(
@@ -97,12 +93,14 @@ fn resolver_and_cache_lifecycle(
 
         // The cache binds locally and the resolver file points only at it.
         let upstream = TestDnsUpstream::start();
-        desired.resolver = Some(ResolverDesired {
-            servers: vec!["192.0.2.53".parse().expect("server")],
-            search_domains: Vec::new(),
-            options: Vec::new(),
-        });
-        desired.cache = Some(cache_config(upstream.address));
+        desired.dns_resolver.as_mut().expect("dns resolver").config =
+            Some(NetworkDnsClient {
+                server: Some(vec!["192.0.2.53".to_owned()]),
+                search: None,
+                options: None,
+            });
+        desired.dns_resolver.as_mut().expect("dns resolver").cache =
+            Some(cache_config(upstream.address));
         apply(&mut client, desired.clone());
         let content = fs::read_to_string(&resolver).expect("read resolver");
         assert_eq!(
@@ -134,7 +132,11 @@ fn resolver_and_cache_lifecycle(
         // Disabling the cache restores the configured resolver servers while
         // resolver ownership remains enabled.
         let mut without_cache = desired.clone();
-        without_cache.cache = None;
+        without_cache
+            .dns_resolver
+            .as_mut()
+            .expect("dns resolver")
+            .cache = None;
         apply(&mut client, without_cache);
         let content = fs::read_to_string(&resolver).expect("read resolver");
         assert!(content.contains("nameserver 192.0.2.53\n"));
@@ -154,50 +156,51 @@ fn resolver_and_cache_lifecycle(
     });
 }
 
-fn loopback_profile() -> InterfaceProfile {
-    InterfaceProfile {
-        id: "loopback".to_owned(),
-        selector: LinkSelector::Name("lo".to_owned()),
-        kind: InterfaceKind::Loopback,
-        up: true,
-        auto_connect: false,
-        mtu: None,
-        mac_address: None,
-        addresses: Vec::new(),
-        dhcp4: None,
-        ipv6: None,
-    }
+fn loopback_profile() -> Interface {
+    Interface::Loopback(LoopbackInterface {
+        base: BaseInterface {
+            name: "lo".to_owned(),
+            kernel_iface_name: "lo".to_owned(),
+            profile_name: Some("loopback".to_owned()),
+            state: InterfaceState::Up,
+            ipv4: Some(zyri::Ipv4 {
+                enabled: Some(false),
+                ..zyri::Ipv4::default()
+            }),
+            ipv6: Some(zyri::Ipv6 {
+                enabled: Some(false),
+                ..zyri::Ipv6::default()
+            }),
+            ..BaseInterface::default()
+        },
+    })
 }
 
-fn cache_config(upstream: SocketAddr) -> DnsCacheDesired {
-    DnsCacheDesired {
-        udp_bind: (Ipv4Addr::LOCALHOST, 53).into(),
-        tcp_bind: Some((Ipv4Addr::LOCALHOST, 53).into()),
-        max_entries: 64,
-        max_bytes: 1024 * 1024,
-        bind_resolver: true,
-        default_group: "default".to_owned(),
-        groups: vec![DnsGroupDesired {
-            id: "default".to_owned(),
+fn cache_config(upstream: SocketAddr) -> NetworkDnsCache {
+    NetworkDnsCache {
+        enabled: true,
+        bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 53)).to_string(),
+        max_cache_size: Some(64),
+        load_etc_hosts: true,
+        auto_dns: true,
+        fallback: NetworkDnsFallback::default(),
+        doh: None,
+        groups: vec![NetworkDnsGroup {
+            name: "default".to_owned(),
             domains: Vec::new(),
-            upstreams: vec![DnsUpstreamDesired {
-                address: upstream.ip(),
-                port: upstream.port(),
-                interface: None,
-                mark: None,
-            }],
+            nameservers: vec![upstream.to_string()],
+            disable_ipv6: false,
+            from_dhcp: false,
         }],
     }
 }
 
-fn apply(client: &mut Client, desired: DesiredState) {
+fn apply(client: &mut Client, desired: NetworkState) {
     let job = match client
         .execute(
             Command::Apply {
-                configuration_yaml: zyri_schema::to_yaml(
-                    &PublicNetworkState::from_network_state(&desired),
-                )
-                .expect("configuration YAML"),
+                configuration_yaml: zyri_schema::to_yaml(&desired)
+                    .expect("configuration YAML"),
                 job_deadline_ms: 30_000,
                 options: zyri_ipc::ApplyOptions::default(),
             },

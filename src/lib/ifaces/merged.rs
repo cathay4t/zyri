@@ -1,0 +1,531 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::collections::HashSet;
+
+use serde_json::Value;
+
+use super::{Interface, Interfaces};
+use crate::{
+    Error, LinkSelector, NetworkRoutes, NetworkState, ObservedSnapshot,
+    engine::planner::{Plan, plan_merged, verify_plan},
+};
+
+/// One interface together with all apply-time views.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergedInterface {
+    pub desired: Option<Interface>,
+    pub current: Option<Interface>,
+    pub merged: Interface,
+    pub for_apply: Option<Interface>,
+    pub for_verify: Option<Interface>,
+    pub for_save: Option<Interface>,
+    pub for_revert: Option<Interface>,
+}
+
+impl MergedInterface {
+    /// Builds all per-resource views without mutating the kernel.
+    pub fn new(
+        desired: Option<Interface>,
+        current: Option<Interface>,
+        saved: Option<Interface>,
+    ) -> Result<Self, Error> {
+        let for_save = match (saved.as_ref(), desired.as_ref()) {
+            (Some(saved), Some(desired)) => {
+                Some(merge_interface(saved, desired)?)
+            }
+            (_, Some(desired)) => Some(desired.clone()),
+            (Some(saved), None) => Some(saved.clone()),
+            (None, None) => None,
+        };
+        let mut for_verify = desired.clone();
+        if let Some(interface) = for_verify.as_mut() {
+            interface.base_mut().description = None;
+        }
+        let save_only = desired
+            .as_ref()
+            .is_some_and(|interface| interface.base().state.is_save_only());
+        let comparison = current.as_ref().or_else(|| {
+            desired
+                .as_ref()
+                .filter(|interface| interface.is_userspace())
+                .and(saved.as_ref())
+        });
+        let for_apply = if save_only {
+            None
+        } else {
+            match (for_save.as_ref(), comparison, desired.as_ref()) {
+                (_, _, None) => None,
+                (Some(for_save), Some(comparison), Some(_)) => {
+                    diff_interface(for_save, comparison)
+                }
+                (Some(for_save), None, Some(_)) => Some(for_save.clone()),
+                (None, _, Some(desired)) => Some(desired.clone()),
+            }
+        };
+        let for_revert = for_apply.as_ref().and_then(|_| comparison.cloned());
+        if save_only {
+            for_verify = None;
+        }
+        let merged = match (current.as_ref(), desired.as_ref()) {
+            (Some(current), Some(desired)) => {
+                merge_interface(current, desired)?
+            }
+            (None, Some(desired)) => desired.clone(),
+            (Some(current), None) => current.clone(),
+            (None, None) => default_interface(),
+        };
+        Ok(Self {
+            desired,
+            current,
+            merged,
+            for_apply,
+            for_verify,
+            for_save,
+            for_revert,
+        })
+    }
+
+    /// Returns whether this interface has kernel work.
+    #[must_use]
+    pub fn is_changed(&self) -> bool {
+        self.for_apply.is_some()
+    }
+
+    /// Returns whether the interface should be removed.
+    #[must_use]
+    pub fn is_absent(&self) -> bool {
+        self.for_apply
+            .as_ref()
+            .is_some_and(|interface| interface.base().state.is_absent())
+    }
+}
+
+/// Interface views keyed by stable profile identifier.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MergedInterfaces {
+    entries: Vec<MergedInterface>,
+}
+
+impl MergedInterfaces {
+    /// Merges desired, current, and saved interfaces.
+    pub fn new(
+        desired: &NetworkState,
+        current: &NetworkState,
+        saved: Option<&NetworkState>,
+    ) -> Result<Self, Error> {
+        let current_profiles = current.profiles().collect::<Vec<_>>();
+        let saved_profiles = saved
+            .map(|saved| saved.interfaces.iter().collect::<Vec<_>>())
+            .unwrap_or_default();
+        let mut entries = Vec::new();
+        let mut consumed_current = HashSet::new();
+        let mut consumed_saved = HashSet::new();
+
+        for desired_iface in desired.interfaces.iter() {
+            let current_index =
+                current_profiles.iter().position(|current_iface| {
+                    interface_matches(desired_iface, current_iface)
+                });
+            let current_iface =
+                current_index.map(|index| current_profiles[index]);
+            if let Some(index) = current_index {
+                consumed_current.insert(index);
+            }
+            let saved_index = saved_profiles.iter().position(|saved_iface| {
+                interface_matches(desired_iface, saved_iface)
+            });
+            let saved_iface = saved_index.map(|index| saved_profiles[index]);
+            if let Some(index) = saved_index {
+                consumed_saved.insert(index);
+            }
+            entries.push(MergedInterface::new(
+                Some(desired_iface.clone()),
+                current_iface.cloned(),
+                saved_iface.cloned(),
+            )?);
+        }
+
+        for (index, current_iface) in current_profiles.iter().enumerate() {
+            if consumed_current.contains(&index) {
+                continue;
+            }
+            entries.push(MergedInterface::new(
+                None,
+                Some((*current_iface).clone()),
+                None,
+            )?);
+        }
+
+        for (index, saved_iface) in saved_profiles.iter().enumerate() {
+            if consumed_saved.contains(&index) {
+                continue;
+            }
+            entries.push(MergedInterface::new(
+                None,
+                None,
+                Some((*saved_iface).clone()),
+            )?);
+        }
+
+        Ok(Self { entries })
+    }
+
+    /// Iterates over merged interfaces.
+    pub fn iter(&self) -> impl Iterator<Item = &MergedInterface> {
+        self.entries.iter()
+    }
+
+    /// Iterates mutably over merged interfaces.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut MergedInterface> {
+        self.entries.iter_mut()
+    }
+
+    /// Returns one merged interface by profile identifier.
+    #[must_use]
+    pub fn get(&self, profile: &str) -> Option<&MergedInterface> {
+        self.entries.iter().find(|entry| {
+            entry
+                .desired
+                .as_ref()
+                .or(entry.current.as_ref())
+                .or(entry.for_save.as_ref())
+                .is_some_and(|interface| interface.profile_id() == profile)
+        })
+    }
+
+    /// Generates the interfaces that should be sent to workers.
+    #[must_use]
+    pub fn gen_state_for_apply(&self) -> Interfaces {
+        Interfaces::from_vec(
+            self.entries
+                .iter()
+                .filter_map(|entry| entry.for_apply.clone())
+                .collect(),
+        )
+    }
+
+    /// Generates the expected post-apply interfaces.
+    #[must_use]
+    pub fn gen_state_for_verify(&self) -> Interfaces {
+        Interfaces::from_vec(
+            self.entries
+                .iter()
+                .filter_map(|entry| entry.for_verify.clone())
+                .collect(),
+        )
+    }
+
+    /// Generates the durable interface configuration.
+    #[must_use]
+    pub fn gen_state_for_save(&self) -> Interfaces {
+        Interfaces::from_vec(
+            self.entries
+                .iter()
+                .filter_map(|entry| entry.for_save.clone())
+                .collect(),
+        )
+    }
+
+    /// Generates the interfaces used to restore the previous configuration.
+    #[must_use]
+    pub fn gen_state_for_revert(&self) -> Interfaces {
+        Interfaces::from_vec(
+            self.entries
+                .iter()
+                .filter_map(|entry| entry.for_revert.clone())
+                .collect(),
+        )
+    }
+}
+
+/// Apply context for one network-state transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergedNetworkState {
+    pub desired: NetworkState,
+    pub current: NetworkState,
+    pub saved: Option<NetworkState>,
+    pub ifaces: MergedInterfaces,
+    pub observed: ObservedSnapshot,
+}
+
+impl MergedNetworkState {
+    /// Builds a merged state from desired, observed current, saved, and raw
+    /// observation data.
+    pub fn new(
+        desired: NetworkState,
+        current: NetworkState,
+        saved: Option<NetworkState>,
+        observed: ObservedSnapshot,
+    ) -> Result<Self, Error> {
+        desired.validate()?;
+        if let Some(saved) = &saved {
+            saved.validate()?;
+        }
+        let ifaces = MergedInterfaces::new(&desired, &current, saved.as_ref())?;
+        Ok(Self {
+            desired,
+            current,
+            saved,
+            ifaces,
+            observed,
+        })
+    }
+
+    /// Builds the current state from an observed snapshot and merges it.
+    pub fn from_observed(
+        desired: NetworkState,
+        saved: Option<NetworkState>,
+        observed: ObservedSnapshot,
+    ) -> Result<Self, Error> {
+        let current = NetworkState::from_observed(&observed, &[]);
+        Self::new(desired, current, saved, observed)
+    }
+
+    /// Produces the ordered plan for applying this merged state.
+    pub fn plan(&self) -> Result<Plan, Error> {
+        plan_merged(self)
+    }
+
+    /// Verifies a plan against a fresh observation.
+    pub fn verify(&self, observed: &ObservedSnapshot) -> Result<(), Error> {
+        verify_plan(&self.plan()?, observed)
+    }
+
+    /// Generates one full state containing only the changes to apply.
+    #[must_use]
+    pub fn gen_state_for_apply(&self) -> NetworkState {
+        NetworkState {
+            version: self.desired.version,
+            description: None,
+            routes: self.desired.routes.clone(),
+            route_rules: self.desired.route_rules.clone(),
+            dns_resolver: self.desired.dns_resolver.clone(),
+            interfaces: self.ifaces.gen_state_for_apply(),
+        }
+    }
+
+    /// Generates one full state used for post-apply verification.
+    #[must_use]
+    pub fn gen_state_for_verify(&self) -> NetworkState {
+        NetworkState {
+            version: self.desired.version,
+            description: None,
+            routes: self.desired.routes.clone(),
+            route_rules: self.desired.route_rules.clone(),
+            dns_resolver: self.desired.dns_resolver.clone(),
+            interfaces: self.ifaces.gen_state_for_verify(),
+        }
+    }
+
+    /// Generates the durable state to save after a successful apply.
+    #[must_use]
+    pub fn gen_state_for_save(&self) -> NetworkState {
+        NetworkState {
+            version: self.desired.version,
+            description: self.desired.description.clone().or_else(|| {
+                self.saved
+                    .as_ref()
+                    .and_then(|saved| saved.description.clone())
+            }),
+            routes: self.desired.routes.clone(),
+            route_rules: self.desired.route_rules.clone(),
+            dns_resolver: self.desired.dns_resolver.clone(),
+            interfaces: self.ifaces.gen_state_for_save(),
+        }
+    }
+
+    /// Returns the generated diff.
+    #[must_use]
+    pub fn gen_diff(&self) -> NetworkState {
+        self.gen_state_for_apply()
+    }
+
+    /// Generates the state used to restore the previous configuration.
+    #[must_use]
+    pub fn generate_revert(&self) -> NetworkState {
+        NetworkState {
+            version: self.desired.version,
+            description: self
+                .saved
+                .as_ref()
+                .and_then(|saved| saved.description.clone()),
+            routes: self
+                .saved
+                .as_ref()
+                .map_or_else(NetworkRoutes::default, |saved| {
+                    saved.routes.clone()
+                }),
+            route_rules: self
+                .saved
+                .as_ref()
+                .and_then(|saved| saved.route_rules.clone()),
+            dns_resolver: self
+                .saved
+                .as_ref()
+                .and_then(|saved| saved.dns_resolver.clone()),
+            interfaces: self.ifaces.gen_state_for_revert(),
+        }
+    }
+}
+
+fn default_interface() -> Interface {
+    Interface::Unknown(crate::UnknownInterface::default())
+}
+
+fn interface_matches(desired: &Interface, candidate: &Interface) -> bool {
+    match desired.selector() {
+        Ok(LinkSelector::Name(name)) => {
+            candidate.name() == name
+                || candidate.base().kernel_iface_name == name
+                || candidate.profile_id() == desired.profile_id()
+        }
+        Ok(LinkSelector::PermanentMac(mac)) => candidate
+            .base()
+            .permanent_mac_address
+            .as_deref()
+            .or(candidate.base().mac_address.as_deref())
+            .is_some_and(|candidate| mac_equal(candidate, &mac)),
+        Ok(LinkSelector::SysfsPath(_) | LinkSelector::AlternativeName(_))
+        | Err(_) => candidate.profile_id() == desired.profile_id(),
+    }
+}
+
+fn mac_equal(left: &str, right: &str) -> bool {
+    left.chars()
+        .filter(|character| character.is_ascii_hexdigit())
+        .flat_map(char::to_lowercase)
+        .eq(right
+            .chars()
+            .filter(|character| character.is_ascii_hexdigit())
+            .flat_map(char::to_lowercase))
+}
+
+fn merge_interface(
+    saved: &Interface,
+    desired: &Interface,
+) -> Result<Interface, Error> {
+    if saved.iface_type() != desired.iface_type() {
+        return Ok(desired.clone());
+    }
+    let old = serde_json::to_value(saved).map_err(|error| {
+        Error::new(
+            crate::ErrorCode::Internal,
+            format!("serialize saved interface: {error}"),
+            crate::Retryability::Never,
+        )
+    })?;
+    let new = serde_json::to_value(desired).map_err(|error| {
+        Error::new(
+            crate::ErrorCode::Internal,
+            format!("serialize desired interface: {error}"),
+            crate::Retryability::Never,
+        )
+    })?;
+    serde_json::from_value(merge_json(old, new)).map_err(|error| {
+        Error::new(
+            crate::ErrorCode::Internal,
+            format!("merge interface configuration: {error}"),
+            crate::Retryability::Never,
+        )
+    })
+}
+
+fn merge_json(old: Value, new: Value) -> Value {
+    match (old, new) {
+        (Value::Object(mut old), Value::Object(new)) => {
+            for (key, value) in new {
+                let merged = match old.remove(&key) {
+                    Some(old) => merge_json(old, value),
+                    None => value,
+                };
+                old.insert(key, merged);
+            }
+            Value::Object(old)
+        }
+        (_, new) => new,
+    }
+}
+
+fn diff_interface(
+    for_save: &Interface,
+    current: &Interface,
+) -> Option<Interface> {
+    if for_save.iface_type() != current.iface_type() {
+        return Some(for_save.clone());
+    }
+    let desired = serde_json::to_value(for_save).ok()?;
+    let current = serde_json::to_value(current).ok()?;
+    let Value::Object(desired) = desired else {
+        return Some(for_save.clone());
+    };
+    let Value::Object(current) = current else {
+        return Some(for_save.clone());
+    };
+    let mut diff = serde_json::Map::new();
+    let mut changed = false;
+    let mac_is_identity = desired.get("identifier").and_then(Value::as_str)
+        == Some("mac-address");
+    for (key, value) in &desired {
+        if value.is_null() {
+            continue;
+        }
+        let identity_field = matches!(
+            key.as_str(),
+            "name"
+                | "type"
+                | "identifier"
+                | "kernel-iface-name"
+                | "profile-name"
+                | "permanent-mac-address"
+                | "link-state"
+                | "iface-index"
+                | "description"
+        );
+        if identity_field || (key == "mac-address" && mac_is_identity) {
+            continue;
+        }
+        let always_include = matches!(
+            key.as_str(),
+            "ipv4"
+                | "ipv6"
+                | "veth"
+                | "bridge"
+                | "bond"
+                | "vlan"
+                | "ipvlan"
+                | "vrf"
+                | "vxlan"
+                | "wireguard"
+                | "macsec"
+                | "wifi"
+        );
+        if current.get(key) != Some(value) {
+            changed = true;
+            diff.insert(key.to_string(), value.clone());
+        } else if always_include {
+            diff.insert(key.to_string(), value.clone());
+        }
+    }
+    if !changed {
+        return None;
+    }
+    for key in [
+        "name",
+        "type",
+        "state",
+        "identifier",
+        "kernel-iface-name",
+        "profile-name",
+        "mac-address",
+        "permanent-mac-address",
+    ] {
+        if let Some(value) = desired.get(key) {
+            diff.insert(key.to_string(), value.clone());
+        }
+    }
+    serde_json::from_value(Value::Object(diff)).ok()
+}
+
+#[cfg(test)]
+#[path = "../unit_tests/ifaces/merged.rs"]
+mod tests;

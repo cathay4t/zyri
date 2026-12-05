@@ -15,8 +15,8 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use zyri::{
-    DesiredState, DhcpLease4, DhcpLease6, Error, ErrorCause, ErrorCode,
-    ErrorContext, Retryability,
+    DhcpLease4, DhcpLease6, Error, ErrorCause, ErrorCode, ErrorContext,
+    NetworkState, Retryability,
 };
 use zyri_ipc::{
     PersistenceSource, PersistenceState, PersistenceStatus, RestorePolicy,
@@ -24,6 +24,7 @@ use zyri_ipc::{
 use zyri_schema::{NetworkState as PublicNetworkState, from_yaml, to_yaml};
 
 const STATE_FORMAT_VERSION: u16 = 1;
+const CONFIGURATION_FORMAT_VERSION: u16 = 2;
 const MAX_STATE_FILE_BYTES: u64 = 1024 * 1024;
 const CURRENT_CONFIG_FILE: &str = "configuration.yml";
 const LAST_GOOD_CONFIG_FILE: &str = "configuration.last-good.yml";
@@ -52,12 +53,12 @@ thread_local! {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LoadedConfiguration {
     pub revision: u64,
-    pub desired: DesiredState,
+    pub desired: NetworkState,
     secret_file: String,
 }
 
 impl LoadedConfiguration {
-    pub(crate) fn new(revision: u64, desired: DesiredState) -> Self {
+    pub(crate) fn new(revision: u64, desired: NetworkState) -> Self {
         Self {
             revision,
             desired,
@@ -71,7 +72,7 @@ impl LoadedConfiguration {
 struct ConfigurationSnapshot {
     format_version: u16,
     revision: u64,
-    desired: DesiredState,
+    desired: NetworkState,
     secret_file: String,
 }
 
@@ -101,7 +102,7 @@ struct Dhcp6LeaseSnapshot {
 pub(crate) struct PendingTransaction {
     pub id: u64,
     pub base_revision: u64,
-    pub target: DesiredState,
+    pub target: NetworkState,
     path: PathBuf,
 }
 
@@ -111,7 +112,7 @@ struct PendingTransactionSnapshot {
     format_version: u16,
     transaction_id: u64,
     base_revision: u64,
-    target: DesiredState,
+    target: NetworkState,
 }
 
 /// Versioned non-secret and secret state stored below one private directory.
@@ -403,7 +404,7 @@ impl PersistenceStore {
         &self,
         id: u64,
         base_revision: u64,
-        target: &DesiredState,
+        target: &NetworkState,
     ) -> Result<(), Error> {
         if id == 0 {
             return Err(Error::new(
@@ -414,7 +415,7 @@ impl PersistenceStore {
         }
         target.validate()?;
         let pending = PendingTransactionSnapshot {
-            format_version: STATE_FORMAT_VERSION,
+            format_version: CONFIGURATION_FORMAT_VERSION,
             transaction_id: id,
             base_revision,
             target: target.clone(),
@@ -1358,9 +1359,9 @@ fn applied_file_mode(path: &Path) -> u32 {
 fn write_applied_pair(
     config_path: &Path,
     secrets_path: &Path,
-    desired: &DesiredState,
+    desired: &NetworkState,
 ) -> Result<(), Error> {
-    let mut state = PublicNetworkState::from_network_state(desired);
+    let mut state = desired.clone();
     let secrets = state.extract_secrets();
     let state = yaml_bytes(&state, "applied configuration")?;
     let secrets = yaml_bytes(&secrets, "applied secrets")?;
@@ -1372,7 +1373,7 @@ fn read_applied_pair(
     directory: &Path,
     config_name: &str,
     secrets_name: &str,
-) -> Result<Option<DesiredState>, Error> {
+) -> Result<Option<NetworkState>, Error> {
     let config_path = directory.join(config_name);
     match fs::symlink_metadata(&config_path) {
         Ok(_) => {}
@@ -1411,9 +1412,8 @@ fn read_applied_pair(
             ));
         }
     }
-    let desired = state.to_network_state(None)?;
-    desired.validate()?;
-    Ok(Some(desired))
+    state.validate()?;
+    Ok(Some(state))
 }
 
 fn read_public_yaml_file<T>(path: &Path) -> Result<T, Error>
@@ -1463,10 +1463,10 @@ fn validate_snapshots(
     configuration: &ConfigurationSnapshot,
     secret: &SecretSnapshot,
 ) -> Result<(), Error> {
-    if configuration.format_version != STATE_FORMAT_VERSION {
+    if configuration.format_version != CONFIGURATION_FORMAT_VERSION {
         return Err(state_error(format!(
             "configuration snapshot format {} is unsupported; expected {}",
-            configuration.format_version, STATE_FORMAT_VERSION
+            configuration.format_version, CONFIGURATION_FORMAT_VERSION
         )));
     }
     if secret.format_version != STATE_FORMAT_VERSION {
@@ -1492,10 +1492,10 @@ fn validate_snapshots(
 fn validate_pending_transaction(
     pending: PendingTransactionSnapshot,
 ) -> Result<PendingTransaction, Error> {
-    if pending.format_version != STATE_FORMAT_VERSION {
+    if pending.format_version != CONFIGURATION_FORMAT_VERSION {
         return Err(state_error(format!(
             "pending transaction format {} is unsupported; expected {}",
-            pending.format_version, STATE_FORMAT_VERSION
+            pending.format_version, CONFIGURATION_FORMAT_VERSION
         )));
     }
     if pending.transaction_id == 0 {
@@ -1678,7 +1678,7 @@ where
 {
     let _ = resolve_secret_path(directory, &loaded.secret_file)?;
     let configuration = ConfigurationSnapshot {
-        format_version: STATE_FORMAT_VERSION,
+        format_version: CONFIGURATION_FORMAT_VERSION,
         revision: loaded.revision,
         desired: loaded.desired.clone(),
         secret_file: loaded.secret_file.clone(),

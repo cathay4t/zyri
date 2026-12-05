@@ -4,25 +4,21 @@
 //! Shared network state, errors, and pure planning for Zyri.
 
 mod contract_version;
-mod desired;
 mod dhcp;
 mod dns;
 mod error;
 mod event;
+pub mod ifaces;
 mod ipv6;
+mod network_state;
 mod observed;
 mod resolver;
+mod route_config;
 mod virtual_link;
 mod wifi;
 
 pub mod engine;
-
 pub use contract_version::ContractVersion;
-pub use desired::{
-    DESIRED_STATE_VERSION, DesiredState, InterfaceKind, InterfaceProfile,
-    MAIN_ROUTE_TABLE, StaticRoute, StaticRule, format_mac_address,
-    parse_mac_address,
-};
 pub use dhcp::{
     DHCP4_DEFAULT_ROUTE_METRIC, Dhcp4Config, Dhcp4Route, DhcpLease4,
     dhcp4_route_table,
@@ -42,11 +38,32 @@ pub use event::{
     AdmissionPolicy, ChangeNotify, EventClass, EventId, EventMetadata,
     EventResource, RootEventId,
 };
+pub use ifaces::{
+    AutoConnect, BaseInterface, BondConfig, BondInterface, BondPort,
+    BridgeConfig, BridgePort, BridgeStpOptions, DummyInterface,
+    EthernetInterface, Interface, InterfaceIdentifier, InterfaceState,
+    InterfaceType, Interfaces, IpAddrConfig, IpVlanConfig, IpVlanInterface,
+    Ipv4, Ipv6, LinkState, LinuxBridgeInterface, LoopbackInterface,
+    MacsecConfig, MacsecInterface, MergedInterface, MergedInterfaces,
+    MergedNetworkState, OvsBridgeInterface, UnknownInterface, VethConfig,
+    VethInterface, VlanConfig, VlanInterface, VrfConfig, VrfInterface, VrfPort,
+    VxlanConfig, VxlanInterface, WifiAuthType, WifiCfgInterface,
+    WifiNetworkConfig, WifiPhyInterface, WifiState, WireguardConfig,
+    WireguardInterface,
+};
 pub use ipv6::{
     Dhcp6Address, Dhcp6DelegatedPrefix, Dhcp6Mode, DhcpLease6,
     IPV6_RA_DEFAULT_ROUTE_METRIC, Ipv6Config, RaDnsServer, RaMtu, RaPreference,
     RaPrefix, RaRoute, RaRouter, RaSearchDomain, RouterAdvertisementFacts,
     ipv6_route_table,
+};
+pub use network_state::{
+    NETWORK_STATE_VERSION, NetworkAddressFamily, NetworkDnsCache,
+    NetworkDnsClient, NetworkDnsDoh, NetworkDnsFallback, NetworkDnsGroup,
+    NetworkDnsResolver, NetworkRoute, NetworkRouteRule, NetworkRouteRuleAction,
+    NetworkRouteRules, NetworkRouteState, NetworkRouteType, NetworkRoutes,
+    NetworkState, NetworkStateSection, WifiLinkView, merge_network_states,
+    network_state_section_to_yaml, network_state_to_yaml, wifi_signal_percent,
 };
 pub use observed::{
     AddressId, IFA_F_DADFAILED, IFA_F_TENTATIVE, IpFamily, IpPrefix, LinkId,
@@ -59,6 +76,10 @@ pub use observed::{
 pub use resolver::{
     ResolverFacts, ResolverProfileFacts, ResolverSearchDomain, ResolverServer,
     ResolverSource, ResolverStatus, ipv6_resolver_address,
+};
+pub use route_config::{
+    InterfaceKind, MAIN_ROUTE_TABLE, StaticRoute, StaticRule,
+    format_mac_address, parse_mac_address,
 };
 pub use virtual_link::{
     BondMode, BondOptions, BridgeOptions, IpVlanMode, MacsecCkn, MacsecSecret,

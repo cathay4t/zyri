@@ -8,12 +8,12 @@ use super::{
     plan_profile_restore, verify_plan,
 };
 use crate::{
-    DESIRED_STATE_VERSION, DesiredState, Dhcp4Config, Dhcp4Route, DhcpLease4,
-    InterfaceKind, InterfaceProfile, IpPrefix, LinkId, LinkIncarnation,
-    LinkSelector, LinkUdevState, NetworkNamespaceId, ObservedAddress,
-    ObservedLink, ObservedRoute, ObservedRule, ObservedSnapshot, RouteId,
-    RuleId, StaticRoute, StaticRule, UdevState, WifiDesired,
-    WifiPhyObservation, WifiProfile, WifiSecurity,
+    Dhcp4Config, Dhcp4Route, DhcpLease4, Interface, InterfaceKind, IpPrefix,
+    LinkId, LinkIncarnation, LinkSelector, LinkUdevState, NetworkNamespaceId,
+    NetworkState, ObservedAddress, ObservedLink, ObservedRoute, ObservedRule,
+    ObservedSnapshot, RouteId, RuleId, StaticRoute, StaticRule, UdevState,
+    WifiDesired, WifiPhyObservation, WifiProfile, WifiSecurity,
+    tests::support::{interface, state},
 };
 
 fn namespace() -> NetworkNamespaceId {
@@ -71,24 +71,21 @@ fn address() -> IpPrefix {
         .expect("address")
 }
 
-fn desired() -> DesiredState {
-    DesiredState {
-        version: DESIRED_STATE_VERSION,
-        wifi: Vec::new(),
-        virtual_links: Vec::new(),
-        profiles: vec![InterfaceProfile {
-            id: "lan".to_owned(),
-            selector: LinkSelector::Name("eth0".to_owned()),
-            kind: InterfaceKind::Ethernet,
-            up: true,
-            auto_connect: true,
-            mtu: Some(1500),
-            mac_address: Some("02:00:00:00:00:01".to_owned()),
-            addresses: vec![address()],
-            dhcp4: None,
-            ipv6: None,
-        }],
-        routes: vec![StaticRoute {
+fn desired() -> NetworkState {
+    state(
+        vec![interface(
+            "lan",
+            LinkSelector::Name("eth0".to_owned()),
+            InterfaceKind::Ethernet,
+            true,
+            true,
+            Some(1500),
+            Some("02:00:00:00:00:01".to_owned()),
+            vec![address()],
+            None,
+            None,
+        )],
+        vec![StaticRoute {
             profile: "lan".to_owned(),
             destination: None,
             gateway: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
@@ -96,31 +93,62 @@ fn desired() -> DesiredState {
             table: 254,
             metric: None,
         }],
-        rules: Vec::new(),
-        resolver: None,
-        cache: None,
-    }
+        Vec::new(),
+        Vec::new(),
+    )
+}
+
+fn clear_l3(state: &mut NetworkState, profile: &str) {
+    let interface = state.interfaces.get_mut(profile).expect("profile");
+    interface.base_mut().ipv4 = None;
+    interface.base_mut().ipv6 = None;
+    state.routes.config = None;
+}
+
+fn set_selector_name(interface: &mut Interface, name: &str) {
+    interface.base_mut().name = name.to_owned();
+    interface.base_mut().kernel_iface_name = name.to_owned();
 }
 
 #[test]
 fn wifi_static_layer3_waits_for_an_authorized_association() {
-    let mut desired = desired();
-    desired.profiles[0].selector = LinkSelector::Name("wlan0".to_owned());
-    desired.profiles[0].kind = InterfaceKind::Wifi;
-    desired.wifi = vec![WifiDesired {
-        profile: "lan".to_owned(),
-        enabled: true,
-        networks: vec![WifiProfile {
-            ssid: "Home".to_owned(),
-            security: WifiSecurity::Wpa2Psk,
-            password: Some("correct horse".to_owned()),
-            priority: 0,
-            bssid: None,
-            hidden: false,
-            roaming: true,
-            roaming_threshold_dbm: -70,
+    let desired = state(
+        vec![interface(
+            "lan",
+            LinkSelector::Name("wlan0".to_owned()),
+            InterfaceKind::Wifi,
+            true,
+            true,
+            Some(1500),
+            Some("02:00:00:00:00:01".to_owned()),
+            vec![address()],
+            None,
+            None,
+        )],
+        vec![StaticRoute {
+            profile: "lan".to_owned(),
+            destination: None,
+            gateway: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+            preferred_source: None,
+            table: 254,
+            metric: None,
         }],
-    }];
+        Vec::new(),
+        vec![WifiDesired {
+            profile: "lan".to_owned(),
+            enabled: true,
+            networks: vec![WifiProfile {
+                ssid: "Home".to_owned(),
+                security: WifiSecurity::Wpa2Psk,
+                password: Some("correct horse".to_owned()),
+                priority: 0,
+                bssid: None,
+                hidden: false,
+                roaming: true,
+                roaming_threshold_dbm: -70,
+            }],
+        }],
+    );
     let mut unassociated = snapshot(false);
     unassociated.links[0].name = "wlan0".to_owned();
     unassociated.links[0].kind = Some("wlan".to_owned());
@@ -158,7 +186,7 @@ fn wifi_static_layer3_waits_for_an_authorized_association() {
 #[test]
 fn boot_classification_distinguishes_absent_and_udev_states() {
     let desired = desired();
-    let profile = &desired.profiles[0];
+    let profile = desired.profile("lan").expect("lan");
     let mut observed = snapshot(true);
     let expected = [
         (UdevState::KernelSeen, ProfileBootState::KernelSeen),
@@ -185,7 +213,7 @@ fn boot_classification_reports_ambiguous_selector_matches() {
     duplicate.id = LinkId::new(namespace(), 8, LinkIncarnation::new(43));
     observed.links.push(duplicate);
     assert_eq!(
-        classify_profile(&desired.profiles[0], &observed).state,
+        classify_profile(desired.profile("lan").expect("lan"), &observed).state,
         ProfileBootState::Ambiguous
     );
 }
@@ -193,10 +221,18 @@ fn boot_classification_reports_ambiguous_selector_matches() {
 #[test]
 fn ready_profile_restore_does_not_require_missing_profiles() {
     let mut desired = desired();
-    let mut missing = desired.profiles[0].clone();
-    missing.id = "missing".to_owned();
-    missing.selector = LinkSelector::Name("missing0".to_owned());
-    desired.profiles.push(missing);
+    desired.interfaces.push(interface(
+        "missing",
+        LinkSelector::Name("missing0".to_owned()),
+        InterfaceKind::Ethernet,
+        true,
+        true,
+        None,
+        None,
+        Vec::new(),
+        None,
+        None,
+    ));
     let plan = plan_profile_restore(&desired, &snapshot(true), "lan")
         .expect("ready profile plan");
     assert!(!plan.is_empty());
@@ -274,8 +310,7 @@ fn carrier_down_defers_l3_but_plans_link_up() {
 fn carrier_down_still_cleans_up_l3_resources_removed_from_network_state() {
     let previous = desired();
     let mut desired = previous.clone();
-    desired.profiles[0].addresses.clear();
-    desired.routes.clear();
+    clear_l3(&mut desired, "lan");
     let id = AddressId {
         link: link_id(),
         address: address().address,
@@ -361,10 +396,10 @@ fn carrier_activation_reports_no_match_after_a_transient_event() {
 }
 
 #[test]
-fn profile_rules_are_gated_but_global_rules_are_not() {
+fn route_rules_are_global_and_not_carrier_gated() {
     let mut desired = desired();
-    desired.rules.push(StaticRule {
-        profile: Some("lan".to_owned()),
+    let mut rules = desired.configured_rules().expect("rules");
+    rules.push(StaticRule {
         family: IpFamily::Ipv4,
         priority: Some(4242),
         table: 100,
@@ -375,9 +410,10 @@ fn profile_rules_are_gated_but_global_rules_are_not() {
         fwmark: None,
         fwmask: None,
     });
+    desired.set_configured_rules(rules);
     let deferred = plan_apply(&desired, None, &snapshot(false))
         .expect("carrier-down plan");
-    assert!(!deferred.resources.iter().any(|resource| {
+    assert!(deferred.resources.iter().any(|resource| {
         resource.operations.iter().any(|operation| {
             matches!(operation.operation, NetworkOperation::AddRule(_))
         })
@@ -387,27 +423,8 @@ fn profile_rules_are_gated_but_global_rules_are_not() {
         &snapshot(false),
         &std::collections::BTreeSet::new(),
     )
-    .expect("carrier-down boot rules");
-    assert!(boot_rules.resources.is_empty());
-
-    let activation = plan_carrier_activation(
-        &desired,
-        Some(&desired),
-        &snapshot(true),
-        link_id(),
-    )
-    .expect("activation plan")
-    .expect("matching profile");
-    assert!(activation.resources.iter().any(|resource| {
-        resource.operations.iter().any(|operation| {
-            matches!(operation.operation, NetworkOperation::AddRule(_))
-        })
-    }));
-
-    desired.rules[0].profile = None;
-    let global =
-        plan_apply(&desired, None, &snapshot(false)).expect("global rule plan");
-    assert!(global.resources.iter().any(|resource| {
+    .expect("boot rules");
+    assert!(boot_rules.resources.iter().any(|resource| {
         resource.operations.iter().any(|operation| {
             matches!(operation.operation, NetworkOperation::AddRule(_))
         })
@@ -476,7 +493,7 @@ fn removed_profile_plans_managed_address_and_route_cleanup() {
         lifetime_seconds: None,
     });
 
-    let plan = plan_apply(&DesiredState::empty(), Some(&previous), &observed)
+    let plan = plan_apply(&NetworkState::empty(), Some(&previous), &observed)
         .expect("cleanup plan");
     assert!(plan.resources.iter().any(|resource| {
         resource.operations.iter().any(|operation| {
@@ -504,10 +521,18 @@ fn unresolved_pending_and_duplicate_links_fail_before_mutation() {
     assert_eq!(error.code(), crate::ErrorCode::DependencyUnavailable);
 
     let mut duplicate = desired();
-    duplicate.profiles.push(InterfaceProfile {
-        id: "duplicate".to_owned(),
-        ..duplicate.profiles[0].clone()
-    });
+    duplicate.interfaces.push(interface(
+        "duplicate",
+        LinkSelector::Name("eth0".to_owned()),
+        InterfaceKind::Ethernet,
+        true,
+        true,
+        None,
+        None,
+        Vec::new(),
+        None,
+        None,
+    ));
     let error = plan_apply(&duplicate, None, &snapshot(true))
         .expect_err("duplicate link ownership");
     assert_eq!(error.code(), crate::ErrorCode::Conflict);
@@ -543,7 +568,7 @@ fn conflicting_preexisting_route_fails_before_replacement() {
 fn selector_change_cleans_the_previous_link_before_using_the_new_one() {
     let previous = desired();
     let mut desired = previous.clone();
-    desired.profiles[0].selector = LinkSelector::Name("eth1".to_owned());
+    set_selector_name(desired.interfaces.get_mut("lan").expect("lan"), "eth1");
     let id = AddressId {
         link: link_id(),
         address: address().address,
@@ -606,12 +631,19 @@ fn selector_change_cleans_the_previous_link_before_using_the_new_one() {
     }));
 }
 
-fn dhcp_profile() -> InterfaceProfile {
-    let mut profile = desired().profiles.remove(0);
-    profile.addresses.clear();
-    profile.mtu = None;
-    profile.dhcp4 = Some(Dhcp4Config::default());
-    profile
+fn dhcp_profile() -> Interface {
+    interface(
+        "lan",
+        LinkSelector::Name("eth0".to_owned()),
+        InterfaceKind::Ethernet,
+        true,
+        true,
+        None,
+        None,
+        Vec::new(),
+        Some(Dhcp4Config::default()),
+        None,
+    )
 }
 
 fn dhcp_lease(address: [u8; 4], gateway: [u8; 4]) -> DhcpLease4 {
@@ -720,7 +752,7 @@ fn dhcp_acquire_plans_address_default_route_and_mtu() {
 #[test]
 fn explicit_profile_mtu_overrides_the_dhcp_mtu_option() {
     let mut profile = dhcp_profile();
-    profile.mtu = Some(1300);
+    profile.base_mut().mtu = Some(1300);
     let lease = dhcp_lease([192, 0, 2, 10], [192, 0, 2, 1]);
     let plan = plan_dhcp4_lease(&profile, None, Some(&lease), &snapshot(true))
         .expect("DHCP plan with explicit MTU");
@@ -802,7 +834,16 @@ fn dhcp_expiry_withdraws_address_route_and_managed_mtu() {
 fn dhcp_expiry_keeps_an_identical_static_address() {
     let mut profile = dhcp_profile();
     let lease = dhcp_lease([192, 0, 2, 10], [192, 0, 2, 1]);
-    profile.addresses = vec![lease.address];
+    profile.base_mut().ipv4 = Some(crate::Ipv4 {
+        enabled: Some(true),
+        addresses: Some(vec![crate::IpAddrConfig {
+            ip: lease.address.address,
+            prefix_length: lease.address.prefix_len,
+            valid_life_time: None,
+            preferred_life_time: None,
+        }]),
+        ..crate::Ipv4::default()
+    });
     let observed = dhcp_observed(&lease, true, true);
     let plan = plan_dhcp4_lease(&profile, Some(&lease), None, &observed)
         .expect("expiry with static address");
@@ -838,9 +879,9 @@ fn dhcp_replacement_swaps_the_default_route() {
     )));
 }
 
-fn missing_selector(name: &str) -> DesiredState {
+fn missing_selector(name: &str) -> NetworkState {
     let mut state = desired();
-    state.profiles[0].selector = LinkSelector::Name(name.to_owned());
+    set_selector_name(state.interfaces.get_mut("lan").expect("lan"), name);
     state
 }
 

@@ -756,10 +756,10 @@ fn filter_state(state: &NetworkState, name: &str) -> NetworkState {
         .iter()
         .flat_map(|interface| {
             [
-                Some(interface.name.as_str()),
-                (!interface.kernel_iface_name.is_empty())
-                    .then_some(interface.kernel_iface_name.as_str()),
-                interface.profile_name.as_deref(),
+                Some(interface.name().to_owned()),
+                (!interface.base().kernel_iface_name.is_empty())
+                    .then(|| interface.base().kernel_iface_name.clone()),
+                interface.base().profile_name.clone(),
             ]
         })
         .flatten()
@@ -787,7 +787,7 @@ fn filter_state(state: &NetworkState, name: &str) -> NetworkState {
         routes,
         route_rules,
         dns_resolver: None,
-        interfaces,
+        interfaces: zyri_schema::Interfaces::from_vec(interfaces),
     }
 }
 
@@ -805,7 +805,7 @@ fn filter_routes(
 fn filter_rules(
     rules: Option<&[NetworkRouteRule]>,
     name: &str,
-    names: &std::collections::BTreeSet<&str>,
+    names: &std::collections::BTreeSet<String>,
 ) -> Option<Vec<NetworkRouteRule>> {
     let rules = rules?
         .iter()
@@ -820,9 +820,9 @@ fn filter_rules(
 }
 
 fn interface_matches(interface: &NetworkInterface, name: &str) -> bool {
-    interface.name == name
-        || interface.kernel_iface_name == name
-        || interface.profile_name.as_deref() == Some(name)
+    interface.name() == name
+        || interface.base().kernel_iface_name == name
+        || interface.base().profile_name.as_deref() == Some(name)
 }
 
 fn brief_state(saved: &NetworkState, running: &NetworkState) -> NetworkState {
@@ -843,46 +843,75 @@ fn brief_state(saved: &NetworkState, running: &NetworkState) -> NetworkState {
 }
 
 fn same_interface(left: &NetworkInterface, right: &NetworkInterface) -> bool {
-    left.name == right.name
-        || (!left.kernel_iface_name.is_empty()
-            && left.kernel_iface_name == right.name)
-        || (!right.kernel_iface_name.is_empty()
-            && left.name == right.kernel_iface_name)
+    left.name() == right.name()
+        || (!left.base().kernel_iface_name.is_empty()
+            && left.base().kernel_iface_name == right.name())
+        || (!right.base().kernel_iface_name.is_empty()
+            && left.name() == right.base().kernel_iface_name)
         || left
+            .base()
             .profile_name
             .as_deref()
-            .is_some_and(|profile| profile == right.name)
+            .is_some_and(|profile| profile == right.name())
         || right
+            .base()
             .profile_name
             .as_deref()
-            .is_some_and(|profile| profile == left.name)
+            .is_some_and(|profile| profile == left.name())
 }
 
 fn merge_running_interface(
     interface: &mut NetworkInterface,
     running: &NetworkInterface,
 ) {
-    interface.state = running.state;
-    if running.link_state.is_some() {
-        interface.link_state = running.link_state;
+    interface.base_mut().state = running.base().state;
+    if running.base().link_state.is_some() {
+        interface.base_mut().link_state = running.base().link_state;
     }
-    if running.mtu.is_some() {
-        interface.mtu = running.mtu;
+    if running.base().mtu.is_some() {
+        interface.base_mut().mtu = running.base().mtu;
     }
-    if running.mac_address.is_some() {
-        interface.mac_address = running.mac_address.clone();
+    if running.base().mac_address.is_some() {
+        interface.base_mut().mac_address = running.base().mac_address.clone();
     }
-    if running.permanent_mac_address.is_some() {
-        interface.permanent_mac_address = running.permanent_mac_address.clone();
+    if running.base().permanent_mac_address.is_some() {
+        interface.base_mut().permanent_mac_address =
+            running.base().permanent_mac_address.clone();
     }
-    if running.ipv4.is_some() {
-        interface.ipv4 = running.ipv4.clone();
+    if running.base().ipv4.is_some() {
+        interface.base_mut().ipv4 = running.base().ipv4.clone();
     }
-    if running.ipv6.is_some() {
-        interface.ipv6 = running.ipv6.clone();
+    if running.base().ipv6.is_some() {
+        interface.base_mut().ipv6 = running.base().ipv6.clone();
     }
-    if running.wifi.is_some() {
-        interface.wifi = running.wifi.clone();
+    match (interface, running) {
+        (
+            NetworkInterface::WifiPhy(target),
+            NetworkInterface::WifiPhy(source),
+        ) if source.wifi.is_some() => {
+            target.wifi = source.wifi.clone();
+        }
+        (
+            NetworkInterface::WifiCfg(target),
+            NetworkInterface::WifiCfg(source),
+        ) => {
+            if source.wifi.is_some() {
+                target.wifi = source.wifi.clone();
+            }
+        }
+        (
+            NetworkInterface::WifiPhy(target),
+            NetworkInterface::WifiCfg(source),
+        ) if source.wifi.is_some() => {
+            target.wifi = source.wifi.clone();
+        }
+        (
+            NetworkInterface::WifiCfg(target),
+            NetworkInterface::WifiPhy(source),
+        ) if source.wifi.is_some() => {
+            target.wifi = source.wifi.clone();
+        }
+        _ => {}
     }
 }
 

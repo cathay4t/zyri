@@ -2,10 +2,11 @@
 
 use super::ActivationTracker;
 use crate::{
-    DESIRED_STATE_VERSION, DesiredState, InterfaceKind, InterfaceProfile,
-    IpPrefix, LinkId, LinkIncarnation, LinkSelector, LinkUdevState,
-    NetworkNamespaceId, ObservedLink, ObservedSnapshot, UdevState, WifiDesired,
-    WifiPhyObservation, WifiProfile, WifiSecurity,
+    AutoConnect, InterfaceKind, IpPrefix, LinkId, LinkIncarnation,
+    LinkSelector, LinkUdevState, NetworkNamespaceId, NetworkState,
+    ObservedLink, ObservedSnapshot, UdevState, WifiDesired, WifiPhyObservation,
+    WifiProfile, WifiSecurity,
+    tests::support::{interface, state},
 };
 
 fn namespace() -> NetworkNamespaceId {
@@ -38,31 +39,35 @@ fn link(incarnation: u64, carrier: bool) -> ObservedLink {
     }
 }
 
-fn desired() -> DesiredState {
-    DesiredState {
-        version: DESIRED_STATE_VERSION,
-        wifi: Vec::new(),
-        virtual_links: Vec::new(),
-        profiles: vec![InterfaceProfile {
-            id: "lan".to_owned(),
-            selector: LinkSelector::Name("eth0".to_owned()),
-            kind: InterfaceKind::Ethernet,
-            up: true,
-            auto_connect: true,
-            mtu: None,
-            mac_address: None,
-            addresses: vec![
+fn state_for(
+    kind: InterfaceKind,
+    auto_connect: bool,
+    wifi: Vec<WifiDesired>,
+) -> NetworkState {
+    state(
+        vec![interface(
+            "lan",
+            LinkSelector::Name("eth0".to_owned()),
+            kind,
+            true,
+            auto_connect,
+            None,
+            None,
+            vec![
                 IpPrefix::new("192.0.2.1".parse().expect("address"), 24)
                     .expect("prefix"),
             ],
-            dhcp4: None,
-            ipv6: None,
-        }],
-        routes: Vec::new(),
-        rules: Vec::new(),
-        resolver: None,
-        cache: None,
-    }
+            None,
+            None,
+        )],
+        Vec::new(),
+        Vec::new(),
+        wifi,
+    )
+}
+
+fn desired() -> NetworkState {
+    state_for(InterfaceKind::Ethernet, true, Vec::new())
 }
 
 fn snapshot(link: ObservedLink) -> ObservedSnapshot {
@@ -91,10 +96,7 @@ fn wifi_profiles_without_auto_connect_wait_for_an_explicit_apply() {
         mac_address: Some("02:00:00:00:00:01".to_owned()),
     });
     link.address_network_key = Some("ssid:486f6d65".to_owned());
-    let mut desired = desired();
-    desired.profiles[0].kind = InterfaceKind::Wifi;
-    desired.profiles[0].auto_connect = false;
-    desired.wifi = vec![WifiDesired {
+    let wifi = vec![WifiDesired {
         profile: "lan".to_owned(),
         enabled: true,
         networks: vec![WifiProfile {
@@ -108,11 +110,17 @@ fn wifi_profiles_without_auto_connect_wait_for_an_explicit_apply() {
             roaming_threshold_dbm: -70,
         }],
     }];
+    let mut desired = state_for(InterfaceKind::Wifi, false, wifi);
     let tracker = ActivationTracker::new();
     let observed = snapshot(link);
     assert!(tracker.pending(&desired, &observed, 4).is_empty());
 
-    desired.profiles[0].auto_connect = true;
+    desired
+        .interfaces
+        .get_mut("lan")
+        .expect("lan")
+        .base_mut()
+        .auto_connect = Some(AutoConnect::Bool(true));
     let pending = tracker.pending(&desired, &observed, 4);
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].profile, "lan");
@@ -172,7 +180,12 @@ fn a_transient_attempt_can_be_released_for_a_later_carrier_event() {
 #[test]
 fn explicit_only_profiles_are_never_carrier_activated() {
     let mut desired = desired();
-    desired.profiles[0].auto_connect = false;
+    desired
+        .interfaces
+        .get_mut("lan")
+        .expect("lan")
+        .base_mut()
+        .auto_connect = Some(AutoConnect::Bool(false));
     let tracker = ActivationTracker::new();
     assert!(
         tracker

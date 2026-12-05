@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 
 use zyri::{
-    DesiredState, Error, ErrorCode, ErrorContext, InterfaceKind, Retryability,
+    Error, ErrorCode, ErrorContext, InterfaceKind, NetworkState, Retryability,
 };
 /// A supported runtime interface type and the capability group that provides
 /// it.
@@ -133,7 +133,7 @@ pub fn command_capabilities(
 /// This check runs before a job is created, so an unavailable capability
 /// cannot allocate worker state or mutate the kernel.
 pub fn validate_configuration(
-    desired: &DesiredState,
+    desired: &NetworkState,
     features: &[String],
 ) -> Result<(), Error> {
     let enabled = features.iter().map(String::as_str).collect::<BTreeSet<_>>();
@@ -146,9 +146,17 @@ pub fn validate_configuration(
             }
         };
 
-    if !desired.profiles.is_empty()
-        || !desired.routes.is_empty()
-        || !desired.rules.is_empty()
+    if desired.profiles().next().is_some()
+        || desired
+            .routes
+            .config
+            .as_ref()
+            .is_some_and(|routes| !routes.is_empty())
+        || desired
+            .route_rules
+            .as_ref()
+            .and_then(|rules| rules.config.as_ref())
+            .is_some_and(|rules| !rules.is_empty())
     {
         require(
             "core-network",
@@ -157,14 +165,17 @@ pub fn validate_configuration(
             None,
         )?;
     }
-    for profile in &desired.profiles {
-        match profile.kind {
+    for profile in desired.profiles() {
+        let Some(kind) = profile.kind().ok() else {
+            continue;
+        };
+        match kind {
             InterfaceKind::Loopback | InterfaceKind::Ethernet => {
                 require(
                     "core-network",
                     "static network interfaces require the core-network \
                      capability",
-                    Some(&profile.id),
+                    Some(profile.profile_id()),
                 )?;
             }
             InterfaceKind::Wifi => {
@@ -172,12 +183,12 @@ pub fn validate_configuration(
                     "core-network",
                     "Wi-Fi layer-3 configuration requires the core-network \
                      capability",
-                    Some(&profile.id),
+                    Some(profile.profile_id()),
                 )?;
                 require(
                     "wifi",
                     "Wi-Fi configuration requires the wifi capability",
-                    Some(&profile.id),
+                    Some(profile.profile_id()),
                 )?;
             }
             InterfaceKind::Dummy
@@ -187,7 +198,7 @@ pub fn validate_configuration(
                 require(
                     "virtual-l2",
                     "virtual L2 interfaces require the virtual-l2 capability",
-                    Some(&profile.id),
+                    Some(profile.profile_id()),
                 )?;
             }
             InterfaceKind::Vlan
@@ -199,47 +210,47 @@ pub fn validate_configuration(
                     "virtual-l3",
                     "virtual L3 and tunnel interfaces require the virtual-l3 \
                      capability",
-                    Some(&profile.id),
+                    Some(profile.profile_id()),
                 )?;
             }
             InterfaceKind::OvsBridge => {
                 require(
                     "ovs",
                     "Open vSwitch bridges require the ovs capability",
-                    Some(&profile.id),
+                    Some(profile.profile_id()),
                 )?;
             }
             InterfaceKind::Macsec => {
                 require(
                     "macsec",
                     "MACsec interfaces require the macsec capability",
-                    Some(&profile.id),
+                    Some(profile.profile_id()),
                 )?;
             }
         }
     }
-    if !desired.virtual_links.is_empty() {
+    if !desired.virtual_links().is_empty() {
         require(
             "virtual-l2",
             "virtual links require the virtual-l2 capability",
             None,
         )?;
     }
-    if !desired.wifi.is_empty() {
+    if !desired.wifi().is_empty() {
         require(
             "wifi",
             "Wi-Fi configuration requires the wifi capability",
             None,
         )?;
     }
-    if desired.resolver.is_some() {
+    if desired.resolver().is_some() {
         require(
             "dns-cache",
             "resolver-file ownership requires the dns-cache capability",
             None,
         )?;
     }
-    if desired.cache.is_some() {
+    if desired.cache().ok().flatten().is_some() {
         require(
             "dns-cache",
             "DNS cache configuration requires the dns-cache capability",

@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use zyri::{
-    ChangeNotify, DesiredState, Error, ErrorCode, ErrorContext, InterfaceKind,
-    LinkSelector, ObservedLink, ObservedSnapshot, Retryability, WifiLinkState,
+    ChangeNotify, Error, ErrorCode, ErrorContext, InterfaceKind, LinkSelector,
+    NetworkState, ObservedLink, ObservedSnapshot, Retryability, WifiLinkState,
     engine::classify_profile,
 };
 use zyri_ipc::{WifiLinkStatus, WifiStatus};
@@ -40,7 +40,7 @@ impl WifiManager {
     /// PHYs. Only a changed interface list or network policy is forwarded.
     pub(crate) fn reconcile(
         &mut self,
-        desired: &DesiredState,
+        desired: &NetworkState,
         snapshot: &ObservedSnapshot,
     ) -> Result<(), Error> {
         if !self.enabled {
@@ -83,7 +83,7 @@ impl WifiManager {
     pub(crate) fn control(
         &mut self,
         enabled: bool,
-        desired: &DesiredState,
+        desired: &NetworkState,
         snapshot: &ObservedSnapshot,
     ) -> Result<(), Error> {
         self.enabled = enabled;
@@ -127,15 +127,12 @@ impl WifiManager {
     /// Returns non-secret Wi-Fi status merged with current layer-3 facts.
     pub(crate) fn status<F>(
         &self,
-        desired: &DesiredState,
+        desired: &NetworkState,
         snapshot: &ObservedSnapshot,
         mut l3_status: F,
     ) -> WifiStatus
     where
-        F: FnMut(
-            &zyri::InterfaceProfile,
-            &ObservedLink,
-        ) -> (bool, Option<Error>),
+        F: FnMut(&zyri::Interface, &ObservedLink) -> (bool, Option<Error>),
     {
         let now = unix_time_ms();
         let runtime = self
@@ -148,7 +145,7 @@ impl WifiManager {
             .map(|config| (config.interface.clone(), config))
             .collect::<BTreeMap<_, _>>();
         let mut links = Vec::new();
-        for wifi in &desired.wifi {
+        for wifi in &desired.wifi() {
             let Some(profile) = desired.profile(&wifi.profile) else {
                 continue;
             };
@@ -167,13 +164,13 @@ impl WifiManager {
                 .or_else(|| config.get(&interface).map(WifiRuntimeLink::new))
                 .unwrap_or_else(|| {
                     WifiRuntimeLink::new(&WifiInterfaceConfig {
-                        profile: profile.id.clone(),
+                        profile: profile.profile_id().to_owned(),
                         interface: interface.clone(),
-                        enabled: profile.up && wifi.enabled,
+                        enabled: profile.up() && wifi.enabled,
                         networks: wifi.networks.clone(),
                     })
                 });
-            if !self.enabled || !profile.up || !wifi.enabled {
+            if !self.enabled || !profile.up() || !wifi.enabled {
                 runtime_link.disabled();
             } else if observed_link.is_none()
                 && runtime_link.state == WifiLinkState::Reconnecting
@@ -190,7 +187,7 @@ impl WifiManager {
                         ErrorContext::default()
                             .with_operation("wifi_status")
                             .with_interface(&interface)
-                            .with_profile(&profile.id),
+                            .with_profile(profile.profile_id()),
                     ),
                 );
             }
@@ -205,7 +202,7 @@ impl WifiManager {
                 error = l3_error;
             }
             links.push(WifiLinkStatus {
-                profile: profile.id.clone(),
+                profile: profile.profile_id().to_owned(),
                 interface,
                 link: observed_link.map(|link| link.id),
                 state,
@@ -236,15 +233,15 @@ impl WifiManager {
 /// Builds one Wi-Fi worker config per desired Wi-Fi interface profile.
 #[must_use]
 pub(crate) fn configs_from_network_state(
-    desired: &DesiredState,
+    desired: &NetworkState,
     snapshot: &ObservedSnapshot,
 ) -> Vec<WifiInterfaceConfig> {
     let mut configs = BTreeMap::new();
-    for wifi in &desired.wifi {
+    for wifi in &desired.wifi() {
         let Some(profile) = desired.profile(&wifi.profile) else {
             continue;
         };
-        if profile.kind != InterfaceKind::Wifi {
+        if profile.kind().ok() != Some(InterfaceKind::Wifi) {
             continue;
         }
         let Some(interface) = interface_name(profile, snapshot) else {
@@ -253,9 +250,9 @@ pub(crate) fn configs_from_network_state(
         configs.insert(
             interface.clone(),
             WifiInterfaceConfig {
-                profile: profile.id.clone(),
+                profile: profile.profile_id().to_owned(),
                 interface,
-                enabled: profile.up && wifi.enabled,
+                enabled: profile.up() && wifi.enabled,
                 networks: wifi.networks.clone(),
             },
         );
@@ -264,11 +261,12 @@ pub(crate) fn configs_from_network_state(
 }
 
 fn interface_name(
-    profile: &zyri::InterfaceProfile,
+    profile: &zyri::Interface,
     snapshot: &ObservedSnapshot,
 ) -> Option<String> {
-    match &profile.selector {
-        LinkSelector::Name(name) => Some(name.clone()),
+    let selector = profile.selector().ok()?;
+    match selector {
+        LinkSelector::Name(name) => Some(name),
         _ => classify_profile(profile, snapshot).link_name,
     }
 }

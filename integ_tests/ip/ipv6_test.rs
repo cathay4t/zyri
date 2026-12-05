@@ -11,9 +11,10 @@ use std::{
 
 use rstest::rstest;
 use zyri::{
-    Dhcp4Config, Dhcp6Mode, InterfaceKind, InterfaceProfile, IpPrefix,
-    Ipv6Config, LinkId, LinkIncarnation, LinkSelector, LinkUdevState,
-    NetworkNamespaceId, ObservedLink, RouterAdvertisementFacts, UdevState,
+    AutoConnect, BaseInterface, Dhcp4Config, EthernetInterface, Interface,
+    InterfaceState, IpPrefix, Ipv4, Ipv6, LinkId, LinkIncarnation,
+    LinkUdevState, NetworkNamespaceId, ObservedLink, RouterAdvertisementFacts,
+    UdevState,
     engine::{plan_ipv6_kernel_state, ra_kernel_state},
 };
 use zyri_integ_tests::support::{NetworkNamespace, netns};
@@ -574,24 +575,28 @@ fn observed_link() -> ObservedLink {
     }
 }
 
-fn ipv6_profile() -> InterfaceProfile {
-    InterfaceProfile {
-        id: "lan".to_owned(),
-        selector: LinkSelector::Name(CLIENT.to_owned()),
-        kind: InterfaceKind::Ethernet,
-        up: true,
-        auto_connect: true,
-        mtu: None,
-        mac_address: None,
-        addresses: Vec::new(),
-        dhcp4: None,
-        ipv6: Some(Ipv6Config {
-            ra: true,
-            dhcp6: Dhcp6Mode::Off,
-            request_prefix_delegation: false,
-            route_metric: 1024,
-        }),
-    }
+fn ipv6_profile() -> Interface {
+    Interface::Ethernet(EthernetInterface {
+        base: BaseInterface {
+            name: CLIENT.to_owned(),
+            kernel_iface_name: CLIENT.to_owned(),
+            profile_name: Some("lan".to_owned()),
+            state: InterfaceState::Up,
+            auto_connect: Some(AutoConnect::Bool(true)),
+            ipv4: Some(Ipv4 {
+                enabled: Some(false),
+                ..Ipv4::default()
+            }),
+            ipv6: Some(Ipv6 {
+                enabled: Some(true),
+                dhcp: Some(false),
+                autoconf: Some(true),
+                auto_route_metric: Some(1024),
+                ..Ipv6::default()
+            }),
+            ..BaseInterface::default()
+        },
+    })
 }
 
 fn disable_kernel_autoconf(link: &str) {

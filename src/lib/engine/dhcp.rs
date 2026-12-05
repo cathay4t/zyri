@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::{
-    Error, ErrorCode, InterfaceProfile, LinkSelector, ObservedLink,
-    Retryability,
+    Error, ErrorCode, Interface, LinkSelector, ObservedLink, Retryability,
     engine::session::{
         SessionGenerationTracker, SessionIdentity, SessionSelection,
     },
@@ -36,13 +35,13 @@ pub type Dhcp4GenerationTracker =
 
 /// Builds the identity used to reject late DHCP worker results.
 pub fn dhcp4_session_identity(
-    profile: &InterfaceProfile,
+    profile: &Interface,
     link: &ObservedLink,
 ) -> Result<Dhcp4SessionIdentity, Error> {
-    if profile.dhcp4.is_none() {
+    if profile.dhcp4().is_none() {
         return Err(invalid(format!(
             "profile {:?} does not enable DHCPv4",
-            profile.id
+            profile.profile_id()
         )));
     }
     if !link.is_l3_authorized() {
@@ -56,7 +55,7 @@ pub fn dhcp4_session_identity(
         ));
     }
     Ok(Dhcp4SessionIdentity {
-        profile: profile.id.clone(),
+        profile: profile.profile_id().to_owned(),
         link: link.id,
         network_key: dhcp4_network_key(link)?,
         profile_generation: dhcp4_profile_generation(profile),
@@ -93,10 +92,13 @@ pub fn dhcp4_network_key(link: &ObservedLink) -> Result<String, Error> {
 
 /// Returns a stable fingerprint for DHCP-relevant profile fields.
 #[must_use]
-pub fn dhcp4_profile_generation(profile: &InterfaceProfile) -> u64 {
+pub fn dhcp4_profile_generation(profile: &Interface) -> u64 {
     let mut hash = FNV_OFFSET;
-    feed(&mut hash, profile.id.as_bytes());
-    match &profile.selector {
+    feed(&mut hash, profile.profile_id().as_bytes());
+    match profile
+        .selector()
+        .unwrap_or(LinkSelector::Name(String::new()))
+    {
         LinkSelector::PermanentMac(value) => {
             feed(&mut hash, b"permanent-mac");
             feed(&mut hash, value.as_bytes());
@@ -114,14 +116,17 @@ pub fn dhcp4_profile_generation(profile: &InterfaceProfile) -> u64 {
             feed(&mut hash, value.as_bytes());
         }
     }
-    feed(&mut hash, &[profile.up.into(), profile.auto_connect.into()]);
-    if let Some(mtu) = profile.mtu {
+    feed(
+        &mut hash,
+        &[profile.up().into(), profile.auto_connect().into()],
+    );
+    if let Some(mtu) = profile.mtu().ok().flatten() {
         feed(&mut hash, &mtu.to_be_bytes());
     }
-    if let Some(mac) = profile.mac_address.as_deref() {
+    if let Some(mac) = profile.mac_address() {
         feed(&mut hash, mac.to_ascii_lowercase().as_bytes());
     }
-    if let Some(config) = profile.dhcp4.as_ref() {
+    if let Some(config) = profile.dhcp4().as_ref() {
         if let Some(value) = &config.client_identifier {
             feed(&mut hash, b"client-id");
             feed(&mut hash, value.as_bytes());

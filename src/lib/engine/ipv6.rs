@@ -6,9 +6,9 @@ use std::{
 };
 
 use crate::{
-    Dhcp6Mode, DhcpLease6, Error, ErrorCode, ErrorContext, InterfaceProfile,
-    IpFamily, IpPrefix, LinkSelector, ObservedLink, ObservedSnapshot,
-    Retryability, RouterAdvertisementFacts,
+    Dhcp6Mode, DhcpLease6, Error, ErrorCode, ErrorContext, Interface, IpFamily,
+    IpPrefix, LinkSelector, ObservedLink, ObservedSnapshot, Retryability,
+    RouterAdvertisementFacts,
     engine::{
         leases::ResourceLeaseKey,
         planner::{
@@ -53,19 +53,19 @@ pub type Dhcp6GenerationTracker = SessionGenerationTracker<Ipv6SessionIdentity>;
 
 /// Builds the identity used by router discovery.
 pub fn ra_session_identity(
-    profile: &InterfaceProfile,
+    profile: &Interface,
     link: &ObservedLink,
 ) -> Result<Ipv6SessionIdentity, Error> {
-    let config = profile.ipv6.as_ref().ok_or_else(|| {
+    let config = profile.ipv6_config().ok_or_else(|| {
         invalid(format!(
             "profile {:?} does not enable IPv6 autoconfiguration",
-            profile.id
+            profile.profile_id()
         ))
     })?;
     if !config.ra {
         return Err(invalid(format!(
             "profile {:?} does not enable router discovery",
-            profile.id
+            profile.profile_id()
         )));
     }
     ipv6_session_identity(profile, link)
@@ -73,26 +73,26 @@ pub fn ra_session_identity(
 
 /// Builds the identity used by DHCPv6.
 pub fn dhcp6_session_identity(
-    profile: &InterfaceProfile,
+    profile: &Interface,
     link: &ObservedLink,
 ) -> Result<Ipv6SessionIdentity, Error> {
-    let config = profile.ipv6.as_ref().ok_or_else(|| {
+    let config = profile.ipv6_config().ok_or_else(|| {
         invalid(format!(
             "profile {:?} does not enable IPv6 autoconfiguration",
-            profile.id
+            profile.profile_id()
         ))
     })?;
     if config.dhcp6 == Dhcp6Mode::Off {
         return Err(invalid(format!(
             "profile {:?} does not enable DHCPv6",
-            profile.id
+            profile.profile_id()
         )));
     }
     ipv6_session_identity(profile, link)
 }
 
 fn ipv6_session_identity(
-    profile: &InterfaceProfile,
+    profile: &Interface,
     link: &ObservedLink,
 ) -> Result<Ipv6SessionIdentity, Error> {
     if !link.is_l3_authorized() {
@@ -106,7 +106,7 @@ fn ipv6_session_identity(
         ));
     }
     Ok(Ipv6SessionIdentity {
-        profile: profile.id.clone(),
+        profile: profile.profile_id().to_owned(),
         link: link.id,
         network_key: ipv6_network_key(link)?,
         profile_generation: ipv6_profile_generation(profile),
@@ -120,10 +120,13 @@ pub fn ipv6_network_key(link: &ObservedLink) -> Result<String, Error> {
 
 /// Returns a stable fingerprint for IPv6-relevant profile fields.
 #[must_use]
-pub fn ipv6_profile_generation(profile: &InterfaceProfile) -> u64 {
+pub fn ipv6_profile_generation(profile: &Interface) -> u64 {
     let mut hash = FNV_OFFSET;
-    feed(&mut hash, profile.id.as_bytes());
-    match &profile.selector {
+    feed(&mut hash, profile.profile_id().as_bytes());
+    match profile
+        .selector()
+        .unwrap_or(LinkSelector::Name(String::new()))
+    {
         LinkSelector::PermanentMac(value) => {
             feed(&mut hash, b"permanent-mac");
             feed(&mut hash, value.as_bytes());
@@ -141,21 +144,24 @@ pub fn ipv6_profile_generation(profile: &InterfaceProfile) -> u64 {
             feed(&mut hash, value.as_bytes());
         }
     }
-    feed(&mut hash, &[profile.up.into(), profile.auto_connect.into()]);
-    if let Some(mtu) = profile.mtu {
+    feed(
+        &mut hash,
+        &[profile.up().into(), profile.auto_connect().into()],
+    );
+    if let Some(mtu) = profile.mtu().ok().flatten() {
         feed(&mut hash, &mtu.to_be_bytes());
     }
-    if let Some(mac) = profile.mac_address.as_deref() {
+    if let Some(mac) = profile.mac_address() {
         feed(&mut hash, mac.to_ascii_lowercase().as_bytes());
     }
     for address in profile
-        .addresses
+        .addresses()
         .iter()
         .filter(|address| address.address.is_ipv6())
     {
         feed_address(&mut hash, *address);
     }
-    if let Some(config) = profile.ipv6.as_ref() {
+    if let Some(config) = profile.ipv6_config().as_ref() {
         feed(&mut hash, &[config.ra.into()]);
         feed(
             &mut hash,
@@ -213,14 +219,15 @@ impl Ipv6KernelState {
 /// Derives the kernel state owned by router discovery.
 #[must_use]
 pub fn ra_kernel_state(
-    profile: &InterfaceProfile,
+    profile: &Interface,
     link: &ObservedLink,
     facts: Option<&RouterAdvertisementFacts>,
     dad_retry: u32,
     now_unix_ms: u64,
 ) -> Ipv6KernelState {
-    let mut state = Ipv6KernelState::empty(profile.id.clone(), link.id);
-    let Some(config) = profile.ipv6.as_ref().filter(|config| config.ra) else {
+    let mut state =
+        Ipv6KernelState::empty(profile.profile_id().to_owned(), link.id);
+    let Some(config) = profile.ipv6_config().filter(|config| config.ra) else {
         return state;
     };
     let Some(facts) = facts else {
@@ -240,7 +247,7 @@ pub fn ra_kernel_state(
         };
         let address = slaac_address(
             prefix_address,
-            &profile.id,
+            profile.profile_id(),
             &facts.network_key,
             &link.name,
             facts.profile_generation,
@@ -300,8 +307,8 @@ pub fn ra_kernel_state(
         });
     }
 
-    if profile.mtu.is_none()
-        && profile.dhcp4.is_none()
+    if profile.mtu().ok().flatten().is_none()
+        && profile.dhcp4().is_none()
         && let Some(mtu) = facts
             .mtu
             .as_ref()
@@ -318,11 +325,12 @@ pub fn ra_kernel_state(
 /// Derives the kernel state owned by one DHCPv6 lease.
 #[must_use]
 pub fn dhcp6_kernel_state(
-    profile: &InterfaceProfile,
+    profile: &Interface,
     lease: &DhcpLease6,
     now_unix_ms: u64,
 ) -> Ipv6KernelState {
-    let mut state = Ipv6KernelState::empty(profile.id.clone(), lease.link);
+    let mut state =
+        Ipv6KernelState::empty(profile.profile_id().to_owned(), lease.link);
     for address in &lease.addresses {
         if address.valid_until_unix_ms <= now_unix_ms {
             continue;
@@ -384,7 +392,7 @@ pub fn dhcp6_address_prefix(
 
 /// Plans one IPv6 dynamic kernel-state transition.
 pub fn plan_ipv6_kernel_state(
-    profile: &InterfaceProfile,
+    profile: &Interface,
     previous: Option<&Ipv6KernelState>,
     next: Option<&Ipv6KernelState>,
     observed: &ObservedSnapshot,
@@ -402,7 +410,8 @@ pub fn plan_ipv6_kernel_state(
         return Ok(Plan::default());
     };
     let lease = ResourceLeaseKey::Link(link);
-    let mut group = ResourcePlan::new(lease, Some(profile.id.clone()));
+    let mut group =
+        ResourcePlan::new(lease, Some(profile.profile_id().to_owned()));
     let now_unix_ms = unix_time_ms();
 
     let old_addresses = previous
@@ -415,7 +424,7 @@ pub fn plan_ipv6_kernel_state(
         if new_addresses.iter().any(|new| new.id == old.id) {
             continue;
         }
-        if profile.addresses.contains(&IpPrefix {
+        if profile.addresses().contains(&IpPrefix {
             address: old.id.address,
             prefix_len: old.id.prefix_len,
         }) {
@@ -558,14 +567,14 @@ pub fn plan_ipv6_kernel_state(
                         format!(
                             "IPv6 route on profile {:?} conflicts with a \
                              pre-existing route",
-                            profile.id
+                            profile.profile_id()
                         ),
                         Retryability::AfterExternalChange,
                     )
                     .with_context(
                         ErrorContext::default()
                             .with_operation("plan_ipv6_route")
-                            .with_profile(&profile.id),
+                            .with_profile(profile.profile_id()),
                     ));
                 }
             }
@@ -649,13 +658,14 @@ pub fn plan_ipv6_kernel_state(
 }
 
 fn validate_state(
-    profile: &InterfaceProfile,
+    profile: &Interface,
     state: &Ipv6KernelState,
 ) -> Result<(), Error> {
-    if state.profile != profile.id {
+    if state.profile != profile.profile_id() {
         return Err(invalid(format!(
             "IPv6 kernel state belongs to profile {:?}, not {:?}",
-            state.profile, profile.id
+            state.profile,
+            profile.profile_id()
         )));
     }
     for address in &state.addresses {

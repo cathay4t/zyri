@@ -108,15 +108,14 @@ dns-resolver:
         assert!(
             all.interfaces
                 .iter()
-                .any(|interface| interface.name == "qg0")
+                .any(|interface| interface.name() == "qg0")
         );
         assert_eq!(
             all.interfaces
                 .iter()
-                .find(|interface| interface.name == "qg0")
+                .find(|interface| interface.name() == "qg0")
                 .expect("qg0")
-                .mac_address
-                .as_deref()
+                .mac_address()
                 .map(str::len),
             Some(17)
         );
@@ -127,13 +126,13 @@ dns-resolver:
             brief
                 .interfaces
                 .iter()
-                .any(|interface| interface.name == "qg0")
+                .any(|interface| interface.name() == "qg0")
         );
         assert!(
             brief
                 .interfaces
                 .iter()
-                .any(|interface| interface.name == "route")
+                .any(|interface| interface.name() == "route")
         );
         assert!(
             brief
@@ -148,7 +147,7 @@ dns-resolver:
         assert_eq!(
             one.interfaces
                 .iter()
-                .map(|interface| interface.name.as_str())
+                .map(|interface| interface.name())
                 .collect::<Vec<_>>(),
             ["qg0"]
         );
@@ -182,7 +181,7 @@ dns-resolver:
             forced_iface
                 .interfaces
                 .iter()
-                .map(|interface| interface.name.as_str())
+                .map(|interface| interface.name())
                 .collect::<Vec<_>>(),
             ["route"]
         );
@@ -203,7 +202,7 @@ dns-resolver:
             saved_iface
                 .interfaces
                 .iter()
-                .map(|interface| interface.name.as_str())
+                .map(|interface| interface.name())
                 .collect::<Vec<_>>(),
             ["qg0"]
         );
@@ -262,7 +261,12 @@ dns-resolver:
             zyri_apply(&socket, &[path(&host), path(&dns), "--timeout", "60s"]);
         assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
         let saved = zyri_state(&socket, &["show", "-s"]);
-        assert!(saved.interfaces.iter().any(|iface| iface.name == "qgsaved"));
+        assert!(
+            saved
+                .interfaces
+                .iter()
+                .any(|iface| iface.name() == "qgsaved")
+        );
         assert!(
             saved
                 .dns_resolver
@@ -291,10 +295,13 @@ interfaces:
             saved
                 .interfaces
                 .iter()
-                .any(|iface| iface.name == "qgnoverify")
+                .any(|iface| iface.name() == "qgnoverify")
         );
         assert!(
-            !saved.interfaces.iter().any(|iface| iface.name == "qgsaved"),
+            !saved
+                .interfaces
+                .iter()
+                .any(|iface| iface.name() == "qgsaved"),
             "a complete document replaces the previous saved state"
         );
 
@@ -318,20 +325,20 @@ interfaces:
             running
                 .interfaces
                 .iter()
-                .any(|iface| iface.name == "qgmemory")
+                .any(|iface| iface.name() == "qgmemory")
         );
         let saved = zyri_state(&socket, &["show", "-s"]);
         assert!(
             saved
                 .interfaces
                 .iter()
-                .any(|iface| iface.name == "qgnoverify")
+                .any(|iface| iface.name() == "qgnoverify")
         );
         assert!(
             !saved
                 .interfaces
                 .iter()
-                .any(|iface| iface.name == "qgmemory"),
+                .any(|iface| iface.name() == "qgmemory"),
             "memory-only apply must not update durable state"
         );
 
@@ -343,14 +350,14 @@ interfaces:
             saved
                 .interfaces
                 .iter()
-                .any(|iface| iface.name == "qgnoverify"),
+                .any(|iface| iface.name() == "qgnoverify"),
             "durable state survives a daemon restart"
         );
         assert!(
             !saved
                 .interfaces
                 .iter()
-                .any(|iface| iface.name == "qgmemory"),
+                .any(|iface| iface.name() == "qgmemory"),
             "memory-only state is lost after a daemon restart"
         );
 

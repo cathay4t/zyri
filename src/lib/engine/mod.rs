@@ -8,7 +8,6 @@ mod contract;
 pub mod dhcp;
 pub mod ipv6;
 pub mod leases;
-mod merged;
 pub mod planner;
 pub mod session;
 pub mod transaction;
@@ -29,7 +28,6 @@ pub use ipv6::{
     ra_session_identity, slaac_address,
 };
 pub use leases::{ResourceLease, ResourceLeaseKey, ResourceLeaseManager};
-pub use merged::MergedNetworkState;
 pub use planner::{
     ManagedAddress, ManagedRoute, ManagedRouteProtocol, ManagedRule,
     ManagedVirtualLink, NetworkExpectation, NetworkOperation, Plan,
@@ -49,3 +47,5 @@ pub use virtual_links::{
     plan_controller_phase, plan_virtual_link_phase, plan_wireguard_phase,
     virtual_link_order,
 };
+
+pub use crate::MergedNetworkState;

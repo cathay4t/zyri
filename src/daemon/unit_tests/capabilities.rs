@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use serde_json::json;
-use zyri::{DesiredState, ErrorCode};
+use zyri::{ErrorCode, NetworkState};
 
 use super::{
     command_capabilities, interface_capabilities, validate_configuration,
@@ -11,7 +11,7 @@ fn features(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| (*value).to_owned()).collect()
 }
 
-fn state(value: serde_json::Value) -> DesiredState {
+fn state(value: serde_json::Value) -> NetworkState {
     serde_json::from_value(value).expect("valid network state")
 }
 
@@ -66,20 +66,24 @@ fn interface_and_command_capabilities_follow_capability_groups() {
 fn disabled_interface_capability_groups_fail_before_state_is_applied() {
     let wifi = state(json!({
         "version": 1,
-        "profiles": [{
-            "id": "wifi0",
-            "selector": {"kind": "name", "value": "wlan0"},
-            "kind": "wifi",
-            "up": true
-        }],
-        "wifi": [{
-            "profile": "wifi0",
-            "enabled": true,
-            "networks": [{
-                "ssid": "Home",
-                "security": "open"
-            }]
-        }]
+        "interfaces": [
+            {
+                "name": "wlan0",
+                "profile-name": "wifi0",
+                "type": "wifi-phy",
+                "state": "up"
+            },
+            {
+                "name": "Home",
+                "type": "wifi-cfg",
+                "state": "up",
+                "wifi": {
+                    "ssid": "Home",
+                    "auth-type": "OPEN",
+                    "base-iface": "wifi0"
+                }
+            }
+        ]
     }));
     let error = validate_configuration(&wifi, &features(&[]))
         .expect_err("Wi-Fi needs core-network and wifi");
@@ -92,13 +96,19 @@ fn disabled_interface_capability_groups_fail_before_state_is_applied() {
 
     let route = state(json!({
         "version": 1,
-        "profiles": [{
-            "id": "lan",
-            "selector": {"kind": "name", "value": "eth0"},
-            "kind": "ethernet",
-            "up": true
+        "interfaces": [{
+            "name": "eth0",
+            "profile-name": "lan",
+            "type": "ethernet",
+            "state": "up"
         }],
-        "routes": [{"profile": "lan", "table": 254}]
+        "routes": {
+            "config": [{
+                "destination": "192.0.2.0/24",
+                "next-hop-interface": "lan",
+                "table-id": 254
+            }]
+        }
     }));
     let error = validate_configuration(&route, &features(&[]))
         .expect_err("routes need core-network");
@@ -109,10 +119,8 @@ fn disabled_interface_capability_groups_fail_before_state_is_applied() {
 fn dns_configuration_requires_the_dns_cache_capability_group() {
     let resolver = state(json!({
         "version": 1,
-        "resolver": {
-            "servers": ["192.0.2.53"],
-            "search_domains": [],
-            "options": []
+        "dns-resolver": {
+            "config": {"server": ["192.0.2.53"]}
         }
     }));
     let error =
@@ -129,40 +137,35 @@ fn dns_configuration_requires_the_dns_cache_capability_group() {
 
 #[test]
 fn empty_core_status_and_full_configuration_are_supported() {
-    validate_configuration(&DesiredState::empty(), &features(&[]))
+    validate_configuration(&NetworkState::empty(), &features(&[]))
         .expect("empty state needs no capability");
     validate_configuration(
-        &DesiredState::empty(),
+        &NetworkState::empty(),
         &features(&["core-network"]),
     )
     .expect("empty core state");
 
     let full = state(json!({
         "version": 1,
-        "profiles": [
+        "interfaces": [
             {
-                "id": "lo",
-                "selector": {"kind": "name", "value": "lo"},
-                "kind": "loopback",
-                "up": true,
-                "addresses": [
-                    {"address": "127.0.0.1", "prefix_len": 8}
-                ]
+                "name": "lo",
+                "type": "loopback",
+                "state": "up",
+                "ipv4": {
+                    "enabled": true,
+                    "address": [{"ip": "127.0.0.1", "prefix-length": 8}]
+                }
             },
             {
-                "id": "lan",
-                "selector": {"kind": "name", "value": "eth0"},
-                "kind": "ethernet",
-                "up": true
+                "name": "eth0",
+                "profile-name": "lan",
+                "type": "ethernet",
+                "state": "up"
             }
         ],
-        "wifi": [],
-        "routes": [],
-        "rules": [],
-        "resolver": {
-            "servers": ["192.0.2.53"],
-            "search_domains": [],
-            "options": []
+        "dns-resolver": {
+            "config": {"server": ["192.0.2.53"]}
         }
     }));
     validate_configuration(&full, &crate::enabled_features())
@@ -173,27 +176,25 @@ fn empty_core_status_and_full_configuration_are_supported() {
 fn macsec_configuration_requires_the_macsec_capability_group() {
     let desired = state(json!({
         "version": 1,
-        "profiles": [
+        "interfaces": [
             {
-                "id": "base",
-                "selector": {"kind": "name", "value": "eth0"},
-                "kind": "ethernet",
-                "up": true
+                "name": "eth0",
+                "profile-name": "base",
+                "type": "ethernet",
+                "state": "up"
             },
             {
-                "id": "macsec0",
-                "selector": {"kind": "name", "value": "macsec0"},
-                "kind": "macsec",
-                "up": true
+                "name": "macsec0",
+                "profile-name": "macsec0",
+                "type": "macsec",
+                "state": "up",
+                "macsec": {
+                    "base-iface": "base",
+                    "cak": "00112233445566778899aabbccddeeff",
+                    "ckn": "6c6162"
+                }
             }
-        ],
-        "virtual_links": [{
-            "profile": "macsec0",
-            "type": "macsec",
-            "parent": "base",
-            "cak": "00112233445566778899aabbccddeeff",
-            "ckn": "6c6162"
-        }]
+        ]
     }));
     let error = validate_configuration(
         &desired,

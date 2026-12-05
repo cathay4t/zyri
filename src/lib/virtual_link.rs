@@ -9,8 +9,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    DesiredState, Error, ErrorCode, InterfaceKind, InterfaceProfile,
-    Retryability,
+    Error, ErrorCode, Interface, InterfaceKind, NetworkState, Retryability,
 };
 
 const MAX_PORTS_PER_CONTROLLER: usize = 128;
@@ -561,23 +560,24 @@ impl VirtualLinkDesired {
         self.config.kind()
     }
 
-    fn validate(&self, profile: &InterfaceProfile) -> Result<(), Error> {
-        if self.profile != profile.id {
+    fn validate(&self, profile: &Interface) -> Result<(), Error> {
+        if self.profile != profile.profile_id() {
             return Err(invalid(format!(
                 "virtual link references profile {:?}, but profile ID is {:?}",
-                self.profile, profile.id
+                self.profile,
+                profile.profile_id()
             )));
         }
-        if self.kind() != profile.kind {
+        if self.kind() != profile.kind()? {
             return Err(invalid(format!(
                 "virtual link for profile {:?} is {:?}, but profile kind is \
                  {:?}",
                 self.profile,
                 self.kind(),
-                profile.kind
+                profile.kind()?
             )));
         }
-        let crate::LinkSelector::Name(name) = &profile.selector else {
+        let crate::LinkSelector::Name(name) = &profile.selector()? else {
             return Err(invalid(format!(
                 "virtual link profile {:?} must use a name selector",
                 self.profile
@@ -880,15 +880,15 @@ impl BondOptions {
 
 /// Validates virtual-link ownership, ports, and controller cycles.
 pub(crate) fn validate_virtual_links(
-    state: &DesiredState,
+    state: &NetworkState,
 ) -> Result<(), Error> {
     let profiles = state
-        .profiles
-        .iter()
-        .map(|profile| (profile.id.as_str(), profile))
+        .profiles()
+        .map(|profile| (profile.profile_id(), profile))
         .collect::<std::collections::BTreeMap<_, _>>();
     let mut seen = HashSet::new();
-    for link in &state.virtual_links {
+    let virtual_links = state.virtual_links();
+    for link in &virtual_links {
         let Some(profile) = profiles.get(link.profile.as_str()) else {
             return Err(invalid(format!(
                 "virtual link references unknown profile {:?}",
@@ -919,7 +919,7 @@ pub(crate) fn validate_virtual_links(
                     link.profile
                 )));
             };
-            if port_profile.id == link.profile {
+            if port_profile.profile_id() == link.profile {
                 return Err(invalid(format!(
                     "virtual link profile {:?} cannot contain itself as a port",
                     link.profile
@@ -927,9 +927,9 @@ pub(crate) fn validate_virtual_links(
             }
         }
     }
-    for profile in &state.profiles {
+    for profile in state.profiles() {
         let virtual_kind = matches!(
-            profile.kind,
+            profile.kind()?,
             InterfaceKind::Dummy
                 | InterfaceKind::Veth
                 | InterfaceKind::Bridge
@@ -942,19 +942,22 @@ pub(crate) fn validate_virtual_links(
                 | InterfaceKind::Macsec
                 | InterfaceKind::OvsBridge
         );
-        if virtual_kind && !seen.contains(profile.id.as_str()) {
+        if virtual_kind
+            && !profile.base().state.is_absent()
+            && !seen.contains(profile.profile_id())
+        {
             return Err(invalid(format!(
                 "virtual profile {:?} has no virtual link configuration",
-                profile.id
+                profile.profile_id()
             )));
         }
     }
-    validate_graph(state)
+    validate_graph(&virtual_links)
 }
 
-fn validate_graph(state: &DesiredState) -> Result<(), Error> {
+fn validate_graph(virtual_links: &[VirtualLinkDesired]) -> Result<(), Error> {
     let mut parent = std::collections::BTreeMap::new();
-    for link in &state.virtual_links {
+    for link in virtual_links {
         for port in link.config.ports() {
             if let Some(existing) =
                 parent.insert(port.clone(), link.profile.clone())
@@ -969,7 +972,7 @@ fn validate_graph(state: &DesiredState) -> Result<(), Error> {
     }
     let mut visiting = HashSet::new();
     let mut visited = HashSet::new();
-    for link in &state.virtual_links {
+    for link in virtual_links {
         visit(&link.profile, &parent, &mut visiting, &mut visited)?;
     }
     Ok(())

@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Shared constructors for unit tests that exercise the public state model.
+
+#![allow(dead_code)]
+
+use std::net::IpAddr;
+
+use crate::{
+    AutoConnect, BaseInterface, Dhcp4Config, EthernetInterface, Interface,
+    InterfaceIdentifier, InterfaceKind, InterfaceState, IpPrefix, Ipv4, Ipv6,
+    LinkSelector, NetworkState, StaticRoute, StaticRule, WifiCfgInterface,
+    WifiDesired, WifiNetworkConfig, WifiPhyInterface, WifiSecurity,
+};
+
+/// Builds one interface from the fields commonly used by planner tests.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn interface(
+    id: &str,
+    selector: LinkSelector,
+    kind: InterfaceKind,
+    up: bool,
+    auto_connect: bool,
+    mtu: Option<u32>,
+    mac_address: Option<String>,
+    addresses: Vec<IpPrefix>,
+    dhcp4: Option<Dhcp4Config>,
+    ipv6: Option<crate::Ipv6Config>,
+) -> Interface {
+    let (name, kernel_iface_name, identifier, mac_address) = match selector {
+        LinkSelector::Name(name) => (
+            name.clone(),
+            name,
+            Some(InterfaceIdentifier::Name),
+            mac_address,
+        ),
+        LinkSelector::PermanentMac(mac) => (
+            id.to_owned(),
+            String::new(),
+            Some(InterfaceIdentifier::MacAddress),
+            Some(mac),
+        ),
+        LinkSelector::SysfsPath(_) | LinkSelector::AlternativeName(_) => {
+            (id.to_owned(), String::new(), None, mac_address)
+        }
+    };
+    let ipv4 = addresses
+        .iter()
+        .filter(|address| address.family() == crate::IpFamily::Ipv4)
+        .map(|address| crate::IpAddrConfig {
+            ip: address.address,
+            prefix_length: address.prefix_len,
+            valid_life_time: None,
+            preferred_life_time: None,
+        })
+        .collect::<Vec<_>>();
+    let ipv6_addresses = addresses
+        .iter()
+        .filter(|address| address.family() == crate::IpFamily::Ipv6)
+        .map(|address| crate::IpAddrConfig {
+            ip: address.address,
+            prefix_length: address.prefix_len,
+            valid_life_time: None,
+            preferred_life_time: None,
+        })
+        .collect::<Vec<_>>();
+    let ipv4 = ipv4_config(ipv4, dhcp4);
+    let ipv6 = ipv6_config(ipv6_addresses, ipv6);
+    let base = BaseInterface {
+        name,
+        kernel_iface_name,
+        profile_name: Some(id.to_owned()),
+        identifier,
+        state: if up {
+            InterfaceState::Up
+        } else {
+            InterfaceState::Down
+        },
+        auto_connect: Some(AutoConnect::Bool(auto_connect)),
+        mtu: mtu.map(u64::from),
+        mac_address,
+        ipv4,
+        ipv6,
+        ..BaseInterface::default()
+    };
+    match kind {
+        InterfaceKind::Ethernet => {
+            Interface::Ethernet(EthernetInterface { base })
+        }
+        InterfaceKind::Wifi => {
+            Interface::WifiPhy(WifiPhyInterface { base, wifi: None })
+        }
+        InterfaceKind::Dummy => {
+            Interface::Dummy(crate::DummyInterface { base })
+        }
+        InterfaceKind::Loopback => {
+            Interface::Loopback(crate::LoopbackInterface { base })
+        }
+        other => panic!("unsupported test interface kind {other:?}"),
+    }
+}
+
+fn ipv4_config(
+    addresses: Vec<crate::IpAddrConfig>,
+    dhcp4: Option<Dhcp4Config>,
+) -> Option<Ipv4> {
+    if addresses.is_empty() && dhcp4.is_none() {
+        return Some(Ipv4 {
+            enabled: Some(false),
+            ..Ipv4::default()
+        });
+    }
+    Some(Ipv4 {
+        enabled: Some(true),
+        dhcp: dhcp4.as_ref().map(|_| true),
+        addresses: (!addresses.is_empty()).then_some(addresses),
+        auto_route_metric: dhcp4
+            .as_ref()
+            .map(|config| i64::from(config.route_metric)),
+        dhcp_client_id: dhcp4
+            .as_ref()
+            .and_then(|config| config.client_identifier.clone()),
+        dhcp_hostname: dhcp4.and_then(|config| config.hostname),
+        ..Ipv4::default()
+    })
+}
+
+fn ipv6_config(
+    addresses: Vec<crate::IpAddrConfig>,
+    config: Option<crate::Ipv6Config>,
+) -> Option<Ipv6> {
+    if addresses.is_empty() && config.is_none() {
+        return Some(Ipv6 {
+            enabled: Some(false),
+            ..Ipv6::default()
+        });
+    }
+    Some(Ipv6 {
+        enabled: Some(true),
+        dhcp: config
+            .as_ref()
+            .map(|config| config.dhcp6 != crate::Dhcp6Mode::Off),
+        autoconf: config.as_ref().map(|config| config.ra),
+        addresses: (!addresses.is_empty()).then_some(addresses),
+        auto_route_metric: config
+            .as_ref()
+            .map(|config| i64::from(config.route_metric)),
+        dhcp_request_prefix_delegation: config
+            .map(|config| config.request_prefix_delegation),
+    })
+}
+
+/// Builds a full desired state with routes, rules, and Wi-Fi policy.
+pub(crate) fn state(
+    mut interfaces: Vec<Interface>,
+    routes: Vec<StaticRoute>,
+    rules: Vec<StaticRule>,
+    wifi: Vec<WifiDesired>,
+) -> NetworkState {
+    for desired in wifi {
+        for (priority, network) in desired.networks.into_iter().enumerate() {
+            let base = BaseInterface {
+                name: network.ssid.clone(),
+                profile_name: Some(network.ssid.clone()),
+                state: if desired.enabled && priority == 0 {
+                    InterfaceState::Up
+                } else {
+                    InterfaceState::Down
+                },
+                auto_connect: Some(AutoConnect::Bool(true)),
+                ..BaseInterface::default()
+            };
+            interfaces.push(Interface::WifiCfg(WifiCfgInterface {
+                base,
+                wifi: Some(WifiNetworkConfig {
+                    ssid: network.ssid,
+                    state: None,
+                    auth_type: Some(match network.security {
+                        WifiSecurity::Open => crate::WifiAuthType::Open,
+                        WifiSecurity::Wpa2Psk => crate::WifiAuthType::Wpa2Psk,
+                        WifiSecurity::Wpa3Psk => crate::WifiAuthType::Wpa3Psk,
+                    }),
+                    bssid: network.bssid,
+                    password: network.password,
+                    hidden: network.hidden,
+                    base_iface: Some(desired.profile.clone()),
+                    generation: None,
+                    frequency_mhz: None,
+                    rx_bitrate_mb: None,
+                    tx_bitrate_mb: None,
+                    signal_dbm: None,
+                    signal_percent: None,
+                }),
+            }));
+        }
+    }
+    let mut state = NetworkState::from_interfaces(interfaces);
+    state.set_configured_routes(routes).expect("routes");
+    state.set_configured_rules(rules);
+    state
+}
+
+/// Returns one address as an `IpAddr` for fixtures.
+pub(crate) fn ip(value: &str) -> IpAddr {
+    value.parse().expect("test IP address")
+}

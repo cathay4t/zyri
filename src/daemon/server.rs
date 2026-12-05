@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use zyri::{DesiredState, Error, ErrorCode, ErrorContext, Retryability};
+use zyri::{Error, ErrorCode, ErrorContext, NetworkState, Retryability};
 use zyri_ipc::{
     ClientHello, Command, ConnectionFailure, DEFAULT_SOCKET_PATH,
     FRAME_READ_POLL_INTERVAL_MS, HANDSHAKE_TIMEOUT_MS, MAX_REQUEST_DEADLINE_MS,
@@ -26,8 +26,7 @@ use zyri_ipc::{
     read_frame_with_deadline_and_cancel, write_frame_with_deadline_and_cancel,
 };
 use zyri_schema::{
-    NetworkDnsResolver, NetworkState, WifiLinkView, from_yaml,
-    network_state_to_yaml,
+    NetworkDnsResolver, WifiLinkView, from_yaml, network_state_to_yaml,
 };
 
 use crate::{
@@ -726,7 +725,7 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
                 )
                 .with_context(ErrorContext::default().with_operation("apply")))
             } else {
-                let network_state: NetworkState =
+                let mut network_state: NetworkState =
                     match from_yaml(configuration_yaml.as_bytes()) {
                         Ok(configuration) => configuration,
                         Err(error) => {
@@ -752,12 +751,15 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
                     }
                 };
                 configuration.overlay_wifi(&mut observed);
-                match network_state.to_network_state(Some(&observed)) {
-                    Ok(desired) => configuration
-                        .start_apply(manager, desired, job_deadline_ms, options)
-                        .map(|job| ReplyPayload::Job { job }),
-                    Err(error) => Err(error),
-                }
+                network_state.materialize_wifi_profiles(Some(&observed));
+                configuration
+                    .start_apply(
+                        manager,
+                        network_state,
+                        job_deadline_ms,
+                        options,
+                    )
+                    .map(|job| ReplyPayload::Job { job })
             }
         }
         Command::ShowConfig => {
@@ -939,7 +941,7 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
 
 fn visible_configuration(
     root: bool,
-    configuration: Option<DesiredState>,
+    configuration: Option<NetworkState>,
 ) -> Result<Option<String>, Error> {
     let Some(configuration) = configuration else {
         return Ok(None);
@@ -949,8 +951,7 @@ fn visible_configuration(
     } else {
         configuration.redacted()
     };
-    let state = NetworkState::from_network_state(&configuration);
-    network_state_to_yaml(&state).map(Some)
+    network_state_to_yaml(&configuration).map(Some)
 }
 
 fn request_timeout(operation: &str) -> Error {
