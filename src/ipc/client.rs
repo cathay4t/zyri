@@ -80,6 +80,11 @@ impl Client {
                          {protocol_version}, model {model_version}"
                     )));
                 }
+                log::debug!(
+                    target: "zyri.ipc",
+                    "connected to zyrid at {}",
+                    path.display()
+                );
             }
             ServerHello::Rejected {
                 protocol_version,
@@ -137,6 +142,12 @@ impl Client {
             deadline_ms,
             command,
         };
+        log::debug!(
+            target: "zyri.ipc",
+            "sending {operation} request {} with a {deadline_ms} ms deadline",
+            request_id.get()
+        );
+        crate::logging::trace_request(&request);
         let request_deadline = started_at + timeout;
         write_frame_with_deadline(&mut self.stream, &request, request_deadline)
             .map_err(|error| {
@@ -159,6 +170,7 @@ impl Client {
                 .map_err(|error| {
                     frame_error(error, format!("receive {operation} reply"))
                 })?;
+        crate::logging::trace_reply(&reply);
         if reply.request_id != request_id {
             return Err(protocol_error(format!(
                 "reply request ID {} does not match {}",
@@ -168,8 +180,25 @@ impl Client {
         }
 
         match reply.result {
-            ReplyResult::Success { payload } => Ok(*payload),
-            ReplyResult::Error { error } => Err(error),
+            ReplyResult::Success { payload } => {
+                log::debug!(
+                    target: "zyri.ipc",
+                    "received {operation} reply {} in {} ms: success",
+                    reply.request_id.get(),
+                    started_at.elapsed().as_millis()
+                );
+                Ok(*payload)
+            }
+            ReplyResult::Error { error } => {
+                log::debug!(
+                    target: "zyri.ipc",
+                    "received {operation} reply {} in {} ms: {}",
+                    reply.request_id.get(),
+                    started_at.elapsed().as_millis(),
+                    error.code()
+                );
+                Err(error)
+            }
         }
     }
 

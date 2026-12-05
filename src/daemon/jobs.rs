@@ -151,7 +151,12 @@ impl Shared {
 
     fn publish(&self, event: RuntimeEvent) {
         if self.event_sender.try_send(event).is_err() {
-            self.dropped_events.fetch_add(1, Ordering::Relaxed);
+            let dropped =
+                self.dropped_events.fetch_add(1, Ordering::Relaxed) + 1;
+            log::warn!(
+                target: "zyrid",
+                "runtime event queue is full; dropped {dropped} event(s)"
+            );
         }
         let generation = self.activity.fetch_add(1, Ordering::AcqRel) + 1;
         self.change
@@ -649,6 +654,7 @@ impl JobContext {
         self.shared.changed.notify_all();
         drop(state);
         self.shared.publish(event);
+        log::debug!(target: "zyrid", "job {} entered stage {stage}", self.id);
         Ok(())
     }
 
@@ -781,6 +787,7 @@ fn begin_job(shared: &Shared, id: JobId) -> Option<Arc<AtomicBool>> {
         stage: job.stage.clone(),
     };
     let cancel = Arc::clone(&job.cancel);
+    log::debug!(target: "zyrid", "job {id} started");
     shared.publish(event);
     shared.changed.notify_all();
     Some(cancel)
@@ -854,6 +861,7 @@ fn finish_job(
     };
     shared.changed.notify_all();
     drop(state);
+    log::debug!(target: "zyrid", "job {id} finished in state {terminal:?}");
     shared.publish(event);
 }
 

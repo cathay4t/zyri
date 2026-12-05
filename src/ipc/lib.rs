@@ -9,6 +9,7 @@ mod encoding;
 mod error;
 mod frame;
 mod handshake;
+mod logging;
 mod reply;
 mod request;
 mod secret;
@@ -30,6 +31,7 @@ pub use frame::{
     write_frame_with_deadline, write_frame_with_deadline_and_cancel,
 };
 pub use handshake::{ClientHello, ServerHello};
+pub use logging::{trace_reply, trace_request};
 pub use reply::{Reply, ReplyPayload, ReplyResult};
 pub use request::{ApplyOptions, Command, JobId, Request, RequestId};
 pub use secret::SecretValue;

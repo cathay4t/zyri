@@ -39,15 +39,27 @@ cause a best-effort mutation or a silent fallback.
 
 Use `zyri status`, `zyri status --fresh`, `zyri jobs`, or `zyri capabilities`
 for structured control-plane queries. Daemon lifecycle and transaction
-records are emitted as key-value lines on standard error, for example:
+records are emitted through the logger on standard error, for example:
 
 ```text
-zyrid event="apply_start" job_id="7" revision="12"
-zyrid event="apply_commit" job_id="7" revision="12"
+[INFO  zyrid] zyrid event="apply_start" job_id="7" revision="12"
+[INFO  zyrid] zyrid event="apply_commit" job_id="7" revision="12"
 ```
 
 The journal therefore correlates apply logs with the job and configuration
 revision without logging secrets.
+
+Logging uses the `log` crate and writes to standard error. The default level
+is `info`; set `RUST_LOG` to select another level, for example
+`RUST_LOG=debug` or `RUST_LOG=trace`. The levels are:
+
+- `error`: failures the operator must address.
+- `warn`: non-fatal conditions or degraded internal behavior.
+- `info`: brief lifecycle and transaction events.
+- `debug`: human-readable internal control flow.
+- `trace`: complete control-plane request and reply YAML. Secret values are
+  replaced before rendering. The YAML parser's own trace logs are disabled
+  because they can contain unredacted input.
 
 ## Verification
 

@@ -13,6 +13,8 @@ path = "main.rs"
 
 [dependencies]
 clap.workspace = true
+env_logger.workspace = true
+log.workspace = true
 zyri.workspace = true
 zyri-ipc.workspace = true
 zyri-schema.workspace = true

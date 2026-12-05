@@ -32,6 +32,8 @@ CLI_ALLOWED_PACKAGES = {
     "clap",
     "clap_builder",
     "clap_lex",
+    "env_filter",
+    "env_logger",
     "equivalent",
     "hashbrown",
     "indexmap",

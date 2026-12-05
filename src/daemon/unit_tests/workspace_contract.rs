@@ -146,6 +146,8 @@ fn cli_dependencies_respect_the_architecture_boundary() {
         dependencies,
         vec![
             "clap".to_owned(),
+            "env_logger".to_owned(),
+            "log".to_owned(),
             "zyri".to_owned(),
             "zyri-ipc".to_owned(),
             "zyri-schema".to_owned(),

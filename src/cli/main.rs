@@ -30,13 +30,26 @@ const DEFAULT_WIFI_CONNECT_DEADLINE_MS: u64 = 120_000;
 static EDIT_TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn main() -> ExitCode {
+    init_logging();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("zyri: {error}");
+            log::error!(target: "zyri", "zyri: {error}");
             ExitCode::FAILURE
         }
     }
+}
+
+fn init_logging() {
+    let filters = std::env::var("RUST_LOG")
+        .ok()
+        .filter(|filters| !filters.trim().is_empty())
+        .unwrap_or_else(|| "info".to_owned());
+    let mut builder = env_logger::Builder::new();
+    builder.parse_filters(&filters);
+    // The YAML parser traces raw input before zyri can redact it.
+    builder.filter_module("rmsd_yaml", log::LevelFilter::Off);
+    builder.target(env_logger::Target::Stderr).init();
 }
 
 fn run() -> Result<(), Error> {
@@ -742,8 +755,9 @@ fn render_edit(
         match from_yaml::<NetworkState>(edited_content.as_bytes()) {
             Ok(state) => state,
             Err(error) => {
-                eprintln!("Failed to parse YAML: {error}");
-                eprintln!(
+                log::error!(target: "zyri", "Failed to parse YAML: {error}");
+                log::info!(
+                    target: "zyri",
                     "Your edited configuration is preserved at: {}",
                     edit_path.display()
                 );
@@ -995,8 +1009,9 @@ fn preserve_edit_file(
     message: &str,
     error: &dyn std::fmt::Display,
 ) {
-    eprintln!("{message}: {error}");
-    eprintln!(
+    log::error!(target: "zyri", "{message}: {error}");
+    log::info!(
+        target: "zyri",
         "Your edited configuration is preserved at: {}",
         path.display()
     );

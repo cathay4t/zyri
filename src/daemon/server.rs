@@ -271,7 +271,7 @@ impl Daemon {
     /// Runs the blocking foreground lifecycle until the stop flag is set.
     pub fn run(mut self) -> Result<(), Error> {
         let features = self.features.join(",");
-        crate::logging::event(
+        crate::logging::info(
             "daemon_start",
             &[
                 ("socket", &self.config.socket_path.display().to_string()),
@@ -283,11 +283,22 @@ impl Daemon {
             ],
         );
         if let Some((mut snapshot, _)) = self.observation.cached() {
-            let _ = self.configuration.reconcile_wifi(&snapshot);
+            if let Err(error) = self.configuration.reconcile_wifi(&snapshot) {
+                log::warn!(
+                    target: "zyrid",
+                    "initial Wi-Fi reconciliation failed: {error}"
+                );
+            }
             self.configuration.overlay_wifi(&mut snapshot);
-            let _ = self
+            if let Err(error) = self
                 .configuration
-                .reconcile_boot_activation(&self.manager, &snapshot);
+                .reconcile_boot_activation(&self.manager, &snapshot)
+            {
+                log::warn!(
+                    target: "zyrid",
+                    "initial boot activation failed: {error}"
+                );
+            }
         }
         let events = self
             .events
@@ -330,8 +341,8 @@ impl Daemon {
                             let _guard = ClientGuard {
                                 active: &worker_active_clients,
                             };
-                            if !stop.load(Ordering::Acquire) {
-                                let _ = handle_connection(
+                            if !stop.load(Ordering::Acquire)
+                                && let Err(error) = handle_connection(
                                     stream,
                                     &manager,
                                     &observation,
@@ -342,6 +353,12 @@ impl Daemon {
                                     },
                                     epoch,
                                     &stop,
+                                )
+                            {
+                                log::warn!(
+                                    target: "zyri.ipc",
+                                    "control connection ended with an error: \
+                                     {error}"
                                 );
                             }
                         })
@@ -364,17 +381,27 @@ impl Daemon {
             }
         }
         for client in clients {
-            let _ = client.join();
+            if client.join().is_err() {
+                log::warn!(
+                    target: "zyri.ipc",
+                    "a control-plane client worker panicked"
+                );
+            }
         }
         self.event_tx.notify(ReconcileEvent::Shutdown);
-        let _ = reconciler.join();
+        if reconciler.join().is_err() {
+            log::warn!(
+                target: "zyrid",
+                "the configuration reconciler panicked"
+            );
+        }
         self.configuration.shutdown_dhcp4(&self.manager)?;
         self.configuration.shutdown_ipv6(&self.manager)?;
         self.configuration.shutdown_wifi();
         self.configuration.shutdown_macsec();
         self.configuration.shutdown_dns();
         self.configuration.shutdown_resolver()?;
-        crate::logging::event("daemon_stop", &[("features", &features)]);
+        crate::logging::info("daemon_stop", &[("features", &features)]);
         Ok(())
     }
 }
@@ -383,7 +410,12 @@ impl Drop for Daemon {
     fn drop(&mut self) {
         self.configuration.shutdown_macsec();
         self.configuration.shutdown_dns();
-        let _ = self.configuration.shutdown_resolver();
+        if let Err(error) = self.configuration.shutdown_resolver() {
+            log::warn!(
+                target: "zyrid",
+                "failed to restore the resolver file during shutdown: {error}"
+            );
+        }
         cleanup_owned_socket(&self.config.socket_path, self.socket_identity);
     }
 }
@@ -412,6 +444,14 @@ fn handle_connection(
         Instant::now() + Duration::from_millis(HANDSHAKE_TIMEOUT_MS);
     let peer = peer_identity(&stream)
         .map_err(|error| Error::from_io("read SO_PEERCRED", &error))?;
+    let access = peer.access_info();
+    log::debug!(
+        target: "zyri.ipc",
+        "accepted control connection from pid {} uid {} gid {}",
+        access.pid,
+        access.uid,
+        access.gid
+    );
     let hello: ClientHello = match read_frame_with_deadline_and_cancel(
         &mut stream,
         handshake_deadline,
@@ -419,11 +459,14 @@ fn handle_connection(
     ) {
         Ok(hello) => hello,
         Err(error) => {
-            send_connection_failure(
-                &mut stream,
-                error.into_error("decode client handshake"),
-                stop,
+            let error = error.into_error("decode client handshake");
+            log::warn!(
+                target: "zyri.ipc",
+                "rejected control connection from uid {}: {}",
+                access.uid,
+                error
             );
+            send_connection_failure(&mut stream, error, stop);
             return Ok(());
         }
     };
@@ -431,6 +474,13 @@ fn handle_connection(
     if hello.protocol_version != zyri_ipc::PROTOCOL_VERSION
         || hello.model_version != zyri_ipc::model_contract_version()
     {
+        log::warn!(
+            target: "zyri.ipc",
+            "rejected incompatible client from uid {}: protocol {}, model {}",
+            access.uid,
+            hello.protocol_version,
+            hello.model_version
+        );
         let response = ServerHello::rejected(format!(
             "incompatible handshake: client protocol {}, model {}; daemon \
              protocol {}, model {}",
@@ -454,6 +504,11 @@ fn handle_connection(
         || stop.load(Ordering::Acquire),
     )
     .map_err(|error| error.into_error("write server handshake"))?;
+    log::debug!(
+        target: "zyri.ipc",
+        "completed protocol handshake with uid {}",
+        access.uid
+    );
 
     stream
         .set_read_timeout(Some(FRAME_READ_POLL_INTERVAL))
@@ -482,14 +537,26 @@ fn handle_connection(
                 return Ok(());
             }
             Err(error) => {
-                send_connection_failure(
-                    &mut stream,
-                    error.into_error("decode request frame"),
-                    stop,
+                let error = error.into_error("decode request frame");
+                log::warn!(
+                    target: "zyri.ipc",
+                    "rejected malformed request from uid {}: {}",
+                    access.uid,
+                    error
                 );
+                send_connection_failure(&mut stream, error, stop);
                 return Ok(());
             }
         };
+        let operation = request.command.operation_name();
+        let request_id = request.request_id;
+        zyri_ipc::trace_request(&request);
+        log::debug!(
+            target: "zyri.ipc",
+            "processing {operation} request {} from uid {}",
+            request_id.get(),
+            access.uid
+        );
         let received_at = Instant::now();
         let requested_deadline = Duration::from_millis(
             request.deadline_ms.min(MAX_REQUEST_DEADLINE_MS),
@@ -507,10 +574,26 @@ fn handle_connection(
             },
             request,
         );
+        zyri_ipc::trace_reply(&reply);
+        let outcome = match &reply.result {
+            zyri_ipc::ReplyResult::Success { .. } => "success",
+            zyri_ipc::ReplyResult::Error { error } => error.code().as_str(),
+        };
+        log::debug!(
+            target: "zyri.ipc",
+            "completed {operation} request {} from uid {}: {outcome}",
+            request_id.get(),
+            access.uid
+        );
         if stream
             .set_write_timeout(Some(FRAME_READ_POLL_INTERVAL))
             .is_err()
         {
+            log::warn!(
+                target: "zyri.ipc",
+                "could not configure reply write timeout for uid {}",
+                access.uid
+            );
             return Ok(());
         }
         let reply_deadline = (received_at + requested_deadline)
@@ -524,6 +607,12 @@ fn handle_connection(
         )
         .is_err()
         {
+            log::warn!(
+                target: "zyri.ipc",
+                "failed to send reply for {operation} request {} to uid {}",
+                request_id.get(),
+                access.uid
+            );
             return Ok(());
         }
         if stop.load(Ordering::Acquire) {
@@ -578,6 +667,14 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
         );
     }
     if let Err(error) = authorize(*peer, &request.command) {
+        log::warn!(
+            target: "zyrid",
+            "denied {} request {} from uid {}: {}",
+            request.command.operation_name(),
+            request_id.get(),
+            peer.uid(),
+            error
+        );
         return Reply::error(request_id, error);
     }
 
@@ -997,6 +1094,10 @@ fn send_connection_failure(
 }
 
 fn reject_overloaded(mut stream: UnixStream, stop: &AtomicBool) {
+    log::warn!(
+        target: "zyri.ipc",
+        "rejecting control connection because the client limit was reached"
+    );
     let _ = stream.set_write_timeout(Some(FRAME_READ_POLL_INTERVAL));
     let deadline = Instant::now() + FRAME_READ_POLL_INTERVAL;
     let _ = write_frame_with_deadline_and_cancel(

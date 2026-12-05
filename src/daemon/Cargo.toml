@@ -16,7 +16,9 @@ name = "zyrid"
 path = "main.rs"
 
 [dependencies]
+env_logger.workspace = true
 libc.workspace = true
+log.workspace = true
 nix.workspace = true
 serde.workspace = true
 zyri.workspace = true

@@ -1,12 +1,36 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Structured lifecycle and transaction logging.
+//!
+//! Records are emitted through the `log` facade so operators can select the
+//! level with `RUST_LOG`. Event payloads stay structured as key-value text.
 
 use std::fmt::Write as _;
 
-/// Writes one key-value log record to standard error.
-pub fn event(name: &str, fields: &[(&str, &str)]) {
-    eprintln!("{}", format_event(name, fields));
+/// Emits an info-level structured event.
+pub fn info(name: &str, fields: &[(&str, &str)]) {
+    emit(log::Level::Info, name, fields);
+}
+
+/// Emits a warn-level structured event.
+pub fn warn(name: &str, fields: &[(&str, &str)]) {
+    emit(log::Level::Warn, name, fields);
+}
+
+/// Emits an error-level structured event.
+pub fn error(name: &str, fields: &[(&str, &str)]) {
+    emit(log::Level::Error, name, fields);
+}
+
+fn emit(level: log::Level, name: &str, fields: &[(&str, &str)]) {
+    let line = format_event(name, fields);
+    match level {
+        log::Level::Error => log::error!(target: "zyrid", "{line}"),
+        log::Level::Warn => log::warn!(target: "zyrid", "{line}"),
+        log::Level::Info => log::info!(target: "zyrid", "{line}"),
+        log::Level::Debug => log::debug!(target: "zyrid", "{line}"),
+        log::Level::Trace => log::trace!(target: "zyrid", "{line}"),
+    }
 }
 
 /// Formats one log record without a trailing newline.

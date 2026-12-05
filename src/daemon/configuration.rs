@@ -760,7 +760,7 @@ impl ConfigurationService {
             > LARGE_CONFIGURATION_INTERFACE_WARNING
         {
             let interface_count = configuration.profiles().count().to_string();
-            crate::logging::event(
+            crate::logging::warn(
                 "apply_large_configuration",
                 &[("interfaces", &interface_count)],
             );
@@ -769,6 +769,12 @@ impl ConfigurationService {
             &configuration,
             &crate::enabled_features(),
         )?;
+        log::debug!(
+            target: "zyrid",
+            "accepted apply request with {} profile(s), memory_only={}",
+            configuration.profiles().count(),
+            options.memory_only
+        );
         let service = Arc::clone(self);
         manager.start_job(job_deadline_ms, APPLY_JOB_STAGES, move |context| {
             service.apply(context, &configuration, options)
@@ -802,21 +808,63 @@ impl ConfigurationService {
                         .cached()
                         .map(|(snapshot, _)| snapshot);
                     if let Some(snapshot) = snapshot.as_mut() {
-                        let _ = service.reconcile_wifi(snapshot);
-                        let _ = service.reconcile_macsec(snapshot);
+                        if let Err(error) = service.reconcile_wifi(snapshot) {
+                            log::warn!(
+                                target: "zyrid",
+                                "Wi-Fi reconciliation failed: {error}"
+                            );
+                        }
+                        if let Err(error) = service.reconcile_macsec(snapshot) {
+                            log::warn!(
+                                target: "zyrid",
+                                "MACsec reconciliation failed: {error}"
+                            );
+                        }
                         service.overlay_wifi(snapshot);
-                        let _ = service
-                            .reconcile_boot_activation(&manager, snapshot);
-                        let _ =
-                            service.reconcile_auto_connect(&manager, snapshot);
-                        let _ = service.reconcile_dhcp(&manager, snapshot);
-                        let _ = service.reconcile_ipv6(&manager, snapshot);
+                        if let Err(error) = service
+                            .reconcile_boot_activation(&manager, snapshot)
+                        {
+                            log::warn!(
+                                target: "zyrid",
+                                "boot activation reconciliation failed: \
+                                 {error}"
+                            );
+                        }
+                        if let Err(error) =
+                            service.reconcile_auto_connect(&manager, snapshot)
+                        {
+                            log::warn!(
+                                target: "zyrid",
+                                "auto-connect reconciliation failed: {error}"
+                            );
+                        }
+                        if let Err(error) =
+                            service.reconcile_dhcp(&manager, snapshot)
+                        {
+                            log::warn!(
+                                target: "zyrid",
+                                "DHCP reconciliation failed: {error}"
+                            );
+                        }
+                        if let Err(error) =
+                            service.reconcile_ipv6(&manager, snapshot)
+                        {
+                            log::warn!(
+                                target: "zyrid",
+                                "IPv6 reconciliation failed: {error}"
+                            );
+                        }
                         if snapshot.generation > dns_generation {
                             service.reconcile_dns(snapshot);
                             dns_generation = snapshot.generation;
                         }
                     }
-                    let _ = service.reconcile_resolver();
+                    if let Err(error) = service.reconcile_resolver() {
+                        log::warn!(
+                            target: "zyrid",
+                            "resolver reconciliation failed: {error}"
+                        );
+                    }
                 }
             })
             .map_err(|error| {
@@ -975,7 +1023,7 @@ impl ConfigurationService {
         let committed_desired = &committed_desired;
         let job_id = context.id().to_string();
         let base_revision_text = base_revision.to_string();
-        crate::logging::event(
+        crate::logging::info(
             "apply_start",
             &[("job_id", &job_id), ("revision", &base_revision_text)],
         );
@@ -1000,7 +1048,10 @@ impl ConfigurationService {
             Ok(plan) => plan,
             Err(error) => {
                 if journal_transaction {
-                    let _ = self.persistence.finish_transaction(transaction_id);
+                    warn_on_error(
+                        "finish apply transaction",
+                        self.persistence.finish_transaction(transaction_id),
+                    );
                 }
                 return Err(with_job(error, context.id()));
             }
@@ -1008,7 +1059,10 @@ impl ConfigurationService {
         if !link_plan.is_empty() {
             if let Err(error) = self.execute_aux_plan(context, &link_plan) {
                 if journal_transaction {
-                    let _ = self.persistence.finish_transaction(transaction_id);
+                    warn_on_error(
+                        "finish apply transaction",
+                        self.persistence.finish_transaction(transaction_id),
+                    );
                 }
                 return Err(with_job(error, context.id()));
             }
@@ -1016,10 +1070,15 @@ impl ConfigurationService {
             observed = match self.reobserve_after_link_change(context) {
                 Ok(observed) => observed,
                 Err(error) => {
-                    let _ = self.compensate_plans(context, &compensation);
+                    warn_on_error(
+                        "apply compensation",
+                        self.compensate_plans(context, &compensation),
+                    );
                     if journal_transaction {
-                        let _ =
-                            self.persistence.finish_transaction(transaction_id);
+                        warn_on_error(
+                            "finish apply transaction",
+                            self.persistence.finish_transaction(transaction_id),
+                        );
                     }
                     return Err(with_job(error, context.id()));
                 }
@@ -1028,9 +1087,15 @@ impl ConfigurationService {
         let controller_plan = match plan_controller_phase(desired, &observed) {
             Ok(plan) => plan,
             Err(error) => {
-                let _ = self.compensate_plans(context, &compensation);
+                warn_on_error(
+                    "apply compensation",
+                    self.compensate_plans(context, &compensation),
+                );
                 if journal_transaction {
-                    let _ = self.persistence.finish_transaction(transaction_id);
+                    warn_on_error(
+                        "finish apply transaction",
+                        self.persistence.finish_transaction(transaction_id),
+                    );
                 }
                 return Err(with_job(error, context.id()));
             }
@@ -1038,9 +1103,15 @@ impl ConfigurationService {
         if !controller_plan.is_empty() {
             if let Err(error) = self.execute_aux_plan(context, &controller_plan)
             {
-                let _ = self.compensate_plans(context, &compensation);
+                warn_on_error(
+                    "apply compensation",
+                    self.compensate_plans(context, &compensation),
+                );
                 if journal_transaction {
-                    let _ = self.persistence.finish_transaction(transaction_id);
+                    warn_on_error(
+                        "finish apply transaction",
+                        self.persistence.finish_transaction(transaction_id),
+                    );
                 }
                 return Err(with_job(error, context.id()));
             }
@@ -1048,10 +1119,15 @@ impl ConfigurationService {
             observed = match self.reobserve_after_link_change(context) {
                 Ok(observed) => observed,
                 Err(error) => {
-                    let _ = self.compensate_plans(context, &compensation);
+                    warn_on_error(
+                        "apply compensation",
+                        self.compensate_plans(context, &compensation),
+                    );
                     if journal_transaction {
-                        let _ =
-                            self.persistence.finish_transaction(transaction_id);
+                        warn_on_error(
+                            "finish apply transaction",
+                            self.persistence.finish_transaction(transaction_id),
+                        );
                     }
                     return Err(with_job(error, context.id()));
                 }
@@ -1064,9 +1140,15 @@ impl ConfigurationService {
         ) {
             Ok(plan) => plan,
             Err(error) => {
-                let _ = self.compensate_plans(context, &compensation);
+                warn_on_error(
+                    "apply compensation",
+                    self.compensate_plans(context, &compensation),
+                );
                 if journal_transaction {
-                    let _ = self.persistence.finish_transaction(transaction_id);
+                    warn_on_error(
+                        "finish apply transaction",
+                        self.persistence.finish_transaction(transaction_id),
+                    );
                 }
                 return Err(with_job(error, context.id()));
             }
@@ -1074,9 +1156,15 @@ impl ConfigurationService {
         if !wireguard_plan.is_empty() {
             if let Err(error) = self.execute_aux_plan(context, &wireguard_plan)
             {
-                let _ = self.compensate_plans(context, &compensation);
+                warn_on_error(
+                    "apply compensation",
+                    self.compensate_plans(context, &compensation),
+                );
                 if journal_transaction {
-                    let _ = self.persistence.finish_transaction(transaction_id);
+                    warn_on_error(
+                        "finish apply transaction",
+                        self.persistence.finish_transaction(transaction_id),
+                    );
                 }
                 return Err(with_job(error, context.id()));
             }
@@ -1084,10 +1172,15 @@ impl ConfigurationService {
             observed = match self.reobserve_after_link_change(context) {
                 Ok(observed) => observed,
                 Err(error) => {
-                    let _ = self.compensate_plans(context, &compensation);
+                    warn_on_error(
+                        "apply compensation",
+                        self.compensate_plans(context, &compensation),
+                    );
                     if journal_transaction {
-                        let _ =
-                            self.persistence.finish_transaction(transaction_id);
+                        warn_on_error(
+                            "finish apply transaction",
+                            self.persistence.finish_transaction(transaction_id),
+                        );
                     }
                     return Err(with_job(error, context.id()));
                 }
@@ -1104,10 +1197,15 @@ impl ConfigurationService {
             match synced {
                 Ok(snapshot) => observed = snapshot,
                 Err(error) => {
-                    let _ = self.compensate_plans(context, &compensation);
+                    warn_on_error(
+                        "apply compensation",
+                        self.compensate_plans(context, &compensation),
+                    );
                     if journal_transaction {
-                        let _ =
-                            self.persistence.finish_transaction(transaction_id);
+                        warn_on_error(
+                            "finish apply transaction",
+                            self.persistence.finish_transaction(transaction_id),
+                        );
                     }
                     return Err(error);
                 }
@@ -1120,9 +1218,15 @@ impl ConfigurationService {
         ) {
             Ok(merged) => merged,
             Err(error) => {
-                let _ = self.compensate_plans(context, &compensation);
+                warn_on_error(
+                    "apply compensation",
+                    self.compensate_plans(context, &compensation),
+                );
                 if journal_transaction {
-                    let _ = self.persistence.finish_transaction(transaction_id);
+                    warn_on_error(
+                        "finish apply transaction",
+                        self.persistence.finish_transaction(transaction_id),
+                    );
                 }
                 return Err(with_job(error, context.id()));
             }
@@ -1130,25 +1234,36 @@ impl ConfigurationService {
         let plan = match merged.plan() {
             Ok(plan) => plan,
             Err(error) => {
-                let _ = self.compensate_plans(context, &compensation);
+                warn_on_error(
+                    "apply compensation",
+                    self.compensate_plans(context, &compensation),
+                );
                 if journal_transaction {
-                    let _ = self.persistence.finish_transaction(transaction_id);
+                    warn_on_error(
+                        "finish apply transaction",
+                        self.persistence.finish_transaction(transaction_id),
+                    );
                 }
                 return Err(with_job(error, context.id()));
             }
         };
-        let dns_rollback = match self
-            .prepare_dns(Some(committed_desired), Some(&observed))
-        {
-            Ok(rollback) => rollback,
-            Err(error) => {
-                let _ = self.compensate_plans(context, &compensation);
-                if journal_transaction {
-                    let _ = self.persistence.finish_transaction(transaction_id);
+        let dns_rollback =
+            match self.prepare_dns(Some(committed_desired), Some(&observed)) {
+                Ok(rollback) => rollback,
+                Err(error) => {
+                    warn_on_error(
+                        "apply compensation",
+                        self.compensate_plans(context, &compensation),
+                    );
+                    if journal_transaction {
+                        warn_on_error(
+                            "finish apply transaction",
+                            self.persistence.finish_transaction(transaction_id),
+                        );
+                    }
+                    return Err(with_job(error, context.id()));
                 }
-                return Err(with_job(error, context.id()));
-            }
-        };
+            };
         let adapter = HostAdapter {
             observation: &self.observation,
             executor: &self.executor,
@@ -1194,17 +1309,20 @@ impl ConfigurationService {
                 .as_ref()
                 .is_err_and(|error| error.code() != ErrorCode::StateCorrupt)
         {
-            let _ = self.persistence.finish_transaction(transaction_id);
+            warn_on_error(
+                "finish apply transaction",
+                self.persistence.finish_transaction(transaction_id),
+            );
         }
         match &result {
             Ok(()) => {
                 let committed_revision = self.show().0.to_string();
-                crate::logging::event(
+                crate::logging::info(
                     "apply_commit",
                     &[("job_id", &job_id), ("revision", &committed_revision)],
                 );
             }
-            Err(error) => crate::logging::event(
+            Err(error) => crate::logging::error(
                 "apply_failed",
                 &[
                     ("job_id", &job_id),
@@ -1215,7 +1333,10 @@ impl ConfigurationService {
             ),
         }
         if result.is_ok() {
-            let _ = self.reconcile_wifi_desired(committed_desired, &observed);
+            warn_on_error(
+                "reconcile Wi-Fi after apply",
+                self.reconcile_wifi_desired(committed_desired, &observed),
+            );
         }
         result
     }
@@ -1413,7 +1534,10 @@ impl ConfigurationService {
         drop(state);
         self.dns_environment.set_profiles(desired);
         if let Some(transaction_id) = transaction_id {
-            let _ = self.persistence.finish_transaction(transaction_id);
+            warn_on_error(
+                "finish apply transaction",
+                self.persistence.finish_transaction(transaction_id),
+            );
         }
         let mut boot = self
             .boot
@@ -5866,6 +5990,12 @@ fn parse_running_dns_resolver(
             search: (!search.is_empty()).then_some(search),
             options: (!options.is_empty()).then_some(options),
         })
+    }
+}
+
+fn warn_on_error<T>(operation: &str, result: Result<T, Error>) {
+    if let Err(error) = result {
+        log::warn!(target: "zyrid", "{operation} failed: {error}");
     }
 }
 

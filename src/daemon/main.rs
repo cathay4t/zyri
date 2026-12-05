@@ -6,13 +6,26 @@ use zyri_ipc::{DEFAULT_SOCKET_PATH, RestorePolicy};
 use zyrid::{Daemon, DaemonConfig};
 
 fn main() -> ExitCode {
+    init_logging();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("zyrid: {error}");
+            log::error!(target: "zyrid", "zyrid: {error}");
             ExitCode::FAILURE
         }
     }
+}
+
+fn init_logging() {
+    let filters = std::env::var("RUST_LOG")
+        .ok()
+        .filter(|filters| !filters.trim().is_empty())
+        .unwrap_or_else(|| "info".to_owned());
+    let mut builder = env_logger::Builder::new();
+    builder.parse_filters(&filters);
+    // The YAML parser traces raw input before zyri can redact it.
+    builder.filter_module("rmsd_yaml", log::LevelFilter::Off);
+    builder.target(env_logger::Target::Stderr).init();
 }
 
 fn run() -> Result<(), zyri::Error> {
@@ -100,7 +113,8 @@ fn run() -> Result<(), zyri::Error> {
         },
         zyrid::enabled_features(),
     )?;
-    println!(
+    log::info!(
+        target: "zyrid",
         "{} listening on {}",
         zyrid::version_summary(),
         socket_path.display()

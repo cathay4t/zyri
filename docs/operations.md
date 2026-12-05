@@ -149,13 +149,20 @@ ip rule show
 cat /etc/resolv.conf
 ```
 
-Daemon lifecycle and transaction records are written as key-value lines on
+Daemon lifecycle and transaction records are written through the logger on
 standard error, for example:
 
 ```text
-zyrid event="apply_start" job_id="7" revision="12"
-zyrid event="apply_commit" job_id="7" revision="12"
+[INFO  zyrid] zyrid event="apply_start" job_id="7" revision="12"
+[INFO  zyrid] zyrid event="apply_commit" job_id="7" revision="12"
 ```
 
 The journal correlates apply records with the job and configuration revision
 without logging secret material.
+
+Logging uses the `log` crate and writes to standard error. The default level
+is `info`; set `RUST_LOG` to select another level, for example
+`RUST_LOG=debug` or `RUST_LOG=trace`. Trace records include the complete
+control-plane request and reply YAML after passwords, WireGuard keys, and
+MACsec CAK/CKN values have been replaced. The underlying YAML parser's trace
+logs are disabled because they can contain unredacted input.
