@@ -1,0 +1,805 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Live daemon-level Wi-Fi use cases ported from the nipart WIFI
+//! integration suite and served by `shuli-ap` instead of `hostapd`.
+
+use std::{
+    path::Path,
+    process::{Child, Command as ProcessCommand, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+
+use rstest::rstest;
+use shuli_ap::ApConfig;
+use zyri::{ErrorCode, WifiLinkState};
+use zyri_integ_tests::support::{
+    Root, TestDirectory, root, test_directory, wait_for_socket,
+};
+use zyri_ipc::{Client, Command, Dhcp4SessionState, JobState, ReplyPayload};
+use zyrid::{Daemon, DaemonConfig};
+
+#[path = "common.rs"]
+mod common;
+
+use common::{
+    ApHandle, Hwsim, add_ipv4_address, ap_radio, connected_ssid,
+    interface_addresses, open_bss, wait_for, wpa2_bss,
+};
+
+const SSID: &str = "Zyri-WPA2";
+const PSK: &str = "correct horse battery";
+const DUMMY: &str = "zyri-wifi-dum0";
+const STATIC_ADDRESS: &str = "192.0.2.99/24";
+const EMPTY_CONFIGURATION: &str = "---\nversion: 1\ninterfaces: []\n";
+const DHCP_A_SSID: &str = "Zyri-DHCP-A";
+const DHCP_B_SSID: &str = "Zyri-DHCP-B";
+const DHCP_A_PREFIX: &str = "192.0.2.";
+const DHCP_B_PREFIX: &str = "198.51.100.";
+const PRIORITY_SSID: &str = "Zyri-Priority";
+const FALLBACK_SSID: &str = "Zyri-Fallback";
+const PIN_SSID: &str = "Zyri-Pin";
+const LATE_SSID: &str = "Zyri-Later";
+
+#[rstest]
+fn live_static_ipv4_connects_and_unrelated_apply_keeps_link(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run(
+        "live_static_ipv4_connects_and_unrelated_apply_keeps_link",
+        || {
+            let hwsim = Hwsim::start(2);
+            let client = hwsim.client().name.clone();
+            let ap = ApHandle::start(ApConfig {
+                control_socket: None,
+                radios: vec![ap_radio(
+                    hwsim.ap(0),
+                    1,
+                    vec![wpa2_bss(SSID, PSK)],
+                )],
+            });
+            wait_for_scan_ready(&client, SSID);
+
+            let directory = test_directory.path();
+            let socket = directory.join("control.sock");
+            let state_directory = directory.join("state");
+            let resolver = directory.join("resolv.conf");
+            let mut daemon =
+                DaemonHandle::start(&socket, &state_directory, &resolver);
+            wait_for_socket(&socket);
+            let session = Session::new(&socket);
+
+            session.apply(&static_ipv4_configuration(&client));
+            wait_for_wifi(&session, SSID);
+            wait_for_address(&client, STATIC_ADDRESS);
+            session.wait_for_no_running_jobs();
+
+            // An unrelated apply must not disturb the existing Wi-Fi link
+            // nor its static address.
+            session.apply(&dummy_configuration(&client));
+            thread::sleep(Duration::from_secs(3));
+            assert_eq!(connected_ssid(&client).as_deref(), Some(SSID));
+            assert!(interface_addresses(&client).contains(STATIC_ADDRESS));
+            session.wait_for_no_running_jobs();
+
+            // A global Wi-Fi off drops the association; active scans are
+            // rejected while off. Enabling again reconnects the saved
+            // profile and restores its address.
+            match session
+                .execute(Command::WifiControl { enabled: false }, 30_000)
+                .expect("disable Wi-Fi")
+            {
+                ReplyPayload::WifiControl { enabled: false } => {}
+                reply => panic!("unexpected Wi-Fi control reply: {reply:?}"),
+            }
+            wait_for("Wi-Fi to disconnect", common::WAIT, || {
+                connected_ssid(&client).is_none()
+            });
+            let error = session
+                .execute(
+                    Command::WifiScan {
+                        interface: Some(client.clone()),
+                        hidden_ssids: Vec::new(),
+                        dump: false,
+                    },
+                    30_000,
+                )
+                .expect_err("Wi-Fi scan must fail while off");
+            assert_eq!(error.code(), ErrorCode::Conflict);
+            match session
+                .execute(Command::WifiControl { enabled: true }, 30_000)
+                .expect("enable Wi-Fi")
+            {
+                ReplyPayload::WifiControl { enabled: true } => {}
+                reply => panic!("unexpected Wi-Fi control reply: {reply:?}"),
+            }
+            wait_for_wifi(&session, SSID);
+            wait_for_address(&client, STATIC_ADDRESS);
+
+            session.apply(EMPTY_CONFIGURATION);
+            daemon.stop();
+            drop(ap);
+            drop(hwsim);
+        },
+    );
+}
+
+#[rstest]
+fn live_dhcpv4_ssid_switch_purges_previous_lease(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run("live_dhcpv4_ssid_switch_purges_previous_lease", || {
+        let hwsim = Hwsim::start(3);
+        let client = hwsim.client().name.clone();
+        let ap_a = hwsim.ap(0).name.clone();
+        let ap_b = hwsim.ap(1).name.clone();
+        let ap = ApHandle::start(ApConfig {
+            control_socket: None,
+            radios: vec![
+                ap_radio(hwsim.ap(0), 1, vec![wpa2_bss(DHCP_A_SSID, PSK)]),
+                ap_radio(hwsim.ap(1), 6, vec![open_bss(DHCP_B_SSID)]),
+            ],
+        });
+        wait_for_scan_ready(&client, DHCP_A_SSID);
+        wait_for_scan_ready(&client, DHCP_B_SSID);
+        add_ipv4_address(&ap_a, "192.0.2.1/24");
+        add_ipv4_address(&ap_b, "198.51.100.1/24");
+        let mut dnsmasq = Dnsmasq::start(&[
+            ("--interface", &ap_a),
+            ("--interface", &ap_b),
+            ("--dhcp-range", "192.0.2.100,192.0.2.110,255.255.255.0,1h"),
+            (
+                "--dhcp-range",
+                "198.51.100.100,198.51.100.110,255.255.255.0,1h",
+            ),
+        ]);
+
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let mut daemon =
+            DaemonHandle::start(&socket, &state_directory, &resolver);
+        wait_for_socket(&socket);
+        let session = Session::new(&socket);
+
+        session.apply(&dhcp_configuration(&client, DHCP_A_SSID, PSK));
+        wait_for_wifi(&session, DHCP_A_SSID);
+        let first = wait_for_address_prefix(&client, DHCP_A_PREFIX);
+        wait_for_dhcp_bound(&session, &client);
+        session.wait_for_no_running_jobs();
+        assert!(
+            !interface_addresses(&client)
+                .iter()
+                .any(|address| address.starts_with(DHCP_B_PREFIX))
+        );
+
+        session.apply(&dhcp_configuration(&client, DHCP_B_SSID, ""));
+        wait_for_wifi(&session, DHCP_B_SSID);
+        let second = wait_for_address_prefix(&client, DHCP_B_PREFIX);
+        wait_for_dhcp_bound(&session, &client);
+        session.wait_for_no_running_jobs();
+        wait_for("the previous DHCP lease to be purged", common::WAIT, || {
+            !interface_addresses(&client)
+                .iter()
+                .any(|address| address.starts_with(DHCP_A_PREFIX))
+        });
+        assert_ne!(first, second);
+
+        session.apply(EMPTY_CONFIGURATION);
+        daemon.stop();
+        dnsmasq.stop();
+        drop(ap);
+        drop(hwsim);
+    });
+}
+
+#[rstest]
+fn live_daemon_connects_when_ap_starts_later(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run("live_daemon_connects_when_ap_starts_later", || {
+        let hwsim = Hwsim::start(2);
+        let client = hwsim.client().name.clone();
+
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let mut daemon =
+            DaemonHandle::start(&socket, &state_directory, &resolver);
+        wait_for_socket(&socket);
+        let session = Session::new(&socket);
+
+        // Apply while no AP exists: the profile is saved and the Wi-Fi
+        // worker keeps hunting for the SSID in the background.
+        session.apply(&static_ipv4_configuration_for(&client, LATE_SSID, PSK));
+        wait_for("the Wi-Fi worker to start scanning", common::WAIT, || {
+            session.status().wifi.links.iter().any(|link| {
+                link.observed.is_none()
+                    && matches!(
+                        link.state,
+                        WifiLinkState::Scanning
+                            | WifiLinkState::Reconnecting
+                            | WifiLinkState::Associating
+                    )
+            })
+        });
+
+        let ap = ApHandle::start(ApConfig {
+            control_socket: None,
+            radios: vec![ap_radio(
+                hwsim.ap(0),
+                1,
+                vec![wpa2_bss(LATE_SSID, PSK)],
+            )],
+        });
+        wait_for_wifi(&session, LATE_SSID);
+        wait_for_address(&client, STATIC_ADDRESS);
+        session.wait_for_no_running_jobs();
+
+        session.apply(EMPTY_CONFIGURATION);
+        daemon.stop();
+        drop(ap);
+        drop(hwsim);
+    });
+}
+
+#[rstest]
+fn live_daemon_restart_reconnects_saved_wifi(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run("live_daemon_restart_reconnects_saved_wifi", || {
+        let hwsim = Hwsim::start(2);
+        let client = hwsim.client().name.clone();
+        let ap = ApHandle::start(ApConfig {
+            control_socket: None,
+            radios: vec![ap_radio(hwsim.ap(0), 1, vec![wpa2_bss(SSID, PSK)])],
+        });
+        wait_for_scan_ready(&client, SSID);
+
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let mut daemon =
+            DaemonHandle::start(&socket, &state_directory, &resolver);
+        wait_for_socket(&socket);
+        let session = Session::new(&socket);
+        session.apply(&static_ipv4_configuration(&client));
+        wait_for_wifi(&session, SSID);
+        wait_for_address(&client, STATIC_ADDRESS);
+        session.wait_for_no_running_jobs();
+
+        daemon.stop();
+        wait_for("Wi-Fi to disconnect on daemon stop", common::WAIT, || {
+            connected_ssid(&client).is_none()
+        });
+
+        // The persisted profile must reconnect and restore the static
+        // address without another apply.
+        let mut restarted =
+            DaemonHandle::start(&socket, &state_directory, &resolver);
+        wait_for_socket(&socket);
+        let session = Session::new(&socket);
+        wait_for_wifi(&session, SSID);
+        wait_for_address(&client, STATIC_ADDRESS);
+        session.wait_for_no_running_jobs();
+
+        session.apply(EMPTY_CONFIGURATION);
+        restarted.stop();
+        drop(ap);
+        drop(hwsim);
+    });
+}
+
+#[rstest]
+fn live_priority_selection_switches_ssid(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run("live_priority_selection_switches_ssid", || {
+        let hwsim = Hwsim::start(3);
+        let client = hwsim.client().name.clone();
+        let ap = ApHandle::start(ApConfig {
+            control_socket: None,
+            radios: vec![
+                ap_radio(hwsim.ap(0), 1, vec![wpa2_bss(PRIORITY_SSID, PSK)]),
+                ap_radio(hwsim.ap(1), 6, vec![open_bss(FALLBACK_SSID)]),
+            ],
+        });
+        wait_for_scan_ready(&client, PRIORITY_SSID);
+        wait_for_scan_ready(&client, FALLBACK_SSID);
+
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let mut daemon =
+            DaemonHandle::start(&socket, &state_directory, &resolver);
+        wait_for_socket(&socket);
+        let session = Session::new(&socket);
+
+        // The last wifi-cfg entry gets the highest generated priority.
+        session.apply(&wifi_cfg_networks(
+            &client,
+            &[(FALLBACK_SSID, None), (PRIORITY_SSID, Some(PSK))],
+        ));
+        wait_for_wifi(&session, PRIORITY_SSID);
+
+        // Removing the preferred profile switches the same client to the
+        // remaining saved network.
+        session.apply(&wifi_cfg_networks(&client, &[(FALLBACK_SSID, None)]));
+        wait_for_wifi(&session, FALLBACK_SSID);
+
+        // Saving only the preferred profile switches back, matching
+        // nipart's client-reuse case.
+        session
+            .apply(&wifi_cfg_networks(&client, &[(PRIORITY_SSID, Some(PSK))]));
+        wait_for_wifi(&session, PRIORITY_SSID);
+
+        session.apply(EMPTY_CONFIGURATION);
+        daemon.stop();
+        drop(ap);
+        drop(hwsim);
+    });
+}
+
+#[rstest]
+fn live_bssid_pin_connects_to_selected_ap(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run("live_bssid_pin_connects_to_selected_ap", || {
+        let hwsim = Hwsim::start(3);
+        let client = hwsim.client().name.clone();
+        let first_mac = hwsim.ap(0).permanent_mac.to_ascii_uppercase();
+        let second_mac = hwsim.ap(1).permanent_mac.to_ascii_uppercase();
+        let ap = ApHandle::start(ApConfig {
+            control_socket: None,
+            radios: vec![
+                ap_radio(hwsim.ap(0), 1, vec![open_bss(PIN_SSID)]),
+                ap_radio(hwsim.ap(1), 6, vec![open_bss(PIN_SSID)]),
+            ],
+        });
+        wait_for_scan_ready(&client, PIN_SSID);
+
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let mut daemon =
+            DaemonHandle::start(&socket, &state_directory, &resolver);
+        wait_for_socket(&socket);
+        let session = Session::new(&socket);
+
+        session.apply(&wifi_cfg_pin(&client, PIN_SSID, &second_mac));
+        wait_for_wifi_bssid(&session, PIN_SSID, &second_mac);
+        session.wait_for_no_running_jobs();
+
+        session.apply(&wifi_cfg_pin(&client, PIN_SSID, &first_mac));
+        wait_for_wifi_bssid(&session, PIN_SSID, &first_mac);
+
+        session.apply(EMPTY_CONFIGURATION);
+        daemon.stop();
+        drop(ap);
+        drop(hwsim);
+    });
+}
+
+fn wait_for_dhcp_bound(session: &Session, profile: &str) {
+    wait_for(
+        &format!("DHCPv4 profile {profile} to commit its lease"),
+        common::WAIT,
+        || {
+            session.status().dhcp.sessions.iter().any(|session| {
+                session.profile == profile
+                    && session.state == Dhcp4SessionState::Bound
+                    && session.lease.is_some()
+            })
+        },
+    );
+}
+
+fn wifi_cfg_networks(
+    interface: &str,
+    networks: &[(&str, Option<&str>)],
+) -> String {
+    let mut entries = Vec::new();
+    for (index, (ssid, password)) in networks.iter().enumerate() {
+        let auto_connect = if index == 0 {
+            "    auto-connect: true\n"
+        } else {
+            ""
+        };
+        let password_line = password
+            .map(|password| format!("      password: {password}\n"))
+            .unwrap_or_default();
+        entries.push(format!(
+            r#"  - name: {ssid}
+    type: wifi-cfg
+    state: up
+{auto_connect}    wifi:
+      ssid: {ssid}
+{password_line}      base-iface: {interface}
+"#
+        ));
+    }
+    format!("---\nversion: 1\ninterfaces:\n{}", entries.join(""))
+}
+
+fn wifi_cfg_pin(interface: &str, ssid: &str, bssid: &str) -> String {
+    format!(
+        r#"---
+version: 1
+interfaces:
+  - name: {ssid}
+    type: wifi-cfg
+    state: up
+    auto-connect: true
+    wifi:
+      ssid: {ssid}
+      bssid: {bssid}
+      base-iface: {interface}
+"#
+    )
+}
+
+fn wait_for_wifi_bssid(session: &Session, ssid: &str, bssid: &str) {
+    wait_for(
+        &format!("Wi-Fi status to report {ssid} on {bssid}"),
+        common::WAIT,
+        || {
+            session.status().wifi.links.iter().any(|link| {
+                link.observed.as_ref().is_some_and(|observed| {
+                    observed.ssid == ssid
+                        && observed.bssid.eq_ignore_ascii_case(bssid)
+                })
+            })
+        },
+    );
+    let expected = bssid.to_ascii_uppercase();
+    assert_eq!(
+        connected_bssid_by_observation(session, ssid).as_deref(),
+        Some(expected.as_str())
+    );
+}
+
+fn connected_bssid_by_observation(
+    session: &Session,
+    ssid: &str,
+) -> Option<String> {
+    session.status().wifi.links.iter().find_map(|link| {
+        link.observed.as_ref().and_then(|observed| {
+            (observed.ssid == ssid).then(|| observed.bssid.to_ascii_uppercase())
+        })
+    })
+}
+
+fn dhcp_configuration(interface: &str, ssid: &str, password: &str) -> String {
+    let password_line = if password.is_empty() {
+        String::new()
+    } else {
+        format!("      password: {password}\n")
+    };
+    format!(
+        r#"---
+version: 1
+interfaces:
+  - name: {interface}
+    type: wifi-phy
+    state: up
+    auto-connect: true
+    ipv4:
+      enabled: true
+      dhcp: true
+    wifi:
+      ssid: {ssid}
+{password_line}"#
+    )
+}
+
+fn wait_for_address_prefix(interface: &str, prefix: &str) -> String {
+    let mut matched = None;
+    wait_for(
+        &format!("{interface} to receive an address in {prefix}0/24"),
+        common::WAIT,
+        || {
+            matched = interface_addresses(interface)
+                .into_iter()
+                .find(|address| address.starts_with(prefix));
+            matched.is_some()
+        },
+    );
+    matched.expect("matched DHCP address")
+}
+
+struct Dnsmasq {
+    child: Option<Child>,
+}
+
+impl Dnsmasq {
+    fn start(arguments: &[(&str, &str)]) -> Self {
+        let mut command = ProcessCommand::new("dnsmasq");
+        command.args([
+            "--no-daemon",
+            "--no-resolv",
+            "--no-hosts",
+            "--port=0",
+            "--bind-interfaces",
+            "--quiet-dhcp",
+        ]);
+        for (flag, value) in arguments {
+            command.arg(flag);
+            if !value.is_empty() {
+                command.arg(value);
+            }
+        }
+        let child = command
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("start dnsmasq");
+        let mut dnsmasq = Self { child: Some(child) };
+        thread::sleep(Duration::from_millis(300));
+        let status = dnsmasq
+            .child
+            .as_mut()
+            .expect("dnsmasq child")
+            .try_wait()
+            .expect("poll dnsmasq");
+        assert!(status.is_none(), "dnsmasq exited during startup");
+        dnsmasq
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for Dnsmasq {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn wait_for_scan_ready(client: &str, ssid: &str) {
+    wait_for(
+        &format!("{ssid} to be visible from {client}"),
+        Duration::from_secs(30),
+        || {
+            std::process::Command::new("iw")
+                .args(["dev", client, "scan"])
+                .output()
+                .is_ok_and(|output| {
+                    output.status.success()
+                        && String::from_utf8_lossy(&output.stdout)
+                            .contains(&format!("SSID: {ssid}"))
+                })
+        },
+    );
+}
+
+struct Session {
+    socket: std::path::PathBuf,
+}
+
+impl Session {
+    fn new(socket: &Path) -> Self {
+        Self {
+            socket: socket.to_path_buf(),
+        }
+    }
+
+    fn execute(
+        &self,
+        command: Command,
+        deadline_ms: u64,
+    ) -> Result<ReplyPayload, zyri::Error> {
+        Client::connect(&self.socket)
+            .expect("connect to daemon")
+            .execute(command, deadline_ms)
+    }
+
+    fn apply(&self, yaml: &str) {
+        let job = match self
+            .execute(
+                Command::Apply {
+                    configuration: yaml.to_owned(),
+                    job_deadline_ms: 60_000,
+                },
+                30_000,
+            )
+            .expect("start apply")
+        {
+            ReplyPayload::Job { job } => job,
+            reply => panic!("apply returned {reply:?}"),
+        };
+        let job = match self
+            .execute(Command::WaitForJob { job_id: job.id }, 30_000)
+            .expect("wait apply")
+        {
+            ReplyPayload::Job { job } => job,
+            reply => panic!("wait returned {reply:?}"),
+        };
+        assert_eq!(
+            job.state,
+            JobState::Succeeded,
+            "apply failed: {:?}",
+            job.error
+        );
+    }
+
+    fn status(&self) -> Box<zyri_ipc::Status> {
+        match self
+            .execute(
+                Command::Status {
+                    include_secrets: false,
+                    fresh: true,
+                },
+                30_000,
+            )
+            .expect("status")
+        {
+            ReplyPayload::Status { status } => status,
+            reply => panic!("status returned {reply:?}"),
+        }
+    }
+
+    fn wait_for_no_running_jobs(&self) {
+        wait_for("all daemon jobs to finish", common::WAIT, || {
+            match self.execute(Command::Jobs, 30_000).expect("list jobs") {
+                ReplyPayload::Jobs { jobs } => {
+                    jobs.iter().all(|job| job.state.is_terminal())
+                }
+                reply => panic!("jobs returned {reply:?}"),
+            }
+        });
+    }
+}
+
+fn wait_for_wifi(session: &Session, ssid: &str) {
+    wait_for(
+        &format!("Wi-Fi status to report {ssid}"),
+        common::WAIT,
+        || {
+            session.status().wifi.links.iter().any(|link| {
+                link.observed
+                    .as_ref()
+                    .is_some_and(|observed| observed.ssid == ssid)
+            })
+        },
+    );
+    let link = session
+        .status()
+        .wifi
+        .links
+        .into_iter()
+        .find(|link| {
+            link.observed
+                .as_ref()
+                .is_some_and(|observed| observed.ssid == ssid)
+        })
+        .expect("Wi-Fi profile status");
+    assert!(
+        matches!(
+            link.state,
+            WifiLinkState::AddressConfiguration
+                | WifiLinkState::Verifying
+                | WifiLinkState::Online
+        ),
+        "unexpected Wi-Fi state: {link:?}"
+    );
+}
+
+fn wait_for_address(interface: &str, address: &str) {
+    wait_for(
+        &format!("{interface} to receive {address}"),
+        common::WAIT,
+        || interface_addresses(interface).contains(address),
+    );
+}
+
+fn static_ipv4_configuration(interface: &str) -> String {
+    static_ipv4_configuration_for(interface, SSID, PSK)
+}
+
+fn static_ipv4_configuration_for(
+    interface: &str,
+    ssid: &str,
+    password: &str,
+) -> String {
+    format!(
+        r#"---
+version: 1
+interfaces:
+  - name: {interface}
+    type: wifi-phy
+    state: up
+    auto-connect: true
+    ipv4:
+      enabled: true
+      dhcp: false
+      address:
+        - ip: 192.0.2.99
+          prefix-length: 24
+    wifi:
+      ssid: {ssid}
+      password: {password}
+"#
+    )
+}
+
+fn dummy_configuration(interface: &str) -> String {
+    format!(
+        r#"---
+version: 1
+interfaces:
+  - name: {interface}
+    type: wifi-phy
+    state: up
+    auto-connect: true
+    ipv4:
+      enabled: true
+      dhcp: false
+      address:
+        - ip: 192.0.2.99
+          prefix-length: 24
+    wifi:
+      ssid: {SSID}
+      password: {PSK}
+  - name: {DUMMY}
+    type: dummy
+    state: up
+"#
+    )
+}
+
+struct DaemonHandle {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl DaemonHandle {
+    fn start(socket: &Path, state_directory: &Path, resolver: &Path) -> Self {
+        let daemon = Daemon::bind(
+            DaemonConfig {
+                socket_path: socket.to_path_buf(),
+                state_directory: state_directory.to_path_buf(),
+                resolver_path: resolver.to_path_buf(),
+                ..DaemonConfig::default()
+            },
+            zyrid::enabled_features(),
+        )
+        .expect("bind daemon");
+        let stop = daemon.stop_handle();
+        let thread = thread::spawn(move || daemon.run().expect("daemon run"));
+        Self {
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            thread.join().expect("daemon lifecycle");
+        }
+    }
+}
+
+impl Drop for DaemonHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}

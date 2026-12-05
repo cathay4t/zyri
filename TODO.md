@@ -1,3 +1,18 @@
+## Known Issues
+
+- DHCPv6 over Wi-Fi: the first DHCPv6 send races the IPv6 link-local address
+  (`EADDRNOTAVAIL`), and the retry can fail with "DHCPv6 server did not
+  advertise" even though the DHCPv6 server keeps sending Advertise.
+- `state: ignore`, `up-ignore`, and `down-ignore` for Wi-Fi PHYs are parsed
+  but skipped when building the desired state, so nipart's ignored-PHY
+  scenarios are not supported.
+- Unbound `wifi-cfg` profiles without `base-iface` bind to the first observed
+  Wi-Fi PHY (falling back to `wlan0`) instead of selecting any eligible PHY.
+- `wifi connect` has no PHY selector. With multiple Wi-Fi PHYs it creates the
+  profile on the first Wi-Fi PHY in the observed snapshot.
+
+## Documentation
+
 - Use mdbook to create document. Mimic nipart document but keep English only.
 
 ## Event Rewrite Checklist

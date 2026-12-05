@@ -96,6 +96,14 @@ name = "ovs_daemon"
 path = "ovs/daemon_test.rs"
 
 [[test]]
+name = "wifi_daemon_use_cases"
+path = "wifi/daemon_use_cases_test.rs"
+
+[[test]]
+name = "wifi_service_use_cases"
+path = "wifi/service_use_cases_test.rs"
+
+[[test]]
 name = "wifi_wpa2"
 path = "wifi/wpa2_test.rs"
 

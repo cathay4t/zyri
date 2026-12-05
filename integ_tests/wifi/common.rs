@@ -1,0 +1,422 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Shared live Wi-Fi test environment built on `mac80211_hwsim` and
+//! `shuli-ap`.
+//!
+//! The module is included by the Wi-Fi integration test targets with
+//! `#[path = "common.rs"] mod common;`. Only one target uses each helper,
+//! so unused-item warnings are silenced here instead of in every target.
+
+#![allow(dead_code)]
+
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::{BufRead, BufReader, Write},
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
+    process::Command as ProcessCommand,
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use shuli_ap::{ApConfig, ApDaemon, BssConfig, RadioConfig, SecurityConfig};
+
+/// Kernel module providing the simulated radios.
+pub const HWSIM_MODULE: &str = "mac80211_hwsim";
+/// Upper bound for association, DHCP and reconnect waits.
+pub const WAIT: Duration = Duration::from_secs(120);
+
+/// One simulated Wi-Fi interface.
+#[derive(Debug, Clone)]
+pub struct HwsimInterface {
+    pub name: String,
+    pub permanent_mac: String,
+    pub phy: String,
+}
+
+/// A loaded `mac80211_hwsim` instance owning `radios` simulated radios.
+pub struct Hwsim {
+    pub interfaces: Vec<HwsimInterface>,
+}
+
+impl Hwsim {
+    /// Reloads the kernel module with exactly `radios` simulated radios.
+    #[must_use]
+    pub fn start(radios: usize) -> Self {
+        assert_root();
+        let _ = ProcessCommand::new("modprobe")
+            .args(["-r", HWSIM_MODULE])
+            .status();
+        wait_for("hwsim module removal", Duration::from_secs(10), || {
+            hwsim_interfaces().is_empty()
+        });
+        let status = ProcessCommand::new("modprobe")
+            .args([HWSIM_MODULE, &format!("radios={radios}")])
+            .status()
+            .expect("run modprobe mac80211_hwsim");
+        assert!(status.success(), "modprobe {HWSIM_MODULE} failed");
+        let interfaces = wait_for_hwsim(radios);
+        Self { interfaces }
+    }
+
+    /// The client station radio.
+    #[must_use]
+    pub fn client(&self) -> &HwsimInterface {
+        &self.interfaces[0]
+    }
+
+    /// The `index`-th access point radio.
+    #[must_use]
+    pub fn ap(&self, index: usize) -> &HwsimInterface {
+        &self.interfaces[index + 1]
+    }
+}
+
+impl Drop for Hwsim {
+    fn drop(&mut self) {
+        let _ = ProcessCommand::new("modprobe")
+            .args(["-r", HWSIM_MODULE])
+            .status();
+    }
+}
+
+/// A running `shuli-ap` access point daemon.
+pub struct ApHandle {
+    socket: PathBuf,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl ApHandle {
+    /// Starts an AP daemon and waits until its control socket answers.
+    #[must_use]
+    pub fn start(mut config: ApConfig) -> Self {
+        let socket = unique_socket_path();
+        config.control_socket = Some(socket.clone());
+        let worker_socket = socket.clone();
+        let worker = thread::Builder::new()
+            .name("zyri-wifi-test-ap".to_owned())
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("create shuli-ap runtime");
+                runtime.block_on(async move {
+                    let mut daemon =
+                        ApDaemon::start(config).await.expect("start shuli-ap");
+                    daemon.run().await.expect("run shuli-ap");
+                });
+            })
+            .expect("spawn shuli-ap worker");
+        let handle = Self {
+            socket,
+            worker: Some(worker),
+        };
+        handle.wait_ready(&worker_socket);
+        handle
+    }
+
+    fn wait_ready(&self, socket: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if self.worker.as_ref().is_some_and(JoinHandle::is_finished) {
+                panic!("shuli-ap worker exited during startup");
+            }
+            if control_request(socket, "status").is_ok() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for shuli-ap control socket"
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Stops the AP and waits for its worker to exit.
+    pub fn stop(&mut self) {
+        let _ = control_request(&self.socket, "stop");
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        let _ = fs::remove_file(&self.socket);
+    }
+}
+
+impl Drop for ApHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Builds one AP radio configuration for a simulated interface.
+#[must_use]
+pub fn ap_radio(
+    interface: &HwsimInterface,
+    channel: u32,
+    bss: Vec<BssConfig>,
+) -> RadioConfig {
+    RadioConfig {
+        phy: Some(interface.phy.clone()),
+        interface: Some(interface.name.clone()),
+        channel,
+        hw_mode: "g".to_owned(),
+        bss,
+        ..RadioConfig::default()
+    }
+}
+
+/// Builds a WPA2-PSK BSS.
+#[must_use]
+pub fn wpa2_bss(ssid: &str, password: &str) -> BssConfig {
+    let mut bss = BssConfig::new(ssid);
+    bss.security = SecurityConfig::wpa2_psk(password);
+    bss
+}
+
+/// Builds an open BSS.
+#[must_use]
+pub fn open_bss(ssid: &str) -> BssConfig {
+    BssConfig::new(ssid)
+}
+
+/// Builds a WPA3-SAE BSS.
+#[must_use]
+pub fn sae_bss(ssid: &str, password: &str) -> BssConfig {
+    let mut bss = BssConfig::new(ssid);
+    bss.security = SecurityConfig::sae(password);
+    bss
+}
+
+/// Builds a hidden WPA2-PSK BSS.
+#[must_use]
+pub fn hidden_wpa2_bss(ssid: &str, password: &str) -> BssConfig {
+    let mut bss = wpa2_bss(ssid, password);
+    bss.hidden = true;
+    bss
+}
+
+/// Returns the SSID currently associated on `interface`, if any.
+#[must_use]
+pub fn connected_ssid(interface: &str) -> Option<String> {
+    let output = ProcessCommand::new("iw")
+        .args(["dev", interface, "link"])
+        .output()
+        .expect("run iw link");
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("SSID:")
+            .map(|ssid| ssid.trim().to_owned())
+    })
+}
+
+/// Returns the BSSID currently associated on `interface`, if any.
+#[must_use]
+pub fn connected_bssid(interface: &str) -> Option<String> {
+    let output = ProcessCommand::new("iw")
+        .args(["dev", interface, "link"])
+        .output()
+        .expect("run iw link");
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("Connected to ")
+            .and_then(|rest| rest.split_whitespace().next())
+            .map(|bssid| bssid.to_ascii_uppercase())
+    })
+}
+
+/// Waits for `interface` to associate with `ssid`.
+pub fn wait_for_ssid(interface: &str, ssid: &str) {
+    wait_for(
+        &format!("{interface} to associate with {ssid}"),
+        WAIT,
+        || connected_ssid(interface).as_deref() == Some(ssid),
+    );
+}
+
+/// Waits for `interface` to leave `ssid`.
+pub fn wait_for_no_ssid(interface: &str, ssid: &str) {
+    wait_for(&format!("{interface} to leave {ssid}"), WAIT, || {
+        connected_ssid(interface).as_deref() != Some(ssid)
+    });
+}
+
+/// Waits until an active scan on `interface` reports `ssid`.
+pub fn wait_for_scan_ssid(interface: &str, ssid: &str) {
+    wait_for(
+        &format!("{ssid} to appear in a scan of {interface}"),
+        Duration::from_secs(30),
+        || {
+            ProcessCommand::new("iw")
+                .args(["dev", interface, "scan"])
+                .output()
+                .is_ok_and(|output| {
+                    output.status.success()
+                        && String::from_utf8_lossy(&output.stdout)
+                            .contains(&format!("SSID: {ssid}"))
+                })
+        },
+    );
+}
+
+/// Polls `predicate` until it becomes true or `timeout` elapses.
+pub fn wait_for<F>(what: &str, timeout: Duration, mut predicate: F)
+where
+    F: FnMut() -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    loop {
+        if predicate() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Returns the addresses currently assigned to `interface` in CIDR form.
+#[must_use]
+pub fn interface_addresses(interface: &str) -> BTreeSet<String> {
+    let output = ProcessCommand::new("ip")
+        .args(["-o", "addr", "show", "dev", interface])
+        .output()
+        .expect("run ip addr");
+    if !output.status.success() {
+        return BTreeSet::new();
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            while let Some(part) = parts.next() {
+                if part == "inet" {
+                    return parts.next().map(str::to_owned);
+                }
+            }
+            None
+        })
+        .collect()
+}
+
+/// Adds one IPv4 or IPv6 address to `interface`.
+pub fn add_ipv4_address(interface: &str, address: &str) {
+    let status = ProcessCommand::new("ip")
+        .args(["address", "add", address, "dev", interface])
+        .status()
+        .expect("run ip address add");
+    assert!(status.success(), "failed to add {address} to {interface}");
+}
+
+/// Removes one IPv4 address from `interface`, ignoring absence.
+pub fn del_ipv4_address(interface: &str, address: &str) {
+    let _ = ProcessCommand::new("ip")
+        .args(["address", "del", address, "dev", interface])
+        .status();
+}
+
+/// Renames a kernel interface.
+pub fn rename_interface(from: &str, to: &str) {
+    let status = ProcessCommand::new("ip")
+        .args(["link", "set", from, "name", to])
+        .status()
+        .expect("run ip link set name");
+    assert!(status.success(), "failed to rename {from} to {to}");
+}
+
+/// Asserts that the test process has root privileges.
+pub fn assert_root() {
+    let uid = nix::unistd::geteuid();
+    assert!(uid.is_root(), "live Wi-Fi tests require root");
+}
+
+fn unique_socket_path() -> PathBuf {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    std::env::temp_dir()
+        .join(format!("zyri-wifi-ap-{}-{nonce}.sock", std::process::id()))
+}
+
+fn control_request(path: &Path, request: &str) -> std::io::Result<String> {
+    let mut stream = UnixStream::connect(path)?;
+    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(1)))?;
+    stream.write_all(request.as_bytes())?;
+    stream.write_all(b"\n")?;
+    let mut response = String::new();
+    BufReader::new(stream).read_line(&mut response)?;
+    if response.trim_start().starts_with("OK") {
+        Ok(response)
+    } else {
+        Err(std::io::Error::other(response.trim().to_owned()))
+    }
+}
+
+fn wait_for_hwsim(radios: usize) -> Vec<HwsimInterface> {
+    let mut interfaces = Vec::new();
+    wait_for(
+        &format!("{radios} mac80211_hwsim interfaces"),
+        Duration::from_secs(30),
+        || {
+            interfaces = hwsim_interfaces();
+            interfaces.len() >= radios
+        },
+    );
+    interfaces.truncate(radios);
+    for interface in &interfaces {
+        set_link_up(&interface.name);
+    }
+    interfaces
+}
+
+/// Brings one kernel interface administratively up.
+pub fn set_link_up(interface: &str) {
+    let status = ProcessCommand::new("ip")
+        .args(["link", "set", interface, "up"])
+        .status()
+        .expect("run ip link set up");
+    assert!(status.success(), "failed to bring {interface} up");
+}
+
+fn hwsim_interfaces() -> Vec<HwsimInterface> {
+    let mut interfaces = fs::read_dir("/sys/class/net")
+        .expect("read /sys/class/net")
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let driver = fs::read_link(path.join("device/driver")).ok()?;
+            if driver.file_name()?.to_str()? != HWSIM_MODULE {
+                return None;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let permanent_mac = fs::read_to_string(path.join("address"))
+                .ok()?
+                .trim()
+                .to_owned();
+            let phy = fs::read_link(path.join("phy80211"))
+                .ok()?
+                .file_name()?
+                .to_string_lossy()
+                .into_owned();
+            Some(HwsimInterface {
+                name,
+                permanent_mac,
+                phy,
+            })
+        })
+        .collect::<Vec<_>>();
+    interfaces.sort_by(|left, right| {
+        left.permanent_mac
+            .cmp(&right.permanent_mac)
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    interfaces
+}

@@ -485,6 +485,20 @@ impl ConfigurationService {
         self.observation.cached().map(|(snapshot, _)| snapshot)
     }
 
+    /// Returns the cached observation with the authoritative Wi-Fi
+    /// association overlay applied.
+    ///
+    /// Detached DHCP and IPv6 jobs compare their intent against this
+    /// snapshot. The raw kernel observation has no Wi-Fi
+    /// address-network key, so using it directly would reject every
+    /// result produced on a Wi-Fi link as stale intent.
+    fn cached_observation_with_wifi(&self) -> Option<ObservedSnapshot> {
+        self.cached_observation().map(|mut snapshot| {
+            self.overlay_wifi(&mut snapshot);
+            snapshot
+        })
+    }
+
     fn prepare_dns(
         &self,
         desired: Option<&NetworkState>,
@@ -3625,6 +3639,7 @@ impl ConfigurationService {
         lease: Option<DhcpLease6>,
         kernel: Option<Ipv6KernelState>,
     ) -> Result<(), Error> {
+        let current_observed = self.cached_observation_with_wifi();
         let mut runtime = self
             .ipv6
             .lock()
@@ -3639,8 +3654,7 @@ impl ConfigurationService {
                 Retryability::Never,
             ));
         }
-        let current_observed = self.observation.cached();
-        if let Some((observed, _)) = &current_observed
+        if let Some(observed) = &current_observed
             && !self.ipv6_request_matches_current(request, observed)
         {
             return Err(Error::new(
@@ -4227,6 +4241,7 @@ impl ConfigurationService {
         request: &Dhcp4JobRequest,
         lease: Option<&DhcpLease4>,
     ) -> Result<(), Error> {
+        let current_observed = self.cached_observation_with_wifi();
         let mut runtime = self
             .dhcp
             .lock()
@@ -4241,8 +4256,7 @@ impl ConfigurationService {
                 Retryability::Never,
             ));
         }
-        let current_observed = self.observation.cached();
-        if let Some((observed, _)) = &current_observed
+        if let Some(observed) = &current_observed
             && !self.dhcp_request_matches_current(request, observed)
         {
             return Err(Error::new(
