@@ -370,6 +370,7 @@ impl MergedNetworkState {
         NetworkState {
             version: self.desired.version,
             description: None,
+            wait_online: None,
             routes: self.routes.gen_state_for_apply(),
             route_rules: self.route_rules.gen_state_for_apply(),
             dns_resolver: self.dns_resolver.gen_state_for_apply(),
@@ -383,6 +384,7 @@ impl MergedNetworkState {
         NetworkState {
             version: self.desired.version,
             description: None,
+            wait_online: None,
             routes: self.routes.gen_state_for_verify(),
             route_rules: self.route_rules.gen_state_for_verify(),
             dns_resolver: self.dns_resolver.desired.clone(),
@@ -399,6 +401,11 @@ impl MergedNetworkState {
                 self.saved
                     .as_ref()
                     .and_then(|saved| saved.description.clone())
+            }),
+            wait_online: self.desired.wait_online.clone().or_else(|| {
+                self.saved
+                    .as_ref()
+                    .and_then(|saved| saved.wait_online.clone())
             }),
             routes: self.routes.for_save.clone(),
             route_rules: self.route_rules.for_save.clone(),
@@ -422,6 +429,10 @@ impl MergedNetworkState {
                 .saved
                 .as_ref()
                 .and_then(|saved| saved.description.clone()),
+            wait_online: self
+                .saved
+                .as_ref()
+                .and_then(|saved| saved.wait_online.clone()),
             routes: self
                 .saved
                 .as_ref()

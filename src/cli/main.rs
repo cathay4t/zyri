@@ -13,19 +13,20 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use zyri::{Error, ErrorCode, Retryability};
+use zyri::{Error, ErrorCode, ErrorContext, Retryability};
 use zyri_ipc::{
     ApplyOptions, Client, Command, DEFAULT_REQUEST_DEADLINE_MS, JobId,
     JobState, MAX_FRAME_BYTES, MAX_REQUEST_DEADLINE_MS, ReplyPayload,
 };
 use zyri_schema::{
     NetworkInterface, NetworkRoute, NetworkRouteRule, NetworkRouteRules,
-    NetworkState, NetworkStateSection, from_yaml, merge_network_states,
-    network_state_section_to_yaml, network_state_to_yaml,
+    NetworkState, NetworkStateSection, WaitOnline, from_yaml,
+    merge_network_states, network_state_section_to_yaml, network_state_to_yaml,
 };
 
 const DEFAULT_JOB_DEADLINE_MS: u64 = 30_000;
 const DEFAULT_WIFI_CONNECT_DEADLINE_MS: u64 = 120_000;
+const WAIT_ONLINE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 static EDIT_TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -35,7 +36,13 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             log::error!(target: "zyri", "zyri: {error}");
-            ExitCode::FAILURE
+            if error.code() == ErrorCode::Timeout
+                && error.context().operation() == Some("wait_online")
+            {
+                ExitCode::from(124)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }
@@ -207,7 +214,92 @@ fn run() -> Result<(), Error> {
                 }))
             }
         }
+        OutputMode::WaitOnline => {
+            wait_online(&mut client, payload, deadline_ms)
+        }
     }
+}
+
+fn wait_online(
+    client: &mut Client,
+    payload: ReplyPayload,
+    request_deadline_ms: u64,
+) -> Result<(), Error> {
+    let ReplyPayload::DesiredConfiguration {
+        configuration_yaml, ..
+    } = payload
+    else {
+        return Err(invalid_argument(
+            "daemon returned an unexpected saved configuration reply",
+        ));
+    };
+    let config = match configuration_yaml {
+        Some(configuration_yaml) => {
+            let state: NetworkState = from_yaml(configuration_yaml.as_bytes())
+                .map_err(|error| {
+                    invalid_argument(format!(
+                        "parse saved configuration for wait-online: {error}"
+                    ))
+                })?;
+            state.wait_online.unwrap_or_default()
+        }
+        None => WaitOnline::default(),
+    };
+
+    let started = Instant::now();
+    let budget = Duration::from_secs(u64::from(config.timeout_sec));
+    let mut first_check = true;
+    loop {
+        let remaining = budget.saturating_sub(started.elapsed());
+        if !first_check && remaining.is_zero() {
+            return Err(wait_online_timeout(config.timeout_sec));
+        }
+        let request_deadline = if first_check && remaining.is_zero() {
+            request_deadline_ms
+        } else {
+            wait_online_request_deadline(remaining, request_deadline_ms)
+        };
+        let reply = client.execute(Command::ShowRunning, request_deadline)?;
+        let ReplyPayload::RunningState { state_yaml } = reply else {
+            return Err(invalid_argument(
+                "daemon returned an unexpected running state reply",
+            ));
+        };
+        let state: NetworkState =
+            from_yaml(state_yaml.as_bytes()).map_err(|error| {
+                invalid_argument(format!(
+                    "parse running state for wait-online: {error}"
+                ))
+            })?;
+        if config.is_met(&state) {
+            println!("Network is online");
+            return Ok(());
+        }
+        first_check = false;
+
+        let remaining = budget.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(wait_online_timeout(config.timeout_sec));
+        }
+        std::thread::sleep(WAIT_ONLINE_POLL_INTERVAL.min(remaining));
+    }
+}
+
+fn wait_online_request_deadline(
+    remaining: Duration,
+    request_deadline_ms: u64,
+) -> u64 {
+    let remaining_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+    remaining_ms.clamp(1, request_deadline_ms.max(1))
+}
+
+fn wait_online_timeout(timeout_sec: u32) -> Error {
+    Error::new(
+        ErrorCode::Timeout,
+        format!("network did not become online within {timeout_sec} seconds"),
+        Retryability::AfterExternalChange,
+    )
+    .with_context(ErrorContext::default().with_operation("wait_online"))
 }
 
 #[derive(Debug)]
@@ -228,6 +320,7 @@ enum OutputMode {
     WifiScan { yaml: bool },
     WifiControl,
     WifiConnect,
+    WaitOnline,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -289,6 +382,12 @@ fn parse_args(
         matches.subcommand().expect("clap requires a subcommand");
     let command = match name {
         "ping" => Command::Ping,
+        "wait-online" => {
+            output_mode = OutputMode::WaitOnline;
+            Command::ShowConfig {
+                include_secrets: false,
+            }
+        }
         "status" => Command::Status {
             include_secrets: matches.get_flag("secrets"),
             fresh: matches.get_flag("fresh"),
@@ -486,6 +585,11 @@ fn cli() -> clap::Command {
                 .help("Request deadline in milliseconds"),
         )
         .subcommand(clap::Command::new("ping").about("Check daemon connection"))
+        .subcommand(
+            clap::Command::new("wait-online")
+                .visible_alias("w")
+                .about("Wait for the network to reach online state"),
+        )
         .subcommand(
             clap::Command::new("status")
                 .about("Show daemon status")
@@ -1227,6 +1331,7 @@ fn filter_state_with_interfaces(
     NetworkState {
         version: state.version,
         description: state.description.clone(),
+        wait_online: None,
         routes,
         route_rules,
         dns_resolver: None,

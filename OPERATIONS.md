@@ -2,14 +2,17 @@
 
 ## Service
 
-Install only the two release executables and the provided unit:
+Install only the two release executables and the provided units:
 
 ```console
 install -m 0755 zyrid /usr/bin/zyrid
 install -m 0755 zyri /usr/bin/zyri
 install -m 0644 package/zyri.service /etc/systemd/system/zyri.service
+install -m 0644 package/zyri-wait-online.service \
+  /etc/systemd/system/zyri-wait-online.service
 systemctl daemon-reload
 systemctl enable --now zyri.service
+systemctl enable zyri-wait-online.service
 ```
 
 `zyri.service` starts after `systemd-udevd.service` and `network-pre.target`,
@@ -17,6 +20,12 @@ before `network.target`, and deliberately does not depend on
 `systemd-udev-settle.service`. `READY=1` is sent after the control socket,
 feature workers, and initial observed snapshot are installed. A missing
 physical NIC does not block readiness.
+
+`zyri-wait-online.service` is a one-shot unit for
+`network-online.target`. It starts `zyri wait-online`, which reads the saved
+`wait-online` configuration and polls fresh running state until all conditions
+are met. Services that require configured connectivity should order themselves
+after `network-online.target` and pull that target in with `Wants=`.
 
 ## Required Privileges
 

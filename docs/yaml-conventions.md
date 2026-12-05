@@ -15,6 +15,9 @@ Zyri accepts a version 1 document with this shape:
 ```yaml
 version: 1
 description: Optional human-readable description
+wait-online:
+  timeout-sec: 30
+  conditions: [gateway]
 interfaces: []
 routes:
   config: []
@@ -34,6 +37,8 @@ dns-resolver:
   a rule.
 - `dns-resolver.config` describes the resolver file that Zyri owns.
 - `dns-resolver.cache` describes the built-in DNS cache.
+- `wait-online` describes the conditions used by `zyri wait-online` and the
+  packaged `network-online.target` unit.
 
 `routes.running` and `dns-resolver.running` are query-only sections emitted by
 `zyri show`. Desired input should use `config`, not `running`.
@@ -57,6 +62,8 @@ An empty document is a no-op. The merge rules are:
 - `dns-resolver.cache`: an omitted cache keeps the saved cache. Set
   `cache.enabled: false` to disable it.
 - `description`: an omitted description keeps the saved description.
+- `wait-online`: a defined section replaces the saved section. An omitted
+  section keeps the saved `wait-online` settings.
 
 Use `state: absent` to remove an interface, route, or route rule. To stop DNS
 resolver ownership, apply an explicit empty `dns-resolver: {}` object.

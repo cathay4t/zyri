@@ -72,10 +72,17 @@ sudo systemctl enable --now zyri.service
 sudo zyri apply static-host.yml
 ```
 
+Enable boot-time online waiting for `network-online.target`:
+
+```bash
+sudo systemctl enable zyri-wait-online.service
+```
+
 Inspect the result:
 
 ```bash
 zyri ping
+zyri wait-online
 zyri status
 zyri show
 zyri show --all
@@ -91,6 +98,7 @@ state. `zyri show -s` returns the durable saved configuration. See the
 ```bash
 # Daemon and capability discovery
 zyri ping
+zyri wait-online
 zyri status
 zyri status --fresh
 zyri capabilities

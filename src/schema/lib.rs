@@ -15,7 +15,8 @@ pub use zyri::{
     NetworkDnsClient, NetworkDnsDoh, NetworkDnsFallback, NetworkDnsGroup,
     NetworkDnsResolver, NetworkRoute, NetworkRouteRule, NetworkRouteRuleAction,
     NetworkRouteRules, NetworkRouteState, NetworkRouteType, NetworkRoutes,
-    NetworkState, NetworkStateSection, WifiLinkView,
+    NetworkState, NetworkStateSection, WaitOnline, WaitOnlineCondition,
+    WifiLinkView,
     ifaces::{
         AutoConnect, BaseInterface, BondConfig, BondInterface, BondMode,
         BondOptions, BondPort, BridgeConfig, BridgeOptions, BridgePort,

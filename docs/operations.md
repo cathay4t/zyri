@@ -30,6 +30,18 @@ The packaged unit starts `zyrid` after `network-pre.target` and
 the control socket, feature workers, and the initial network observation are
 available. A physical NIC that has not appeared yet does not block readiness.
 
+The optional `zyri-wait-online.service` invokes `zyri wait-online` for
+`network-online.target`:
+
+```bash
+sudo systemctl enable zyri-wait-online.service
+sudo systemctl start zyri-wait-online.service
+systemctl status zyri-wait-online.service
+```
+
+The unit requires `zyri.service` and waits for the saved `wait-online`
+conditions. See [Wait Online](features/wait-online.md) for the YAML settings.
+
 ## Status and capabilities
 
 ```bash

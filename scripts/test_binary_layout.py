@@ -3,7 +3,12 @@
 
 import unittest
 
-from check_binary_layout import ROOT, check_metadata, check_service_unit
+from check_binary_layout import (
+    ROOT,
+    check_metadata,
+    check_service_unit,
+    check_wait_online_unit,
+)
 
 
 def package(name, target_name=None, source=None):
@@ -76,6 +81,27 @@ class ServiceUnitTests(unittest.TestCase):
         ).read_text() + "After=systemd-udev-settle.service\n"
         with self.assertRaises(SystemExit):
             check_service_unit(text)
+
+    def test_wait_online_oneshot_unit_is_accepted(self):
+        settings = check_wait_online_unit()
+        self.assertEqual(settings["ExecStart"], "/usr/bin/zyri wait-online")
+
+    def test_wait_online_unit_must_order_after_zyri(self):
+        text = (
+            ROOT / "package" / "zyri-wait-online.service"
+        ).read_text().replace("After=zyri.service\n", "")
+        with self.assertRaises(SystemExit):
+            check_wait_online_unit(text)
+
+    def test_wait_online_unit_exec_must_use_installed_zyri(self):
+        text = (
+            ROOT / "package" / "zyri-wait-online.service"
+        ).read_text().replace(
+            "ExecStart=/usr/bin/zyri wait-online",
+            "ExecStart=/usr/bin/npt wait-online",
+        )
+        with self.assertRaises(SystemExit):
+            check_wait_online_unit(text)
 
     def test_helper_executable_is_rejected(self):
         text = (

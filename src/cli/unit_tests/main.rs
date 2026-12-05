@@ -9,12 +9,54 @@ use zyri_schema::{NetworkState, from_yaml, network_state_to_yaml};
 use super::{
     DEFAULT_JOB_DEADLINE_MS, OutputMode, ShowQuery, ShowSection, ShowSelection,
     create_edit_file, filter_edit_state, parse_args, parse_duration_value,
+    wait_online_request_deadline, wait_online_timeout,
 };
 
 fn options(arguments: &[&str]) -> super::Options {
     parse_args(arguments.iter().map(OsString::from))
         .expect("parse arguments")
         .expect("command options")
+}
+
+#[test]
+fn wait_online_reads_saved_configuration_before_polling() {
+    let parsed = options(&["wait-online"]);
+    assert_eq!(
+        parsed.command,
+        Command::ShowConfig {
+            include_secrets: false,
+        }
+    );
+    assert_eq!(parsed.output_mode, OutputMode::WaitOnline);
+
+    assert_eq!(
+        options(&["w"]).output_mode,
+        OutputMode::WaitOnline,
+        "wait-online alias must be accepted"
+    );
+}
+
+#[test]
+fn wait_online_deadline_and_timeout_are_bounded() {
+    assert_eq!(
+        wait_online_request_deadline(std::time::Duration::ZERO, 5_000),
+        1
+    );
+    assert_eq!(
+        wait_online_request_deadline(
+            std::time::Duration::from_millis(500),
+            5_000
+        ),
+        500
+    );
+    assert_eq!(
+        wait_online_request_deadline(std::time::Duration::from_secs(10), 5_000),
+        5_000
+    );
+
+    let error = wait_online_timeout(30);
+    assert_eq!(error.code(), zyri::ErrorCode::Timeout);
+    assert_eq!(error.context().operation(), Some("wait_online"));
 }
 
 #[test]

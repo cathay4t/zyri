@@ -14,6 +14,8 @@ single daemon, `zyrid`, and one command-line client, `zyri`.
   handling.
 - Zyri-owned resolver-file replacement with rollback.
 - UDP and TCP DNS caching with group matching and route-path invalidation.
+- `zyri wait-online` and the packaged `zyri-wait-online.service` for
+  `network-online.target`.
 - Durable YAML configuration, transaction journals, and crash recovery.
 - Non-root redacted status queries and root-only mutation.
 

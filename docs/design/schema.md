@@ -2,9 +2,9 @@
 
 ## Status
 
-Implemented for interfaces, routes, route rules, and DNS resolver state.
-Partial applications are merged into the saved configuration and only the
-affected resources are planned.
+Implemented for interfaces, routes, route rules, DNS resolver state, and
+wait-online policy. Partial applications are merged into the saved
+configuration and only the affected resources are planned.
 
 ## Contents
 
@@ -169,6 +169,9 @@ The public document has the established top-level shape:
 ```yaml
 version: 1
 description: Optional human-readable description
+wait-online:
+  timeout-sec: 30
+  conditions: [gateway]
 interfaces: []
 routes:
   config: []
@@ -520,12 +523,9 @@ Completed:
 Remaining:
 
 1. Expand compatibility tests against external nipart/nmstate documents.
-2. Decide whether `wait-online` is accepted in the first compatibility set or
-   rejected explicitly.
 
 ## Open questions
 
-- Should `wait-online` be implemented or rejected as unsupported initially?
 - Should apply reject query-only `running` sections or ignore them?
 - Should multi-file merge stay in the CLI or move to the daemon?
 - Should `zyri show` always emit the full schema, including optional sections

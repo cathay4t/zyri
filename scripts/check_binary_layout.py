@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check that only the zyri and zyrid production binaries are installable."""
+"""Check the production binary layout and packaged systemd units."""
 
 import json
 import os
@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parent.parent
 CARGO = os.environ.get("CARGO", "cargo")
 EXPECTED_BINS = {"zyri", "zyrid"}
 SERVICE_UNIT = ROOT / "package" / "zyri.service"
+WAIT_ONLINE_UNIT = ROOT / "package" / "zyri-wait-online.service"
 
 
 def require(condition, message):
@@ -121,6 +122,51 @@ def check_service_unit(text=None):
     return settings
 
 
+def check_wait_online_unit(text=None):
+    if text is None:
+        text = WAIT_ONLINE_UNIT.read_text()
+    lines = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    settings = {}
+    for line in lines:
+        key, separator, value = line.partition("=")
+        if not separator:
+            continue
+        settings[key] = value
+    require(
+        settings.get("Type") == "oneshot",
+        "zyri-wait-online.service must use Type=oneshot",
+    )
+    require(
+        settings.get("After") == "zyri.service",
+        "zyri-wait-online.service must start after zyri.service",
+    )
+    require(
+        settings.get("Requires") == "zyri.service",
+        "zyri-wait-online.service must require zyri.service",
+    )
+    require(
+        settings.get("Before") == "network-online.target",
+        "zyri-wait-online.service must start before network-online.target",
+    )
+    require(
+        settings.get("ExecStart") == "/usr/bin/zyri wait-online",
+        "zyri-wait-online.service must invoke /usr/bin/zyri wait-online",
+    )
+    require(
+        settings.get("RemainAfterExit") == "yes",
+        "zyri-wait-online.service must remain active after waiting",
+    )
+    require(
+        settings.get("WantedBy") == "network-online.target",
+        "zyri-wait-online.service must be wanted by network-online.target",
+    )
+    return settings
+
+
 def check_targets(data):
     subprocess.run(
         [CARGO, "build", "--workspace", "--bins", "--quiet"],
@@ -167,9 +213,10 @@ def main():
     check_targets(data)
     check_installation()
     check_service_unit()
+    check_wait_online_unit()
     print(
         "binary layout: exactly zyri and zyrid are present and installable; "
-        "service hardening and readiness contract passed"
+        "service units and readiness contracts passed"
     )
 
 

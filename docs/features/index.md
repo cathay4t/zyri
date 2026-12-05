@@ -9,6 +9,8 @@
 - [Wi-Fi](wifi.md): scan, connect, saved profiles, and Wi-Fi properties.
 - [Conditional Activation](conditional-activation.md): carrier, boot, and
   Wi-Fi activation conditions.
+- [Wait Online](wait-online.md): boot-time network readiness and
+  `network-online.target` integration.
 - [MAC Address Identifier](mac-identifier.md): stable profiles selected by NIC
   MAC address.
 - [VLAN](vlan.md): 802.1Q and 802.1ad VLAN interfaces.

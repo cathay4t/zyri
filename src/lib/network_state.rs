@@ -17,9 +17,9 @@ use crate::{
     IpFamily, IpPrefix, Ipv4, Ipv6, LinkId, LoopbackInterface, ObservedAddress,
     ObservedLink, ObservedRoute, ObservedRule, ObservedSnapshot,
     ResolverDesired, Retryability, StaticRoute, StaticRule, UnknownInterface,
-    VirtualLinkConfig, VirtualLinkDesired, WifiAuthType, WifiDesired,
-    WifiLinkState, WifiNetworkConfig, WifiObserved, WifiProfile, WifiSecurity,
-    WifiState,
+    VirtualLinkConfig, VirtualLinkDesired, WaitOnline, WifiAuthType,
+    WifiDesired, WifiLinkState, WifiNetworkConfig, WifiObserved, WifiProfile,
+    WifiSecurity, WifiState,
 };
 
 /// Network-state schema version emitted and accepted by Zyri.
@@ -49,6 +49,12 @@ pub struct NetworkState {
     pub version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(
+        default,
+        rename = "wait-online",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub wait_online: Option<WaitOnline>,
     #[serde(default)]
     pub routes: NetworkRoutes,
     #[serde(
@@ -87,6 +93,7 @@ impl NetworkState {
         Self {
             version: NETWORK_STATE_VERSION,
             description: None,
+            wait_online: None,
             routes: NetworkRoutes {
                 running: None,
                 config: None,
@@ -184,6 +191,7 @@ impl NetworkState {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.interfaces.is_empty()
+            && self.wait_online.is_none()
             && self.routes.config.as_ref().is_none_or(Vec::is_empty)
             && self
                 .route_rules
@@ -201,6 +209,7 @@ impl NetworkState {
     pub fn is_diff_empty(&self) -> bool {
         self.interfaces.is_empty()
             && self.description.is_none()
+            && self.wait_online.is_none()
             && self.routes.config.as_ref().is_none_or(Vec::is_empty)
             && self.routes.running.as_ref().is_none_or(Vec::is_empty)
             && self
@@ -659,6 +668,9 @@ impl NetworkState {
         if self.description != previous.description {
             diff.description = self.description.clone();
         }
+        if self.wait_online != previous.wait_online {
+            diff.wait_online = self.wait_online.clone();
+        }
 
         let mut matched_previous = vec![false; previous.interfaces.len()];
         for interface in self.interfaces.iter() {
@@ -1071,6 +1083,7 @@ impl NetworkState {
         Self {
             version: NETWORK_STATE_VERSION,
             description: None,
+            wait_online: None,
             routes: NetworkRoutes {
                 running: Some(running),
                 config: None,
@@ -1707,6 +1720,9 @@ pub fn merge_network_states(
     }
     if next.description.is_some() {
         base.description = next.description;
+    }
+    if next.wait_online.is_some() {
+        base.wait_online = next.wait_online;
     }
     for interface in next.interfaces {
         if let Some(existing) = base

@@ -18,6 +18,7 @@ mod observed;
 mod resolver;
 mod route_config;
 mod virtual_link;
+mod wait_online;
 mod wifi;
 
 pub mod engine;
@@ -89,6 +90,9 @@ pub use virtual_link::{
     BondMode, BondOptions, BridgeOptions, IpVlanMode, MacsecCkn, MacsecSecret,
     OvsBond, OvsPort, OvsVlan, OvsVlanMode, VirtualLinkConfig,
     VirtualLinkDesired, WireguardPeer, WireguardSecret,
+};
+pub use wait_online::{
+    DEFAULT_WAIT_ONLINE_TIMEOUT_SEC, WaitOnline, WaitOnlineCondition,
 };
 pub use wifi::{
     REDACTED_WIFI_SECRET, WIFI_DEFAULT_ROAM_THRESHOLD_DBM, WifiDesired,

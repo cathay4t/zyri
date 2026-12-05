@@ -1,6 +1,80 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::{NetworkState, from_yaml, merge_network_states, to_yaml};
+use crate::{
+    NetworkState, WaitOnline, WaitOnlineCondition, from_yaml,
+    merge_network_states, to_yaml,
+};
+
+#[test]
+fn wait_online_uses_nipart_defaults_and_round_trips() {
+    let defaults: NetworkState = from_yaml(b"version: 1\nwait-online: {}\n")
+        .expect("parse default wait-online");
+    let wait_online = defaults.wait_online.expect("wait-online");
+    assert_eq!(wait_online.timeout_sec, 30);
+    assert_eq!(wait_online.conditions, [WaitOnlineCondition::Gateway]);
+
+    let state: NetworkState = from_yaml(
+        br#"version: 1
+wait-online:
+  timeout-sec: 45
+  conditions:
+  - gateway4
+  - gateway6
+"#,
+    )
+    .expect("parse wait-online configuration");
+    assert_eq!(
+        state.wait_online,
+        Some(WaitOnline {
+            timeout_sec: 45,
+            conditions: vec![
+                WaitOnlineCondition::Gateway4,
+                WaitOnlineCondition::Gateway6,
+            ],
+        })
+    );
+
+    let encoded = to_yaml(&state).expect("serialize wait-online");
+    assert!(encoded.contains("wait-online:\n"), "{encoded}");
+    assert!(encoded.contains("timeout-sec: 45\n"), "{encoded}");
+    assert!(encoded.contains("- gateway4\n"), "{encoded}");
+    assert!(encoded.contains("- gateway6\n"), "{encoded}");
+}
+
+#[test]
+fn wait_online_is_preserved_or_replaced_by_partial_merge() {
+    let base: NetworkState = from_yaml(
+        br#"version: 1
+wait-online:
+  timeout-sec: 10
+  conditions: [gateway4]
+"#,
+    )
+    .expect("base state");
+    let unrelated: NetworkState =
+        from_yaml(b"version: 1\ninterfaces: []\n").expect("fragment");
+    let merged = merge_network_states(base.clone(), unrelated)
+        .expect("merge unrelated fragment");
+    assert_eq!(merged.wait_online, base.wait_online);
+
+    let replacement: NetworkState = from_yaml(
+        br#"version: 1
+wait-online:
+  timeout-sec: 5
+  conditions: [gateway6]
+"#,
+    )
+    .expect("replacement");
+    let merged =
+        merge_network_states(base, replacement).expect("merge replacement");
+    assert_eq!(
+        merged.wait_online,
+        Some(WaitOnline {
+            timeout_sec: 5,
+            conditions: vec![WaitOnlineCondition::Gateway6],
+        })
+    );
+}
 
 #[test]
 fn flat_nmstate_yaml_round_trips_through_typed_interfaces() {

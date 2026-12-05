@@ -1,0 +1,29 @@
+[Unit]
+Description=Wait for Zyri to configure the network and reach online state
+After=zyri.service
+Requires=zyri.service
+Before=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=60s
+TimeoutStopSec=10s
+ExecStart=/usr/bin/zyri wait-online
+RemainAfterExit=yes
+NoNewPrivileges=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHome=yes
+ProtectHostname=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectSystem=strict
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=network-online.target
