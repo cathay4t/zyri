@@ -183,21 +183,10 @@ async fn execute_with_handle(
         NetworkOperation::CreateVirtualLink(link) => {
             if matches!(link.config, zyri::VirtualLinkConfig::OvsBridge { .. })
             {
-                #[cfg(feature = "ovs")]
-                {
-                    let mut client = crate::ovs::OvsClient::connect(
-                        std::path::Path::new(crate::ovs::DEFAULT_OVSDB_SOCKET),
-                    )?;
-                    return client.create_bridge(link);
-                }
-                #[cfg(not(feature = "ovs"))]
-                {
-                    return Err(Error::new(
-                        ErrorCode::UnsupportedCapability,
-                        "Open vSwitch requires the ovs feature",
-                        Retryability::Never,
-                    ));
-                }
+                let mut client = crate::ovs::OvsClient::connect(
+                    std::path::Path::new(crate::ovs::DEFAULT_OVSDB_SOCKET),
+                )?;
+                return client.create_bridge(link);
             }
             let message = virtual_link_message(handle, link).await?;
             handle
@@ -210,21 +199,10 @@ async fn execute_with_handle(
         NetworkOperation::DeleteVirtualLink(link) => {
             if matches!(link.config, zyri::VirtualLinkConfig::OvsBridge { .. })
             {
-                #[cfg(feature = "ovs")]
-                {
-                    let mut client = crate::ovs::OvsClient::connect(
-                        std::path::Path::new(crate::ovs::DEFAULT_OVSDB_SOCKET),
-                    )?;
-                    return client.delete_bridge(&link.name);
-                }
-                #[cfg(not(feature = "ovs"))]
-                {
-                    return Err(Error::new(
-                        ErrorCode::UnsupportedCapability,
-                        "Open vSwitch requires the ovs feature",
-                        Retryability::Never,
-                    ));
-                }
+                let mut client = crate::ovs::OvsClient::connect(
+                    std::path::Path::new(crate::ovs::DEFAULT_OVSDB_SOCKET),
+                )?;
+                return client.delete_bridge(&link.name);
             }
             let index = match link_index_by_name(handle, &link.name).await {
                 Ok(index) => index,
@@ -257,19 +235,7 @@ async fn execute_with_handle(
                 .map_err(netlink_error)
         }
         NetworkOperation::SetWireguard { link, config } => {
-            #[cfg(feature = "virtual-l3")]
-            {
-                set_wireguard(handle, link, config).await
-            }
-            #[cfg(not(feature = "virtual-l3"))]
-            {
-                let _ = (link, config);
-                Err(Error::new(
-                    ErrorCode::UnsupportedCapability,
-                    "WireGuard requires the virtual-l3 feature",
-                    Retryability::Never,
-                ))
-            }
+            set_wireguard(handle, link, config).await
         }
         NetworkOperation::AddRule(rule) => {
             let message = rule_message(rule);
@@ -456,7 +422,6 @@ async fn link_index_by_name(
     }
 }
 
-#[cfg(feature = "virtual-l3")]
 async fn set_wireguard(
     handle: &rtnetlink::Handle,
     link: &zyri::LinkId,
@@ -530,7 +495,6 @@ async fn set_wireguard(
     })
 }
 
-#[cfg(feature = "virtual-l3")]
 async fn link_name(
     handle: &rtnetlink::Handle,
     ifindex: u32,
@@ -566,7 +530,6 @@ async fn link_name(
     }
 }
 
-#[cfg(feature = "virtual-l3")]
 fn io_error(error: impl std::fmt::Display) -> std::io::Error {
     std::io::Error::other(error.to_string())
 }

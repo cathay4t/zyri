@@ -11,45 +11,23 @@ publish = false
 name = "zyri_netconf"
 path = "lib.rs"
 
-[features]
-default = []
-core-network = [
-  "dep:futures-channel",
-  "dep:futures-util",
-  "dep:libc",
-  "dep:mozim",
-  "dep:nix",
-  "dep:nl-udev",
-  "dep:rtnetlink",
-  "dep:socket2",
-  "dep:tokio",
-  "dep:udev",
-]
-virtual-l2 = ["core-network"]
-virtual-l3 = ["virtual-l2", "dep:nl-wireguard"]
-wifi = ["dep:shuli-wifi", "dep:tokio"]
-dns-cache = ["dep:libc", "dep:rmsd_yaml", "dep:serde", "dep:socket2"]
-ovs = ["dep:serde", "dep:serde_json"]
-macsec = ["dep:shuli-wired", "dep:tokio"]
-ipsec = []
-
 [dependencies]
-futures-channel = { workspace = true, optional = true }
-futures-util = { workspace = true, optional = true }
-libc = { workspace = true, optional = true }
-nl-udev = { workspace = true, optional = true }
-nl-wireguard = { workspace = true, optional = true }
-mozim = { workspace = true, optional = true }
-nix = { workspace = true, optional = true }
-rmsd_yaml = { workspace = true, optional = true }
-rtnetlink = { workspace = true, optional = true }
-serde = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
-shuli-wifi = { workspace = true, optional = true }
-shuli-wired = { workspace = true, optional = true }
-socket2 = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true }
-udev = { workspace = true, optional = true }
+futures-channel.workspace = true
+futures-util.workspace = true
+libc.workspace = true
+nl-udev.workspace = true
+nl-wireguard.workspace = true
+mozim.workspace = true
+nix.workspace = true
+rmsd_yaml.workspace = true
+rtnetlink.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+shuli-wifi.workspace = true
+shuli-wired.workspace = true
+socket2.workspace = true
+tokio.workspace = true
+udev.workspace = true
 zyri.workspace = true
 zyri-ipc.workspace = true
 

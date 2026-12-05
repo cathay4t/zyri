@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-#[cfg(feature = "core-network")]
-use std::collections::BTreeMap;
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -15,10 +14,9 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "core-network")]
-use zyri::{DhcpLease4, DhcpLease6};
 use zyri::{
-    Error, ErrorCause, ErrorCode, ErrorContext, NetworkState, Retryability,
+    DhcpLease4, DhcpLease6, Error, ErrorCause, ErrorCode, ErrorContext,
+    NetworkState, Retryability,
 };
 use zyri_ipc::{
     NetworkState as NipartNetworkState, PersistenceSource, PersistenceState,
@@ -36,11 +34,8 @@ const APPLIED_LAST_GOOD_SECRETS_FILE: &str = "applied.last-good.secrets.yml";
 
 type AppliedFileBackup = Vec<(PathBuf, Option<Vec<u8>>)>;
 const SECRET_DIRECTORY: &str = "secrets";
-#[cfg(feature = "core-network")]
 const DHCP_LEASES_FILE: &str = "dhcp4-leases.yml";
-#[cfg(feature = "core-network")]
 const DHCP6_LEASES_FILE: &str = "dhcp6-leases.yml";
-#[cfg(feature = "core-network")]
 const PENDING_DIRECTORY: &str = "pending";
 const QUARANTINE_DIRECTORY: &str = "quarantine";
 const SECRET_BYTES: usize = 32;
@@ -62,7 +57,6 @@ pub(crate) struct LoadedConfiguration {
 }
 
 impl LoadedConfiguration {
-    #[cfg_attr(not(feature = "core-network"), allow(dead_code))]
     pub(crate) fn new(revision: u64, desired: NetworkState) -> Self {
         Self {
             revision,
@@ -88,7 +82,6 @@ struct SecretSnapshot {
     control_plane_secret: String,
 }
 
-#[cfg(feature = "core-network")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DhcpLeaseSnapshot {
@@ -96,7 +89,6 @@ struct DhcpLeaseSnapshot {
     leases: Vec<DhcpLease4>,
 }
 
-#[cfg(feature = "core-network")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Dhcp6LeaseSnapshot {
@@ -105,7 +97,6 @@ struct Dhcp6LeaseSnapshot {
 }
 
 /// One network transaction that has not yet completed durable commit.
-#[cfg(feature = "core-network")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PendingTransaction {
     pub id: u64,
@@ -114,7 +105,6 @@ pub(crate) struct PendingTransaction {
     path: PathBuf,
 }
 
-#[cfg(feature = "core-network")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PendingTransactionSnapshot {
@@ -131,7 +121,6 @@ pub(crate) struct PersistenceStore {
     policy: RestorePolicy,
     secret: Mutex<Option<String>>,
     status: Mutex<PersistenceStatus>,
-    #[cfg(feature = "core-network")]
     pending_paths: Mutex<BTreeMap<u64, PathBuf>>,
 }
 
@@ -170,7 +159,6 @@ impl PersistenceStore {
             prepare_config_directory(config_directory)?;
         }
         prepare_state_directory(&directory.join(SECRET_DIRECTORY))?;
-        #[cfg(feature = "core-network")]
         prepare_state_directory(&directory.join(PENDING_DIRECTORY))?;
         let mut status = base_status(&directory, policy);
         status.quarantined_files = existing_quarantines(&directory)?;
@@ -180,7 +168,6 @@ impl PersistenceStore {
             policy,
             secret: Mutex::new(None),
             status: Mutex::new(status),
-            #[cfg(feature = "core-network")]
             pending_paths: Mutex::new(BTreeMap::new()),
         });
         let loaded = store.load()?;
@@ -196,7 +183,6 @@ impl PersistenceStore {
     /// Writes the current and last-known-good snapshots before returning
     /// success. The caller must only update in-memory committed state after
     /// this function succeeds.
-    #[cfg_attr(not(feature = "core-network"), allow(dead_code))]
     pub(crate) fn commit(
         &self,
         previous: Option<&LoadedConfiguration>,
@@ -413,7 +399,6 @@ impl PersistenceStore {
     }
 
     /// Persists transaction intent before any kernel mutation.
-    #[cfg(feature = "core-network")]
     pub(crate) fn begin_transaction(
         &self,
         id: u64,
@@ -445,7 +430,6 @@ impl PersistenceStore {
     }
 
     /// Removes transaction intent after commit or successful compensation.
-    #[cfg(feature = "core-network")]
     pub(crate) fn finish_transaction(&self, id: u64) -> Result<(), Error> {
         let path = self
             .pending_paths
@@ -457,7 +441,6 @@ impl PersistenceStore {
     }
 
     /// Removes one recovered transaction after compensation.
-    #[cfg(feature = "core-network")]
     pub(crate) fn finish_recovered_transaction(
         &self,
         transaction: &PendingTransaction,
@@ -465,7 +448,6 @@ impl PersistenceStore {
         self.finish_transaction_path(&transaction.path)
     }
 
-    #[cfg(feature = "core-network")]
     fn finish_transaction_path(&self, path: &Path) -> Result<(), Error> {
         match fs::remove_file(path) {
             Ok(()) => {}
@@ -481,7 +463,6 @@ impl PersistenceStore {
     }
 
     /// Returns valid pending transactions and quarantines invalid journals.
-    #[cfg(feature = "core-network")]
     pub(crate) fn pending_transactions(
         &self,
     ) -> Result<Vec<PendingTransaction>, Error> {
@@ -549,7 +530,6 @@ impl PersistenceStore {
     }
 
     /// Returns the configured startup recovery policy.
-    #[cfg(feature = "core-network")]
     pub(crate) fn policy(&self) -> RestorePolicy {
         self.policy
     }
@@ -574,7 +554,6 @@ impl PersistenceStore {
     }
 
     /// Loads saved DHCPv4 leases, quarantining an invalid snapshot.
-    #[cfg(feature = "core-network")]
     pub(crate) fn load_dhcp4_leases(&self) -> Result<Vec<DhcpLease4>, Error> {
         let path = self.directory.join(DHCP_LEASES_FILE);
         match fs::symlink_metadata(&path) {
@@ -605,7 +584,6 @@ impl PersistenceStore {
     }
 
     /// Atomically replaces the persisted DHCPv4 lease set.
-    #[cfg(feature = "core-network")]
     pub(crate) fn commit_dhcp4_leases(
         &self,
         leases: &[DhcpLease4],
@@ -624,7 +602,6 @@ impl PersistenceStore {
     }
 
     /// Loads saved DHCPv6 leases, quarantining an invalid snapshot.
-    #[cfg(feature = "core-network")]
     pub(crate) fn load_dhcp6_leases(&self) -> Result<Vec<DhcpLease6>, Error> {
         let path = self.directory.join(DHCP6_LEASES_FILE);
         match fs::symlink_metadata(&path) {
@@ -655,7 +632,6 @@ impl PersistenceStore {
     }
 
     /// Atomically replaces the persisted DHCPv6 lease set.
-    #[cfg(feature = "core-network")]
     pub(crate) fn commit_dhcp6_leases(
         &self,
         leases: &[DhcpLease6],
@@ -1001,14 +977,12 @@ impl PersistenceStore {
         }
     }
 
-    #[cfg(feature = "core-network")]
     fn pending_path(&self, id: u64) -> PathBuf {
         self.directory
             .join(PENDING_DIRECTORY)
             .join(format!("transaction-{id}.yml"))
     }
 
-    #[cfg(feature = "core-network")]
     fn unique_pending_path(&self, id: u64) -> PathBuf {
         let base = self.pending_path(id);
         if fs::symlink_metadata(&base).is_err() {
@@ -1515,7 +1489,6 @@ fn validate_snapshots(
     configuration.desired.validate()
 }
 
-#[cfg(feature = "core-network")]
 fn validate_pending_transaction(
     pending: PendingTransactionSnapshot,
 ) -> Result<PendingTransaction, Error> {
@@ -1539,7 +1512,6 @@ fn validate_pending_transaction(
     })
 }
 
-#[cfg(feature = "core-network")]
 fn validate_dhcp_lease_snapshot(
     snapshot: DhcpLeaseSnapshot,
 ) -> Result<Vec<DhcpLease4>, Error> {
@@ -1553,7 +1525,6 @@ fn validate_dhcp_lease_snapshot(
     Ok(snapshot.leases)
 }
 
-#[cfg(feature = "core-network")]
 fn validate_dhcp_leases(leases: &[DhcpLease4]) -> Result<(), Error> {
     if leases.len() > 128 {
         return Err(state_error(
@@ -1573,7 +1544,6 @@ fn validate_dhcp_leases(leases: &[DhcpLease4]) -> Result<(), Error> {
     Ok(())
 }
 
-#[cfg(feature = "core-network")]
 fn validate_dhcp6_lease_snapshot(
     snapshot: Dhcp6LeaseSnapshot,
 ) -> Result<Vec<DhcpLease6>, Error> {
@@ -1587,7 +1557,6 @@ fn validate_dhcp6_lease_snapshot(
     Ok(snapshot.leases)
 }
 
-#[cfg(feature = "core-network")]
 fn validate_dhcp6_leases(leases: &[DhcpLease6]) -> Result<(), Error> {
     if leases.len() > 128 {
         return Err(state_error(

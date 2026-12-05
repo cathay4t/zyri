@@ -4,22 +4,21 @@ SOAK_SECONDS ?= 60
 FORMAT_PACKAGES = $(addprefix --package ,\
   zyri zyri-ipc zyri-netconf zyri-cli zyri-daemon)
 
-.PHONY: check fmt lint unit-test integ-test feature-matrix \
-  binary-layout dependencies deny benchmark soak packaging
+.PHONY: check fmt lint unit-test integ-test binary-layout dependencies deny \
+  benchmark soak packaging
 
-check: fmt lint unit-test integ-test feature-matrix binary-layout dependencies deny
+check: fmt lint unit-test integ-test binary-layout dependencies deny
 
 fmt:
 	$(CARGO) fmt $(FORMAT_PACKAGES) -- --check
 	$(CARGO) fmt --manifest-path integ_tests/Cargo.toml -- --check
 
 lint:
-	$(CARGO) clippy --workspace --all-targets --all-features -- -D warnings
-	$(CARGO) clippy --package zyri-daemon --no-default-features -- -D warnings
+	$(CARGO) clippy --workspace --all-targets -- -D warnings
 	$(CARGO) clippy --manifest-path integ_tests/Cargo.toml --all-targets -- -D warnings
 
 unit-test:
-	$(CARGO) test --workspace --all-targets --all-features
+	$(CARGO) test --workspace --all-targets
 
 integ-test:
 	$(CARGO) build --workspace --bins
@@ -27,9 +26,6 @@ integ-test:
 	  ZYRI_ZYRI_BIN=$(CURDIR)/target/debug/zyri \
 	  ZYRI_ZYRID_BIN=$(CURDIR)/target/debug/zyrid \
 	  $(CARGO) test -- --include-ignored --test-threads=1
-
-feature-matrix:
-	$(PYTHON) scripts/check_feature_matrix.py
 
 binary-layout:
 	$(PYTHON) scripts/check_binary_layout.py
@@ -39,7 +35,7 @@ dependencies:
 	$(PYTHON) scripts/check_dependencies.py
 
 deny:
-	$(CARGO) deny --all-features check bans licenses sources
+	$(CARGO) deny check bans licenses sources
 
 benchmark:
 	$(PYTHON) scripts/benchmark.py

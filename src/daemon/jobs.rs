@@ -26,21 +26,18 @@ pub const CONTROL_JOB_STAGES: &[&str] = &[
 ];
 
 /// Stages reported by a network apply transaction.
-#[cfg(feature = "core-network")]
 pub const APPLY_JOB_STAGES: &[&str] = &[
     "queued", "prepare", "execute", "verify", "rollback", "finalize",
     "complete",
 ];
 
 /// Stages reported by one interactive Wi-Fi connect transaction.
-#[cfg(all(feature = "core-network", feature = "wifi"))]
 pub const WIFI_CONNECT_JOB_STAGES: &[&str] = &[
     "queued", "prepare", "execute", "verify", "connect", "rollback",
     "finalize", "complete",
 ];
 
 /// Stages reported by one DHCPv4 lifecycle job.
-#[cfg(feature = "core-network")]
 pub const DHCP4_JOB_STAGES: &[&str] = &[
     "queued", "prepare", "discover", "request", "restore", "execute", "verify",
     "persist", "finalize", "complete",
@@ -492,7 +489,6 @@ impl JobManager {
     ///
     /// Cancellation marks a job terminal immediately; this method closes the
     /// additional gap before shutdown cleanup can safely reuse its resources.
-    #[cfg(feature = "core-network")]
     pub(crate) fn wait_worker(
         &self,
         id: JobId,
@@ -616,14 +612,12 @@ pub struct JobContext {
 impl JobContext {
     /// Returns the job identifier.
     #[must_use]
-    #[cfg_attr(not(feature = "core-network"), allow(dead_code))]
     pub const fn id(&self) -> JobId {
         self.id
     }
 
     /// Returns the absolute job deadline.
     #[must_use]
-    #[cfg_attr(not(feature = "core-network"), allow(dead_code))]
     pub const fn deadline(&self) -> Instant {
         self.deadline
     }
@@ -660,7 +654,6 @@ impl JobContext {
 
     /// Returns whether cancellation was requested.
     #[must_use]
-    #[cfg_attr(not(feature = "core-network"), allow(dead_code))]
     pub fn is_cancelled(&self) -> bool {
         self.cancel.load(Ordering::Acquire)
             || self.shared.shutting_down.load(Ordering::Acquire)

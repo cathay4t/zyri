@@ -9,14 +9,12 @@ use std::{
     },
 };
 
-#[cfg(feature = "core-network")]
 use zyri::{
-    Dhcp4Config, Dhcp4Route, DhcpLease4, InterfaceKind, InterfaceProfile,
-    IpPrefix, LinkId, LinkIncarnation, LinkSelector, LinkUdevState,
-    NETWORK_STATE_VERSION, NetworkNamespaceId, ObservedLink, ObservedSnapshot,
-    UdevState,
+    Dhcp4Config, Dhcp4Route, DhcpLease4, ErrorCode, InterfaceKind,
+    InterfaceProfile, IpPrefix, LinkId, LinkIncarnation, LinkSelector,
+    LinkUdevState, NETWORK_STATE_VERSION, NetworkNamespaceId, NetworkState,
+    ObservedLink, ObservedSnapshot, UdevState,
 };
-use zyri::{ErrorCode, NetworkState};
 
 use crate::{
     configuration::ConfigurationService,
@@ -86,21 +84,6 @@ fn invalid_configuration_is_rejected_before_job_creation() {
     fs::remove_dir_all(path).expect("remove state directory");
 }
 
-#[cfg(not(feature = "core-network"))]
-#[test]
-fn apply_is_unsupported_without_core_network() {
-    let observation = Arc::new(ObservationService::start().expect("observer"));
-    let (persistence, path) = persistence();
-    let service = configuration(observation, persistence);
-    let manager = Arc::new(JobManager::new(JobManagerConfig::default()));
-    let error = service
-        .start_apply(&manager, NetworkState::empty(), 2_000)
-        .expect_err("unsupported");
-    assert_eq!(error.code(), ErrorCode::UnsupportedCapability);
-    fs::remove_dir_all(path).expect("remove state directory");
-}
-
-#[cfg(feature = "core-network")]
 #[test]
 fn carrier_activation_commit_does_not_rewrite_saved_configuration() {
     let observation = Arc::new(ObservationService::start().expect("observer"));
@@ -119,7 +102,6 @@ fn carrier_activation_commit_does_not_rewrite_saved_configuration() {
     fs::remove_dir_all(path).expect("remove state directory");
 }
 
-#[cfg(feature = "core-network")]
 #[test]
 fn stale_link_incarnation_is_rejected_before_mutation() {
     use zyri::engine::{NetworkOperation, TransactionAdapter};
@@ -153,7 +135,6 @@ fn stale_link_incarnation_is_rejected_before_mutation() {
     assert_eq!(error.code(), ErrorCode::Conflict);
 }
 
-#[cfg(feature = "core-network")]
 #[test]
 fn absent_and_udev_pending_profiles_are_visible_without_jobs() {
     let sequence = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -273,7 +254,6 @@ fn absent_and_udev_pending_profiles_are_visible_without_jobs() {
     fs::remove_dir_all(path).expect("remove state directory");
 }
 
-#[cfg(feature = "core-network")]
 #[test]
 fn shutdown_releases_persistence_for_an_active_saved_lease() {
     use std::net::{IpAddr, Ipv4Addr};
@@ -386,7 +366,6 @@ fn shutdown_releases_persistence_for_an_active_saved_lease() {
     fs::remove_dir_all(path).expect("remove state directory");
 }
 
-#[cfg(feature = "core-network")]
 #[test]
 fn missing_dhcp_lease_resources_request_replan() {
     use std::net::{IpAddr, Ipv4Addr};
@@ -512,7 +491,6 @@ fn missing_dhcp_lease_resources_request_replan() {
     ));
 }
 
-#[cfg(feature = "core-network")]
 #[test]
 fn saved_lease_restore_matches_durable_identity_and_ignores_expiry() {
     use std::net::{IpAddr, Ipv4Addr};
@@ -585,7 +563,6 @@ fn saved_lease_restore_matches_durable_identity_and_ignores_expiry() {
     );
 }
 
-#[cfg(all(feature = "wifi", feature = "core-network"))]
 #[test]
 fn wifi_connect_builds_a_valid_persisted_profile() {
     use zyri::{ObservationCounts, WifiPhyObservation, WifiSecurity};

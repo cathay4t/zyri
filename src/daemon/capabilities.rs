@@ -1,22 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Build-time feature and runtime capability reporting.
+//! Runtime capability reporting.
 
 use std::collections::BTreeSet;
 
 use zyri::{
     Error, ErrorCode, ErrorContext, InterfaceKind, NetworkState, Retryability,
 };
-use zyri_ipc::BuildProfile;
-
-/// A supported runtime interface type and the feature that provides it.
+/// A supported runtime interface type and the capability group that provides
+/// it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InterfaceCapability {
     pub name: &'static str,
     pub feature: &'static str,
 }
 
-/// Interface capabilities available in a build with the supplied features.
+/// Interface capabilities available for the supplied capability groups.
 #[must_use]
 pub fn interface_capabilities(features: &[String]) -> Vec<InterfaceCapability> {
     if !features.iter().any(|feature| feature == "core-network") {
@@ -97,50 +96,7 @@ pub fn interface_capabilities(features: &[String]) -> Vec<InterfaceCapability> {
     capabilities
 }
 
-/// Stable build profiles that are exercised by the feature matrix.
-#[must_use]
-pub fn build_profiles() -> Vec<BuildProfile> {
-    [
-        ("embedded-minimal", &[][..]),
-        ("embedded-wifi", &["core-network", "wifi"][..]),
-        ("embedded-router", &["core-network", "dns-cache"][..]),
-        ("laptop", &["core-network", "wifi", "dns-cache"][..]),
-        (
-            "server",
-            &[
-                "core-network",
-                "virtual-l2",
-                "virtual-l3",
-                "wifi",
-                "dns-cache",
-            ][..],
-        ),
-        (
-            "full",
-            &[
-                "core-network",
-                "virtual-l2",
-                "virtual-l3",
-                "wifi",
-                "dns-cache",
-                "ovs",
-                "macsec",
-                "ipsec",
-            ][..],
-        ),
-    ]
-    .into_iter()
-    .map(|(name, features)| BuildProfile {
-        name: name.to_owned(),
-        features: features
-            .iter()
-            .map(|feature| (*feature).to_owned())
-            .collect(),
-    })
-    .collect()
-}
-
-/// Commands exposed by one daemon build and authorization role.
+/// Commands exposed for the supplied capability groups and authorization role.
 #[must_use]
 pub fn command_capabilities(
     features: &[String],
@@ -172,10 +128,10 @@ pub fn command_capabilities(
     commands
 }
 
-/// Validates that a desired state only requests capabilities in this build.
+/// Validates that a desired state only requests enabled capability groups.
 ///
-/// This check runs before a job is created, so a disabled feature cannot
-/// allocate worker state or mutate the kernel.
+/// This check runs before a job is created, so an unavailable capability
+/// cannot allocate worker state or mutate the kernel.
 pub fn validate_configuration(
     desired: &NetworkState,
     features: &[String],
@@ -197,7 +153,7 @@ pub fn validate_configuration(
         require(
             "core-network",
             "network interfaces, routes, and rules require the core-network \
-             feature",
+             capability",
             None,
         )?;
     }
@@ -207,7 +163,7 @@ pub fn validate_configuration(
                 require(
                     "core-network",
                     "static network interfaces require the core-network \
-                     feature",
+                     capability",
                     Some(&profile.id),
                 )?;
             }
@@ -215,12 +171,12 @@ pub fn validate_configuration(
                 require(
                     "core-network",
                     "Wi-Fi layer-3 configuration requires the core-network \
-                     feature",
+                     capability",
                     Some(&profile.id),
                 )?;
                 require(
                     "wifi",
-                    "Wi-Fi configuration requires the wifi feature",
+                    "Wi-Fi configuration requires the wifi capability",
                     Some(&profile.id),
                 )?;
             }
@@ -230,7 +186,7 @@ pub fn validate_configuration(
             | InterfaceKind::Bond => {
                 require(
                     "virtual-l2",
-                    "virtual L2 interfaces require the virtual-l2 feature",
+                    "virtual L2 interfaces require the virtual-l2 capability",
                     Some(&profile.id),
                 )?;
             }
@@ -242,21 +198,21 @@ pub fn validate_configuration(
                 require(
                     "virtual-l3",
                     "virtual L3 and tunnel interfaces require the virtual-l3 \
-                     feature",
+                     capability",
                     Some(&profile.id),
                 )?;
             }
             InterfaceKind::OvsBridge => {
                 require(
                     "ovs",
-                    "Open vSwitch bridges require the ovs feature",
+                    "Open vSwitch bridges require the ovs capability",
                     Some(&profile.id),
                 )?;
             }
             InterfaceKind::Macsec => {
                 require(
                     "macsec",
-                    "MACsec interfaces require the macsec feature",
+                    "MACsec interfaces require the macsec capability",
                     Some(&profile.id),
                 )?;
             }
@@ -265,28 +221,28 @@ pub fn validate_configuration(
     if !desired.virtual_links.is_empty() {
         require(
             "virtual-l2",
-            "virtual links require the virtual-l2 feature",
+            "virtual links require the virtual-l2 capability",
             None,
         )?;
     }
     if !desired.wifi.is_empty() {
         require(
             "wifi",
-            "Wi-Fi configuration requires the wifi feature",
+            "Wi-Fi configuration requires the wifi capability",
             None,
         )?;
     }
     if desired.resolver.is_some() {
         require(
             "dns-cache",
-            "resolver-file ownership requires the dns-cache feature",
+            "resolver-file ownership requires the dns-cache capability",
             None,
         )?;
     }
     if desired.cache.is_some() {
         require(
             "dns-cache",
-            "DNS cache configuration requires the dns-cache feature",
+            "DNS cache configuration requires the dns-cache capability",
             None,
         )?;
     }

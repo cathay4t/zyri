@@ -5,8 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from check_dependencies import (
-    DEFAULT_DAEMON_FEATURES,
-    EMBEDDED_DAEMON_FEATURES,
+    DAEMON_REQUIRED_PACKAGES,
     check_architecture,
     check_duplicate_majors,
     forbidden_cli_packages,
@@ -53,10 +52,7 @@ class ArchitecturePolicyTests(unittest.TestCase):
         return {(name, "1.0.0") for name in names}
 
     def daemon_packages(self):
-        return self.packages(DEFAULT_DAEMON_FEATURES)
-
-    def embedded_packages(self):
-        return self.packages(EMBEDDED_DAEMON_FEATURES)
+        return self.packages(DAEMON_REQUIRED_PACKAGES)
 
     def test_forbidden_cli_transitives_are_rejected(self):
         packages = self.packages(
@@ -74,42 +70,20 @@ class ArchitecturePolicyTests(unittest.TestCase):
             ["rtnetlink", "shuli-wifi", "tokio", "zyri-netconf"],
         )
         with self.assertRaises(SystemExit):
-            check_architecture(
-                packages,
-                self.daemon_packages(),
-                self.embedded_packages(),
-            )
+            check_architecture(packages, self.daemon_packages())
 
-    def test_missing_default_daemon_feature_is_rejected(self):
+    def test_missing_daemon_dependency_is_rejected(self):
         daemon = self.daemon_packages() - {("zyri-netconf", "1.0.0")}
 
         with self.assertRaises(SystemExit):
-            check_architecture(
-                self.packages({"zyri"}),
-                daemon,
-                self.embedded_packages(),
-            )
-
-    def test_missing_embedded_dependency_is_rejected(self):
-        embedded = self.embedded_packages() - {("zyri-netconf", "1.0.0")}
-
-        with self.assertRaises(SystemExit):
-            check_architecture(
-                self.packages({"zyri"}),
-                self.daemon_packages(),
-                embedded,
-            )
+            check_architecture(self.packages({"zyri"}), daemon)
 
     def test_unexpected_cli_dependency_is_rejected(self):
         packages = self.packages({"zyri", "unreviewed-crate"})
 
         self.assertEqual(unexpected_cli_packages(packages), ["unreviewed-crate"])
         with self.assertRaises(SystemExit):
-            check_architecture(
-                packages,
-                self.daemon_packages(),
-                self.embedded_packages(),
-            )
+            check_architecture(packages, self.daemon_packages())
 
     def test_m02_json_runtime_stack_is_allowlisted(self):
         packages = self.packages(
@@ -124,11 +98,7 @@ class ArchitecturePolicyTests(unittest.TestCase):
         )
 
         self.assertEqual(unexpected_cli_packages(packages), [])
-        check_architecture(
-            packages,
-            self.daemon_packages(),
-            self.embedded_packages(),
-        )
+        check_architecture(packages, self.daemon_packages())
 
     def test_production_graph_includes_build_dependencies(self):
         with patch(

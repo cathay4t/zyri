@@ -26,11 +26,10 @@ use zyri_ipc::{
     read_frame_with_deadline_and_cancel, write_frame_with_deadline_and_cancel,
 };
 
-#[cfg(feature = "core-network")]
-use crate::event::{EventReceiver, EventSender, ReconcileEvent, channel};
 use crate::{
     access::{PeerIdentity, authorize, peer_identity},
     configuration::ConfigurationService,
+    event::{EventReceiver, EventSender, ReconcileEvent, channel},
     jobs::{JobManager, JobManagerConfig},
     observation::ObservationService,
     persistence::PersistenceStore,
@@ -102,9 +101,7 @@ pub struct Daemon {
     config: DaemonConfig,
     listener: UnixListener,
     manager: Arc<JobManager>,
-    #[cfg(feature = "core-network")]
     events: Option<EventReceiver>,
-    #[cfg(feature = "core-network")]
     event_tx: EventSender,
     observation: Arc<ObservationService>,
     configuration: Arc<ConfigurationService>,
@@ -131,14 +128,12 @@ impl Daemon {
                 "control socket path must be absolute",
             ));
         }
-        #[cfg(feature = "core-network")]
         let (event_tx, event_rx) = channel();
         let manager = Arc::new(JobManager::try_new(JobManagerConfig {
             worker_count: config.job_workers,
             queue_capacity: config.job_queue_capacity,
             event_capacity: config.event_capacity,
         })?);
-        #[cfg(feature = "core-network")]
         manager.set_change(zyri::ChangeNotify::new({
             let event_tx = event_tx.clone();
             move |generation| {
@@ -151,7 +146,6 @@ impl Daemon {
                 config.config_directory.clone(),
                 config.restore_policy,
             )?;
-        #[cfg(feature = "core-network")]
         let observation = Arc::new(ObservationService::start_with_change(
             zyri::ChangeNotify::new({
                 let event_tx = event_tx.clone();
@@ -160,17 +154,12 @@ impl Daemon {
                 }
             }),
         )?);
-        #[cfg(not(feature = "core-network"))]
-        let observation = Arc::new(ObservationService::start()?);
-        #[cfg(feature = "core-network")]
         let wifi_change = zyri::ChangeNotify::new({
             let event_tx = event_tx.clone();
             move |generation| {
                 event_tx.notify(ReconcileEvent::WifiNetworkChanged(generation));
             }
         });
-        #[cfg(not(feature = "core-network"))]
-        let wifi_change = zyri::ChangeNotify::default();
         let configuration = Arc::new(ConfigurationService::new_with_change(
             Arc::clone(&observation),
             persistence,
@@ -180,9 +169,7 @@ impl Daemon {
             wifi_change,
         ));
         configuration.validate_capabilities()?;
-        #[cfg(feature = "core-network")]
         configuration.recover_pending_transactions()?;
-        #[cfg(feature = "core-network")]
         configuration.load_dhcp4_leases()?;
         prepare_parent(&config.socket_path)?;
         remove_stale_socket(&config.socket_path)?;
@@ -248,9 +235,7 @@ impl Daemon {
             config,
             listener,
             manager,
-            #[cfg(feature = "core-network")]
             events: Some(event_rx),
-            #[cfg(feature = "core-network")]
             event_tx,
             observation,
             configuration,
@@ -281,10 +266,6 @@ impl Daemon {
     }
 
     /// Runs the blocking foreground lifecycle until the stop flag is set.
-    #[cfg_attr(
-        not(feature = "core-network"),
-        allow(unused_mut, reason = "event ingress is core-only")
-    )]
     pub fn run(mut self) -> Result<(), Error> {
         let features = self.features.join(",");
         crate::logging::event(
@@ -298,7 +279,6 @@ impl Daemon {
                 ),
             ],
         );
-        #[cfg(feature = "core-network")]
         if let Some((mut snapshot, _)) = self.observation.cached() {
             let _ = self.configuration.reconcile_wifi(&snapshot);
             self.configuration.overlay_wifi(&mut snapshot);
@@ -306,12 +286,10 @@ impl Daemon {
                 .configuration
                 .reconcile_boot_activation(&self.manager, &snapshot);
         }
-        #[cfg(feature = "core-network")]
         let events = self
             .events
             .take()
             .expect("event ingress is owned by the daemon");
-        #[cfg(feature = "core-network")]
         let reconciler = self.configuration.start_reconciler(
             Arc::clone(&self.manager),
             events,
@@ -385,13 +363,9 @@ impl Daemon {
         for client in clients {
             let _ = client.join();
         }
-        #[cfg(feature = "core-network")]
         self.event_tx.notify(ReconcileEvent::Shutdown);
-        #[cfg(feature = "core-network")]
         let _ = reconciler.join();
-        #[cfg(feature = "core-network")]
         self.configuration.shutdown_dhcp4(&self.manager)?;
-        #[cfg(feature = "core-network")]
         self.configuration.shutdown_ipv6(&self.manager)?;
         self.configuration.shutdown_wifi();
         self.configuration.shutdown_macsec();
@@ -695,7 +669,6 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
                     policy.features,
                     policy.privileged,
                 ),
-                build_profiles: crate::capabilities::build_profiles(),
             },
         }),
         Command::Jobs => Ok(ReplyPayload::Jobs {
@@ -821,96 +794,78 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
             hidden_ssids,
             dump,
         } => {
-            #[cfg(feature = "wifi")]
-            {
-                if !dump && !configuration.wifi_enabled() {
-                    return Reply::error(
-                        request_id,
-                        Error::new(
-                            ErrorCode::Conflict,
-                            "WIFI is off",
-                            Retryability::AfterExternalChange,
-                        ),
-                    );
-                }
-                let mut observed = match observation.cached() {
-                    Some((snapshot, _)) => snapshot,
-                    None => {
-                        let remaining = request_deadline
-                            .saturating_duration_since(Instant::now());
-                        match observation.fresh(remaining) {
-                            Ok((snapshot, _)) => snapshot,
-                            Err(error) => {
-                                return Reply::error(request_id, error);
-                            }
-                        }
-                    }
-                };
-                configuration.overlay_wifi(&mut observed);
-                let wifi = configuration.wifi_status(Some(&observed));
-                let available = observed
-                    .links
-                    .iter()
-                    .filter(|link| link.wifi_phy.is_some())
-                    .map(|link| link.name.clone())
-                    .collect::<Vec<_>>();
-                if let Some(interface) = interface.as_deref()
-                    && !available.iter().any(|name| name == interface)
-                {
-                    return Reply::error(
-                        request_id,
-                        invalid_request(format!(
-                            "Wi-Fi interface {interface:?} is not present"
-                        )),
-                    );
-                }
-                let interfaces = interface.as_ref().map_or_else(
-                    || available.clone(),
-                    |name| vec![name.clone()],
+            if !dump && !configuration.wifi_enabled() {
+                return Reply::error(
+                    request_id,
+                    Error::new(
+                        ErrorCode::Conflict,
+                        "WIFI is off",
+                        Retryability::AfterExternalChange,
+                    ),
                 );
-                let mut hidden = hidden_ssids;
-                if !dump {
-                    for link in &wifi.links {
-                        if let Some(observed) = &link.observed
-                            && !hidden.contains(&observed.ssid)
-                        {
-                            hidden.push(observed.ssid.clone());
+            }
+            let mut observed = match observation.cached() {
+                Some((snapshot, _)) => snapshot,
+                None => {
+                    let remaining = request_deadline
+                        .saturating_duration_since(Instant::now());
+                    match observation.fresh(remaining) {
+                        Ok((snapshot, _)) => snapshot,
+                        Err(error) => {
+                            return Reply::error(request_id, error);
                         }
                     }
                 }
-                let results = match zyri_netconf::wifi::scan(
-                    &interfaces,
-                    &hidden,
-                    dump,
-                ) {
+            };
+            configuration.overlay_wifi(&mut observed);
+            let wifi = configuration.wifi_status(Some(&observed));
+            let available = observed
+                .links
+                .iter()
+                .filter(|link| link.wifi_phy.is_some())
+                .map(|link| link.name.clone())
+                .collect::<Vec<_>>();
+            if let Some(interface) = interface.as_deref()
+                && !available.iter().any(|name| name == interface)
+            {
+                return Reply::error(
+                    request_id,
+                    invalid_request(format!(
+                        "Wi-Fi interface {interface:?} is not present"
+                    )),
+                );
+            }
+            let interfaces = interface
+                .as_ref()
+                .map_or_else(|| available.clone(), |name| vec![name.clone()]);
+            let mut hidden = hidden_ssids;
+            if !dump {
+                for link in &wifi.links {
+                    if let Some(observed) = &link.observed
+                        && !hidden.contains(&observed.ssid)
+                    {
+                        hidden.push(observed.ssid.clone());
+                    }
+                }
+            }
+            let results =
+                match zyri_netconf::wifi::scan(&interfaces, &hidden, dump) {
                     Ok(results) => results,
                     Err(error) => return Reply::error(request_id, error),
                 };
-                let mut active_ssids = wifi
-                    .links
-                    .iter()
-                    .filter_map(|link| {
-                        link.observed
-                            .as_ref()
-                            .map(|observed| observed.ssid.clone())
-                    })
-                    .collect::<Vec<_>>();
-                active_ssids.sort();
-                active_ssids.dedup();
-                Ok(ReplyPayload::WifiScan {
-                    results,
-                    active_ssids,
+            let mut active_ssids = wifi
+                .links
+                .iter()
+                .filter_map(|link| {
+                    link.observed.as_ref().map(|observed| observed.ssid.clone())
                 })
-            }
-            #[cfg(not(feature = "wifi"))]
-            {
-                let _ = (interface, hidden_ssids, dump);
-                Err(Error::new(
-                    ErrorCode::UnsupportedCapability,
-                    "Wi-Fi scan requires the wifi feature",
-                    Retryability::Never,
-                ))
-            }
+                .collect::<Vec<_>>();
+            active_ssids.sort();
+            active_ssids.dedup();
+            Ok(ReplyPayload::WifiScan {
+                results,
+                active_ssids,
+            })
         }
         Command::WifiControl { enabled } => {
             let mut observed = match observation.cached() {

@@ -1,122 +1,75 @@
 // SPDX-License-Identifier: Apache-2.0
 
-#[cfg(all(feature = "core-network", feature = "dns-cache"))]
-use std::collections::HashMap;
-#[cfg(all(
-    feature = "macsec",
-    not(feature = "core-network"),
-    not(feature = "dns-cache")
-))]
-use std::sync::Mutex;
-#[cfg(all(feature = "dns-cache", not(feature = "core-network")))]
-use std::{collections::BTreeMap, sync::Mutex};
-#[cfg(feature = "core-network")]
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     net::{IpAddr, Ipv6Addr},
+    path::{Path, PathBuf},
     sync::{
-        Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
         mpsc::RecvTimeoutError,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use std::{
-    path::{Path, PathBuf},
-    sync::{Arc, RwLock},
-};
 
-#[cfg(feature = "dns-cache")]
-use zyri::DnsCacheDesired;
-#[cfg(feature = "core-network")]
-use zyri::ErrorCause;
-#[cfg(all(feature = "dns-cache", not(feature = "core-network")))]
-use zyri::LinkSelector;
-#[cfg(feature = "core-network")]
-use zyri::engine::{
-    ActivationTracker, Ipv6KernelState, MergedNetworkState, NetworkOperation,
-    Plan, ResourceLeaseKey, ResourceLeaseManager, SimpleHooks,
-    TransactionAdapter, TransactionHooks, classify_profile, dhcp4_network_key,
-    dhcp4_session_identity, dhcp6_iaid, dhcp6_kernel_state,
-    dhcp6_onlink_prefixes, dhcp6_session_identity, execute_plan, plan_apply,
-    plan_boot_rules, plan_carrier_activation, plan_controller_phase,
-    plan_dhcp4_lease, plan_ipv6_kernel_state, plan_profile_restore,
-    plan_virtual_link_phase, plan_wireguard_phase, ra_kernel_state,
-    ra_session_identity, resolve_profile,
-};
 use zyri::{
-    ChangeNotify, DnsCacheStatus, Error, ErrorCode, NetworkState,
+    ChangeNotify, Dhcp4Config, Dhcp6Mode, DhcpLease4, DhcpLease6,
+    DnsCacheDesired, DnsCacheStatus, Error, ErrorCause, ErrorCode,
+    ErrorContext, InterfaceKind, InterfaceProfile, IpFamily, LinkId,
+    LinkSelector, LinkUdevState, MAIN_ROUTE_TABLE, NetworkState, ObservedLink,
     ObservedSnapshot, ResolverFacts, ResolverStatus, Retryability,
+    RouterAdvertisementFacts, UdevState, WIFI_DEFAULT_ROAM_THRESHOLD_DBM,
+    WifiDesired, WifiProfile, WifiSecurity,
+    engine::{
+        ActivationTracker, Ipv6KernelState, MergedNetworkState,
+        NetworkOperation, Plan, ResourceLeaseKey, ResourceLeaseManager,
+        SimpleHooks, TransactionAdapter, TransactionHooks, classify_profile,
+        dhcp4_network_key, dhcp4_session_identity, dhcp6_iaid,
+        dhcp6_kernel_state, dhcp6_onlink_prefixes, dhcp6_session_identity,
+        execute_plan, plan_apply, plan_boot_rules, plan_carrier_activation,
+        plan_controller_phase, plan_dhcp4_lease, plan_ipv6_kernel_state,
+        plan_profile_restore, plan_virtual_link_phase, plan_wireguard_phase,
+        ra_kernel_state, ra_session_identity, resolve_profile,
+    },
 };
-#[cfg(all(feature = "wifi", feature = "core-network"))]
-use zyri::{
-    Dhcp4Config, WIFI_DEFAULT_ROAM_THRESHOLD_DBM, WifiDesired, WifiProfile,
-    WifiSecurity,
-};
-#[cfg(feature = "core-network")]
-use zyri::{
-    Dhcp6Mode, DhcpLease4, DhcpLease6, ErrorContext, InterfaceKind,
-    InterfaceProfile, IpFamily, LinkId, LinkSelector, LinkUdevState,
-    MAIN_ROUTE_TABLE, ObservedLink, RouterAdvertisementFacts, UdevState,
-};
-#[cfg(feature = "core-network")]
 use zyri_ipc::{
     BootActivationState, BootActivationStatus, Dhcp4SessionState,
-    Dhcp6SessionState, JobId, RaSessionState,
+    Dhcp6SessionState, Ipv6Status, JobDetails, JobId, PersistenceStatus,
+    RaSessionState,
 };
-use zyri_ipc::{Ipv6Status, JobDetails, PersistenceStatus};
-#[cfg(feature = "dns-cache")]
-use zyri_netconf::dns::{DnsServer, ResolverFile, ResolverSnapshot};
-#[cfg(all(feature = "macsec", feature = "core-network"))]
-use zyri_netconf::macsec::MacsecInterfaceConfig;
-#[cfg(feature = "macsec")]
-use zyri_netconf::macsec::MacsecService;
+use zyri_netconf::{
+    dns::{DnsServer, ResolverFile, ResolverSnapshot},
+    macsec::{MacsecInterfaceConfig, MacsecService},
+};
 
-#[cfg(feature = "core-network")]
-use crate::dhcp::{
-    Dhcp4JobKind, Dhcp4JobRequest, Dhcp4Runtime, retry_delay_ms,
-};
-#[cfg(feature = "core-network")]
-use crate::event::{EventReceiver, ReconcileEvent};
-#[cfg(feature = "core-network")]
-use crate::ipv6::{
-    Ipv6JobKind, Ipv6JobRequest, Ipv6Runtime, ManagedDhcp6Session,
-    ipv6_retry_delay_ms,
-};
-#[cfg(all(feature = "wifi", feature = "core-network"))]
-use crate::jobs::WIFI_CONNECT_JOB_STAGES;
-#[cfg(feature = "core-network")]
-use crate::jobs::{APPLY_JOB_STAGES, DHCP4_JOB_STAGES, JobContext};
-#[cfg(feature = "core-network")]
-use crate::persistence::PendingTransaction;
-#[cfg(all(feature = "wifi", feature = "core-network"))]
-use crate::wifi::WifiManager;
 use crate::{
-    jobs::JobManager,
+    dhcp::{Dhcp4JobKind, Dhcp4JobRequest, Dhcp4Runtime, retry_delay_ms},
+    event::{EventReceiver, ReconcileEvent},
+    ipv6::{
+        Ipv6JobKind, Ipv6JobRequest, Ipv6Runtime, ManagedDhcp6Session,
+        ipv6_retry_delay_ms,
+    },
+    jobs::{
+        APPLY_JOB_STAGES, DHCP4_JOB_STAGES, JobContext, JobManager,
+        WIFI_CONNECT_JOB_STAGES,
+    },
     observation::ObservationService,
-    persistence::{LoadedConfiguration, PersistenceStore},
+    persistence::{LoadedConfiguration, PendingTransaction, PersistenceStore},
+    wifi::WifiManager,
 };
 
-#[cfg(feature = "core-network")]
 const RECOVERY_AUDIT_INTERVAL: Duration = Duration::from_secs(64);
-#[cfg(feature = "core-network")]
 const MIN_RECONCILE_DELAY: Duration = Duration::from_millis(10);
 const LARGE_CONFIGURATION_INTERFACE_WARNING: usize = 1000;
-#[cfg(feature = "core-network")]
 const BOOT_JOB_DEADLINE_MS: u64 = 30_000;
-#[cfg(feature = "core-network")]
 const DHCP4_JOB_DEADLINE_MS: u64 = 20_000;
-#[cfg(feature = "core-network")]
 const IPV6_RA_JOB_DEADLINE_MS: u64 = 20_000;
-#[cfg(feature = "core-network")]
 const DHCP6_JOB_DEADLINE_MS: u64 = 20_000;
-#[cfg(feature = "core-network")]
 const IPV6_RA_JOB_STAGES: &[&str] = &[
     "queued", "prepare", "solicit", "execute", "verify", "dad", "persist",
     "finalize", "complete",
 ];
-#[cfg(feature = "core-network")]
 const DHCP6_JOB_STAGES: &[&str] = &[
     "queued", "prepare", "discover", "request", "restore", "execute", "verify",
     "dad", "persist", "finalize", "complete",
@@ -128,7 +81,6 @@ struct CommittedState {
     desired: Option<NetworkState>,
 }
 
-#[cfg(feature = "core-network")]
 #[derive(Debug, Default)]
 struct BootRuntime {
     statuses: Vec<BootActivationStatus>,
@@ -140,7 +92,6 @@ struct BootRuntime {
     explicitly_applied_revision: Option<u64>,
 }
 
-#[cfg(feature = "core-network")]
 #[derive(Debug, Clone)]
 struct BootResourceMetadata {
     lease: ResourceLeaseKey,
@@ -150,7 +101,6 @@ struct BootResourceMetadata {
     carrier_ready: bool,
 }
 
-#[cfg(feature = "dns-cache")]
 #[derive(Default)]
 struct DnsRuntime {
     server: Option<DnsServer>,
@@ -158,20 +108,16 @@ struct DnsRuntime {
     error: Option<Error>,
 }
 
-#[cfg(feature = "dns-cache")]
-#[cfg_attr(not(feature = "core-network"), allow(dead_code))]
 struct DnsRollback {
     changed: bool,
     old_config: Option<DnsCacheDesired>,
     old_profiles: BTreeMap<String, LinkSelector>,
 }
 
-#[cfg(feature = "dns-cache")]
 struct CacheEnvironment {
     profiles: RwLock<BTreeMap<String, LinkSelector>>,
 }
 
-#[cfg(feature = "dns-cache")]
 impl CacheEnvironment {
     fn new(desired: Option<&NetworkState>) -> Self {
         let environment = Self {
@@ -216,7 +162,6 @@ impl CacheEnvironment {
     }
 }
 
-#[cfg(feature = "dns-cache")]
 impl zyri_netconf::dns::DnsEnvironment for CacheEnvironment {
     fn resolve_interface(
         &self,
@@ -248,7 +193,6 @@ impl zyri_netconf::dns::DnsEnvironment for CacheEnvironment {
         mark: Option<u32>,
         observed: Option<&ObservedSnapshot>,
     ) -> Result<zyri_netconf::dns::RoutePath, Error> {
-        #[cfg(feature = "core-network")]
         {
             let mut links = HashMap::new();
             let mut ifindex = None;
@@ -273,55 +217,31 @@ impl zyri_netconf::dns::DnsEnvironment for CacheEnvironment {
                 address, ifindex, mark, &links,
             )
         }
-        #[cfg(not(feature = "core-network"))]
-        {
-            let _ = (interface, mark, observed);
-            Ok(zyri_netconf::dns::RoutePath::Unreachable {
-                family: zyri::IpFamily::of(address),
-                reason: "core-network feature is disabled".to_owned(),
-            })
-        }
     }
 }
 
 /// Durable committed desired state and network transaction coordinator.
 pub(crate) struct ConfigurationService {
     state: RwLock<CommittedState>,
-    #[cfg(feature = "core-network")]
     commit_lock: Mutex<()>,
     /// Prevents the reconciler from observing the old committed state while
     /// an apply is still building the new one. MACsec workers must survive
     /// the whole transaction.
-    #[cfg(feature = "core-network")]
     apply_gate: Mutex<()>,
-    #[cfg(feature = "core-network")]
     observation: Arc<ObservationService>,
     persistence: Arc<PersistenceStore>,
-    #[cfg(feature = "core-network")]
     leases: ResourceLeaseManager,
-    #[cfg(feature = "core-network")]
     activation: Mutex<ActivationTracker>,
-    #[cfg(feature = "core-network")]
     executor: zyri_netconf::linux::NetworkExecutor,
-    #[cfg(feature = "core-network")]
     boot: Mutex<BootRuntime>,
-    #[cfg(feature = "core-network")]
     dhcp: Mutex<Dhcp4Runtime>,
-    #[cfg(feature = "core-network")]
     ipv6: Mutex<Ipv6Runtime>,
-    #[cfg(all(feature = "wifi", feature = "core-network"))]
     wifi: Mutex<WifiManager>,
-    #[cfg(feature = "macsec")]
     macsec: Mutex<MacsecService>,
-    #[cfg(feature = "dns-cache")]
     resolver: ResolverFile,
-    #[cfg(feature = "dns-cache")]
     resolver_lock: Mutex<()>,
-    #[cfg(feature = "dns-cache")]
     resolver_error: Mutex<Option<Error>>,
-    #[cfg(feature = "dns-cache")]
     dns_environment: Arc<CacheEnvironment>,
-    #[cfg(feature = "dns-cache")]
     dns: Mutex<DnsRuntime>,
 }
 
@@ -353,13 +273,6 @@ impl ConfigurationService {
         state_directory: &Path,
         wifi_change: ChangeNotify,
     ) -> Self {
-        #[cfg(not(feature = "dns-cache"))]
-        let _ = (resolver_path, state_directory);
-        #[cfg(not(feature = "core-network"))]
-        let _ = observation;
-        #[cfg(not(all(feature = "wifi", feature = "core-network")))]
-        let _ = wifi_change;
-        #[cfg(feature = "dns-cache")]
         let initial_desired =
             loaded.as_ref().map(|loaded| loaded.desired.clone());
         let state = loaded.map_or_else(CommittedState::default, |loaded| {
@@ -370,43 +283,27 @@ impl ConfigurationService {
         });
         Self {
             state: RwLock::new(state),
-            #[cfg(feature = "core-network")]
             commit_lock: Mutex::new(()),
-            #[cfg(feature = "core-network")]
             apply_gate: Mutex::new(()),
-            #[cfg(feature = "core-network")]
             observation,
             persistence,
-            #[cfg(feature = "core-network")]
             leases: ResourceLeaseManager::new(),
-            #[cfg(feature = "core-network")]
             activation: Mutex::new(ActivationTracker::new()),
-            #[cfg(feature = "core-network")]
             executor: zyri_netconf::linux::NetworkExecutor::new(),
-            #[cfg(feature = "core-network")]
             boot: Mutex::new(BootRuntime::default()),
-            #[cfg(feature = "core-network")]
             dhcp: Mutex::new(Dhcp4Runtime::default()),
-            #[cfg(feature = "core-network")]
             ipv6: Mutex::new(Ipv6Runtime::default()),
-            #[cfg(all(feature = "wifi", feature = "core-network"))]
             wifi: Mutex::new(WifiManager::new(wifi_change)),
-            #[cfg(feature = "macsec")]
             macsec: Mutex::new(
                 MacsecService::start(Vec::new())
                     .expect("empty MACsec service starts without workers"),
             ),
-            #[cfg(feature = "dns-cache")]
             resolver: ResolverFile::new(resolver_path, state_directory),
-            #[cfg(feature = "dns-cache")]
             resolver_lock: Mutex::new(()),
-            #[cfg(feature = "dns-cache")]
             resolver_error: Mutex::new(None),
-            #[cfg(feature = "dns-cache")]
             dns_environment: Arc::new(CacheEnvironment::new(
                 initial_desired.as_ref(),
             )),
-            #[cfg(feature = "dns-cache")]
             dns: Mutex::new(DnsRuntime::default()),
         }
     }
@@ -456,7 +353,6 @@ impl ConfigurationService {
     /// Returns non-secret durable-state health and latest boot status.
     pub(crate) fn persistence_status(&self) -> PersistenceStatus {
         let status = self.persistence.status();
-        #[cfg(feature = "core-network")]
         {
             let mut status = status;
             let boot = self
@@ -488,10 +384,6 @@ impl ConfigurationService {
             }
             status
         }
-        #[cfg(not(feature = "core-network"))]
-        {
-            status
-        }
     }
 
     /// Returns the persisted root-only secret sentinel.
@@ -500,13 +392,6 @@ impl ConfigurationService {
     }
 
     /// Starts the configured DNS cache and writes the initial resolver file.
-    #[cfg(not(feature = "dns-cache"))]
-    pub(crate) fn initialize_dns_cache(&self) -> Result<(), Error> {
-        Ok(())
-    }
-
-    /// Starts the configured DNS cache and writes the initial resolver file.
-    #[cfg(feature = "dns-cache")]
     pub(crate) fn initialize_dns_cache(&self) -> Result<(), Error> {
         let (_, desired) = self.show();
         let observed = self.cached_observation();
@@ -516,7 +401,6 @@ impl ConfigurationService {
     }
 
     /// Returns the current non-secret resolver-file status.
-    #[cfg(feature = "dns-cache")]
     pub(crate) fn resolver_status(&self) -> ResolverStatus {
         ResolverStatus {
             managed: self.resolver.is_managed(),
@@ -529,14 +413,7 @@ impl ConfigurationService {
         }
     }
 
-    /// Returns non-secret resolver-file status.
-    #[cfg(not(feature = "dns-cache"))]
-    pub(crate) fn resolver_status(&self) -> ResolverStatus {
-        ResolverStatus::default()
-    }
-
     /// Returns current Open vSwitch bridge and port status.
-    #[cfg(feature = "ovs")]
     pub(crate) fn ovs_status(&self) -> zyri_ipc::OvsStatus {
         match zyri_netconf::ovs::OvsClient::connect(std::path::Path::new(
             zyri_netconf::ovs::DEFAULT_OVSDB_SOCKET,
@@ -573,14 +450,7 @@ impl ConfigurationService {
         }
     }
 
-    /// Returns empty OVS status when the feature is disabled.
-    #[cfg(not(feature = "ovs"))]
-    pub(crate) fn ovs_status(&self) -> zyri_ipc::OvsStatus {
-        zyri_ipc::OvsStatus::default()
-    }
-
     /// Returns the current non-secret DNS cache status.
-    #[cfg(feature = "dns-cache")]
     pub(crate) fn dns_status(&self) -> DnsCacheStatus {
         let (_, desired) = self.show();
         let configured =
@@ -603,14 +473,7 @@ impl ConfigurationService {
         }
     }
 
-    /// Returns the current non-secret DNS cache status.
-    #[cfg(not(feature = "dns-cache"))]
-    pub(crate) fn dns_status(&self) -> DnsCacheStatus {
-        DnsCacheStatus::default()
-    }
-
     /// Reads the effective resolver file for the running-state query.
-    #[cfg(feature = "dns-cache")]
     pub(crate) fn running_dns_resolver(
         &self,
     ) -> Option<zyri_ipc::NetworkDnsClient> {
@@ -618,27 +481,10 @@ impl ConfigurationService {
         parse_running_dns_resolver(&content)
     }
 
-    /// Returns no resolver section when resolver support is not compiled in.
-    #[cfg(not(feature = "dns-cache"))]
-    pub(crate) fn running_dns_resolver(
-        &self,
-    ) -> Option<zyri_ipc::NetworkDnsClient> {
-        None
-    }
-
-    #[cfg(feature = "dns-cache")]
     fn cached_observation(&self) -> Option<ObservedSnapshot> {
-        #[cfg(feature = "core-network")]
-        {
-            self.observation.cached().map(|(snapshot, _)| snapshot)
-        }
-        #[cfg(not(feature = "core-network"))]
-        {
-            None
-        }
+        self.observation.cached().map(|(snapshot, _)| snapshot)
     }
 
-    #[cfg(feature = "dns-cache")]
     fn prepare_dns(
         &self,
         desired: Option<&NetworkState>,
@@ -713,7 +559,6 @@ impl ConfigurationService {
         })
     }
 
-    #[cfg(all(feature = "dns-cache", feature = "core-network"))]
     fn rollback_dns(&self, rollback: DnsRollback) {
         if !rollback.changed {
             return;
@@ -748,7 +593,6 @@ impl ConfigurationService {
     }
 
     /// Reconciles DNS group paths against a new observed snapshot.
-    #[cfg(all(feature = "dns-cache", feature = "core-network"))]
     pub(crate) fn reconcile_dns(&self, snapshot: &ObservedSnapshot) {
         let dns = self
             .dns
@@ -759,12 +603,7 @@ impl ConfigurationService {
         }
     }
 
-    /// Reconciles DNS group paths against a new observed snapshot.
-    #[cfg(all(not(feature = "dns-cache"), feature = "core-network"))]
-    pub(crate) fn reconcile_dns(&self, _snapshot: &ObservedSnapshot) {}
-
     /// Rewrites or restores the resolver file from current facts.
-    #[cfg(feature = "dns-cache")]
     pub(crate) fn reconcile_resolver(&self) -> Result<(), Error> {
         let result = self.reconcile_resolver_inner();
         let mut error = self
@@ -778,13 +617,6 @@ impl ConfigurationService {
         result
     }
 
-    /// Rewrites or restores the resolver file from current facts.
-    #[cfg(all(not(feature = "dns-cache"), feature = "core-network"))]
-    pub(crate) fn reconcile_resolver(&self) -> Result<(), Error> {
-        Ok(())
-    }
-
-    #[cfg(feature = "dns-cache")]
     fn reconcile_resolver_inner(&self) -> Result<(), Error> {
         let _resolver = self
             .resolver_lock
@@ -820,7 +652,6 @@ impl ConfigurationService {
         Ok(())
     }
 
-    #[cfg(all(feature = "dns-cache", feature = "core-network"))]
     fn write_resolver_file(&self, desired: &NetworkState) -> Result<(), Error> {
         let Some(resolver) = desired.resolver.as_ref() else {
             if self.resolver.is_managed() || self.resolver.has_saved_original()
@@ -844,7 +675,6 @@ impl ConfigurationService {
         Ok(())
     }
 
-    #[cfg(feature = "dns-cache")]
     fn dns_resolver_bind_addresses(&self) -> Vec<std::net::IpAddr> {
         self.dns
             .lock()
@@ -856,7 +686,6 @@ impl ConfigurationService {
     }
 
     /// Stops the DNS cache during daemon shutdown.
-    #[cfg(feature = "dns-cache")]
     pub(crate) fn shutdown_dns(&self) {
         let mut dns = self
             .dns
@@ -868,12 +697,7 @@ impl ConfigurationService {
         dns.config = None;
     }
 
-    /// Stops the DNS cache during daemon shutdown.
-    #[cfg(not(feature = "dns-cache"))]
-    pub(crate) fn shutdown_dns(&self) {}
-
     /// Restores the pre-takeover resolver file during daemon shutdown.
-    #[cfg(feature = "dns-cache")]
     pub(crate) fn shutdown_resolver(&self) -> Result<(), Error> {
         let _resolver = self
             .resolver_lock
@@ -882,12 +706,6 @@ impl ConfigurationService {
         if self.resolver.is_managed() || self.resolver.has_saved_original() {
             self.resolver.restore()?;
         }
-        Ok(())
-    }
-
-    /// Restores the pre-takeover resolver file during daemon shutdown.
-    #[cfg(not(feature = "dns-cache"))]
-    pub(crate) fn shutdown_resolver(&self) -> Result<(), Error> {
         Ok(())
     }
 
@@ -911,45 +729,13 @@ impl ConfigurationService {
             &configuration,
             &crate::enabled_features(),
         )?;
-        #[cfg(not(feature = "dns-cache"))]
-        if configuration.resolver.is_some() || configuration.cache.is_some() {
-            return Err(Error::new(
-                ErrorCode::UnsupportedCapability,
-                "DNS resolver or cache configuration requires the dns-cache \
-                 feature",
-                Retryability::Never,
-            ));
-        }
-        #[cfg(not(feature = "wifi"))]
-        if !configuration.wifi.is_empty() {
-            return Err(Error::new(
-                ErrorCode::UnsupportedCapability,
-                "Wi-Fi configuration requires the wifi feature",
-                Retryability::Never,
-            ));
-        }
-        #[cfg(not(feature = "core-network"))]
-        {
-            let _ = (manager, job_deadline_ms);
-            Err(Error::new(
-                ErrorCode::UnsupportedCapability,
-                "network apply requires the core-network feature",
-                Retryability::Never,
-            ))
-        }
-        #[cfg(feature = "core-network")]
-        {
-            let service = Arc::clone(self);
-            manager.start_job(
-                job_deadline_ms,
-                APPLY_JOB_STAGES,
-                move |context| service.apply(context, &configuration),
-            )
-        }
+        let service = Arc::clone(self);
+        manager.start_job(job_deadline_ms, APPLY_JOB_STAGES, move |context| {
+            service.apply(context, &configuration)
+        })
     }
 
     /// Starts the daemon reconciliation thread.
-    #[cfg(feature = "core-network")]
     pub(crate) fn start_reconciler(
         self: &Arc<Self>,
         manager: Arc<JobManager>,
@@ -998,7 +784,6 @@ impl ConfigurationService {
             })
     }
 
-    #[cfg(feature = "core-network")]
     fn next_reconcile_timeout(&self) -> Duration {
         let now = Instant::now();
         let now_unix_ms = unix_time_ms();
@@ -1110,7 +895,6 @@ impl ConfigurationService {
         next.saturating_duration_since(now).max(MIN_RECONCILE_DELAY)
     }
 
-    #[cfg(feature = "core-network")]
     fn apply(
         self: &Arc<Self>,
         context: &JobContext,
@@ -1239,7 +1023,6 @@ impl ConfigurationService {
                 }
             };
         }
-        #[cfg(feature = "macsec")]
         if desired
             .virtual_links
             .iter()
@@ -1288,7 +1071,6 @@ impl ConfigurationService {
                 return Err(with_job(error, context.id()));
             }
         };
-        #[cfg(feature = "dns-cache")]
         let dns_rollback = match self
             .prepare_dns(Some(desired), Some(&observed))
         {
@@ -1317,7 +1099,6 @@ impl ConfigurationService {
         {
             result = Err(error);
         }
-        #[cfg(feature = "dns-cache")]
         if result.is_err() {
             self.rollback_dns(dns_rollback);
         }
@@ -1352,7 +1133,6 @@ impl ConfigurationService {
         result
     }
 
-    #[cfg(feature = "core-network")]
     fn execute_aux_plan(
         &self,
         context: &JobContext,
@@ -1372,7 +1152,6 @@ impl ConfigurationService {
         .map(|_| ())
     }
 
-    #[cfg(all(feature = "macsec", feature = "core-network"))]
     fn fresh_macsec(
         &self,
         context: &JobContext,
@@ -1418,7 +1197,6 @@ impl ConfigurationService {
         }
     }
 
-    #[cfg(feature = "core-network")]
     fn reobserve_after_link_change(
         &self,
         context: &JobContext,
@@ -1429,7 +1207,6 @@ impl ConfigurationService {
         Ok(snapshot)
     }
 
-    #[cfg(feature = "core-network")]
     fn compensate_plans(
         &self,
         context: &JobContext,
@@ -1469,7 +1246,6 @@ impl ConfigurationService {
         }
     }
 
-    #[cfg(feature = "core-network")]
     fn commit_apply(
         &self,
         base_revision: u64,
@@ -1500,12 +1276,10 @@ impl ConfigurationService {
                 return Ok(());
             }
         }
-        #[cfg(feature = "dns-cache")]
         let _resolver = self
             .resolver_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        #[cfg(feature = "dns-cache")]
         self.write_resolver_file(desired)?;
         let mut state = self
             .state
@@ -1540,7 +1314,6 @@ impl ConfigurationService {
         state.revision = revision;
         state.desired = Some(desired.clone());
         drop(state);
-        #[cfg(feature = "dns-cache")]
         self.dns_environment.set_profiles(desired);
         let _ = self.persistence.finish_transaction(transaction_id);
         let mut boot = self
@@ -1558,7 +1331,6 @@ impl ConfigurationService {
         Ok(())
     }
 
-    #[cfg(feature = "core-network")]
     fn fresh(&self, deadline: Instant) -> Result<ObservedSnapshot, Error> {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -1574,7 +1346,6 @@ impl ConfigurationService {
     }
 
     /// Reconciles MACsec workers with the committed desired state.
-    #[cfg(all(feature = "macsec", feature = "core-network"))]
     pub(crate) fn reconcile_macsec(
         &self,
         snapshot: &ObservedSnapshot,
@@ -1595,7 +1366,6 @@ impl ConfigurationService {
     }
 
     /// Reconciles MACsec workers with an explicit desired state.
-    #[cfg(all(feature = "macsec", feature = "core-network"))]
     fn sync_macsec(
         &self,
         desired: &NetworkState,
@@ -1608,17 +1378,7 @@ impl ConfigurationService {
             .configure(configs)
     }
 
-    /// No-op when MACsec support is disabled.
-    #[cfg(all(not(feature = "macsec"), feature = "core-network"))]
-    pub(crate) fn reconcile_macsec(
-        &self,
-        _snapshot: &ObservedSnapshot,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-
     /// Returns non-secret MACsec worker status.
-    #[cfg(feature = "macsec")]
     pub(crate) fn macsec_status(&self) -> zyri_ipc::MacsecStatus {
         let mut links = self
             .macsec
@@ -1637,14 +1397,7 @@ impl ConfigurationService {
         zyri_ipc::MacsecStatus { links }
     }
 
-    /// Returns empty MACsec status when the feature is disabled.
-    #[cfg(not(feature = "macsec"))]
-    pub(crate) fn macsec_status(&self) -> zyri_ipc::MacsecStatus {
-        zyri_ipc::MacsecStatus::default()
-    }
-
     /// Stops all MACsec workers.
-    #[cfg(feature = "macsec")]
     pub(crate) fn shutdown_macsec(&self) {
         self.macsec
             .lock()
@@ -1652,11 +1405,6 @@ impl ConfigurationService {
             .shutdown();
     }
 
-    /// No-op when MACsec support is disabled.
-    #[cfg(not(feature = "macsec"))]
-    pub(crate) fn shutdown_macsec(&self) {}
-
-    #[cfg(all(feature = "wifi", feature = "core-network"))]
     pub(crate) fn reconcile_wifi(
         &self,
         snapshot: &ObservedSnapshot,
@@ -1676,7 +1424,6 @@ impl ConfigurationService {
             .reconcile(&desired, snapshot)
     }
 
-    #[cfg(all(feature = "wifi", feature = "core-network"))]
     pub(crate) fn overlay_wifi(&self, snapshot: &mut ObservedSnapshot) {
         self.wifi
             .lock()
@@ -1684,7 +1431,6 @@ impl ConfigurationService {
             .overlay(snapshot);
     }
 
-    #[cfg(all(feature = "wifi", feature = "core-network"))]
     pub(crate) fn wifi_status(
         &self,
         snapshot: Option<&ObservedSnapshot>,
@@ -1705,7 +1451,6 @@ impl ConfigurationService {
     }
 
     /// Enables or disables all Wi-Fi activity without changing saved state.
-    #[cfg(all(feature = "wifi", feature = "core-network"))]
     pub(crate) fn wifi_control(
         &self,
         enabled: bool,
@@ -1720,7 +1465,6 @@ impl ConfigurationService {
     }
 
     /// Returns whether global Wi-Fi activity is enabled.
-    #[cfg(all(feature = "wifi", feature = "core-network"))]
     pub(crate) fn wifi_enabled(&self) -> bool {
         self.wifi
             .lock()
@@ -1728,30 +1472,8 @@ impl ConfigurationService {
             .is_enabled()
     }
 
-    /// Returns false when Wi-Fi support is not compiled in.
-    #[cfg(not(all(feature = "wifi", feature = "core-network")))]
-    #[allow(dead_code)]
-    pub(crate) fn wifi_enabled(&self) -> bool {
-        false
-    }
-
-    /// Returns an unsupported error when Wi-Fi support is not compiled in.
-    #[cfg(not(all(feature = "wifi", feature = "core-network")))]
-    pub(crate) fn wifi_control(
-        &self,
-        _enabled: bool,
-        _snapshot: &ObservedSnapshot,
-    ) -> Result<(), Error> {
-        Err(Error::new(
-            ErrorCode::UnsupportedCapability,
-            "Wi-Fi control requires the wifi and core-network features",
-            Retryability::Never,
-        ))
-    }
-
     /// Starts one Wi-Fi connect transaction that persists the network on
     /// success and rolls back the previous configuration on failure.
-    #[cfg(all(feature = "wifi", feature = "core-network"))]
     pub(crate) fn start_wifi_connect(
         self: &Arc<Self>,
         manager: &Arc<JobManager>,
@@ -1790,24 +1512,6 @@ impl ConfigurationService {
         )
     }
 
-    #[cfg(not(all(feature = "wifi", feature = "core-network")))]
-    pub(crate) fn start_wifi_connect(
-        self: &Arc<Self>,
-        _manager: &Arc<JobManager>,
-        _ssid: String,
-        _password: Option<String>,
-        _hidden: bool,
-        _job_deadline_ms: u64,
-        _snapshot: &ObservedSnapshot,
-    ) -> Result<JobDetails, Error> {
-        Err(Error::new(
-            ErrorCode::UnsupportedCapability,
-            "Wi-Fi connect requires the wifi and core-network features",
-            Retryability::Never,
-        ))
-    }
-
-    #[cfg(all(feature = "wifi", feature = "core-network"))]
     fn wait_wifi_connected(
         &self,
         context: &JobContext,
@@ -1836,7 +1540,6 @@ impl ConfigurationService {
         }
     }
 
-    #[cfg(all(feature = "wifi", feature = "core-network"))]
     fn reconcile_wifi_desired(
         &self,
         desired: &NetworkState,
@@ -1848,38 +1551,6 @@ impl ConfigurationService {
             .reconcile(desired, snapshot)
     }
 
-    #[cfg(all(feature = "core-network", not(feature = "wifi")))]
-    fn reconcile_wifi_desired(
-        &self,
-        _desired: &NetworkState,
-        _snapshot: &ObservedSnapshot,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-
-    #[cfg(all(feature = "core-network", not(feature = "wifi")))]
-    pub(crate) fn reconcile_wifi(
-        &self,
-        _snapshot: &ObservedSnapshot,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-
-    #[cfg(not(all(feature = "wifi", feature = "core-network")))]
-    pub(crate) fn overlay_wifi(&self, _snapshot: &mut ObservedSnapshot) {}
-
-    #[cfg(not(all(feature = "wifi", feature = "core-network")))]
-    pub(crate) fn shutdown_wifi(&self) {}
-
-    #[cfg(not(all(feature = "wifi", feature = "core-network")))]
-    pub(crate) fn wifi_status(
-        &self,
-        _snapshot: Option<&ObservedSnapshot>,
-    ) -> zyri_ipc::WifiStatus {
-        zyri_ipc::WifiStatus::default()
-    }
-
-    #[cfg(all(feature = "wifi", feature = "core-network"))]
     fn wifi_l3_status(
         &self,
         profile: &InterfaceProfile,
@@ -1925,7 +1596,6 @@ impl ConfigurationService {
         (address_present, None)
     }
 
-    #[cfg(all(feature = "wifi", feature = "core-network"))]
     pub(crate) fn shutdown_wifi(&self) {
         self.wifi
             .lock()
@@ -1934,7 +1604,6 @@ impl ConfigurationService {
     }
 
     /// Reconciles kernel state left behind by an interrupted apply.
-    #[cfg(feature = "core-network")]
     pub(crate) fn recover_pending_transactions(&self) -> Result<(), Error> {
         let pending = self.persistence.pending_transactions()?;
         if pending.is_empty() {
@@ -2000,7 +1669,6 @@ impl ConfigurationService {
         Ok(())
     }
 
-    #[cfg(feature = "core-network")]
     fn finish_pending_transaction(
         &self,
         transaction: &PendingTransaction,
@@ -2018,7 +1686,6 @@ impl ConfigurationService {
         }
     }
 
-    #[cfg(feature = "core-network")]
     pub(crate) fn reconcile_boot_activation(
         self: &Arc<Self>,
         manager: &Arc<JobManager>,
@@ -2189,7 +1856,6 @@ impl ConfigurationService {
         Ok(())
     }
 
-    #[cfg(feature = "core-network")]
     fn start_boot_resource(
         self: &Arc<Self>,
         manager: &Arc<JobManager>,
@@ -2265,7 +1931,6 @@ impl ConfigurationService {
         }
     }
 
-    #[cfg(feature = "core-network")]
     fn restore_boot_resource(
         &self,
         context: &JobContext,
@@ -2284,7 +1949,6 @@ impl ConfigurationService {
         .map_err(|error| with_job(error, context.id()))
     }
 
-    #[cfg(feature = "core-network")]
     fn finish_boot_resource(
         &self,
         metadata: BootResourceMetadata,
@@ -2340,7 +2004,6 @@ impl ConfigurationService {
         }
     }
 
-    #[cfg(feature = "core-network")]
     fn record_boot_error(&self, resource_name: String, error: Error) {
         self.boot
             .lock()
@@ -2349,7 +2012,6 @@ impl ConfigurationService {
             .insert(resource_name, error);
     }
 
-    #[cfg(feature = "core-network")]
     fn reconcile_auto_connect(
         self: &Arc<Self>,
         manager: &Arc<JobManager>,
@@ -2392,7 +2054,6 @@ impl ConfigurationService {
         Ok(())
     }
 
-    #[cfg(feature = "core-network")]
     fn start_activation(
         self: &Arc<Self>,
         manager: &Arc<JobManager>,
@@ -2406,7 +2067,6 @@ impl ConfigurationService {
         })
     }
 
-    #[cfg(feature = "core-network")]
     fn activate_carrier(
         self: &Arc<Self>,
         context: &JobContext,
@@ -2441,7 +2101,6 @@ impl ConfigurationService {
         .map_err(|error| with_job(error, context.id()))
     }
 
-    #[cfg(feature = "core-network")]
     fn commit_activation(&self, revision: u64) -> Result<(), Error> {
         let _commit = self
             .commit_lock
@@ -2466,7 +2125,6 @@ impl ConfigurationService {
     }
 
     /// Returns the current DHCPv4 session state.
-    #[cfg(feature = "core-network")]
     pub(crate) fn dhcp_status(&self) -> zyri_ipc::Dhcp4Status {
         self.dhcp
             .lock()
@@ -2474,13 +2132,6 @@ impl ConfigurationService {
             .status()
     }
 
-    /// Returns the current DHCPv4 session state.
-    #[cfg(not(feature = "core-network"))]
-    pub(crate) fn dhcp_status(&self) -> zyri_ipc::Dhcp4Status {
-        zyri_ipc::Dhcp4Status::default()
-    }
-
-    #[cfg(feature = "core-network")]
     pub(crate) fn load_dhcp4_leases(&self) -> Result<(), Error> {
         let loaded = self
             .dhcp
@@ -2532,7 +2183,6 @@ impl ConfigurationService {
     }
 
     /// Returns the current IPv6 autoconfiguration state.
-    #[cfg(feature = "core-network")]
     pub(crate) fn ipv6_status(&self) -> Ipv6Status {
         self.ipv6
             .lock()
@@ -2540,14 +2190,7 @@ impl ConfigurationService {
             .status()
     }
 
-    /// Returns the current IPv6 autoconfiguration state.
-    #[cfg(not(feature = "core-network"))]
-    pub(crate) fn ipv6_status(&self) -> Ipv6Status {
-        Ipv6Status::default()
-    }
-
     /// Returns provider-neutral resolver facts from every dynamic source.
-    #[cfg(feature = "core-network")]
     pub(crate) fn resolver_facts(&self) -> ResolverFacts {
         let now = unix_time_ms();
         let (_, desired) = self.show();
@@ -2598,13 +2241,6 @@ impl ConfigurationService {
         ResolverFacts::aggregate(&dhcp4, &dhcp6, &ra, now)
     }
 
-    /// Returns provider-neutral resolver facts from every dynamic source.
-    #[cfg(not(feature = "core-network"))]
-    pub(crate) fn resolver_facts(&self) -> ResolverFacts {
-        ResolverFacts::default()
-    }
-
-    #[cfg(feature = "core-network")]
     pub(crate) fn load_dhcp6_leases(&self) -> Result<(), Error> {
         let loaded = self
             .ipv6
@@ -2655,7 +2291,6 @@ impl ConfigurationService {
         Ok(())
     }
 
-    #[cfg(feature = "core-network")]
     fn reconcile_dhcp(
         self: &Arc<Self>,
         manager: &Arc<JobManager>,
@@ -3073,7 +2708,6 @@ impl ConfigurationService {
         Ok(())
     }
 
-    #[cfg(feature = "core-network")]
     fn find_dad_failed(
         &self,
         context: &JobContext,
@@ -3098,7 +2732,6 @@ impl ConfigurationService {
         })
     }
 
-    #[cfg(feature = "core-network")]
     fn reconcile_ipv6(
         self: &Arc<Self>,
         manager: &Arc<JobManager>,
@@ -3365,7 +2998,6 @@ impl ConfigurationService {
         Ok(())
     }
 
-    #[cfg(feature = "core-network")]
     fn start_ipv6_job(
         self: &Arc<Self>,
         manager: &Arc<JobManager>,
@@ -3400,7 +3032,6 @@ impl ConfigurationService {
         Ok(())
     }
 
-    #[cfg(feature = "core-network")]
     fn run_ipv6_job(
         self: &Arc<Self>,
         context: &JobContext,
@@ -3414,7 +3045,6 @@ impl ConfigurationService {
         }
     }
 
-    #[cfg(feature = "core-network")]
     fn run_ra_job(
         self: &Arc<Self>,
         context: &JobContext,
@@ -3620,7 +3250,6 @@ impl ConfigurationService {
         Ok(())
     }
 
-    #[cfg(feature = "core-network")]
     fn run_dhcp6_job(
         self: &Arc<Self>,
         context: &JobContext,
@@ -3889,7 +3518,6 @@ impl ConfigurationService {
         Ok(())
     }
 
-    #[cfg(feature = "core-network")]
     fn ipv6_request_is_current(&self, request: &Ipv6JobRequest) -> bool {
         let runtime = self
             .ipv6
@@ -3906,7 +3534,6 @@ impl ConfigurationService {
         }
     }
 
-    #[cfg(feature = "core-network")]
     fn ipv6_request_matches_current(
         &self,
         request: &Ipv6JobRequest,
@@ -3944,7 +3571,6 @@ impl ConfigurationService {
         }
     }
 
-    #[cfg(feature = "core-network")]
     fn commit_ra_state(
         &self,
         request: &Ipv6JobRequest,
@@ -3993,7 +3619,6 @@ impl ConfigurationService {
         Ok(())
     }
 
-    #[cfg(feature = "core-network")]
     fn commit_dhcp6_state(
         &self,
         request: &Ipv6JobRequest,
@@ -4051,7 +3676,6 @@ impl ConfigurationService {
         Ok(())
     }
 
-    #[cfg(feature = "core-network")]
     fn persist_pending_dhcp6_lease(
         &self,
         request: &Ipv6JobRequest,
@@ -4084,7 +3708,6 @@ impl ConfigurationService {
         Ok(previous)
     }
 
-    #[cfg(feature = "core-network")]
     fn restore_persisted_dhcp6_lease(
         &self,
         profile: &str,
@@ -4107,7 +3730,6 @@ impl ConfigurationService {
         Ok(())
     }
 
-    #[cfg(feature = "core-network")]
     fn finish_ipv6_job(
         &self,
         token: u64,
@@ -4215,7 +3837,6 @@ impl ConfigurationService {
         };
     }
 
-    #[cfg(feature = "core-network")]
     fn wait_dad(
         &self,
         context: &JobContext,
@@ -4280,7 +3901,6 @@ impl ConfigurationService {
         }
     }
 
-    #[cfg(feature = "core-network")]
     fn start_dhcp4_job(
         self: &Arc<Self>,
         manager: &Arc<JobManager>,
@@ -4309,7 +3929,6 @@ impl ConfigurationService {
         Ok(())
     }
 
-    #[cfg(feature = "core-network")]
     fn run_dhcp4_job(
         self: &Arc<Self>,
         context: &JobContext,
@@ -4527,7 +4146,6 @@ impl ConfigurationService {
         }
     }
 
-    #[cfg(feature = "core-network")]
     fn exchange_dhcp4(
         &self,
         context: &JobContext,
@@ -4565,7 +4183,6 @@ impl ConfigurationService {
         )
     }
 
-    #[cfg(feature = "core-network")]
     fn dhcp_generation_is_current(&self, request: &Dhcp4JobRequest) -> bool {
         self.dhcp
             .lock()
@@ -4574,7 +4191,6 @@ impl ConfigurationService {
             .accepts(&request.identity, request.generation)
     }
 
-    #[cfg(feature = "core-network")]
     fn dhcp_request_matches_current(
         &self,
         request: &Dhcp4JobRequest,
@@ -4606,7 +4222,6 @@ impl ConfigurationService {
             .is_ok_and(|identity| identity == request.identity)
     }
 
-    #[cfg(feature = "core-network")]
     fn commit_dhcp4_state(
         &self,
         request: &Dhcp4JobRequest,
@@ -4675,7 +4290,6 @@ impl ConfigurationService {
         Ok(())
     }
 
-    #[cfg(feature = "core-network")]
     fn persist_pending_dhcp_lease(
         &self,
         request: &Dhcp4JobRequest,
@@ -4708,7 +4322,6 @@ impl ConfigurationService {
         Ok(previous)
     }
 
-    #[cfg(feature = "core-network")]
     fn restore_persisted_dhcp_lease(
         &self,
         profile: &str,
@@ -4731,7 +4344,6 @@ impl ConfigurationService {
         Ok(())
     }
 
-    #[cfg(feature = "core-network")]
     fn finish_dhcp4_job(
         &self,
         token: u64,
@@ -4786,7 +4398,6 @@ impl ConfigurationService {
 
     /// Releases active DHCPv4 leases and withdraws their kernel state before
     /// daemon shutdown.
-    #[cfg(feature = "core-network")]
     pub(crate) fn shutdown_dhcp4(
         &self,
         manager: &JobManager,
@@ -4898,7 +4509,6 @@ impl ConfigurationService {
 
     /// Releases IPv6 leases and withdraws dynamic IPv6 state before daemon
     /// shutdown.
-    #[cfg(feature = "core-network")]
     pub(crate) fn shutdown_ipv6(
         &self,
         manager: &JobManager,
@@ -5038,7 +4648,6 @@ impl ConfigurationService {
         }
     }
 
-    #[cfg(feature = "core-network")]
     fn commit_shutdown_ipv6_cleanup(&self, profile: &str) -> Result<(), Error> {
         let mut runtime = self
             .ipv6
@@ -5063,7 +4672,6 @@ impl ConfigurationService {
         self.persistence.commit_dhcp6_leases(&[])
     }
 
-    #[cfg(feature = "core-network")]
     fn commit_shutdown_dhcp_cleanup(&self, profile: &str) -> Result<(), Error> {
         let mut runtime = self
             .dhcp
@@ -5083,14 +4691,12 @@ impl ConfigurationService {
     }
 }
 
-#[cfg(feature = "core-network")]
 #[derive(Debug, Clone)]
 struct Dhcp4Action {
     token: u64,
     request: Dhcp4JobRequest,
 }
 
-#[cfg(feature = "core-network")]
 fn boot_rules_generation(profiles: &BTreeSet<String>) -> u64 {
     let mut generation = 0xcbf2_9ce4_8422_2325_u64;
     for profile in profiles {
@@ -5104,7 +4710,6 @@ fn boot_rules_generation(profiles: &BTreeSet<String>) -> u64 {
     generation
 }
 
-#[cfg(feature = "core-network")]
 fn reconcile_ra_session(
     runtime: &mut Ipv6Runtime,
     profile: &InterfaceProfile,
@@ -5213,7 +4818,6 @@ fn reconcile_ra_session(
     });
 }
 
-#[cfg(feature = "core-network")]
 fn reconcile_dhcp6_session(
     runtime: &mut Ipv6Runtime,
     profile: &InterfaceProfile,
@@ -5382,7 +4986,6 @@ fn reconcile_dhcp6_session(
     });
 }
 
-#[cfg(feature = "core-network")]
 fn restored_saved_dhcp6_lease(
     runtime: &Ipv6Runtime,
     identity: &zyri::engine::Ipv6SessionIdentity,
@@ -5401,7 +5004,6 @@ fn restored_saved_dhcp6_lease(
         .map(|lease| lease.with_link(link))
 }
 
-#[cfg(feature = "core-network")]
 fn expired_saved_dhcp6_lease(
     runtime: &Ipv6Runtime,
     identity: &zyri::engine::Ipv6SessionIdentity,
@@ -5420,17 +5022,14 @@ fn expired_saved_dhcp6_lease(
         .map(|lease| lease.with_link(link))
 }
 
-#[cfg(feature = "core-network")]
 fn session_link_placeholder6(session: &ManagedDhcp6Session) -> ObservedLink {
     link_placeholder_for(session.identity.link, &session.identity.network_key)
 }
 
-#[cfg(feature = "core-network")]
 fn link_placeholder6(lease: &DhcpLease6) -> ObservedLink {
     link_placeholder_for(lease.link, &lease.network_key)
 }
 
-#[cfg(feature = "core-network")]
 fn link_local_address(
     observed: &ObservedSnapshot,
     link: LinkId,
@@ -5460,7 +5059,6 @@ fn link_local_address(
     addresses.into_iter().next()
 }
 
-#[cfg(feature = "core-network")]
 fn ra_next_solicit(facts: &RouterAdvertisementFacts, now_unix_ms: u64) -> u64 {
     let deadline = facts
         .routers
@@ -5495,7 +5093,6 @@ fn ra_next_solicit(facts: &RouterAdvertisementFacts, now_unix_ms: u64) -> u64 {
     now_unix_ms.saturating_add(delay)
 }
 
-#[cfg(feature = "core-network")]
 fn dhcp4_lease_needs_replan(
     profile: &InterfaceProfile,
     lease: &DhcpLease4,
@@ -5535,7 +5132,6 @@ fn dhcp4_lease_needs_replan(
     })
 }
 
-#[cfg(feature = "core-network")]
 fn restored_saved_dhcp4_lease(
     runtime: &Dhcp4Runtime,
     identity: &zyri::engine::Dhcp4SessionIdentity,
@@ -5554,7 +5150,6 @@ fn restored_saved_dhcp4_lease(
         .map(|lease| lease.with_link(link))
 }
 
-#[cfg(feature = "core-network")]
 fn expired_saved_dhcp4_lease(
     runtime: &Dhcp4Runtime,
     identity: &zyri::engine::Dhcp4SessionIdentity,
@@ -5573,7 +5168,6 @@ fn expired_saved_dhcp4_lease(
         .map(|lease| lease.with_link(link))
 }
 
-#[cfg(feature = "core-network")]
 fn cleanup_profile(profile: &str) -> InterfaceProfile {
     InterfaceProfile {
         id: profile.to_owned(),
@@ -5589,19 +5183,16 @@ fn cleanup_profile(profile: &str) -> InterfaceProfile {
     }
 }
 
-#[cfg(feature = "core-network")]
 fn session_link_placeholder(
     session: &crate::dhcp::ManagedDhcp4Session,
 ) -> ObservedLink {
     link_placeholder_for(session.identity.link, &session.identity.network_key)
 }
 
-#[cfg(feature = "core-network")]
 fn link_placeholder(lease: &DhcpLease4) -> ObservedLink {
     link_placeholder_for(lease.link, &lease.network_key)
 }
 
-#[cfg(feature = "core-network")]
 fn link_placeholder_for(link: LinkId, network_key: &str) -> ObservedLink {
     ObservedLink {
         id: link,
@@ -5628,7 +5219,6 @@ fn link_placeholder_for(link: LinkId, network_key: &str) -> ObservedLink {
     }
 }
 
-#[cfg(feature = "core-network")]
 fn unix_time_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -5637,7 +5227,6 @@ fn unix_time_ms() -> u64 {
         })
 }
 
-#[cfg(feature = "core-network")]
 fn consider_unix_deadline(
     next: &mut Instant,
     now: Instant,
@@ -5658,7 +5247,6 @@ fn consider_unix_deadline(
     }
 }
 
-#[cfg(feature = "core-network")]
 fn boot_status(
     profile: &zyri::InterfaceProfile,
     state: zyri::engine::ProfileBootState,
@@ -5691,13 +5279,11 @@ fn boot_status(
     }
 }
 
-#[cfg(feature = "core-network")]
 struct HostAdapter<'a> {
     observation: &'a ObservationService,
     executor: &'a zyri_netconf::linux::NetworkExecutor,
 }
 
-#[cfg(feature = "core-network")]
 impl TransactionAdapter for HostAdapter<'_> {
     fn execute(
         &self,
@@ -5747,12 +5333,10 @@ impl TransactionAdapter for HostAdapter<'_> {
     }
 }
 
-#[cfg(feature = "core-network")]
 struct JobContextHooks<'a> {
     context: &'a JobContext,
 }
 
-#[cfg(feature = "core-network")]
 impl TransactionHooks for JobContextHooks<'_> {
     fn stage(&self, stage: &str) -> Result<(), Error> {
         self.context.stage(stage)
@@ -5771,12 +5355,10 @@ impl TransactionHooks for JobContextHooks<'_> {
     }
 }
 
-#[cfg(feature = "core-network")]
 struct JobHooks<'a> {
     context: &'a JobContext,
 }
 
-#[cfg(feature = "core-network")]
 impl TransactionHooks for JobHooks<'_> {
     fn stage(&self, stage: &str) -> Result<(), Error> {
         self.context.stage(stage)
@@ -5795,7 +5377,6 @@ impl TransactionHooks for JobHooks<'_> {
     }
 }
 
-#[cfg(all(feature = "macsec", feature = "core-network"))]
 fn macsec_configs(
     desired: &NetworkState,
     snapshot: &ObservedSnapshot,
@@ -5866,7 +5447,6 @@ fn macsec_configs(
     Ok(configs)
 }
 
-#[cfg(all(feature = "macsec", feature = "core-network"))]
 fn decode_hex(value: &str) -> Result<Vec<u8>, Error> {
     let value = value
         .chars()
@@ -5899,7 +5479,6 @@ fn decode_hex(value: &str) -> Result<Vec<u8>, Error> {
         .collect()
 }
 
-#[cfg(all(feature = "macsec", feature = "core-network"))]
 fn selector_name(selector: &zyri::LinkSelector) -> Option<String> {
     match selector {
         zyri::LinkSelector::Name(name) => Some(name.clone()),
@@ -5907,7 +5486,6 @@ fn selector_name(selector: &zyri::LinkSelector) -> Option<String> {
     }
 }
 
-#[cfg(feature = "core-network")]
 fn with_job(error: Error, job_id: JobId) -> Error {
     let source = error.context();
     let mut context = ErrorContext::default();
@@ -5931,7 +5509,6 @@ fn with_job(error: Error, job_id: JobId) -> Error {
     error.with_context(context.with_job_id(job_id.to_string()))
 }
 
-#[cfg(all(feature = "wifi", feature = "core-network"))]
 fn prepare_wifi_connect(
     desired: &mut NetworkState,
     snapshot: &ObservedSnapshot,
@@ -6049,7 +5626,6 @@ fn prepare_wifi_connect(
     Ok(profile_id)
 }
 
-#[cfg(feature = "dns-cache")]
 fn parse_running_dns_resolver(
     content: &str,
 ) -> Option<zyri_ipc::NetworkDnsClient> {

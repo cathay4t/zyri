@@ -315,14 +315,7 @@ pub struct Status {
     pub observation: Option<ObservationHealth>,
 }
 
-/// One named build profile and the feature set it enables.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BuildProfile {
-    pub name: String,
-    pub features: Vec<String>,
-}
-
-/// Commands and compiled build features reported by the daemon.
+/// Commands and compiled capability groups reported by the daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
     pub protocol_version: u16,
@@ -333,9 +326,6 @@ pub struct Capabilities {
     pub interface_types: Vec<String>,
     /// Commands available to the connected peer.
     pub commands: Vec<String>,
-    /// Stable minimal, embedded, laptop, server, and full build profiles.
-    #[serde(default)]
-    pub build_profiles: Vec<BuildProfile>,
 }
 
 /// One item in the jobs listing.

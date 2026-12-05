@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-#[cfg(feature = "core-network")]
-use std::net::{IpAddr, Ipv4Addr};
 use std::{
     fs,
+    net::{IpAddr, Ipv4Addr},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{
@@ -13,22 +12,18 @@ use std::{
     thread,
 };
 
-#[cfg(feature = "core-network")]
 use zyri::{
-    Dhcp4Route, DhcpLease4, InterfaceKind, InterfaceProfile, IpPrefix, LinkId,
-    LinkIncarnation, LinkSelector, NetworkNamespaceId, VirtualLinkConfig,
-    VirtualLinkDesired, WifiDesired, WifiProfile, WifiSecurity, WireguardPeer,
-    WireguardSecret,
+    Dhcp4Route, DhcpLease4, ErrorCode, InterfaceKind, InterfaceProfile,
+    IpPrefix, LinkId, LinkIncarnation, LinkSelector, NETWORK_STATE_VERSION,
+    NetworkNamespaceId, NetworkState, VirtualLinkConfig, VirtualLinkDesired,
+    WifiDesired, WifiProfile, WifiSecurity, WireguardPeer, WireguardSecret,
 };
-use zyri::{ErrorCode, NETWORK_STATE_VERSION, NetworkState};
 use zyri_ipc::{PersistenceSource, PersistenceState, RestorePolicy};
 
-#[cfg(feature = "core-network")]
-use super::DHCP_LEASES_FILE;
 use super::{
     APPLIED_CONFIG_FILE, APPLIED_SECRETS_FILE, AtomicWriteStage,
-    CURRENT_CONFIG_FILE, LAST_GOOD_CONFIG_FILE, LoadedConfiguration,
-    PersistenceStore, SECRET_DIRECTORY, write_atomic,
+    CURRENT_CONFIG_FILE, DHCP_LEASES_FILE, LAST_GOOD_CONFIG_FILE,
+    LoadedConfiguration, PersistenceStore, SECRET_DIRECTORY, write_atomic,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -77,7 +72,6 @@ fn open_with_config(
     .expect("open persistence store with applied configuration")
 }
 
-#[cfg(feature = "core-network")]
 fn wifi_desired() -> NetworkState {
     NetworkState {
         version: NETWORK_STATE_VERSION,
@@ -115,7 +109,6 @@ fn wifi_desired() -> NetworkState {
     }
 }
 
-#[cfg(feature = "core-network")]
 #[test]
 fn applied_yaml_round_trips_with_secrets_in_separate_file() {
     let state_directory = test_directory();
@@ -172,7 +165,6 @@ fn applied_yaml_round_trips_with_secrets_in_separate_file() {
     fs::remove_dir_all(state_directory).expect("remove test directory");
 }
 
-#[cfg(all(feature = "core-network", feature = "virtual-l3"))]
 #[test]
 fn wireguard_private_material_is_written_only_to_the_secret_sidecar() {
     let state_directory = test_directory();
@@ -230,7 +222,6 @@ fn wireguard_private_material_is_written_only_to_the_secret_sidecar() {
     fs::remove_dir_all(state_directory).expect("remove test directory");
 }
 
-#[cfg(feature = "core-network")]
 #[test]
 fn applied_files_load_without_legacy_metadata() {
     let state_directory = test_directory();
@@ -563,7 +554,6 @@ fn configuration_references_an_immutable_secret_sidecar() {
 }
 
 #[test]
-#[cfg(feature = "core-network")]
 fn pending_transaction_round_trips_and_is_removed_after_finish() {
     let directory = test_directory();
     let (store, _) = open(&directory, RestorePolicy::Degraded);
@@ -580,7 +570,6 @@ fn pending_transaction_round_trips_and_is_removed_after_finish() {
 }
 
 #[test]
-#[cfg(feature = "core-network")]
 fn restarted_job_ids_do_not_overwrite_older_pending_transactions() {
     let directory = test_directory();
     let (store, _) = open(&directory, RestorePolicy::Degraded);
@@ -602,7 +591,6 @@ fn restarted_job_ids_do_not_overwrite_older_pending_transactions() {
     fs::remove_dir_all(directory).expect("remove test directory");
 }
 
-#[cfg(feature = "core-network")]
 fn dhcp_lease() -> DhcpLease4 {
     DhcpLease4 {
         profile: "lan".to_owned(),
@@ -634,7 +622,6 @@ fn dhcp_lease() -> DhcpLease4 {
 }
 
 #[test]
-#[cfg(feature = "core-network")]
 fn dhcp_leases_round_trip_atomically_and_are_removed() {
     let directory = test_directory();
     let (store, _) = open(&directory, RestorePolicy::Degraded);
@@ -658,7 +645,6 @@ fn dhcp_leases_round_trip_atomically_and_are_removed() {
 }
 
 #[test]
-#[cfg(feature = "core-network")]
 fn corrupt_dhcp_lease_snapshot_is_quarantined() {
     let directory = test_directory();
     let (store, _) = open(&directory, RestorePolicy::Degraded);
@@ -676,7 +662,6 @@ fn corrupt_dhcp_lease_snapshot_is_quarantined() {
 }
 
 #[test]
-#[cfg(feature = "core-network")]
 fn fail_closed_rejects_a_corrupt_dhcp_lease_snapshot() {
     let directory = test_directory();
     let (store, _) = open(&directory, RestorePolicy::Degraded);

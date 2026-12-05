@@ -9,9 +9,7 @@ use std::{
 use zyri::{Error, ErrorCode, Retryability};
 use zyri_ipc::JobState;
 
-#[cfg(feature = "core-network")]
-use super::APPLY_JOB_STAGES;
-use super::{JobManager, JobManagerConfig};
+use super::{APPLY_JOB_STAGES, JobManager, JobManagerConfig};
 
 fn manager(workers: usize, queue: usize) -> JobManager {
     JobManager::new(JobManagerConfig {
@@ -57,7 +55,6 @@ fn job_reports_stages_and_completion() {
 }
 
 #[test]
-#[cfg(feature = "core-network")]
 fn custom_apply_job_reports_declared_stages_and_error() {
     let manager = manager(1, 4);
     let job = manager
@@ -199,7 +196,6 @@ fn cancel_stops_queued_or_running_work() {
 
     let cancelled = manager.cancel(job.id).expect("cancel job");
     assert_eq!(cancelled.state, JobState::Cancelled);
-    #[cfg(feature = "core-network")]
     manager
         .wait_worker(job.id, Duration::from_secs(1))
         .expect("worker stopped");

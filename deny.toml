@@ -1,5 +1,4 @@
 [graph]
-all-features = true
 exclude = [
   "shuli-core",
   "shuli-wifi",

@@ -24,16 +24,7 @@ tokio = { version = "1", features = ["macros", "rt", "time"] }
 zyri = { path = "../src/lib" }
 zyri-daemon = { path = "../src/daemon" }
 zyri-ipc = { path = "../src/ipc" }
-zyri-netconf = { path = "../src/netconf", default-features = false, features = [
-  "core-network",
-  "virtual-l2",
-  "virtual-l3",
-  "wifi",
-  "dns-cache",
-  "ovs",
-  "macsec",
-  "ipsec",
-] }
+zyri-netconf = { path = "../src/netconf" }
 
 [[test]]
 name = "daemon_apply"

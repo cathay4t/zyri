@@ -3,8 +3,7 @@
 //! Live Wi-Fi coverage using `mac80211_hwsim` and the `shuli-ap` library.
 //!
 //! Run explicitly as root:
-//! `sudo cargo test -p zyri-netconf --features wifi --test wifi_live --
-//! --ignored`.
+//! `sudo cargo test --test wifi_wpa2 -- --ignored`.
 
 use std::{
     collections::BTreeSet,

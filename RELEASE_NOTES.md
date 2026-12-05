@@ -14,7 +14,6 @@ single daemon, `zyrid`, and one command-line client, `zyri`.
 - UDP and TCP DNS caching with group matching and route-path invalidation.
 - Durable YAML configuration, transaction journals, and crash recovery.
 - Non-root redacted status queries and root-only mutation.
-- Embedded builds that remove disabled interface, Wi-Fi, and DNS dependencies.
 
 ## Operational Notes
 

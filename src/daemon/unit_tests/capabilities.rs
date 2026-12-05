@@ -4,8 +4,7 @@ use serde_json::json;
 use zyri::{ErrorCode, NetworkState};
 
 use super::{
-    build_profiles, command_capabilities, interface_capabilities,
-    validate_configuration,
+    command_capabilities, interface_capabilities, validate_configuration,
 };
 
 fn features(values: &[&str]) -> Vec<String> {
@@ -17,7 +16,7 @@ fn state(value: serde_json::Value) -> NetworkState {
 }
 
 #[test]
-fn interface_and_command_capabilities_follow_compiled_features() {
+fn interface_and_command_capabilities_follow_capability_groups() {
     assert!(interface_capabilities(&features(&[])).is_empty());
     assert!(
         command_capabilities(&features(&[]), false)
@@ -64,46 +63,7 @@ fn interface_and_command_capabilities_follow_compiled_features() {
 }
 
 #[test]
-fn published_build_profiles_are_stable_and_bounded() {
-    let profiles = build_profiles();
-    let names = profiles
-        .iter()
-        .map(|profile| profile.name.as_str())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        names,
-        vec![
-            "embedded-minimal",
-            "embedded-wifi",
-            "embedded-router",
-            "laptop",
-            "server",
-            "full",
-        ]
-    );
-    assert!(profiles[0].features.is_empty());
-    assert_eq!(profiles[1].features, features(&["core-network", "wifi"]));
-    assert_eq!(
-        profiles[2].features,
-        features(&["core-network", "dns-cache"])
-    );
-    assert_eq!(
-        profiles[5].features,
-        features(&[
-            "core-network",
-            "virtual-l2",
-            "virtual-l3",
-            "wifi",
-            "dns-cache",
-            "ovs",
-            "macsec",
-            "ipsec"
-        ])
-    );
-}
-
-#[test]
-fn disabled_interface_features_fail_before_state_is_applied() {
+fn disabled_interface_capability_groups_fail_before_state_is_applied() {
     let wifi = state(json!({
         "version": 1,
         "profiles": [{
@@ -146,7 +106,7 @@ fn disabled_interface_features_fail_before_state_is_applied() {
 }
 
 #[test]
-fn dns_configuration_requires_the_dns_cache_feature() {
+fn dns_configuration_requires_the_dns_cache_capability_group() {
     let resolver = state(json!({
         "version": 1,
         "resolver": {
@@ -206,11 +166,11 @@ fn empty_core_status_and_full_configuration_are_supported() {
         }
     }));
     validate_configuration(&full, &crate::enabled_features())
-        .expect("full build accepts supported configuration");
+        .expect("full capability set accepts supported configuration");
 }
 
 #[test]
-fn macsec_configuration_requires_the_macsec_feature() {
+fn macsec_configuration_requires_the_macsec_capability_group() {
     let desired = state(json!({
         "version": 1,
         "profiles": [
@@ -239,7 +199,7 @@ fn macsec_configuration_requires_the_macsec_feature() {
         &desired,
         &features(&["core-network", "virtual-l2"]),
     )
-    .expect_err("MACsec needs the macsec feature");
+    .expect_err("MACsec needs the macsec capability");
     assert_eq!(error.code(), ErrorCode::UnsupportedCapability);
 
     validate_configuration(

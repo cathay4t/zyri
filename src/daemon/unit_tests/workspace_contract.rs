@@ -2,7 +2,7 @@
 
 use std::{env, path::PathBuf, process::Command};
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 const PACKAGES: [&str; 5] = [
     "zyri",
@@ -10,30 +10,6 @@ const PACKAGES: [&str; 5] = [
     "zyri-daemon",
     "zyri-ipc",
     "zyri-netconf",
-];
-
-const FEATURES: [&str; 8] = [
-    "core-network",
-    "virtual-l2",
-    "virtual-l3",
-    "wifi",
-    "dns-cache",
-    "ovs",
-    "macsec",
-    "ipsec",
-];
-
-const FEATURE_KEYS: [&str; 10] = [
-    "core-network",
-    "default",
-    "dns-cache",
-    "full",
-    "ipsec",
-    "macsec",
-    "ovs",
-    "virtual-l2",
-    "virtual-l3",
-    "wifi",
 ];
 
 fn workspace_root() -> PathBuf {
@@ -119,52 +95,31 @@ fn workspace_has_exactly_two_named_binaries() {
 }
 
 #[test]
-fn daemon_feature_contract_is_complete() {
+fn network_crates_compile_all_dependencies_unconditionally() {
     let metadata = metadata();
-    let daemon = package(&metadata, "zyri-daemon");
-    let mut feature_keys: Vec<_> = daemon["features"]
-        .as_object()
-        .expect("features object")
-        .keys()
-        .map(String::as_str)
-        .collect();
-    feature_keys.sort_unstable();
-
-    assert_eq!(feature_keys, FEATURE_KEYS);
-    assert_eq!(daemon["features"]["default"], json!(["full"]));
-    assert_eq!(daemon["features"]["full"], json!(FEATURES));
-    assert_eq!(
-        daemon["features"]["core-network"],
-        json!(["dep:zyri-netconf", "zyri-netconf/core-network"])
-    );
-    assert_eq!(
-        daemon["features"]["virtual-l2"],
-        json!(["core-network", "zyri-netconf/virtual-l2"])
-    );
-    assert_eq!(
-        daemon["features"]["virtual-l3"],
-        json!(["virtual-l2", "zyri-netconf/virtual-l3"])
-    );
-    assert_eq!(
-        daemon["features"]["wifi"],
-        json!(["dep:zyri-netconf", "zyri-netconf/wifi"])
-    );
-    assert_eq!(
-        daemon["features"]["dns-cache"],
-        json!(["dep:zyri-netconf", "zyri-netconf/dns-cache"])
-    );
-    assert_eq!(
-        daemon["features"]["ovs"],
-        json!(["dep:zyri-netconf", "zyri-netconf/ovs"])
-    );
-    assert_eq!(
-        daemon["features"]["macsec"],
-        json!(["dep:zyri-netconf", "zyri-netconf/macsec"])
-    );
-    assert_eq!(
-        daemon["features"]["ipsec"],
-        json!(["dep:zyri-netconf", "zyri-netconf/ipsec"])
-    );
+    for package_name in ["zyri-daemon", "zyri-netconf"] {
+        let package = package(&metadata, package_name);
+        let features =
+            package["features"].as_object().expect("features object");
+        assert!(
+            features.is_empty(),
+            "{package_name} must not declare Cargo features: {features:?}"
+        );
+        let optional = package["dependencies"]
+            .as_array()
+            .expect("dependencies array")
+            .iter()
+            .filter(|dependency| dependency["optional"] == true)
+            .map(|dependency| {
+                dependency["name"].as_str().expect("dependency name")
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            optional.is_empty(),
+            "{package_name} must not declare optional dependencies: \
+             {optional:?}"
+        );
+    }
 }
 
 #[test]

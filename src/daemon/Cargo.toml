@@ -15,33 +15,12 @@ path = "lib.rs"
 name = "zyrid"
 path = "main.rs"
 
-[features]
-default = ["full"]
-full = [
-  "core-network",
-  "virtual-l2",
-  "virtual-l3",
-  "wifi",
-  "dns-cache",
-  "ovs",
-  "macsec",
-  "ipsec",
-]
-core-network = ["dep:zyri-netconf", "zyri-netconf/core-network"]
-virtual-l2 = ["core-network", "zyri-netconf/virtual-l2"]
-virtual-l3 = ["virtual-l2", "zyri-netconf/virtual-l3"]
-wifi = ["dep:zyri-netconf", "zyri-netconf/wifi"]
-dns-cache = ["dep:zyri-netconf", "zyri-netconf/dns-cache"]
-ovs = ["dep:zyri-netconf", "zyri-netconf/ovs"]
-macsec = ["dep:zyri-netconf", "zyri-netconf/macsec"]
-ipsec = ["dep:zyri-netconf", "zyri-netconf/ipsec"]
-
 [dependencies]
 libc.workspace = true
 serde.workspace = true
 zyri.workspace = true
 zyri-ipc.workspace = true
-zyri-netconf = { workspace = true, optional = true }
+zyri-netconf.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

@@ -51,12 +51,7 @@ CLI_ALLOWED_PACKAGES = {
     "zyri",
     "zyri-ipc",
 }
-DEFAULT_DAEMON_FEATURES = {
-    "zyri",
-    "zyri-ipc",
-    "zyri-netconf",
-}
-EMBEDDED_DAEMON_FEATURES = {
+DAEMON_REQUIRED_PACKAGES = {
     "zyri",
     "zyri-ipc",
     "zyri-netconf",
@@ -133,7 +128,7 @@ def unexpected_cli_packages(cli_packages):
     return sorted(names - CLI_ALLOWED_PACKAGES - set(forbidden_cli_packages(cli_packages)))
 
 
-def check_architecture(cli_packages, daemon_packages, embedded_packages):
+def check_architecture(cli_packages, daemon_packages):
     forbidden = forbidden_cli_packages(cli_packages)
     if forbidden:
         raise SystemExit(f"zyri production graph contains forbidden packages: {forbidden}")
@@ -145,34 +140,23 @@ def check_architecture(cli_packages, daemon_packages, embedded_packages):
         )
 
     daemon_names = {name for name, _ in daemon_packages}
-    missing = sorted(DEFAULT_DAEMON_FEATURES - daemon_names)
+    missing = sorted(DAEMON_REQUIRED_PACKAGES - daemon_names)
     if missing:
-        raise SystemExit(f"default zyrid graph is missing feature crates: {missing}")
+        raise SystemExit(
+            f"zyrid graph is missing required packages: {missing}"
+        )
     if "zyri-integ-tests" in daemon_names:
         raise SystemExit(
             "zyri-integ-tests must not enter the production daemon graph"
-        )
-
-    embedded_names = {name for name, _ in embedded_packages}
-    missing = sorted(EMBEDDED_DAEMON_FEATURES - embedded_names)
-    if missing:
-        raise SystemExit(
-            f"embedded zyrid graph is missing selected crates: {missing}"
         )
 
 
 def main():
     cli_packages = production_packages("zyri-cli")
     daemon_packages = production_packages("zyri-daemon")
-    embedded_packages = production_packages(
-        "zyri-daemon",
-        ("--no-default-features", "--features", "core-network,wifi,dns-cache"),
-    )
 
-    check_duplicate_majors(
-        cli_packages | daemon_packages | embedded_packages
-    )
-    check_architecture(cli_packages, daemon_packages, embedded_packages)
+    check_duplicate_majors(cli_packages | daemon_packages)
+    check_architecture(cli_packages, daemon_packages)
     print("dependency architecture checks passed")
 
 

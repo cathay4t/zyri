@@ -7,5 +7,5 @@
 
 use zyri::ContractVersion;
 
-/// Model contract consumed by the IPsec feature.
+/// Model contract consumed by the IPsec module.
 pub const MODEL_CONTRACT_VERSION: ContractVersion = ContractVersion::CURRENT;
