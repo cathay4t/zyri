@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use zyri::{
-    Error, ErrorCode, ErrorContext, InterfaceKind, LinkSelector, NetworkState,
-    ObservedLink, ObservedSnapshot, Retryability, WifiLinkState,
+    ChangeNotify, Error, ErrorCode, ErrorContext, InterfaceKind, LinkSelector,
+    NetworkState, ObservedLink, ObservedSnapshot, Retryability, WifiLinkState,
     engine::classify_profile,
 };
 use zyri_ipc::{WifiLinkStatus, WifiStatus};
@@ -17,19 +17,25 @@ pub(crate) struct WifiManager {
     service: Option<WifiService>,
     configs: Vec<WifiInterfaceConfig>,
     enabled: bool,
+    change: ChangeNotify,
 }
 
 impl Default for WifiManager {
     fn default() -> Self {
-        Self {
-            service: None,
-            configs: Vec::new(),
-            enabled: true,
-        }
+        Self::new(ChangeNotify::default())
     }
 }
 
 impl WifiManager {
+    pub(crate) fn new(change: ChangeNotify) -> Self {
+        Self {
+            service: None,
+            configs: Vec::new(),
+            enabled: true,
+            change,
+        }
+    }
+
     /// Reconciles the desired Wi-Fi interfaces without disturbing unchanged
     /// PHYs. Only a changed interface list or network policy is forwarded.
     pub(crate) fn reconcile(
@@ -55,9 +61,10 @@ impl WifiManager {
         let result = if let Some(service) = self.service.as_ref() {
             service.configure(configs.clone())
         } else {
-            WifiService::start(configs.clone()).map(|service| {
-                self.service = Some(service);
-            })
+            WifiService::start_with_change(configs.clone(), self.change.clone())
+                .map(|service| {
+                    self.service = Some(service);
+                })
         };
         if result.is_ok() {
             self.configs = configs;

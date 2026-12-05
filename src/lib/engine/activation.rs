@@ -3,8 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    InterfaceKind, LinkId, NetworkState, ObservedSnapshot,
-    engine::planner::resolve_profile,
+    LinkId, NetworkState, ObservedSnapshot, engine::planner::resolve_profile,
 };
 
 /// One auto-connect profile resolved to the link that should activate it.
@@ -42,7 +41,7 @@ impl ActivationTracker {
     ) -> Vec<ActivationCandidate> {
         let mut pending = BTreeMap::new();
         for profile in &desired.profiles {
-            if !profile.auto_connect && profile.kind != InterfaceKind::Wifi {
+            if !profile.auto_connect {
                 continue;
             }
             let Ok(link) = resolve_profile(profile, observed) else {

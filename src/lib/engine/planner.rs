@@ -509,7 +509,7 @@ pub fn plan_carrier_activation(
     let mut groups = BTreeMap::new();
     let mut active_profiles = BTreeSet::new();
     for profile in &desired.profiles {
-        if !profile.auto_connect && profile.kind != InterfaceKind::Wifi {
+        if !profile.auto_connect {
             continue;
         }
         let Ok(observed_link) = resolve_profile(profile, observed) else {

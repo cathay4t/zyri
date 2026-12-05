@@ -17,8 +17,8 @@ use shuli_wifi::{
     WifiInterface,
 };
 use zyri::{
-    Error, ErrorCode, ErrorContext, ObservedSnapshot, Retryability,
-    WifiLinkState, WifiObserved, WifiRfkillState, WifiSecurity,
+    ChangeNotify, Error, ErrorCode, ErrorContext, ObservedSnapshot,
+    Retryability, WifiLinkState, WifiObserved, WifiRfkillState, WifiSecurity,
     format_mac_address,
 };
 
@@ -59,12 +59,22 @@ pub struct WifiService {
 impl WifiService {
     /// Starts the Wi-Fi worker with an initial interface policy.
     pub fn start(configs: Vec<WifiInterfaceConfig>) -> Result<Self, Error> {
+        Self::start_with_change(configs, ChangeNotify::default())
+    }
+
+    /// Starts the Wi-Fi worker and reports network-key changes to the owner.
+    pub fn start_with_change(
+        configs: Vec<WifiInterfaceConfig>,
+        change: ChangeNotify,
+    ) -> Result<Self, Error> {
         let shared = Arc::new(RwLock::new(WifiRuntimeSnapshot::default()));
         let (commands, receiver) = mpsc::channel();
         let worker_shared = Arc::clone(&shared);
         let worker = thread::Builder::new()
             .name("zyrid-wifi".to_owned())
-            .spawn(move || run_worker(receiver, worker_shared, configs))
+            .spawn(move || {
+                run_worker(receiver, worker_shared, configs, change);
+            })
             .map_err(|error| {
                 Error::from_io("spawn Wi-Fi worker", &error).with_context(
                     ErrorContext::default().with_operation("wifi_start"),
@@ -127,6 +137,7 @@ fn run_worker(
     receiver: Receiver<WifiCommand>,
     shared: Arc<RwLock<WifiRuntimeSnapshot>>,
     initial: Vec<WifiInterfaceConfig>,
+    change: ChangeNotify,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -150,13 +161,14 @@ fn run_worker(
             return;
         }
     };
-    runtime.block_on(worker_loop(receiver, shared, initial));
+    runtime.block_on(worker_loop(receiver, shared, initial, change));
 }
 
 async fn worker_loop(
     receiver: Receiver<WifiCommand>,
     shared: Arc<RwLock<WifiRuntimeSnapshot>>,
     mut desired: Vec<WifiInterfaceConfig>,
+    change: ChangeNotify,
 ) {
     let mut desired_by_interface = index_configs(desired.clone());
     publish(&shared, &desired_by_interface);
@@ -185,6 +197,8 @@ async fn worker_loop(
         if stop {
             break;
         }
+
+        let previous_network_identity = network_identity(&shared);
 
         let now_instant = Instant::now();
         let now_wall = unix_time_ms();
@@ -273,12 +287,36 @@ async fn worker_loop(
             }
         }
         update_signal(&shared);
+        if network_identity(&shared) != previous_network_identity {
+            let revision = shared
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .revision;
+            change.notify(revision);
+        }
         tokio::time::sleep(WORKER_POLL_INTERVAL).await;
     }
 
     if let Some(client) = client {
         client.shutdown().await;
     }
+}
+
+fn network_identity(
+    shared: &Arc<RwLock<WifiRuntimeSnapshot>>,
+) -> BTreeMap<String, (bool, Option<String>)> {
+    shared
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .links
+        .iter()
+        .map(|(interface, link)| {
+            (
+                interface.clone(),
+                (link.observed.is_some(), link.network_key.clone()),
+            )
+        })
+        .collect()
 }
 
 async fn sync_client(

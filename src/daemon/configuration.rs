@@ -17,6 +17,7 @@ use std::{
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
+        mpsc::RecvTimeoutError,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -44,6 +45,10 @@ use zyri::engine::{
     plan_virtual_link_phase, plan_wireguard_phase, ra_kernel_state,
     ra_session_identity, resolve_profile,
 };
+use zyri::{
+    ChangeNotify, DnsCacheStatus, Error, ErrorCode, NetworkState,
+    ObservedSnapshot, ResolverFacts, ResolverStatus, Retryability,
+};
 #[cfg(all(feature = "wifi", feature = "core-network"))]
 use zyri::{
     Dhcp4Config, WIFI_DEFAULT_ROAM_THRESHOLD_DBM, WifiDesired, WifiProfile,
@@ -54,10 +59,6 @@ use zyri::{
     Dhcp6Mode, DhcpLease4, DhcpLease6, ErrorContext, InterfaceKind,
     InterfaceProfile, IpFamily, LinkId, LinkSelector, LinkUdevState,
     MAIN_ROUTE_TABLE, ObservedLink, RouterAdvertisementFacts, UdevState,
-};
-use zyri::{
-    DnsCacheStatus, Error, ErrorCode, NetworkState, ObservedSnapshot,
-    ResolverFacts, ResolverStatus, Retryability,
 };
 #[cfg(feature = "core-network")]
 use zyri_ipc::{
@@ -76,6 +77,8 @@ use zyri_netconf::macsec::MacsecService;
 use crate::dhcp::{
     Dhcp4JobKind, Dhcp4JobRequest, Dhcp4Runtime, retry_delay_ms,
 };
+#[cfg(feature = "core-network")]
+use crate::event::{EventReceiver, ReconcileEvent};
 #[cfg(feature = "core-network")]
 use crate::ipv6::{
     Ipv6JobKind, Ipv6JobRequest, Ipv6Runtime, ManagedDhcp6Session,
@@ -96,7 +99,10 @@ use crate::{
 };
 
 #[cfg(feature = "core-network")]
-const RECONCILE_INTERVAL: Duration = Duration::from_millis(100);
+const RECOVERY_AUDIT_INTERVAL: Duration = Duration::from_secs(64);
+#[cfg(feature = "core-network")]
+const MIN_RECONCILE_DELAY: Duration = Duration::from_millis(10);
+const LARGE_CONFIGURATION_INTERFACE_WARNING: usize = 1000;
 #[cfg(feature = "core-network")]
 const BOOT_JOB_DEADLINE_MS: u64 = 30_000;
 #[cfg(feature = "core-network")]
@@ -321,6 +327,7 @@ pub(crate) struct ConfigurationService {
 
 impl ConfigurationService {
     /// Creates the coordinator around the daemon observation service.
+    #[cfg(test)]
     pub(crate) fn new(
         observation: Arc<ObservationService>,
         persistence: Arc<PersistenceStore>,
@@ -328,10 +335,30 @@ impl ConfigurationService {
         resolver_path: PathBuf,
         state_directory: &Path,
     ) -> Self {
+        Self::new_with_change(
+            observation,
+            persistence,
+            loaded,
+            resolver_path,
+            state_directory,
+            ChangeNotify::default(),
+        )
+    }
+
+    pub(crate) fn new_with_change(
+        observation: Arc<ObservationService>,
+        persistence: Arc<PersistenceStore>,
+        loaded: Option<LoadedConfiguration>,
+        resolver_path: PathBuf,
+        state_directory: &Path,
+        wifi_change: ChangeNotify,
+    ) -> Self {
         #[cfg(not(feature = "dns-cache"))]
         let _ = (resolver_path, state_directory);
         #[cfg(not(feature = "core-network"))]
         let _ = observation;
+        #[cfg(not(all(feature = "wifi", feature = "core-network")))]
+        let _ = wifi_change;
         #[cfg(feature = "dns-cache")]
         let initial_desired =
             loaded.as_ref().map(|loaded| loaded.desired.clone());
@@ -363,7 +390,7 @@ impl ConfigurationService {
             #[cfg(feature = "core-network")]
             ipv6: Mutex::new(Ipv6Runtime::default()),
             #[cfg(all(feature = "wifi", feature = "core-network"))]
-            wifi: Mutex::new(WifiManager::default()),
+            wifi: Mutex::new(WifiManager::new(wifi_change)),
             #[cfg(feature = "macsec")]
             macsec: Mutex::new(
                 MacsecService::start(Vec::new())
@@ -872,6 +899,14 @@ impl ConfigurationService {
         job_deadline_ms: u64,
     ) -> Result<JobDetails, Error> {
         configuration.validate()?;
+        if configuration.profiles.len() > LARGE_CONFIGURATION_INTERFACE_WARNING
+        {
+            let interface_count = configuration.profiles.len().to_string();
+            crate::logging::event(
+                "apply_large_configuration",
+                &[("interfaces", &interface_count)],
+            );
+        }
         crate::capabilities::validate_configuration(
             &configuration,
             &crate::enabled_features(),
@@ -918,30 +953,28 @@ impl ConfigurationService {
     pub(crate) fn start_reconciler(
         self: &Arc<Self>,
         manager: Arc<JobManager>,
+        events: EventReceiver,
         stop: Arc<AtomicBool>,
     ) -> Result<JoinHandle<()>, Error> {
         let service = Arc::clone(self);
         thread::Builder::new()
             .name("zyrid-config-reconciler".to_owned())
             .spawn(move || {
-                let mut processed_generation = 0;
                 let mut dns_generation = 0;
                 while !stop.load(Ordering::Acquire) {
-                    let mut snapshot = match service
-                        .observation
-                        .wait_for_change(
-                            processed_generation,
-                            RECONCILE_INTERVAL,
-                        ) {
-                        Ok(snapshot) => Some(snapshot),
-                        Err(error) if error.code() == ErrorCode::Timeout => {
-                            service
-                                .observation
-                                .cached()
-                                .map(|(snapshot, _)| snapshot)
+                    match events.recv_timeout(service.next_reconcile_timeout())
+                    {
+                        Ok(ReconcileEvent::Shutdown) => break,
+                        Ok(_) => {
+                            let _ = events.drain();
                         }
-                        Err(_) => None,
-                    };
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                    let mut snapshot = service
+                        .observation
+                        .cached()
+                        .map(|(snapshot, _)| snapshot);
                     if let Some(snapshot) = snapshot.as_mut() {
                         let _ = service.reconcile_wifi(snapshot);
                         let _ = service.reconcile_macsec(snapshot);
@@ -956,17 +989,125 @@ impl ConfigurationService {
                             service.reconcile_dns(snapshot);
                             dns_generation = snapshot.generation;
                         }
-                        processed_generation = snapshot.generation;
                     }
                     let _ = service.reconcile_resolver();
-                    if snapshot.is_none() {
-                        thread::sleep(RECONCILE_INTERVAL);
-                    }
                 }
             })
             .map_err(|error| {
                 Error::from_io("spawn configuration reconciler", &error)
             })
+    }
+
+    #[cfg(feature = "core-network")]
+    fn next_reconcile_timeout(&self) -> Duration {
+        let now = Instant::now();
+        let now_unix_ms = unix_time_ms();
+        let mut next = now + RECOVERY_AUDIT_INTERVAL;
+
+        {
+            let runtime = self
+                .dhcp
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (profile, session) in &runtime.sessions {
+                if runtime.active_for_profile(profile).is_some() {
+                    continue;
+                }
+                consider_unix_deadline(
+                    &mut next,
+                    now,
+                    now_unix_ms,
+                    session.next_retry_at_unix_ms,
+                );
+                if let Some(lease) = session.lease.as_ref() {
+                    consider_unix_deadline(
+                        &mut next,
+                        now,
+                        now_unix_ms,
+                        Some(lease.renew_at_unix_ms),
+                    );
+                    consider_unix_deadline(
+                        &mut next,
+                        now,
+                        now_unix_ms,
+                        Some(lease.rebind_at_unix_ms),
+                    );
+                    consider_unix_deadline(
+                        &mut next,
+                        now,
+                        now_unix_ms,
+                        Some(lease.expires_at_unix_ms),
+                    );
+                }
+            }
+            for lease in runtime.persisted.values() {
+                consider_unix_deadline(
+                    &mut next,
+                    now,
+                    now_unix_ms,
+                    Some(lease.expires_at_unix_ms),
+                );
+            }
+        }
+
+        {
+            let runtime = self
+                .ipv6
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (profile, session) in &runtime.ra_sessions {
+                if runtime.active_for_profile(profile).is_some() {
+                    continue;
+                }
+                consider_unix_deadline(
+                    &mut next,
+                    now,
+                    now_unix_ms,
+                    session.next_solicit_at_unix_ms,
+                );
+            }
+            for (profile, session) in &runtime.dhcp6_sessions {
+                if runtime.active_for_profile(profile).is_some() {
+                    continue;
+                }
+                consider_unix_deadline(
+                    &mut next,
+                    now,
+                    now_unix_ms,
+                    session.next_retry_at_unix_ms,
+                );
+                if let Some(lease) = session.lease.as_ref() {
+                    consider_unix_deadline(
+                        &mut next,
+                        now,
+                        now_unix_ms,
+                        Some(lease.renew_at_unix_ms),
+                    );
+                    consider_unix_deadline(
+                        &mut next,
+                        now,
+                        now_unix_ms,
+                        Some(lease.rebind_at_unix_ms),
+                    );
+                    consider_unix_deadline(
+                        &mut next,
+                        now,
+                        now_unix_ms,
+                        Some(lease.expires_at_unix_ms),
+                    );
+                }
+            }
+            for lease in runtime.persisted.values() {
+                consider_unix_deadline(
+                    &mut next,
+                    now,
+                    now_unix_ms,
+                    Some(lease.expires_at_unix_ms),
+                );
+            }
+        }
+
+        next.saturating_duration_since(now).max(MIN_RECONCILE_DELAY)
     }
 
     #[cfg(feature = "core-network")]
@@ -1905,11 +2046,12 @@ impl ConfigurationService {
                         .find(|observed| observed.id == link)
                         .is_some_and(|observed| observed.carrier)
                 });
-                if !profile.auto_connect || carrier {
+                let auto_active = profile.auto_connect && carrier;
+                if auto_active {
                     active_rule_profiles.insert(profile.id.clone());
                 }
-                let active_after_success = !profile.auto_connect || carrier;
-                if !explicitly_applied {
+                let active_after_success = auto_active;
+                if !explicitly_applied && profile.auto_connect {
                     match plan_profile_restore(&desired, snapshot, &profile.id)
                     {
                         Ok(plan) => {
@@ -2538,6 +2680,7 @@ impl ConfigurationService {
             .map(|profile| profile.id.clone())
             .collect::<BTreeSet<_>>();
         let mut actions = Vec::new();
+        let mut cancel_jobs = Vec::new();
         let mut persist_cleanup = false;
 
         {
@@ -2553,6 +2696,13 @@ impl ConfigurationService {
                 let link = match resolve_profile(profile, snapshot) {
                     Ok(link) => link,
                     Err(error) => {
+                        if error.code() == ErrorCode::DependencyUnavailable
+                            && let Some(job_id) = runtime
+                                .active_for_profile(&profile.id)
+                                .and_then(|active| active.job_id)
+                        {
+                            cancel_jobs.push(job_id);
+                        }
                         if let Some(session) =
                             runtime.sessions.get_mut(&profile.id)
                         {
@@ -2897,6 +3047,9 @@ impl ConfigurationService {
             }
         }
 
+        for job_id in cancel_jobs {
+            let _ = manager.cancel(job_id);
+        }
         for action in actions {
             if let Err(error) = self.start_dhcp4_job(manager, action.clone()) {
                 self.finish_dhcp4_job(
@@ -2959,6 +3112,7 @@ impl ConfigurationService {
             .unwrap_or_default();
         let now = unix_time_ms();
         let mut actions = Vec::new();
+        let mut cancel_jobs = Vec::new();
         let mut persist_cleanup = false;
         let mut enabled_ra = BTreeSet::new();
         let mut enabled_dhcp6 = BTreeSet::new();
@@ -2984,6 +3138,13 @@ impl ConfigurationService {
                 let link = match resolve_profile(profile, snapshot) {
                     Ok(link) => link,
                     Err(error) => {
+                        if error.code() == ErrorCode::DependencyUnavailable
+                            && let Some(job_id) = runtime
+                                .active_for_profile(&profile.id)
+                                .and_then(|active| active.job_id)
+                        {
+                            cancel_jobs.push(job_id);
+                        }
                         if config.ra
                             && let Some(session) =
                                 runtime.ra_sessions.get_mut(&profile.id)
@@ -3182,6 +3343,9 @@ impl ConfigurationService {
             }
         }
 
+        for job_id in cancel_jobs {
+            let _ = manager.cancel(job_id);
+        }
         for action in actions {
             if let Err(error) = self.start_ipv6_job(manager, action.clone()) {
                 self.finish_ipv6_job(action.token, &action, Some(error));
@@ -5471,6 +5635,27 @@ fn unix_time_ms() -> u64 {
         .map_or(0, |duration| {
             u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
         })
+}
+
+#[cfg(feature = "core-network")]
+fn consider_unix_deadline(
+    next: &mut Instant,
+    now: Instant,
+    now_unix_ms: u64,
+    deadline_unix_ms: Option<u64>,
+) {
+    let Some(deadline_unix_ms) = deadline_unix_ms else {
+        return;
+    };
+    let delay =
+        Duration::from_millis(deadline_unix_ms.saturating_sub(now_unix_ms));
+    let Some(candidate) = now.checked_add(delay) else {
+        return;
+    };
+    let candidate = candidate.max(now + MIN_RECONCILE_DELAY);
+    if candidate < *next {
+        *next = candidate;
+    }
 }
 
 #[cfg(feature = "core-network")]

@@ -21,12 +21,12 @@ use std::{
 use incarnation::IncarnationTracker;
 use tokio::sync::{Notify, mpsc as tokio_mpsc};
 use zyri::{
-    Error, ErrorCode, NetworkNamespaceId, ObservationFacet, ObservationHealth,
-    ObservationSource, ObservedSnapshot, Retryability,
+    ChangeNotify, Error, ErrorCode, NetworkNamespaceId, ObservationFacet,
+    ObservationHealth, ObservationSource, ObservedSnapshot, Retryability,
 };
 
 const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
-const DEFAULT_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+const DEFAULT_REFRESH_INTERVAL: Duration = Duration::from_secs(64);
 const DEFAULT_NETLINK_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_RECONNECT_DELAY: Duration = Duration::from_millis(100);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(2);
@@ -50,6 +50,8 @@ pub struct ObserverConfig {
     pub netlink_timeout: Duration,
     pub initial_reconnect_delay: Duration,
     pub maximum_reconnect_delay: Duration,
+    /// Optional callback invoked whenever a newer snapshot is published.
+    pub change: ChangeNotify,
 }
 
 impl Default for ObserverConfig {
@@ -60,6 +62,7 @@ impl Default for ObserverConfig {
             netlink_timeout: DEFAULT_NETLINK_TIMEOUT,
             initial_reconnect_delay: DEFAULT_RECONNECT_DELAY,
             maximum_reconnect_delay: MAX_RECONNECT_DELAY,
+            change: ChangeNotify::default(),
         }
     }
 }
@@ -388,6 +391,7 @@ impl Shared {
     }
 
     fn publish(&self, snapshot: ObservedSnapshot) {
+        let generation = snapshot.generation;
         *self
             .cache
             .write()
@@ -399,6 +403,8 @@ impl Shared {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.published.notify_all();
+        drop(_published);
+        self.config.change.notify(generation);
     }
 
     fn cached_snapshot(&self) -> Option<ObservedSnapshot> {

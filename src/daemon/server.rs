@@ -26,6 +26,8 @@ use zyri_ipc::{
     read_frame_with_deadline_and_cancel, write_frame_with_deadline_and_cancel,
 };
 
+#[cfg(feature = "core-network")]
+use crate::event::{EventReceiver, EventSender, ReconcileEvent, channel};
 use crate::{
     access::{PeerIdentity, authorize, peer_identity},
     configuration::ConfigurationService,
@@ -100,6 +102,10 @@ pub struct Daemon {
     config: DaemonConfig,
     listener: UnixListener,
     manager: Arc<JobManager>,
+    #[cfg(feature = "core-network")]
+    events: Option<EventReceiver>,
+    #[cfg(feature = "core-network")]
+    event_tx: EventSender,
     observation: Arc<ObservationService>,
     configuration: Arc<ConfigurationService>,
     features: Vec<String>,
@@ -125,24 +131,53 @@ impl Daemon {
                 "control socket path must be absolute",
             ));
         }
+        #[cfg(feature = "core-network")]
+        let (event_tx, event_rx) = channel();
         let manager = Arc::new(JobManager::try_new(JobManagerConfig {
             worker_count: config.job_workers,
             queue_capacity: config.job_queue_capacity,
             event_capacity: config.event_capacity,
         })?);
+        #[cfg(feature = "core-network")]
+        manager.set_change(zyri::ChangeNotify::new({
+            let event_tx = event_tx.clone();
+            move |generation| {
+                event_tx.notify(ReconcileEvent::JobActivity(generation));
+            }
+        }));
         let (persistence, loaded) =
             PersistenceStore::open_with_config_directory(
                 config.state_directory.clone(),
                 config.config_directory.clone(),
                 config.restore_policy,
             )?;
+        #[cfg(feature = "core-network")]
+        let observation = Arc::new(ObservationService::start_with_change(
+            zyri::ChangeNotify::new({
+                let event_tx = event_tx.clone();
+                move |generation| {
+                    event_tx.notify(ReconcileEvent::Observation(generation));
+                }
+            }),
+        )?);
+        #[cfg(not(feature = "core-network"))]
         let observation = Arc::new(ObservationService::start()?);
-        let configuration = Arc::new(ConfigurationService::new(
+        #[cfg(feature = "core-network")]
+        let wifi_change = zyri::ChangeNotify::new({
+            let event_tx = event_tx.clone();
+            move |generation| {
+                event_tx.notify(ReconcileEvent::WifiNetworkChanged(generation));
+            }
+        });
+        #[cfg(not(feature = "core-network"))]
+        let wifi_change = zyri::ChangeNotify::default();
+        let configuration = Arc::new(ConfigurationService::new_with_change(
             Arc::clone(&observation),
             persistence,
             loaded,
             config.resolver_path.clone(),
             &config.state_directory,
+            wifi_change,
         ));
         configuration.validate_capabilities()?;
         #[cfg(feature = "core-network")]
@@ -213,6 +248,10 @@ impl Daemon {
             config,
             listener,
             manager,
+            #[cfg(feature = "core-network")]
+            events: Some(event_rx),
+            #[cfg(feature = "core-network")]
+            event_tx,
             observation,
             configuration,
             features,
@@ -242,7 +281,11 @@ impl Daemon {
     }
 
     /// Runs the blocking foreground lifecycle until the stop flag is set.
-    pub fn run(self) -> Result<(), Error> {
+    #[cfg_attr(
+        not(feature = "core-network"),
+        allow(unused_mut, reason = "event ingress is core-only")
+    )]
+    pub fn run(mut self) -> Result<(), Error> {
         let features = self.features.join(",");
         crate::logging::event(
             "daemon_start",
@@ -264,8 +307,14 @@ impl Daemon {
                 .reconcile_boot_activation(&self.manager, &snapshot);
         }
         #[cfg(feature = "core-network")]
+        let events = self
+            .events
+            .take()
+            .expect("event ingress is owned by the daemon");
+        #[cfg(feature = "core-network")]
         let reconciler = self.configuration.start_reconciler(
             Arc::clone(&self.manager),
+            events,
             Arc::clone(&self.stop),
         )?;
         let active_clients = Arc::new(AtomicUsize::new(0));
@@ -336,6 +385,8 @@ impl Daemon {
         for client in clients {
             let _ = client.join();
         }
+        #[cfg(feature = "core-network")]
+        self.event_tx.notify(ReconcileEvent::Shutdown);
         #[cfg(feature = "core-network")]
         let _ = reconciler.join();
         #[cfg(feature = "core-network")]
@@ -970,7 +1021,7 @@ fn reject_overloaded(mut stream: UnixStream, stop: &AtomicBool) {
     let _ = write_frame_with_deadline_and_cancel(
         &mut stream,
         &ServerHello::rejected_with(Error::new(
-            ErrorCode::DependencyUnavailable,
+            ErrorCode::TooManyConnection,
             "daemon client limit reached",
             Retryability::AfterDelay,
         )),

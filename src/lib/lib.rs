@@ -6,6 +6,7 @@
 mod dhcp;
 mod dns;
 mod error;
+mod event;
 mod ipv6;
 mod network_state;
 mod observed;
@@ -30,6 +31,10 @@ pub use dns::{
     RoutePathStatus, canonical_dns_name,
 };
 pub use error::{Error, ErrorCause, ErrorCode, ErrorContext, Retryability};
+pub use event::{
+    AdmissionPolicy, ChangeNotify, EventClass, EventId, EventMetadata,
+    EventResource, RootEventId,
+};
 pub use ipv6::{
     Dhcp6Address, Dhcp6DelegatedPrefix, Dhcp6Mode, DhcpLease6,
     IPV6_RA_DEFAULT_ROUTE_METRIC, Ipv6Config, RaDnsServer, RaMtu, RaPreference,

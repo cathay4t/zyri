@@ -82,7 +82,7 @@ fn snapshot(link: ObservedLink) -> ObservedSnapshot {
 }
 
 #[test]
-fn associated_wifi_profiles_activate_layer3_even_when_not_auto_connect() {
+fn wifi_profiles_without_auto_connect_wait_for_an_explicit_apply() {
     let mut link = link(1, true);
     link.wifi_phy = Some(WifiPhyObservation {
         name: "phy0".to_owned(),
@@ -109,7 +109,11 @@ fn associated_wifi_profiles_activate_layer3_even_when_not_auto_connect() {
         }],
     }];
     let tracker = ActivationTracker::new();
-    let pending = tracker.pending(&desired, &snapshot(link), 4);
+    let observed = snapshot(link);
+    assert!(tracker.pending(&desired, &observed, 4).is_empty());
+
+    desired.profiles[0].auto_connect = true;
+    let pending = tracker.pending(&desired, &observed, 4);
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].profile, "lan");
 }

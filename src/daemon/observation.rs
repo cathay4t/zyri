@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use zyri::{Error, ObservationHealth, ObservedSnapshot};
+use zyri::{ChangeNotify, Error, ObservationHealth, ObservedSnapshot};
 #[cfg(not(feature = "core-network"))]
 use zyri::{ErrorCode, Retryability};
 
@@ -15,17 +15,28 @@ pub(crate) struct ObservationService {
 }
 
 impl ObservationService {
+    #[cfg(any(test, not(feature = "core-network")))]
     pub(crate) fn start() -> Result<Self, Error> {
+        Self::start_with_change(ChangeNotify::default())
+    }
+
+    pub(crate) fn start_with_change(
+        change: ChangeNotify,
+    ) -> Result<Self, Error> {
         #[cfg(feature = "core-network")]
         {
             Ok(Self {
                 inner: Arc::new(zyri_netconf::linux::ObserverHandle::start(
-                    zyri_netconf::linux::ObserverConfig::default(),
+                    zyri_netconf::linux::ObserverConfig {
+                        change,
+                        ..zyri_netconf::linux::ObserverConfig::default()
+                    },
                 )?),
             })
         }
         #[cfg(not(feature = "core-network"))]
         {
+            let _ = change;
             Ok(Self {})
         }
     }
@@ -64,14 +75,5 @@ impl ObservationService {
                 Retryability::Never,
             ))
         }
-    }
-
-    #[cfg(feature = "core-network")]
-    pub(crate) fn wait_for_change(
-        &self,
-        generation: u64,
-        timeout: Duration,
-    ) -> Result<ObservedSnapshot, Error> {
-        self.inner.wait_for_change(generation, timeout)
     }
 }

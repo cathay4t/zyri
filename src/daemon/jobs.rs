@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use zyri::{Error, ErrorCode, ErrorContext, Retryability};
+use zyri::{ChangeNotify, Error, ErrorCode, ErrorContext, Retryability};
 use zyri_ipc::{
     EVENT_QUEUE_CAPACITY, JOB_QUEUE_CAPACITY, JobDetails, JobId, JobState,
     JobSummary,
@@ -139,6 +139,8 @@ struct Shared {
     event_sender: SyncSender<RuntimeEvent>,
     event_receiver: Mutex<Receiver<RuntimeEvent>>,
     dropped_events: AtomicU64,
+    activity: AtomicU64,
+    change: Mutex<ChangeNotify>,
     shutting_down: AtomicBool,
     epoch: Instant,
 }
@@ -154,6 +156,11 @@ impl Shared {
         if self.event_sender.try_send(event).is_err() {
             self.dropped_events.fetch_add(1, Ordering::Relaxed);
         }
+        let generation = self.activity.fetch_add(1, Ordering::AcqRel) + 1;
+        self.change
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .notify(generation);
     }
 }
 
@@ -199,6 +206,8 @@ impl JobManager {
             event_sender,
             event_receiver: Mutex::new(event_receiver),
             dropped_events: AtomicU64::new(0),
+            activity: AtomicU64::new(0),
+            change: Mutex::new(ChangeNotify::default()),
             shutting_down: AtomicBool::new(false),
             epoch: Instant::now(),
         });
@@ -237,6 +246,15 @@ impl JobManager {
     #[must_use]
     pub const fn config(&self) -> JobManagerConfig {
         self.config
+    }
+
+    /// Installs the callback used to wake the reconciliation owner.
+    pub fn set_change(&self, change: ChangeNotify) {
+        *self
+            .shared
+            .change
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = change;
     }
 
     /// Enqueues a staged control-plane-only diagnostic job.
