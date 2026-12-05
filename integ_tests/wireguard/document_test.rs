@@ -546,6 +546,80 @@ interfaces:
 }
 
 #[rstest]
+fn absent_wireguard_is_removed_after_external_deletion(
+    netns: NetworkNamespace,
+    test_directory: TestDirectory,
+) {
+    netns.run("absent_wireguard_is_removed_after_external_deletion", || {
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let (stop, daemon_thread) = start_daemon(&socket, &state_directory);
+        wait_for_socket(&socket);
+        let mut client = Client::connect(&socket).expect("connect");
+
+        let initial = format!(
+            r#"
+version: 1
+interfaces:
+- name: wg0
+  type: wireguard
+  state: up
+  wireguard:
+    private-key: {PRIVATE_KEY}
+    listen-port: 51820
+"#
+        );
+        let job = start_apply(&mut client, &initial);
+        let job = wait_for_job(&mut client, job);
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        assert!(ip_show("wg0"), "initial apply did not create wg0");
+
+        let status = ProcessCommand::new("ip")
+            .args(["link", "del", "wg0"])
+            .status()
+            .expect("delete wg0");
+        assert!(status.success(), "out-of-band deletion failed: {status}");
+        assert!(!ip_show("wg0"), "wg0 was not deleted out of band");
+
+        let absent = r#"
+version: 1
+interfaces:
+- name: wg0
+  type: wireguard
+  state: absent
+"#;
+        let job = start_apply(&mut client, absent);
+        let job = wait_for_job(&mut client, job);
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+
+        let shown = match client
+            .execute(
+                Command::ShowConfig {
+                    include_secrets: false,
+                },
+                30_000,
+            )
+            .expect("show saved")
+        {
+            ReplyPayload::DesiredConfiguration {
+                configuration_yaml: Some(yaml),
+                ..
+            } => yaml,
+            _ => panic!("unexpected show config reply"),
+        };
+        assert!(!shown.contains("wg0"), "saved config still has wg0: {shown}");
+
+        let job = start_apply(&mut client, absent);
+        let job = wait_for_job(&mut client, job);
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+
+        stop.store(true, Ordering::Release);
+        daemon_thread.join().expect("daemon lifecycle");
+    });
+}
+
+#[rstest]
 fn shown_saved_wireguard_redacts_keys_and_reapplies(
     netns: NetworkNamespace,
     test_directory: TestDirectory,

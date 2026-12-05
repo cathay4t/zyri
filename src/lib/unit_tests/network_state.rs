@@ -169,3 +169,44 @@ fn unbound_wifi_cfg_skips_ignored_phy() {
     assert_eq!(wifi.networks[0].ssid, "Home");
     assert!(state.wifi_for_profile("ignored-wifi").is_none());
 }
+
+#[test]
+fn absent_profiles_and_their_routes_are_not_persisted() {
+    let state: NetworkState = serde_json::from_value(json!({
+        "version": 1,
+        "interfaces": [
+            {
+                "name": "wg0",
+                "type": "wireguard",
+                "state": "absent"
+            },
+            {
+                "name": "dummy0",
+                "type": "dummy",
+                "state": "up"
+            }
+        ],
+        "routes": {
+            "config": [
+                {
+                    "destination": "198.51.100.0/24",
+                    "next-hop-interface": "wg0"
+                },
+                {
+                    "destination": "203.0.113.0/24",
+                    "next-hop-interface": "dummy0"
+                }
+            ]
+        }
+    }))
+    .expect("state");
+    state.validate().expect("valid desired state");
+
+    let durable = state.without_absent_profiles();
+    assert!(durable.profile("wg0").is_none());
+    assert!(durable.profile("dummy0").is_some());
+    let routes = durable.configured_routes().expect("routes");
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0].profile, "dummy0");
+    durable.validate().expect("valid durable state");
+}

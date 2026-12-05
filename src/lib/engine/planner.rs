@@ -406,7 +406,16 @@ pub fn plan_apply(
     let mut resolved_links = BTreeMap::new();
     let mut active_profiles = BTreeSet::new();
     for profile in desired.profiles() {
-        let link = resolve_profile(profile, observed)?;
+        let link = match resolve_profile(profile, observed) {
+            Ok(link) => link,
+            Err(error)
+                if profile.base().state.is_absent()
+                    && error.code() == ErrorCode::DependencyUnavailable =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         if !claimed_links.insert(link.id) {
             return Err(conflict(
                 format!("multiple profiles resolve to link {:?}", link.name),

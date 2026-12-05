@@ -956,7 +956,9 @@ impl ConfigurationService {
         if let Some(previous) = previous.as_ref() {
             resolved_desired.inherit_wireguard_saved_values(previous);
         }
+        let committed_desired = resolved_desired.without_absent_profiles();
         let desired = &resolved_desired;
+        let committed_desired = &committed_desired;
         let job_id = context.id().to_string();
         let base_revision_text = base_revision.to_string();
         crate::logging::event(
@@ -964,11 +966,15 @@ impl ConfigurationService {
             &[("job_id", &job_id), ("revision", &base_revision_text)],
         );
         let transaction_id = context.id().get();
-        let journal_transaction =
-            previous.as_ref() != Some(desired) && !options.memory_only;
+        let journal_transaction = previous.as_ref() != Some(committed_desired)
+            && !options.memory_only;
         if journal_transaction {
             self.persistence
-                .begin_transaction(transaction_id, base_revision, desired)
+                .begin_transaction(
+                    transaction_id,
+                    base_revision,
+                    committed_desired,
+                )
                 .map_err(|error| with_job(error, context.id()))?;
         }
         let mut compensation = Vec::new();
@@ -1120,7 +1126,7 @@ impl ConfigurationService {
             }
         };
         let dns_rollback = match self
-            .prepare_dns(Some(desired), Some(&observed))
+            .prepare_dns(Some(committed_desired), Some(&observed))
         {
             Ok(rollback) => rollback,
             Err(error) => {
@@ -1145,7 +1151,7 @@ impl ConfigurationService {
                 || {
                     self.commit_apply(
                         base_revision,
-                        desired,
+                        committed_desired,
                         journal_transaction.then_some(transaction_id),
                         !options.memory_only,
                     )
@@ -1155,7 +1161,7 @@ impl ConfigurationService {
             execute_plan(&plan, &adapter, &self.leases, &hooks, || {
                 self.commit_apply(
                     base_revision,
-                    desired,
+                    committed_desired,
                     journal_transaction.then_some(transaction_id),
                     !options.memory_only,
                 )
@@ -1197,7 +1203,7 @@ impl ConfigurationService {
             ),
         }
         if result.is_ok() {
-            let _ = self.reconcile_wifi_desired(desired, &observed);
+            let _ = self.reconcile_wifi_desired(committed_desired, &observed);
         }
         result
     }

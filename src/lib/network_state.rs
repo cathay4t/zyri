@@ -723,6 +723,50 @@ impl NetworkState {
         }
     }
 
+    /// Returns the durable state after removing profiles marked absent.
+    #[must_use]
+    pub fn without_absent_profiles(&self) -> Self {
+        let absent = self
+            .interfaces
+            .iter()
+            .filter(|interface| interface.base().state.is_absent())
+            .flat_map(|interface| {
+                [
+                    interface.profile_id().to_owned(),
+                    interface.name().to_owned(),
+                ]
+            })
+            .collect::<HashSet<_>>();
+        let mut state = self.clone();
+        state.interfaces = Interfaces::from_vec(
+            self.interfaces
+                .iter()
+                .filter(|interface| !interface.base().state.is_absent())
+                .cloned()
+                .collect(),
+        );
+        if let Some(routes) = state.routes.config.as_mut() {
+            routes.retain(|route| {
+                route
+                    .next_hop_interface
+                    .as_deref()
+                    .is_none_or(|interface| !absent.contains(interface))
+            });
+        }
+        if let Some(rules) = state
+            .route_rules
+            .as_mut()
+            .and_then(|rules| rules.config.as_mut())
+        {
+            rules.retain(|rule| {
+                rule.iif
+                    .as_deref()
+                    .is_none_or(|interface| !absent.contains(interface))
+            });
+        }
+        state
+    }
+
     /// Validates all schema-level and cross-resource constraints.
     pub fn validate(&self) -> Result<(), Error> {
         if self.version != NETWORK_STATE_VERSION {
