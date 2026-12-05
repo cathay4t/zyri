@@ -15,3 +15,4 @@ path = "main.rs"
 clap.workspace = true
 zyri.workspace = true
 zyri-ipc.workspace = true
+zyri-schema.workspace = true

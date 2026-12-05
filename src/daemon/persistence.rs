@@ -15,13 +15,13 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use zyri::{
-    DhcpLease4, DhcpLease6, Error, ErrorCause, ErrorCode, ErrorContext,
-    NetworkState, Retryability,
+    DesiredState, DhcpLease4, DhcpLease6, Error, ErrorCause, ErrorCode,
+    ErrorContext, Retryability,
 };
 use zyri_ipc::{
-    NetworkState as NipartNetworkState, PersistenceSource, PersistenceState,
-    PersistenceStatus, RestorePolicy,
+    PersistenceSource, PersistenceState, PersistenceStatus, RestorePolicy,
 };
+use zyri_schema::{NetworkState as PublicNetworkState, from_yaml, to_yaml};
 
 const STATE_FORMAT_VERSION: u16 = 1;
 const MAX_STATE_FILE_BYTES: u64 = 1024 * 1024;
@@ -52,12 +52,12 @@ thread_local! {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LoadedConfiguration {
     pub revision: u64,
-    pub desired: NetworkState,
+    pub desired: DesiredState,
     secret_file: String,
 }
 
 impl LoadedConfiguration {
-    pub(crate) fn new(revision: u64, desired: NetworkState) -> Self {
+    pub(crate) fn new(revision: u64, desired: DesiredState) -> Self {
         Self {
             revision,
             desired,
@@ -71,7 +71,7 @@ impl LoadedConfiguration {
 struct ConfigurationSnapshot {
     format_version: u16,
     revision: u64,
-    desired: NetworkState,
+    desired: DesiredState,
     secret_file: String,
 }
 
@@ -101,7 +101,7 @@ struct Dhcp6LeaseSnapshot {
 pub(crate) struct PendingTransaction {
     pub id: u64,
     pub base_revision: u64,
-    pub target: NetworkState,
+    pub target: DesiredState,
     path: PathBuf,
 }
 
@@ -111,7 +111,7 @@ struct PendingTransactionSnapshot {
     format_version: u16,
     transaction_id: u64,
     base_revision: u64,
-    target: NetworkState,
+    target: DesiredState,
 }
 
 /// Versioned non-secret and secret state stored below one private directory.
@@ -403,7 +403,7 @@ impl PersistenceStore {
         &self,
         id: u64,
         base_revision: u64,
-        target: &NetworkState,
+        target: &DesiredState,
     ) -> Result<(), Error> {
         if id == 0 {
             return Err(Error::new(
@@ -1358,9 +1358,9 @@ fn applied_file_mode(path: &Path) -> u32 {
 fn write_applied_pair(
     config_path: &Path,
     secrets_path: &Path,
-    desired: &NetworkState,
+    desired: &DesiredState,
 ) -> Result<(), Error> {
-    let mut state = NipartNetworkState::from_network_state(desired);
+    let mut state = PublicNetworkState::from_network_state(desired);
     let secrets = state.extract_secrets();
     let state = yaml_bytes(&state, "applied configuration")?;
     let secrets = yaml_bytes(&secrets, "applied secrets")?;
@@ -1372,7 +1372,7 @@ fn read_applied_pair(
     directory: &Path,
     config_name: &str,
     secrets_name: &str,
-) -> Result<Option<NetworkState>, Error> {
+) -> Result<Option<DesiredState>, Error> {
     let config_path = directory.join(config_name);
     match fs::symlink_metadata(&config_path) {
         Ok(_) => {}
@@ -1389,12 +1389,12 @@ fn read_applied_pair(
             ));
         }
     }
-    let mut state = read_public_yaml_file::<NipartNetworkState>(&config_path)?;
+    let mut state = read_public_yaml_file::<PublicNetworkState>(&config_path)?;
     let secrets_path = directory.join(secrets_name);
     match fs::symlink_metadata(&secrets_path) {
         Ok(_) => {
             let secrets =
-                read_public_yaml_file::<NipartNetworkState>(&secrets_path)?;
+                read_public_yaml_file::<PublicNetworkState>(&secrets_path)?;
             state.merge_secrets(&secrets).map_err(|error| {
                 state_error(format!(
                     "applied secrets {} do not match {}: {error}",
@@ -1424,7 +1424,7 @@ where
     let bytes = fs::read(path).map_err(|error| {
         Error::from_io(format!("read applied state {}", path.display()), &error)
     })?;
-    zyri_ipc::from_yaml(&bytes).map_err(|error| {
+    from_yaml(&bytes).map_err(|error| {
         state_error(format!(
             "applied state {} is not valid YAML: {error}",
             path.display()
@@ -1584,7 +1584,7 @@ where
     let bytes = fs::read(path).map_err(|error| {
         Error::from_io(format!("read state file {}", path.display()), &error)
     })?;
-    zyri_ipc::from_yaml(&bytes).map_err(|error| {
+    from_yaml(&bytes).map_err(|error| {
         state_error(format!(
             "state file {} is not valid YAML: {error}",
             path.display()
@@ -1593,7 +1593,7 @@ where
 }
 
 fn yaml_bytes<T: Serialize>(value: &T, what: &str) -> Result<Vec<u8>, Error> {
-    zyri_ipc::to_yaml(value)
+    to_yaml(value)
         .map(String::into_bytes)
         .map_err(|error| state_error(format!("serialize {what}: {error}")))
 }
@@ -1613,7 +1613,7 @@ fn read_secret_snapshot(path: &Path) -> Result<SecretSnapshot, Error> {
             path.display()
         )));
     }
-    zyri_ipc::from_yaml(&bytes).map_err(|error| {
+    from_yaml(&bytes).map_err(|error| {
         state_error(format!(
             "state file {} is not valid YAML: {error}",
             path.display()

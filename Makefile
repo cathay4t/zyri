@@ -2,7 +2,7 @@ CARGO ?= cargo
 PYTHON ?= python3
 SOAK_SECONDS ?= 60
 FORMAT_PACKAGES = $(addprefix --package ,\
-  zyri zyri-ipc zyri-netconf zyri-cli zyri-daemon)
+  zyri zyri-ipc zyri-schema zyri-netconf zyri-cli zyri-daemon)
 
 .PHONY: check fmt lint unit-test integ-test binary-layout dependencies deny \
   benchmark soak packaging docs doc-serv

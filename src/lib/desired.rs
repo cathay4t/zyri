@@ -13,7 +13,7 @@ use crate::{
 };
 
 /// Version of the desired-state document accepted from administrators.
-pub const NETWORK_STATE_VERSION: u16 = 1;
+pub const DESIRED_STATE_VERSION: u16 = 1;
 
 /// Linux route table used when a configuration omits an explicit table.
 pub const MAIN_ROUTE_TABLE: u32 = 254;
@@ -35,8 +35,8 @@ const MAX_LINK_NAME_BYTES: usize = 15;
 /// that Zyri owns.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct NetworkState {
-    #[serde(default = "network_state_version")]
+pub struct DesiredState {
+    #[serde(default = "desired_state_version")]
     pub version: u16,
     #[serde(default)]
     pub profiles: Vec<InterfaceProfile>,
@@ -58,12 +58,12 @@ pub struct NetworkState {
     pub cache: Option<DnsCacheDesired>,
 }
 
-impl NetworkState {
+impl DesiredState {
     /// Creates an empty current-version desired state.
     #[must_use]
     pub const fn empty() -> Self {
         Self {
-            version: NETWORK_STATE_VERSION,
+            version: DESIRED_STATE_VERSION,
             profiles: Vec::new(),
             wifi: Vec::new(),
             virtual_links: Vec::new(),
@@ -82,10 +82,10 @@ impl NetworkState {
 
     /// Performs all validation that does not require kernel observations.
     pub fn validate(&self) -> Result<(), Error> {
-        if self.version != NETWORK_STATE_VERSION {
+        if self.version != DESIRED_STATE_VERSION {
             return Err(invalid(format!(
                 "desired-state version {} is unsupported; expected {}",
-                self.version, NETWORK_STATE_VERSION
+                self.version, DESIRED_STATE_VERSION
             )));
         }
         if self.profiles.len() > MAX_PROFILES {
@@ -207,6 +207,65 @@ impl NetworkState {
         Ok(())
     }
 
+    /// Returns only the resources that differ from a previous desired state.
+    ///
+    /// This is a resource-level diff. A changed profile, route, or rule is
+    /// included as a whole rather than as a field-level patch.
+    #[must_use]
+    pub fn diff(&self, previous: &Self) -> Self {
+        Self {
+            version: self.version,
+            profiles: self
+                .profiles
+                .iter()
+                .filter(|profile| !previous.profiles.contains(profile))
+                .cloned()
+                .collect(),
+            wifi: self
+                .wifi
+                .iter()
+                .filter(|wifi| !previous.wifi.contains(wifi))
+                .cloned()
+                .collect(),
+            virtual_links: self
+                .virtual_links
+                .iter()
+                .filter(|link| !previous.virtual_links.contains(link))
+                .cloned()
+                .collect(),
+            routes: self
+                .routes
+                .iter()
+                .filter(|route| !previous.routes.contains(route))
+                .cloned()
+                .collect(),
+            rules: self
+                .rules
+                .iter()
+                .filter(|rule| !previous.rules.contains(rule))
+                .cloned()
+                .collect(),
+            resolver: (self.resolver != previous.resolver)
+                .then(|| self.resolver.clone())
+                .flatten(),
+            cache: (self.cache != previous.cache)
+                .then(|| self.cache.clone())
+                .flatten(),
+        }
+    }
+
+    /// Returns true when no resources are present.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.profiles.is_empty()
+            && self.wifi.is_empty()
+            && self.virtual_links.is_empty()
+            && self.routes.is_empty()
+            && self.rules.is_empty()
+            && self.resolver.is_none()
+            && self.cache.is_none()
+    }
+
     /// Returns a copy with all Wi-Fi passphrases replaced by a marker.
     #[must_use]
     pub fn redacted(&self) -> Self {
@@ -223,14 +282,14 @@ impl NetworkState {
     }
 }
 
-impl Default for NetworkState {
+impl Default for DesiredState {
     fn default() -> Self {
         Self::empty()
     }
 }
 
-const fn network_state_version() -> u16 {
-    NETWORK_STATE_VERSION
+const fn desired_state_version() -> u16 {
+    DESIRED_STATE_VERSION
 }
 
 /// Kernel-independent interface kinds implemented by M04.
@@ -738,5 +797,5 @@ fn invalid(message: impl Into<String>) -> Error {
 }
 
 #[cfg(test)]
-#[path = "unit_tests/network_state.rs"]
+#[path = "unit_tests/desired.rs"]
 mod tests;

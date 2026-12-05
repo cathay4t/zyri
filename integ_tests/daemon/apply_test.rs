@@ -13,16 +13,17 @@ use std::{
 
 use rstest::rstest;
 use zyri::{
-    InterfaceKind, InterfaceProfile, IpFamily, IpPrefix, LinkSelector,
-    NETWORK_STATE_VERSION, NetworkState, StaticRoute, StaticRule,
+    DESIRED_STATE_VERSION, DesiredState, InterfaceKind, InterfaceProfile,
+    IpFamily, IpPrefix, LinkSelector, StaticRoute, StaticRule,
 };
 use zyri_integ_tests::support::{
     NetworkNamespace, TestDirectory, netns, test_directory,
 };
 use zyri_ipc::{
-    Client, Command, JobId, JobState, NetworkState as NipartNetworkState,
-    PersistenceSource, ReplyPayload, RestorePolicy,
+    Client, Command, JobId, JobState, PersistenceSource, ReplyPayload,
+    RestorePolicy,
 };
+use zyri_schema::NetworkState as PublicNetworkState;
 use zyrid::{Daemon, DaemonConfig};
 
 #[rstest]
@@ -50,7 +51,7 @@ fn apply_is_transactional_and_idempotent(
             execute(&mut client, Command::ShowConfig),
             ReplyPayload::DesiredConfiguration {
                 revision: 0,
-                configuration: None,
+                configuration_yaml: None,
             }
         );
 
@@ -73,16 +74,16 @@ fn apply_is_transactional_and_idempotent(
         let shown = execute(&mut client, Command::ShowConfig);
         let ReplyPayload::DesiredConfiguration {
             revision,
-            configuration: Some(shown),
+            configuration_yaml: Some(shown_yaml),
         } = shown
         else {
             panic!("unexpected configuration reply");
         };
+        let shown: PublicNetworkState =
+            zyri_schema::from_yaml(shown_yaml.as_bytes())
+                .expect("parse shown configuration");
         assert_eq!(revision, 1);
-        assert_eq!(
-            shown,
-            Box::new(NipartNetworkState::from_network_state(&desired))
-        );
+        assert_eq!(shown, PublicNetworkState::from_network_state(&desired));
 
         let repeated = start_apply(&mut client, desired.clone());
         let repeated = wait_for_job(&mut client, repeated);
@@ -95,8 +96,8 @@ fn apply_is_transactional_and_idempotent(
         let (revision, _) = match execute(&mut client, Command::ShowConfig) {
             ReplyPayload::DesiredConfiguration {
                 revision,
-                configuration,
-            } => (revision, configuration),
+                configuration_yaml,
+            } => (revision, configuration_yaml),
             _ => panic!("unexpected configuration reply"),
         };
         assert_eq!(revision, 1, "unchanged apply must not change revision");
@@ -151,23 +152,23 @@ fn apply_is_transactional_and_idempotent(
         let mut client = Client::connect(&socket).expect("reconnect client");
         let ReplyPayload::DesiredConfiguration {
             revision,
-            configuration: Some(restored),
+            configuration_yaml: Some(restored_yaml),
         } = execute(&mut client, Command::ShowConfig)
         else {
             panic!("restarted daemon did not load configured state");
         };
+        let restored: PublicNetworkState =
+            zyri_schema::from_yaml(restored_yaml.as_bytes())
+                .expect("parse restored configuration");
         assert_eq!(revision, 1);
-        assert_eq!(
-            restored,
-            Box::new(NipartNetworkState::from_network_state(&desired))
-        );
+        assert_eq!(restored, PublicNetworkState::from_network_state(&desired));
         wait_for_restored_state(&mut client);
         assert!(
             !state_directory.join("pending/transaction-99.yml").exists(),
             "completed recovery journal was not removed"
         );
 
-        let empty = NetworkState::empty();
+        let empty = DesiredState::empty();
         let cleanup = start_apply(&mut client, empty.clone());
         let cleanup = wait_for_job(&mut client, cleanup);
         assert_eq!(
@@ -264,14 +265,14 @@ fn add_stale_transaction_state() {
     );
 }
 
-fn write_pending_transaction(state_directory: &Path, target: &NetworkState) {
+fn write_pending_transaction(state_directory: &Path, target: &DesiredState) {
     let path = state_directory.join("pending/transaction-99.yml");
     #[derive(serde::Serialize)]
     struct Pending<'a> {
         format_version: u16,
         transaction_id: u64,
         base_revision: u64,
-        target: &'a NetworkState,
+        target: &'a DesiredState,
     }
     let pending = Pending {
         format_version: 1,
@@ -279,7 +280,7 @@ fn write_pending_transaction(state_directory: &Path, target: &NetworkState) {
         base_revision: 1,
         target,
     };
-    fs::write(&path, zyri_ipc::to_yaml(&pending).expect("pending YAML"))
+    fs::write(&path, zyri_schema::to_yaml(&pending).expect("pending YAML"))
         .expect("write pending transaction");
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))
         .expect("set pending transaction permissions");
@@ -327,21 +328,21 @@ fn wait_for_restored_state(client: &mut Client) {
     }
 }
 
-fn missing_configuration() -> NetworkState {
+fn missing_configuration() -> DesiredState {
     let mut desired = configuration();
     desired.profiles[0].selector = LinkSelector::Name("m04missing".to_owned());
     desired
 }
 
-fn configuration() -> NetworkState {
+fn configuration() -> DesiredState {
     let address =
         IpPrefix::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)), 32)
             .expect("address");
     let destination =
         IpPrefix::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 0)), 24)
             .expect("destination");
-    NetworkState {
-        version: NETWORK_STATE_VERSION,
+    DesiredState {
+        version: DESIRED_STATE_VERSION,
         virtual_links: Vec::new(),
         wifi: Vec::new(),
         profiles: vec![InterfaceProfile {
@@ -381,12 +382,12 @@ fn configuration() -> NetworkState {
     }
 }
 
-fn start_apply(client: &mut Client, configuration: NetworkState) -> JobId {
+fn start_apply(client: &mut Client, configuration: DesiredState) -> JobId {
     match execute(
         client,
         Command::Apply {
-            configuration: zyri_ipc::to_yaml(
-                &NipartNetworkState::from_network_state(&configuration),
+            configuration_yaml: zyri_schema::to_yaml(
+                &PublicNetworkState::from_network_state(&configuration),
             )
             .expect("configuration YAML"),
             job_deadline_ms: 30_000,

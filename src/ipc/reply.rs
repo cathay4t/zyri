@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use zyri::{ContractVersion, Error};
 
 use crate::{
-    network_state::NetworkState,
     request::RequestId,
     status::{Capabilities, JobDetails, JobSummary, Status},
     wifi_scan::WifiScanResult,
@@ -70,10 +69,10 @@ pub enum ReplyPayload {
     },
     DesiredConfiguration {
         revision: u64,
-        configuration: Option<Box<NetworkState>>,
+        configuration_yaml: Option<String>,
     },
     RunningState {
-        state: Box<NetworkState>,
+        state_yaml: String,
     },
     WifiScan {
         results: Vec<WifiScanResult>,

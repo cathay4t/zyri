@@ -45,7 +45,7 @@ const MAX_DNS_LABEL_BYTES: usize = 63;
 
 /// Resolver-file ownership policy.
 ///
-/// The presence of this value in [`crate::NetworkState`] means Zyri owns the
+/// The presence of this value in [`crate::DesiredState`] means Zyri owns the
 /// resolver file and must replace it atomically with exactly the generated
 /// state.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

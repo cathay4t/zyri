@@ -21,6 +21,7 @@ nix.workspace = true
 serde.workspace = true
 zyri.workspace = true
 zyri-ipc.workspace = true
+zyri-schema.workspace = true
 zyri-netconf.workspace = true
 
 [dev-dependencies]

@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 
 use zyri::{
-    Error, ErrorCode, ErrorContext, InterfaceKind, NetworkState, Retryability,
+    DesiredState, Error, ErrorCode, ErrorContext, InterfaceKind, Retryability,
 };
 /// A supported runtime interface type and the capability group that provides
 /// it.
@@ -133,7 +133,7 @@ pub fn command_capabilities(
 /// This check runs before a job is created, so an unavailable capability
 /// cannot allocate worker state or mutate the kernel.
 pub fn validate_configuration(
-    desired: &NetworkState,
+    desired: &DesiredState,
     features: &[String],
 ) -> Result<(), Error> {
     let enabled = features.iter().map(String::as_str).collect::<BTreeSet<_>>();

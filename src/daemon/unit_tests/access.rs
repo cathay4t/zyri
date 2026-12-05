@@ -50,7 +50,7 @@ fn non_root_cannot_request_secrets_or_mutate() {
             job_deadline_ms: 100,
         },
         Command::Apply {
-            configuration: String::new(),
+            configuration_yaml: String::new(),
             job_deadline_ms: 100,
             options: zyri_ipc::ApplyOptions::default(),
         },
@@ -98,7 +98,7 @@ fn root_can_use_every_command() {
             job_deadline_ms: 100,
         },
         Command::Apply {
-            configuration: String::new(),
+            configuration_yaml: String::new(),
             job_deadline_ms: 100,
             options: zyri_ipc::ApplyOptions::default(),
         },

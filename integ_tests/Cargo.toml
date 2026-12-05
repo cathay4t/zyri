@@ -25,6 +25,7 @@ tokio = { version = "1", features = ["macros", "rt", "time"] }
 zyri = { path = "../src/lib" }
 zyri-daemon = { path = "../src/daemon" }
 zyri-ipc = { path = "../src/ipc" }
+zyri-schema = { path = "../src/schema" }
 zyri-netconf = { path = "../src/netconf" }
 
 [[test]]

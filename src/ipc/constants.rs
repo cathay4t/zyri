@@ -3,7 +3,7 @@
 use zyri::ContractVersion;
 
 /// Version of the wire protocol. It is independent of the model version.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// Default control socket used by both binaries.
 pub const DEFAULT_SOCKET_PATH: &str = "/run/zyri/zyri.sock";

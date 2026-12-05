@@ -117,15 +117,15 @@ pub enum Command {
     },
     /// Validates and applies a complete desired configuration asynchronously.
     Apply {
-        /// YAML network state using the nipart schema.
-        configuration: String,
+        /// Opaque public YAML network state.
+        configuration_yaml: String,
         job_deadline_ms: u64,
         #[serde(default)]
         options: ApplyOptions,
     },
     /// Returns the current durable desired configuration.
     ShowConfig,
-    /// Returns the current running network state using the nipart schema.
+    /// Returns the current running network state using the public schema.
     ShowRunning,
     /// Scans for or dumps Wi-Fi scan results.
     WifiScan {

@@ -18,12 +18,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use zyri::{Error, ErrorCode, ErrorContext, Retryability};
+use zyri::{DesiredState, Error, ErrorCode, ErrorContext, Retryability};
 use zyri_ipc::{
     ClientHello, Command, ConnectionFailure, DEFAULT_SOCKET_PATH,
     FRAME_READ_POLL_INTERVAL_MS, HANDSHAKE_TIMEOUT_MS, MAX_REQUEST_DEADLINE_MS,
     Reply, ReplyPayload, Request, RestorePolicy, ServerHello, Status,
     read_frame_with_deadline_and_cancel, write_frame_with_deadline_and_cancel,
+};
+use zyri_schema::{
+    NetworkDnsResolver, NetworkState, WifiLinkView, from_yaml,
+    network_state_to_yaml,
 };
 
 use crate::{
@@ -709,7 +713,7 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
             .start_control_job(stage_delay_ms, job_deadline_ms)
             .map(|job| ReplyPayload::Job { job }),
         Command::Apply {
-            configuration: configuration_yaml,
+            configuration_yaml,
             job_deadline_ms,
             options,
         } => {
@@ -722,8 +726,8 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
                 )
                 .with_context(ErrorContext::default().with_operation("apply")))
             } else {
-                let network_state: zyri_ipc::NetworkState =
-                    match zyri_ipc::from_yaml(configuration_yaml.as_bytes()) {
+                let network_state: NetworkState =
+                    match from_yaml(configuration_yaml.as_bytes()) {
                         Ok(configuration) => configuration,
                         Err(error) => {
                             return Reply::error(
@@ -758,14 +762,12 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
         }
         Command::ShowConfig => {
             let (revision, configuration) = configuration.show_saved();
-            Ok(ReplyPayload::DesiredConfiguration {
-                revision,
-                configuration: visible_configuration(
-                    peer.is_root(),
-                    configuration,
-                )
-                .map(Box::new),
-            })
+            visible_configuration(peer.is_root(), configuration).map(
+                |configuration_yaml| ReplyPayload::DesiredConfiguration {
+                    revision,
+                    configuration_yaml,
+                },
+            )
         }
         Command::ShowRunning => {
             let remaining =
@@ -776,19 +778,26 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
             };
             configuration.overlay_wifi(&mut observed);
             let wifi = configuration.wifi_status(Some(&observed));
-            let mut state =
-                zyri_ipc::NetworkState::from_observed(&observed, &wifi);
+            let wifi_views = wifi
+                .links
+                .iter()
+                .map(|link| WifiLinkView {
+                    interface: &link.interface,
+                    state: link.state,
+                    observed: link.observed.as_ref(),
+                })
+                .collect::<Vec<_>>();
+            let mut state = NetworkState::from_observed(&observed, &wifi_views);
             state.dns_resolver =
                 configuration.running_dns_resolver().map(|running| {
-                    zyri_ipc::NetworkDnsResolver {
+                    NetworkDnsResolver {
                         running: Some(running),
                         config: None,
                         cache: None,
                     }
                 });
-            Ok(ReplyPayload::RunningState {
-                state: Box::new(state),
-            })
+            network_state_to_yaml(&state)
+                .map(|state_yaml| ReplyPayload::RunningState { state_yaml })
         }
         Command::WifiScan {
             interface,
@@ -930,16 +939,18 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
 
 fn visible_configuration(
     root: bool,
-    configuration: Option<zyri::NetworkState>,
-) -> Option<zyri_ipc::NetworkState> {
-    configuration.map(|configuration| {
-        let configuration = if root {
-            configuration
-        } else {
-            configuration.redacted()
-        };
-        zyri_ipc::NetworkState::from_network_state(&configuration)
-    })
+    configuration: Option<DesiredState>,
+) -> Result<Option<String>, Error> {
+    let Some(configuration) = configuration else {
+        return Ok(None);
+    };
+    let configuration = if root {
+        configuration
+    } else {
+        configuration.redacted()
+    };
+    let state = NetworkState::from_network_state(&configuration);
+    network_state_to_yaml(&state).map(Some)
 }
 
 fn request_timeout(operation: &str) -> Error {

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::{
-    Error, ErrorCode, ErrorContext, InterfaceKind, NetworkState, ObservedLink,
+    DesiredState, Error, ErrorCode, ErrorContext, InterfaceKind, ObservedLink,
     ObservedSnapshot, Retryability, VirtualLinkDesired,
     engine::{
         ResourceLeaseKey,
@@ -20,8 +20,8 @@ use crate::{
 /// replaced safely. The returned plan is reversible and can be compensated
 /// when a later phase fails.
 pub fn plan_virtual_link_phase(
-    desired: &NetworkState,
-    previous: Option<&NetworkState>,
+    desired: &DesiredState,
+    previous: Option<&DesiredState>,
     observed: &ObservedSnapshot,
 ) -> Result<Plan, Error> {
     desired.validate()?;
@@ -145,7 +145,7 @@ pub fn plan_virtual_link_phase(
 
 /// Plans controller attachment and detachment after links exist.
 pub fn plan_controller_phase(
-    desired: &NetworkState,
+    desired: &DesiredState,
     observed: &ObservedSnapshot,
 ) -> Result<Plan, Error> {
     desired.validate()?;
@@ -242,7 +242,7 @@ pub fn plan_controller_phase(
 
 /// Returns virtual links in dependency order: ports before controllers.
 pub fn virtual_link_order(
-    state: &NetworkState,
+    state: &DesiredState,
 ) -> Result<Vec<&VirtualLinkDesired>, Error> {
     let links = state
         .virtual_links
@@ -286,7 +286,7 @@ fn visit_link<'a>(
 }
 
 fn resolve_observed<'a>(
-    state: &'a NetworkState,
+    state: &'a DesiredState,
     profile_id: &str,
     observed: &'a ObservedSnapshot,
 ) -> Result<&'a ObservedLink, Error> {
@@ -315,7 +315,7 @@ fn resolve_observed<'a>(
 }
 
 fn parent_name(
-    state: &NetworkState,
+    state: &DesiredState,
     config: &crate::VirtualLinkConfig,
 ) -> Option<String> {
     let parent = config.parent()?;
@@ -386,8 +386,8 @@ fn invalid(message: impl Into<String>) -> Error {
 
 /// Plans WireGuard device and peer configuration after the link exists.
 pub fn plan_wireguard_phase(
-    desired: &NetworkState,
-    previous: Option<&NetworkState>,
+    desired: &DesiredState,
+    previous: Option<&DesiredState>,
     observed: &ObservedSnapshot,
 ) -> Result<Plan, Error> {
     let mut operations = Vec::new();

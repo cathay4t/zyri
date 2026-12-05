@@ -8,11 +8,12 @@ use super::{
     slaac_address,
 };
 use crate::{
-    Dhcp6Address, Dhcp6Mode, DhcpLease6, InterfaceKind, InterfaceProfile,
-    IpPrefix, Ipv6Config, LinkId, LinkIncarnation, LinkSelector, LinkUdevState,
-    NetworkNamespaceId, NetworkState, ObservedLink, ObservedRoute,
-    ObservedSnapshot, RaDnsServer, RaMtu, RaPreference, RaPrefix, RaRouter,
-    RaSearchDomain, RouteId, RouterAdvertisementFacts, UdevState,
+    DesiredState, Dhcp6Address, Dhcp6Mode, DhcpLease6, InterfaceKind,
+    InterfaceProfile, IpPrefix, Ipv6Config, LinkId, LinkIncarnation,
+    LinkSelector, LinkUdevState, NetworkNamespaceId, ObservedLink,
+    ObservedRoute, ObservedSnapshot, RaDnsServer, RaMtu, RaPreference,
+    RaPrefix, RaRouter, RaSearchDomain, RouteId, RouterAdvertisementFacts,
+    UdevState,
     engine::planner::{
         ManagedRoute, ManagedRouteProtocol, NetworkExpectation,
         NetworkOperation,
@@ -355,6 +356,6 @@ fn identities_require_enabled_features() {
     assert!(ra_session_identity(&profile, &link).is_ok());
     profile.ipv6.as_mut().expect("IPv6 config").dhcp6 = Dhcp6Mode::Off;
     assert!(super::dhcp6_session_identity(&profile, &link).is_err());
-    let _ = NetworkState::empty();
+    let _ = DesiredState::empty();
     let _ = Ipv4Addr::LOCALHOST;
 }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use serde_json::json;
-use zyri::{ErrorCode, NetworkState};
+use zyri::{DesiredState, ErrorCode};
 
 use super::{
     command_capabilities, interface_capabilities, validate_configuration,
@@ -11,7 +11,7 @@ fn features(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| (*value).to_owned()).collect()
 }
 
-fn state(value: serde_json::Value) -> NetworkState {
+fn state(value: serde_json::Value) -> DesiredState {
     serde_json::from_value(value).expect("valid network state")
 }
 
@@ -129,10 +129,10 @@ fn dns_configuration_requires_the_dns_cache_capability_group() {
 
 #[test]
 fn empty_core_status_and_full_configuration_are_supported() {
-    validate_configuration(&NetworkState::empty(), &features(&[]))
+    validate_configuration(&DesiredState::empty(), &features(&[]))
         .expect("empty state needs no capability");
     validate_configuration(
-        &NetworkState::empty(),
+        &DesiredState::empty(),
         &features(&["core-network"]),
     )
     .expect("empty core state");

@@ -615,7 +615,7 @@ impl Session {
         let job = match self
             .execute(
                 Command::Apply {
-                    configuration: yaml.to_owned(),
+                    configuration_yaml: yaml.to_owned(),
                     job_deadline_ms: 60_000,
                     options: zyri_ipc::ApplyOptions::default(),
                 },

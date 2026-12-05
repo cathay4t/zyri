@@ -16,7 +16,8 @@ use zyri_integ_tests::support::{
     Binary, NetworkNamespace, TestDirectory, netns, test_directory,
     wait_for_socket,
 };
-use zyri_ipc::{JobState, NetworkState, ReplyPayload};
+use zyri_ipc::{JobState, ReplyPayload};
+use zyri_schema::NetworkState;
 use zyrid::{Daemon, DaemonConfig};
 
 struct RunningDaemon {
@@ -410,7 +411,7 @@ fn zyri_state(socket: &Path, arguments: &[&str]) -> NetworkState {
         "zyri {arguments:?} failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    zyri_ipc::from_yaml(&output.stdout).unwrap_or_else(|error| {
+    zyri_schema::from_yaml(&output.stdout).unwrap_or_else(|error| {
         panic!(
             "parse zyri {arguments:?} output: {error}\n{}",
             String::from_utf8_lossy(&output.stdout)

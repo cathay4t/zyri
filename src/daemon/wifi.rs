@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use zyri::{
-    ChangeNotify, Error, ErrorCode, ErrorContext, InterfaceKind, LinkSelector,
-    NetworkState, ObservedLink, ObservedSnapshot, Retryability, WifiLinkState,
+    ChangeNotify, DesiredState, Error, ErrorCode, ErrorContext, InterfaceKind,
+    LinkSelector, ObservedLink, ObservedSnapshot, Retryability, WifiLinkState,
     engine::classify_profile,
 };
 use zyri_ipc::{WifiLinkStatus, WifiStatus};
@@ -40,7 +40,7 @@ impl WifiManager {
     /// PHYs. Only a changed interface list or network policy is forwarded.
     pub(crate) fn reconcile(
         &mut self,
-        desired: &NetworkState,
+        desired: &DesiredState,
         snapshot: &ObservedSnapshot,
     ) -> Result<(), Error> {
         if !self.enabled {
@@ -83,7 +83,7 @@ impl WifiManager {
     pub(crate) fn control(
         &mut self,
         enabled: bool,
-        desired: &NetworkState,
+        desired: &DesiredState,
         snapshot: &ObservedSnapshot,
     ) -> Result<(), Error> {
         self.enabled = enabled;
@@ -127,7 +127,7 @@ impl WifiManager {
     /// Returns non-secret Wi-Fi status merged with current layer-3 facts.
     pub(crate) fn status<F>(
         &self,
-        desired: &NetworkState,
+        desired: &DesiredState,
         snapshot: &ObservedSnapshot,
         mut l3_status: F,
     ) -> WifiStatus
@@ -236,7 +236,7 @@ impl WifiManager {
 /// Builds one Wi-Fi worker config per desired Wi-Fi interface profile.
 #[must_use]
 pub(crate) fn configs_from_network_state(
-    desired: &NetworkState,
+    desired: &DesiredState,
     snapshot: &ObservedSnapshot,
 ) -> Vec<WifiInterfaceConfig> {
     let mut configs = BTreeMap::new();

@@ -13,8 +13,12 @@ use std::{
 use zyri::{Error, ErrorCode, Retryability};
 use zyri_ipc::{
     ApplyOptions, Client, Command, DEFAULT_REQUEST_DEADLINE_MS, JobId,
-    JobState, MAX_FRAME_BYTES, MAX_REQUEST_DEADLINE_MS, NetworkRouteRules,
-    NetworkState, ReplyPayload,
+    JobState, MAX_FRAME_BYTES, MAX_REQUEST_DEADLINE_MS, ReplyPayload,
+};
+use zyri_schema::{
+    NetworkInterface, NetworkRoute, NetworkRouteRule, NetworkRouteRules,
+    NetworkState, NetworkStateSection, from_yaml, merge_network_states,
+    network_state_section_to_yaml, network_state_to_yaml,
 };
 
 const DEFAULT_JOB_DEADLINE_MS: u64 = 30_000;
@@ -272,7 +276,7 @@ fn parse_args(
             }
             output_mode = OutputMode::Apply { wait };
             Command::Apply {
-                configuration,
+                configuration_yaml: configuration,
                 job_deadline_ms,
                 options: ApplyOptions {
                     no_verify: matches.get_flag("no-verify"),
@@ -694,27 +698,37 @@ fn render_show(
 }
 
 fn running_state(payload: ReplyPayload) -> Result<NetworkState, Error> {
-    let ReplyPayload::RunningState { state } = payload else {
+    let ReplyPayload::RunningState { state_yaml } = payload else {
         return Err(invalid_argument(
             "daemon returned an unexpected running-state reply",
         ));
     };
-    Ok(*state)
+    parse_state_yaml(&state_yaml, "running state")
 }
 
 fn desired_state(payload: ReplyPayload) -> Result<NetworkState, Error> {
-    let ReplyPayload::DesiredConfiguration { configuration, .. } = payload
+    let ReplyPayload::DesiredConfiguration {
+        configuration_yaml, ..
+    } = payload
     else {
         return Err(invalid_argument(
             "daemon returned an unexpected configuration reply",
         ));
     };
-    Ok(configuration
-        .map_or_else(NetworkState::empty, |configuration| *configuration))
+    match configuration_yaml {
+        Some(yaml) => parse_state_yaml(&yaml, "desired configuration"),
+        None => Ok(NetworkState::empty()),
+    }
+}
+
+fn parse_state_yaml(yaml: &str, what: &str) -> Result<NetworkState, Error> {
+    from_yaml(yaml.as_bytes()).map_err(|error| {
+        invalid_argument(format!("parse daemon {what} YAML: {error}"))
+    })
 }
 
 fn print_state_yaml(state: &NetworkState) -> Result<(), Error> {
-    print!("{}", zyri_ipc::network_state_to_yaml(state)?);
+    print!("{}", network_state_to_yaml(state)?);
     Ok(())
 }
 
@@ -723,14 +737,11 @@ fn print_section(
     section: ShowSection,
 ) -> Result<(), Error> {
     let section = match section {
-        ShowSection::Dns => zyri_ipc::NetworkStateSection::Dns,
-        ShowSection::Route => zyri_ipc::NetworkStateSection::Route,
-        ShowSection::RouteRules => zyri_ipc::NetworkStateSection::RouteRules,
+        ShowSection::Dns => NetworkStateSection::Dns,
+        ShowSection::Route => NetworkStateSection::Route,
+        ShowSection::RouteRules => NetworkStateSection::RouteRules,
     };
-    print!(
-        "{}",
-        zyri_ipc::network_state_section_to_yaml(state, section)?
-    );
+    print!("{}", network_state_section_to_yaml(state, section)?);
     Ok(())
 }
 
@@ -753,7 +764,7 @@ fn filter_state(state: &NetworkState, name: &str) -> NetworkState {
         })
         .flatten()
         .collect::<std::collections::BTreeSet<_>>();
-    let route_matches = |route: &zyri_ipc::NetworkRoute| {
+    let route_matches = |route: &NetworkRoute| {
         route.next_hop_interface.as_deref().is_some_and(|next_hop| {
             next_hop == name || names.contains(next_hop)
         })
@@ -781,9 +792,9 @@ fn filter_state(state: &NetworkState, name: &str) -> NetworkState {
 }
 
 fn filter_routes(
-    routes: Option<Vec<zyri_ipc::NetworkRoute>>,
-    matches: &impl Fn(&zyri_ipc::NetworkRoute) -> bool,
-) -> Option<Vec<zyri_ipc::NetworkRoute>> {
+    routes: Option<Vec<NetworkRoute>>,
+    matches: &impl Fn(&NetworkRoute) -> bool,
+) -> Option<Vec<NetworkRoute>> {
     let routes = routes?
         .into_iter()
         .filter(|route| matches(route))
@@ -792,10 +803,10 @@ fn filter_routes(
 }
 
 fn filter_rules(
-    rules: Option<&[zyri_ipc::NetworkRouteRule]>,
+    rules: Option<&[NetworkRouteRule]>,
     name: &str,
     names: &std::collections::BTreeSet<&str>,
-) -> Option<Vec<zyri_ipc::NetworkRouteRule>> {
+) -> Option<Vec<NetworkRouteRule>> {
     let rules = rules?
         .iter()
         .filter(|rule| {
@@ -808,10 +819,7 @@ fn filter_rules(
     (!rules.is_empty()).then_some(rules)
 }
 
-fn interface_matches(
-    interface: &zyri_ipc::NetworkInterface,
-    name: &str,
-) -> bool {
+fn interface_matches(interface: &NetworkInterface, name: &str) -> bool {
     interface.name == name
         || interface.kernel_iface_name == name
         || interface.profile_name.as_deref() == Some(name)
@@ -834,10 +842,7 @@ fn brief_state(saved: &NetworkState, running: &NetworkState) -> NetworkState {
     state
 }
 
-fn same_interface(
-    left: &zyri_ipc::NetworkInterface,
-    right: &zyri_ipc::NetworkInterface,
-) -> bool {
+fn same_interface(left: &NetworkInterface, right: &NetworkInterface) -> bool {
     left.name == right.name
         || (!left.kernel_iface_name.is_empty()
             && left.kernel_iface_name == right.name)
@@ -854,8 +859,8 @@ fn same_interface(
 }
 
 fn merge_running_interface(
-    interface: &mut zyri_ipc::NetworkInterface,
-    running: &zyri_ipc::NetworkInterface,
+    interface: &mut NetworkInterface,
+    running: &NetworkInterface,
 ) {
     interface.state = running.state;
     if running.link_state.is_some() {
@@ -960,21 +965,20 @@ fn load_apply_configuration(
     }
     let mut merged = None;
     for (file, configuration) in configurations {
-        let state =
-            zyri_ipc::from_yaml::<NetworkState>(configuration.as_bytes())
-                .map_err(|error| {
-                    invalid_argument(format!(
-                        "parse configuration {}: {error}",
-                        file.display()
-                    ))
-                })?;
+        let state = from_yaml::<NetworkState>(configuration.as_bytes())
+            .map_err(|error| {
+                invalid_argument(format!(
+                    "parse configuration {}: {error}",
+                    file.display()
+                ))
+            })?;
         merged = Some(match merged {
-            Some(base) => zyri_ipc::merge_network_states(base, state)?,
+            Some(base) => merge_network_states(base, state)?,
             None => state,
         });
     }
     let merged = merged.expect("at least one configuration");
-    Ok((zyri_ipc::network_state_to_yaml(&merged)?, job_deadline_ms))
+    Ok((network_state_to_yaml(&merged)?, job_deadline_ms))
 }
 
 fn wait_for_job(

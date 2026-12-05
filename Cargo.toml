@@ -4,6 +4,7 @@ exclude = ["integ_tests"]
 members = [
   "src/cli",
   "src/ipc",
+  "src/schema",
   "src/daemon",
   "src/lib",
   "src/netconf",
@@ -37,6 +38,7 @@ nl-wireguard = { version = "0.3.0", path = "../netlink/nl-wireguard", default-fe
 
 zyri = { version = "0.1.0", path = "src/lib" }
 zyri-ipc = { version = "0.1.0", path = "src/ipc" }
+zyri-schema = { version = "0.1.0", path = "src/schema" }
 zyri-netconf = { version = "0.1.0", path = "src/netconf" }
 
 [patch."https://github.com/rust-netlink/netlink-packet-wireguard"]

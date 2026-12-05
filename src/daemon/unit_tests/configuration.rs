@@ -10,9 +10,9 @@ use std::{
 };
 
 use zyri::{
-    Dhcp4Config, Dhcp4Route, DhcpLease4, ErrorCode, InterfaceKind,
-    InterfaceProfile, IpPrefix, LinkId, LinkIncarnation, LinkSelector,
-    LinkUdevState, NETWORK_STATE_VERSION, NetworkNamespaceId, NetworkState,
+    DESIRED_STATE_VERSION, DesiredState, Dhcp4Config, Dhcp4Route, DhcpLease4,
+    ErrorCode, InterfaceKind, InterfaceProfile, IpPrefix, LinkId,
+    LinkIncarnation, LinkSelector, LinkUdevState, NetworkNamespaceId,
     ObservedLink, ObservedSnapshot, UdevState,
 };
 
@@ -74,7 +74,7 @@ fn invalid_configuration_is_rejected_before_job_creation() {
     let (persistence, path) = persistence();
     let service = configuration(observation, persistence);
     let manager = Arc::new(JobManager::new(JobManagerConfig::default()));
-    let mut invalid = NetworkState::empty();
+    let mut invalid = DesiredState::empty();
     invalid.version = 99;
     let error = service
         .start_apply(
@@ -94,7 +94,7 @@ fn carrier_activation_commit_does_not_rewrite_saved_configuration() {
     let observation = Arc::new(ObservationService::start().expect("observer"));
     let (persistence, path) = persistence();
     let service = configuration(observation, persistence);
-    let desired = NetworkState::empty();
+    let desired = DesiredState::empty();
     service
         .commit_apply(0, &desired, Some(1), true)
         .expect("initial configuration commit");
@@ -147,8 +147,8 @@ fn absent_and_udev_pending_profiles_are_visible_without_jobs() {
         "zyri-boot-status-{}-{sequence}",
         std::process::id()
     ));
-    let desired = NetworkState {
-        version: NETWORK_STATE_VERSION,
+    let desired = DesiredState {
+        version: DESIRED_STATE_VERSION,
         virtual_links: Vec::new(),
         wifi: Vec::new(),
         profiles: vec![InterfaceProfile {
@@ -271,8 +271,8 @@ fn shutdown_releases_persistence_for_an_active_saved_lease() {
     let (persistence, path) = persistence();
     let observation = Arc::new(ObservationService::start().expect("observer"));
     let service = configuration(observation, Arc::clone(&persistence));
-    let desired = NetworkState {
-        version: NETWORK_STATE_VERSION,
+    let desired = DesiredState {
+        version: DESIRED_STATE_VERSION,
         virtual_links: Vec::new(),
         wifi: Vec::new(),
         profiles: vec![InterfaceProfile {
@@ -614,7 +614,7 @@ fn wifi_connect_builds_a_valid_persisted_profile() {
         truncated: Vec::new(),
         warnings: Vec::new(),
     };
-    let mut desired = NetworkState::empty();
+    let mut desired = DesiredState::empty();
     let profile = super::prepare_wifi_connect(
         &mut desired,
         &snapshot,

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    LinkId, NetworkState, ObservedSnapshot, engine::planner::resolve_profile,
+    DesiredState, LinkId, ObservedSnapshot, engine::planner::resolve_profile,
 };
 
 /// One auto-connect profile resolved to the link that should activate it.
@@ -35,7 +35,7 @@ impl ActivationTracker {
     #[must_use]
     pub fn pending(
         &self,
-        desired: &NetworkState,
+        desired: &DesiredState,
         observed: &ObservedSnapshot,
         config_revision: u64,
     ) -> Vec<ActivationCandidate> {

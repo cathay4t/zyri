@@ -14,10 +14,10 @@ use std::{
 };
 
 use zyri::{
-    ChangeNotify, Dhcp4Config, Dhcp6Mode, DhcpLease4, DhcpLease6,
+    ChangeNotify, DesiredState, Dhcp4Config, Dhcp6Mode, DhcpLease4, DhcpLease6,
     DnsCacheDesired, DnsCacheStatus, Error, ErrorCause, ErrorCode,
     ErrorContext, InterfaceKind, InterfaceProfile, IpFamily, LinkId,
-    LinkSelector, LinkUdevState, MAIN_ROUTE_TABLE, NetworkState, ObservedLink,
+    LinkSelector, LinkUdevState, MAIN_ROUTE_TABLE, ObservedLink,
     ObservedSnapshot, ResolverFacts, ResolverStatus, Retryability,
     RouterAdvertisementFacts, UdevState, WIFI_DEFAULT_ROAM_THRESHOLD_DBM,
     WifiDesired, WifiProfile, WifiSecurity,
@@ -79,9 +79,9 @@ const DHCP6_JOB_STAGES: &[&str] = &[
 #[derive(Debug, Clone, Default)]
 struct CommittedState {
     revision: u64,
-    desired: Option<NetworkState>,
+    desired: Option<DesiredState>,
     saved_revision: u64,
-    saved: Option<NetworkState>,
+    saved: Option<DesiredState>,
 }
 
 #[derive(Debug, Default)]
@@ -122,7 +122,7 @@ struct CacheEnvironment {
 }
 
 impl CacheEnvironment {
-    fn new(desired: Option<&NetworkState>) -> Self {
+    fn new(desired: Option<&DesiredState>) -> Self {
         let environment = Self {
             profiles: RwLock::new(BTreeMap::new()),
         };
@@ -132,7 +132,7 @@ impl CacheEnvironment {
         environment
     }
 
-    fn set_profiles(&self, desired: &NetworkState) -> bool {
+    fn set_profiles(&self, desired: &DesiredState) -> bool {
         let profiles = desired
             .profiles
             .iter()
@@ -326,7 +326,7 @@ impl ConfigurationService {
     }
 
     /// Returns the current non-secret desired state.
-    pub(crate) fn show(&self) -> (u64, Option<NetworkState>) {
+    pub(crate) fn show(&self) -> (u64, Option<DesiredState>) {
         let state = self
             .state
             .read()
@@ -338,7 +338,7 @@ impl ConfigurationService {
     ///
     /// Memory-only applies change the runtime desired state without updating
     /// this snapshot.
-    pub(crate) fn show_saved(&self) -> (u64, Option<NetworkState>) {
+    pub(crate) fn show_saved(&self) -> (u64, Option<DesiredState>) {
         let state = self
             .state
             .read()
@@ -493,7 +493,7 @@ impl ConfigurationService {
     /// Reads the effective resolver file for the running-state query.
     pub(crate) fn running_dns_resolver(
         &self,
-    ) -> Option<zyri_ipc::NetworkDnsClient> {
+    ) -> Option<zyri_schema::NetworkDnsClient> {
         let content = std::fs::read_to_string(self.resolver.path()).ok()?;
         parse_running_dns_resolver(&content)
     }
@@ -518,14 +518,14 @@ impl ConfigurationService {
 
     fn prepare_dns(
         &self,
-        desired: Option<&NetworkState>,
+        desired: Option<&DesiredState>,
         observed: Option<&ObservedSnapshot>,
     ) -> Result<DnsRollback, Error> {
         let new_config = desired.and_then(|desired| desired.cache.clone());
         let old_profiles = self.dns_environment.profiles_snapshot();
         let profiles_changed = match desired {
             Some(desired) => self.dns_environment.set_profiles(desired),
-            None => self.dns_environment.set_profiles(&NetworkState::empty()),
+            None => self.dns_environment.set_profiles(&DesiredState::empty()),
         };
         let mut dns = self
             .dns
@@ -683,7 +683,7 @@ impl ConfigurationService {
         Ok(())
     }
 
-    fn write_resolver_file(&self, desired: &NetworkState) -> Result<(), Error> {
+    fn write_resolver_file(&self, desired: &DesiredState) -> Result<(), Error> {
         let Some(resolver) = desired.resolver.as_ref() else {
             if self.resolver.is_managed() || self.resolver.has_saved_original()
             {
@@ -744,7 +744,7 @@ impl ConfigurationService {
     pub(crate) fn start_apply(
         self: &Arc<Self>,
         manager: &Arc<JobManager>,
-        configuration: NetworkState,
+        configuration: DesiredState,
         job_deadline_ms: u64,
         options: ApplyOptions,
     ) -> Result<JobDetails, Error> {
@@ -930,7 +930,7 @@ impl ConfigurationService {
     fn apply(
         self: &Arc<Self>,
         context: &JobContext,
-        desired: &NetworkState,
+        desired: &DesiredState,
         options: ApplyOptions,
     ) -> Result<(), Error> {
         let _apply_gate = self
@@ -1210,7 +1210,7 @@ impl ConfigurationService {
     fn fresh_macsec(
         &self,
         context: &JobContext,
-        desired: &NetworkState,
+        desired: &DesiredState,
     ) -> Result<ObservedSnapshot, Error> {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
@@ -1304,7 +1304,7 @@ impl ConfigurationService {
     fn commit_apply(
         &self,
         base_revision: u64,
-        desired: &NetworkState,
+        desired: &DesiredState,
         transaction_id: Option<u64>,
         persist: bool,
     ) -> Result<(), Error> {
@@ -1434,7 +1434,7 @@ impl ConfigurationService {
     /// Reconciles MACsec workers with an explicit desired state.
     fn sync_macsec(
         &self,
-        desired: &NetworkState,
+        desired: &DesiredState,
         snapshot: &ObservedSnapshot,
     ) -> Result<(), Error> {
         let configs = macsec_configs(desired, snapshot)?;
@@ -1612,7 +1612,7 @@ impl ConfigurationService {
 
     fn reconcile_wifi_desired(
         &self,
-        desired: &NetworkState,
+        desired: &DesiredState,
         snapshot: &ObservedSnapshot,
     ) -> Result<(), Error> {
         self.wifi
@@ -1680,7 +1680,7 @@ impl ConfigurationService {
             return Ok(());
         }
         let (revision, desired) = self.show();
-        let current = desired.clone().unwrap_or_else(NetworkState::empty);
+        let current = desired.clone().unwrap_or_else(DesiredState::empty);
         for transaction in pending {
             if desired.as_ref() == Some(&transaction.target) {
                 self.finish_pending_transaction(&transaction)?;
@@ -2127,7 +2127,7 @@ impl ConfigurationService {
     fn start_activation(
         self: &Arc<Self>,
         manager: &Arc<JobManager>,
-        desired: NetworkState,
+        desired: DesiredState,
         revision: u64,
         link: LinkId,
     ) -> Result<JobDetails, Error> {
@@ -2140,7 +2140,7 @@ impl ConfigurationService {
     fn activate_carrier(
         self: &Arc<Self>,
         context: &JobContext,
-        desired: &NetworkState,
+        desired: &DesiredState,
         revision: u64,
         link: LinkId,
     ) -> Result<(), Error> {
@@ -5448,7 +5448,7 @@ impl TransactionHooks for JobHooks<'_> {
 }
 
 fn macsec_configs(
-    desired: &NetworkState,
+    desired: &DesiredState,
     snapshot: &ObservedSnapshot,
 ) -> Result<Vec<MacsecInterfaceConfig>, Error> {
     let mut configs = Vec::new();
@@ -5580,7 +5580,7 @@ fn with_job(error: Error, job_id: JobId) -> Error {
 }
 
 fn prepare_wifi_connect(
-    desired: &mut NetworkState,
+    desired: &mut DesiredState,
     snapshot: &ObservedSnapshot,
     ssid: &str,
     password: Option<String>,
@@ -5698,7 +5698,7 @@ fn prepare_wifi_connect(
 
 fn parse_running_dns_resolver(
     content: &str,
-) -> Option<zyri_ipc::NetworkDnsClient> {
+) -> Option<zyri_schema::NetworkDnsClient> {
     let mut servers = Vec::new();
     let mut search = Vec::new();
     let mut options = Vec::new();
@@ -5725,7 +5725,7 @@ fn parse_running_dns_resolver(
     if servers.is_empty() && search.is_empty() && options.is_empty() {
         None
     } else {
-        Some(zyri_ipc::NetworkDnsClient {
+        Some(zyri_schema::NetworkDnsClient {
             server: (!servers.is_empty()).then_some(servers),
             search: (!search.is_empty()).then_some(search),
             options: (!options.is_empty()).then_some(options),

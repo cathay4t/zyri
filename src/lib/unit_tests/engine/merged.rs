@@ -2,9 +2,10 @@
 
 use super::MergedNetworkState;
 use crate::{
-    AddressId, InterfaceKind, InterfaceProfile, IpFamily, IpPrefix, LinkId,
-    LinkIncarnation, LinkSelector, LinkUdevState, NetworkNamespaceId,
-    NetworkState, ObservationCounts, ObservedLink, ObservedSnapshot, UdevState,
+    AddressId, DesiredState, InterfaceKind, InterfaceProfile, IpFamily,
+    IpPrefix, LinkId, LinkIncarnation, LinkSelector, LinkUdevState,
+    NetworkNamespaceId, ObservationCounts, ObservedLink, ObservedSnapshot,
+    UdevState,
 };
 
 fn namespace() -> NetworkNamespaceId {
@@ -19,9 +20,9 @@ fn address() -> IpPrefix {
     IpPrefix::new("192.0.2.10".parse().expect("address"), 24).expect("prefix")
 }
 
-fn desired() -> NetworkState {
-    NetworkState {
-        version: crate::NETWORK_STATE_VERSION,
+fn desired() -> DesiredState {
+    DesiredState {
+        version: crate::DESIRED_STATE_VERSION,
         profiles: vec![InterfaceProfile {
             id: "lan".to_owned(),
             selector: LinkSelector::Name("eth0".to_owned()),
@@ -114,4 +115,21 @@ fn revert_plans_previous_state() {
         .expect("merge state");
     let revert = merged.revert().expect("revert plan");
     assert!(revert.is_empty());
+}
+
+#[test]
+fn merged_state_exposes_stage_views() {
+    let desired = desired();
+    let merged = MergedNetworkState::new(
+        desired.clone(),
+        Some(desired.clone()),
+        snapshot(),
+    )
+    .expect("merge state");
+
+    assert!(merged.gen_state_for_apply().is_empty());
+    assert!(merged.gen_diff().is_empty());
+    assert_eq!(merged.gen_state_for_verify(), desired);
+    assert_eq!(merged.gen_state_for_save(), desired);
+    assert_eq!(merged.generate_revert(), desired);
 }

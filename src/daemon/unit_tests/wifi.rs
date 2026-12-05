@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use zyri::{
-    InterfaceKind, InterfaceProfile, LinkId, LinkIncarnation, LinkSelector,
-    LinkUdevState, NETWORK_STATE_VERSION, NetworkNamespaceId, NetworkState,
+    DESIRED_STATE_VERSION, DesiredState, InterfaceKind, InterfaceProfile,
+    LinkId, LinkIncarnation, LinkSelector, LinkUdevState, NetworkNamespaceId,
     ObservationCounts, ObservedLink, ObservedSnapshot, UdevState, WifiDesired,
     WifiLinkState, WifiPhyObservation, WifiProfile, WifiSecurity,
 };
@@ -24,9 +24,9 @@ fn profile() -> InterfaceProfile {
     }
 }
 
-fn desired() -> NetworkState {
-    NetworkState {
-        version: NETWORK_STATE_VERSION,
+fn desired() -> DesiredState {
+    DesiredState {
+        version: DESIRED_STATE_VERSION,
         virtual_links: Vec::new(),
         profiles: vec![profile()],
         wifi: vec![WifiDesired {

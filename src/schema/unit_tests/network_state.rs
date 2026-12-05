@@ -3,21 +3,22 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 use zyri::{
-    AddressId, InterfaceKind, InterfaceProfile, IpFamily, IpPrefix, LinkId,
-    LinkIncarnation, LinkSelector, LinkUdevState, NETWORK_STATE_VERSION,
-    NetworkNamespaceId, NetworkState as ZyriNetworkState, ObservationCounts,
-    ObservedAddress, ObservedLink, ObservedRoute, ObservedSnapshot, RouteId,
-    StaticRoute, StaticRule, UdevState, WifiDesired, WifiProfile, WifiSecurity,
+    AddressId, DESIRED_STATE_VERSION, DesiredState as ZyriDesiredState,
+    InterfaceKind, InterfaceProfile, IpFamily, IpPrefix, LinkId,
+    LinkIncarnation, LinkSelector, LinkUdevState, NetworkNamespaceId,
+    ObservationCounts, ObservedAddress, ObservedLink, ObservedRoute,
+    ObservedSnapshot, RouteId, StaticRoute, StaticRule, UdevState, WifiDesired,
+    WifiProfile, WifiSecurity,
 };
 
 use super::{
     NetworkState, NetworkStateSection, merge_network_states,
     network_state_section_to_yaml, network_state_to_yaml,
 };
-use crate::{NetworkBondMode, NetworkInterfaceType, WifiStatus};
+use crate::{NetworkBondMode, NetworkInterfaceType};
 
 #[test]
-fn running_state_uses_nipart_schema_names() {
+fn running_state_uses_public_schema_names() {
     let namespace = NetworkNamespaceId::new(1, 2);
     let link = LinkId::new(namespace, 7, LinkIncarnation::new(3));
     let address = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
@@ -88,7 +89,7 @@ fn running_state_uses_nipart_schema_names() {
         truncated: Vec::new(),
         warnings: Vec::new(),
     };
-    let state = NetworkState::from_observed(&snapshot, &WifiStatus::default());
+    let state = NetworkState::from_observed(&snapshot, &[]);
     let yaml = network_state_to_yaml(&state).expect("serialize state");
     assert!(yaml.contains("version: 1\n"), "{yaml}");
     assert!(yaml.contains("type: ethernet\n"), "{yaml}");
@@ -102,14 +103,14 @@ fn running_state_uses_nipart_schema_names() {
 }
 
 #[test]
-fn network_state_round_trips_through_nipart_yaml() {
+fn network_state_round_trips_through_public_yaml() {
     let address = IpPrefix::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 24)
         .expect("address");
     let destination =
         IpPrefix::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 0)), 24)
             .expect("destination");
-    let desired = ZyriNetworkState {
-        version: NETWORK_STATE_VERSION,
+    let desired = ZyriDesiredState {
+        version: DESIRED_STATE_VERSION,
         profiles: vec![InterfaceProfile {
             id: "loopback".to_owned(),
             selector: LinkSelector::Name("lo".to_owned()),
@@ -156,7 +157,7 @@ fn network_state_round_trips_through_nipart_yaml() {
     let decoded = parsed.to_network_state(None).expect("decode desired");
     assert_eq!(decoded, desired);
 
-    let empty = NetworkState::from_network_state(&ZyriNetworkState::empty());
+    let empty = NetworkState::from_network_state(&ZyriDesiredState::empty());
     let empty_yaml =
         network_state_to_yaml(&empty).expect("serialize empty state");
     assert!(empty_yaml.contains("version: 1\n"), "{empty_yaml}");
@@ -165,8 +166,8 @@ fn network_state_round_trips_through_nipart_yaml() {
 
 #[test]
 fn wifi_secrets_round_trip_with_auth_type_and_priority_order() {
-    let desired = ZyriNetworkState {
-        version: NETWORK_STATE_VERSION,
+    let desired = ZyriDesiredState {
+        version: DESIRED_STATE_VERSION,
         profiles: vec![InterfaceProfile {
             id: "wlan".to_owned(),
             selector: LinkSelector::Name("wlan0".to_owned()),
@@ -247,7 +248,7 @@ fn wifi_secrets_round_trip_with_auth_type_and_priority_order() {
 }
 
 #[test]
-fn virtual_l2_interfaces_round_trip_through_nipart_schema() {
+fn virtual_l2_interfaces_round_trip_through_public_schema() {
     let yaml = r#"
 version: 1
 interfaces:

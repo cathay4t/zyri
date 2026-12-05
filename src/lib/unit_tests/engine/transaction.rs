@@ -14,9 +14,9 @@ use super::{
     execute_plan_without_verify,
 };
 use crate::{
-    Error, ErrorCode, InterfaceKind, InterfaceProfile, IpFamily, IpPrefix,
-    LinkId, LinkIncarnation, LinkSelector, LinkUdevState, NetworkNamespaceId,
-    NetworkState, ObservedAddress, ObservedLink, ObservedRoute,
+    DesiredState, Error, ErrorCode, InterfaceKind, InterfaceProfile, IpFamily,
+    IpPrefix, LinkId, LinkIncarnation, LinkSelector, LinkUdevState,
+    NetworkNamespaceId, ObservedAddress, ObservedLink, ObservedRoute,
     ObservedSnapshot, Retryability, RouteId, StaticRoute, UdevState,
     engine::{
         leases::ResourceLeaseManager,
@@ -95,7 +95,7 @@ fn profile(index: u32) -> InterfaceProfile {
     }
 }
 
-fn desired(indices: &[u32]) -> NetworkState {
+fn desired(indices: &[u32]) -> DesiredState {
     let profiles = indices.iter().copied().map(profile).collect();
     let routes = indices
         .iter()
@@ -108,8 +108,8 @@ fn desired(indices: &[u32]) -> NetworkState {
             metric: None,
         })
         .collect();
-    NetworkState {
-        version: crate::NETWORK_STATE_VERSION,
+    DesiredState {
+        version: crate::DESIRED_STATE_VERSION,
         wifi: Vec::new(),
         virtual_links: Vec::new(),
         profiles,

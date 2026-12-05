@@ -12,10 +12,8 @@ use rstest::rstest;
 use zyri_integ_tests::support::{
     NetworkNamespace, TestDirectory, netns, test_directory,
 };
-use zyri_ipc::{
-    Client, Command, JobId, JobState, NetworkState as IpcNetworkState,
-    ReplyPayload, RestorePolicy,
-};
+use zyri_ipc::{Client, Command, JobId, JobState, ReplyPayload, RestorePolicy};
+use zyri_schema::NetworkState as PublicNetworkState;
 use zyrid::{Daemon, DaemonConfig};
 
 #[rstest]
@@ -47,8 +45,8 @@ fn virtual_l2_apply_and_remove(
             String::from_utf8_lossy(&details.stdout).contains("master m06br")
         );
 
-        let empty = IpcNetworkState::empty();
-        let job_id = start_nipart_apply(&mut client, empty);
+        let empty = PublicNetworkState::empty();
+        let job_id = start_public_apply(&mut client, empty);
         let job = wait_for_job(&mut client, job_id);
         assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
         assert!(!ip_show("m06dummy"));
@@ -61,7 +59,7 @@ fn virtual_l2_apply_and_remove(
     });
 }
 
-fn configuration() -> IpcNetworkState {
+fn configuration() -> PublicNetworkState {
     let yaml = r#"
 version: 1
 interfaces:
@@ -80,23 +78,26 @@ interfaces:
   veth:
     peer: m06peer
 "#;
-    zyri_ipc::from_yaml(yaml.as_bytes()).expect("parse configuration")
+    zyri_schema::from_yaml(yaml.as_bytes()).expect("parse configuration")
 }
 
-fn start_apply(client: &mut Client, configuration: IpcNetworkState) -> JobId {
-    start_nipart_apply(client, configuration)
-}
-
-fn start_nipart_apply(
+fn start_apply(
     client: &mut Client,
-    configuration: IpcNetworkState,
+    configuration: PublicNetworkState,
+) -> JobId {
+    start_public_apply(client, configuration)
+}
+
+fn start_public_apply(
+    client: &mut Client,
+    configuration: PublicNetworkState,
 ) -> JobId {
     let configuration =
-        zyri_ipc::network_state_to_yaml(&configuration).expect("YAML");
+        zyri_schema::network_state_to_yaml(&configuration).expect("YAML");
     match client
         .execute(
             Command::Apply {
-                configuration,
+                configuration_yaml: configuration,
                 job_deadline_ms: 30_000,
                 options: zyri_ipc::ApplyOptions::default(),
             },

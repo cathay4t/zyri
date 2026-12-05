@@ -13,9 +13,9 @@ use std::{
 };
 
 use zyri::{
-    Dhcp4Route, DhcpLease4, ErrorCode, InterfaceKind, InterfaceProfile,
-    IpPrefix, LinkId, LinkIncarnation, LinkSelector, NETWORK_STATE_VERSION,
-    NetworkNamespaceId, NetworkState, VirtualLinkConfig, VirtualLinkDesired,
+    DESIRED_STATE_VERSION, DesiredState, Dhcp4Route, DhcpLease4, ErrorCode,
+    InterfaceKind, InterfaceProfile, IpPrefix, LinkId, LinkIncarnation,
+    LinkSelector, NetworkNamespaceId, VirtualLinkConfig, VirtualLinkDesired,
     WifiDesired, WifiProfile, WifiSecurity, WireguardPeer, WireguardSecret,
 };
 use zyri_ipc::{PersistenceSource, PersistenceState, RestorePolicy};
@@ -40,7 +40,7 @@ fn test_directory() -> PathBuf {
 }
 
 fn loaded(revision: u64) -> LoadedConfiguration {
-    LoadedConfiguration::new(revision, NetworkState::empty())
+    LoadedConfiguration::new(revision, DesiredState::empty())
 }
 
 fn secret_file(directory: &Path) -> PathBuf {
@@ -72,9 +72,9 @@ fn open_with_config(
     .expect("open persistence store with applied configuration")
 }
 
-fn wifi_desired() -> NetworkState {
-    NetworkState {
-        version: NETWORK_STATE_VERSION,
+fn wifi_desired() -> DesiredState {
+    DesiredState {
+        version: DESIRED_STATE_VERSION,
         virtual_links: Vec::new(),
         profiles: vec![InterfaceProfile {
             id: "wlan".to_owned(),
@@ -173,7 +173,7 @@ fn wireguard_private_material_is_written_only_to_the_secret_sidecar() {
     assert!(loaded.is_none());
     let private_key = "6LTHiAM4vgKEgi5vm30f/EBIEWFDmySkTc9EWCcIqEs=";
     let public_key = "8bdQrVLqiw3ZoHCucNh1YfH0iCWuyStniRr8t7H24Fk=";
-    let mut desired = NetworkState::empty();
+    let mut desired = DesiredState::empty();
     desired.profiles.push(InterfaceProfile {
         id: "wg0".to_owned(),
         selector: LinkSelector::Name("wg0".to_owned()),
@@ -558,7 +558,7 @@ fn pending_transaction_round_trips_and_is_removed_after_finish() {
     let directory = test_directory();
     let (store, _) = open(&directory, RestorePolicy::Degraded);
     store
-        .begin_transaction(9, 0, &NetworkState::empty())
+        .begin_transaction(9, 0, &DesiredState::empty())
         .expect("begin transaction");
     let pending = store.pending_transactions().expect("pending transactions");
     assert_eq!(pending.len(), 1);
@@ -574,10 +574,10 @@ fn restarted_job_ids_do_not_overwrite_older_pending_transactions() {
     let directory = test_directory();
     let (store, _) = open(&directory, RestorePolicy::Degraded);
     store
-        .begin_transaction(9, 0, &NetworkState::empty())
+        .begin_transaction(9, 0, &DesiredState::empty())
         .expect("begin older transaction");
     store
-        .begin_transaction(9, 1, &NetworkState::empty())
+        .begin_transaction(9, 1, &DesiredState::empty())
         .expect("begin newer transaction");
     store
         .finish_transaction(9)

@@ -7,9 +7,8 @@ use std::{
 };
 
 use zyri::{
-    ErrorCode, InterfaceKind, InterfaceProfile, LinkSelector,
-    NETWORK_STATE_VERSION, NetworkState, WifiDesired, WifiProfile,
-    WifiSecurity,
+    DESIRED_STATE_VERSION, DesiredState, ErrorCode, InterfaceKind,
+    InterfaceProfile, LinkSelector, WifiDesired, WifiProfile, WifiSecurity,
 };
 
 use super::{
@@ -21,8 +20,8 @@ static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[test]
 fn non_root_show_config_redacts_wifi_passphrases() {
-    let desired = NetworkState {
-        version: NETWORK_STATE_VERSION,
+    let desired = DesiredState {
+        version: DESIRED_STATE_VERSION,
         virtual_links: Vec::new(),
         profiles: vec![InterfaceProfile {
             id: "wlan".to_owned(),
@@ -55,16 +54,23 @@ fn non_root_show_config_redacts_wifi_passphrases() {
         resolver: None,
         cache: None,
     };
-    let root = visible_configuration(true, Some(desired.clone()))
-        .expect("root configuration");
+    let root_yaml = visible_configuration(true, Some(desired.clone()))
+        .expect("root configuration")
+        .expect("root YAML");
+    let root: zyri_schema::NetworkState =
+        zyri_schema::from_yaml(root_yaml.as_bytes()).expect("parse root YAML");
     let root_wifi = root
         .interfaces
         .iter()
         .find_map(|interface| interface.wifi.as_ref())
         .expect("root Wi-Fi configuration");
     assert_eq!(root_wifi.password.as_deref(), Some("correct horse"));
-    let unprivileged = visible_configuration(false, Some(desired))
-        .expect("non-root configuration");
+    let unprivileged_yaml = visible_configuration(false, Some(desired))
+        .expect("non-root configuration")
+        .expect("non-root YAML");
+    let unprivileged: zyri_schema::NetworkState =
+        zyri_schema::from_yaml(unprivileged_yaml.as_bytes())
+            .expect("parse non-root YAML");
     let unprivileged_wifi = unprivileged
         .interfaces
         .iter()

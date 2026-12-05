@@ -3,7 +3,7 @@
 use serde_json::json;
 
 use super::{
-    BondMode, BondOptions, BridgeOptions, InterfaceKind, NetworkState,
+    BondMode, BondOptions, BridgeOptions, DesiredState, InterfaceKind,
     VirtualLinkConfig, VirtualLinkDesired,
 };
 use crate::{
@@ -15,7 +15,7 @@ use crate::{
     },
 };
 
-fn state(value: serde_json::Value) -> NetworkState {
+fn state(value: serde_json::Value) -> DesiredState {
     serde_json::from_value(value).expect("valid state")
 }
 
@@ -69,7 +69,7 @@ fn snapshot(links: Vec<ObservedLink>) -> ObservedSnapshot {
     }
 }
 
-fn minimal_bridge_state() -> NetworkState {
+fn minimal_bridge_state() -> DesiredState {
     state(json!({
         "version": 1,
         "profiles": [
@@ -274,7 +274,7 @@ fn virtual_link_desired_requires_matching_profile_name_selector() {
             options: BridgeOptions::default(),
         },
     };
-    let mut state = NetworkState::empty();
+    let mut state = DesiredState::empty();
     state.virtual_links.push(desired);
     assert!(state.validate().is_err());
 

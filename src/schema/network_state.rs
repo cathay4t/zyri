@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Network state using the nipart version 1 YAML schema.
+//! Public version 1 YAML network-state schema.
 
 use std::{
     collections::BTreeMap,
@@ -9,21 +9,28 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use zyri::{
-    BondMode as ZyriBondMode, BondOptions, BridgeOptions, Dhcp4Config,
-    Dhcp6Mode, DnsCacheDesired, DnsGroupDesired, DnsUpstreamDesired, Error,
-    ErrorCode, InterfaceKind, InterfaceProfile, IpFamily, Ipv6Config, LinkId,
-    LinkSelector, NetworkState as ZyriNetworkState, ObservedAddress,
-    ObservedLink, ObservedRoute, ObservedSnapshot, ResolverDesired,
-    Retryability, StaticRoute, StaticRule, VirtualLinkConfig,
-    VirtualLinkDesired, WifiDesired, WifiLinkState, WifiProfile, WifiSecurity,
+    BondMode as ZyriBondMode, BondOptions, BridgeOptions,
+    DesiredState as ZyriDesiredState, Dhcp4Config, Dhcp6Mode, DnsCacheDesired,
+    DnsGroupDesired, DnsUpstreamDesired, Error, ErrorCode, InterfaceKind,
+    InterfaceProfile, IpFamily, Ipv6Config, LinkId, LinkSelector,
+    ObservedAddress, ObservedLink, ObservedRoute, ObservedSnapshot,
+    ResolverDesired, Retryability, StaticRoute, StaticRule, VirtualLinkConfig,
+    VirtualLinkDesired, WifiDesired, WifiLinkState, WifiObserved, WifiProfile,
+    WifiSecurity,
 };
-
-use crate::WifiStatus;
 
 /// Network-state schema version emitted and accepted by Zyri.
 pub const NETWORK_STATE_VERSION: u32 = 1;
 
-/// Network state compatible with nipart's version 1 YAML schema.
+/// Minimal Wi-Fi observation used when rendering the running state.
+#[derive(Debug, Clone, Copy)]
+pub struct WifiLinkView<'a> {
+    pub interface: &'a str,
+    pub state: WifiLinkState,
+    pub observed: Option<&'a WifiObserved>,
+}
+
+/// Public version 1 network-state document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkState {
     #[serde(default = "network_state_version")]
@@ -53,12 +60,12 @@ const fn network_state_version() -> u32 {
 }
 
 impl NetworkState {
-    /// Converts one observed snapshot and its Wi-Fi overlay into the nipart
+    /// Converts one observed snapshot and its Wi-Fi overlay into the public
     /// running-state schema.
     #[must_use]
     pub fn from_observed(
         snapshot: &ObservedSnapshot,
-        wifi: &WifiStatus,
+        wifi: &[WifiLinkView<'_>],
     ) -> Self {
         let links = snapshot
             .links
@@ -66,9 +73,8 @@ impl NetworkState {
             .map(|link| (link.id, link))
             .collect::<BTreeMap<_, _>>();
         let wifi_links = wifi
-            .links
             .iter()
-            .map(|link| (link.interface.as_str(), link))
+            .map(|link| (link.interface, link))
             .collect::<BTreeMap<_, _>>();
         let mut interfaces = snapshot
             .links
@@ -383,7 +389,7 @@ fn ipc_bond_mode(mode: ZyriBondMode) -> NetworkBondMode {
 }
 
 fn virtual_link<'a>(
-    desired: &'a ZyriNetworkState,
+    desired: &'a ZyriDesiredState,
     profile: &str,
 ) -> Option<&'a VirtualLinkConfig> {
     desired
@@ -394,7 +400,7 @@ fn virtual_link<'a>(
 }
 
 fn network_veth(
-    desired: &ZyriNetworkState,
+    desired: &ZyriDesiredState,
     profile: &str,
 ) -> Option<NetworkVethConfig> {
     match virtual_link(desired, profile)? {
@@ -406,7 +412,7 @@ fn network_veth(
 }
 
 fn network_vlan(
-    desired: &ZyriNetworkState,
+    desired: &ZyriDesiredState,
     profile: &str,
 ) -> Option<NetworkVlanConfig> {
     let VirtualLinkConfig::Vlan { id, parent } =
@@ -421,7 +427,7 @@ fn network_vlan(
 }
 
 fn network_ipvlan(
-    desired: &ZyriNetworkState,
+    desired: &ZyriDesiredState,
     profile: &str,
 ) -> Option<NetworkIpVlanConfig> {
     let VirtualLinkConfig::IpVlan { parent, mode } =
@@ -440,7 +446,7 @@ fn network_ipvlan(
 }
 
 fn network_vrf(
-    desired: &ZyriNetworkState,
+    desired: &ZyriDesiredState,
     profile: &str,
 ) -> Option<NetworkVrfConfig> {
     let VirtualLinkConfig::Vrf { table } = virtual_link(desired, profile)?
@@ -454,7 +460,7 @@ fn network_vrf(
 }
 
 fn network_vxlan(
-    desired: &ZyriNetworkState,
+    desired: &ZyriDesiredState,
     profile: &str,
 ) -> Option<NetworkVxlanConfig> {
     let VirtualLinkConfig::Vxlan {
@@ -479,7 +485,7 @@ fn network_vxlan(
 }
 
 fn network_macsec(
-    desired: &ZyriNetworkState,
+    desired: &ZyriDesiredState,
     profile: &str,
 ) -> Option<NetworkMacsecConfig> {
     let VirtualLinkConfig::Macsec {
@@ -508,7 +514,7 @@ fn network_macsec(
 }
 
 fn network_wireguard(
-    desired: &ZyriNetworkState,
+    desired: &ZyriDesiredState,
     profile: &str,
 ) -> Option<NetworkWireguardConfig> {
     let VirtualLinkConfig::WireGuard {
@@ -548,7 +554,7 @@ fn network_wireguard(
 }
 
 fn network_ovs_bridge(
-    desired: &ZyriNetworkState,
+    desired: &ZyriDesiredState,
     profile: &str,
 ) -> Option<NetworkBridgeConfig> {
     let VirtualLinkConfig::OvsBridge {
@@ -617,7 +623,7 @@ fn network_ovs_bridge(
 }
 
 fn network_bridge(
-    desired: &ZyriNetworkState,
+    desired: &ZyriDesiredState,
     profile: &str,
 ) -> Option<NetworkBridgeConfig> {
     let VirtualLinkConfig::Bridge { ports, options } =
@@ -656,7 +662,7 @@ fn network_bridge(
 }
 
 fn network_bond(
-    desired: &ZyriNetworkState,
+    desired: &ZyriDesiredState,
     profile: &str,
 ) -> Option<NetworkBondConfig> {
     let VirtualLinkConfig::Bond {
@@ -1353,19 +1359,19 @@ pub fn network_state_to_yaml(state: &NetworkState) -> Result<String, Error> {
 }
 
 impl NetworkState {
-    /// Converts the public nipart-style state into Zyri's internal desired
+    /// Converts the public schema state into Zyri's internal desired
     /// representation.
     pub fn to_network_state(
         &self,
         snapshot: Option<&ObservedSnapshot>,
-    ) -> Result<ZyriNetworkState, Error> {
+    ) -> Result<ZyriDesiredState, Error> {
         if self.version != NETWORK_STATE_VERSION {
             return Err(invalid(format!(
                 "network state version {} is unsupported; expected {}",
                 self.version, NETWORK_STATE_VERSION
             )));
         }
-        let mut desired = ZyriNetworkState::empty();
+        let mut desired = ZyriDesiredState::empty();
         let mut profiles = BTreeMap::<String, InterfaceProfile>::new();
         let mut wifi_by_profile = BTreeMap::<String, WifiDesired>::new();
         let mut desired_virtual_links = Vec::<VirtualLinkDesired>::new();
@@ -1807,9 +1813,9 @@ impl NetworkState {
     }
 
     /// Converts Zyri's internal durable desired state into the public
-    /// nipart-style state.
+    /// public schema state.
     #[must_use]
-    pub fn from_network_state(desired: &ZyriNetworkState) -> Self {
+    pub fn from_network_state(desired: &ZyriDesiredState) -> Self {
         let mut interfaces = Vec::new();
         let wifi = desired
             .wifi
@@ -2146,7 +2152,7 @@ impl NetworkState {
     }
 }
 
-/// nipart `routes` section.
+/// public `routes` section.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkRoutes {
@@ -2156,7 +2162,7 @@ pub struct NetworkRoutes {
     pub config: Option<Vec<NetworkRoute>>,
 }
 
-/// nipart `route-rules` section.
+/// public `route-rules` section.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkRouteRules {
@@ -2164,7 +2170,7 @@ pub struct NetworkRouteRules {
     pub config: Option<Vec<NetworkRouteRule>>,
 }
 
-/// nipart `dns-resolver` section.
+/// public `dns-resolver` section.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkDnsResolver {
@@ -2176,7 +2182,7 @@ pub struct NetworkDnsResolver {
     pub cache: Option<NetworkDnsCache>,
 }
 
-/// nipart DNS cache configuration.
+/// public DNS cache configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkDnsCache {
@@ -2198,7 +2204,7 @@ pub struct NetworkDnsCache {
     pub groups: Vec<NetworkDnsGroup>,
 }
 
-/// nipart DNS fallback upstreams.
+/// public DNS fallback upstreams.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkDnsFallback {
@@ -2208,7 +2214,7 @@ pub struct NetworkDnsFallback {
     pub disable_ipv6: bool,
 }
 
-/// nipart DoH bootstrap nameservers.
+/// public DoH bootstrap nameservers.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkDnsDoh {
@@ -2218,7 +2224,7 @@ pub struct NetworkDnsDoh {
     pub disable_ipv6: bool,
 }
 
-/// nipart DNS cache suffix group.
+/// public DNS cache suffix group.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkDnsGroup {
@@ -2245,7 +2251,7 @@ const fn default_true() -> bool {
     true
 }
 
-/// Resolver-file content in nipart's `dns-resolver` schema.
+/// Resolver-file content in public's `dns-resolver` schema.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkDnsClient {
@@ -2257,7 +2263,7 @@ pub struct NetworkDnsClient {
     pub options: Option<Vec<String>>,
 }
 
-/// nipart interface schema used for the running state.
+/// public interface schema used for the running state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkInterface {
@@ -2311,7 +2317,7 @@ const fn macsec_encrypt_default() -> bool {
     true
 }
 
-/// nipart MACsec configuration.
+/// public MACsec configuration.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkMacsecConfig {
@@ -2347,7 +2353,7 @@ impl std::fmt::Debug for NetworkMacsecConfig {
     }
 }
 
-/// nipart VLAN configuration.
+/// public VLAN configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkVlanConfig {
@@ -2356,7 +2362,7 @@ pub struct NetworkVlanConfig {
     pub base_iface: Option<String>,
 }
 
-/// nipart IPVLAN configuration.
+/// public IPVLAN configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkIpVlanConfig {
@@ -2364,7 +2370,7 @@ pub struct NetworkIpVlanConfig {
     pub mode: NetworkIpVlanMode,
 }
 
-/// nipart IPVLAN mode.
+/// public IPVLAN mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum NetworkIpVlanMode {
@@ -2373,7 +2379,7 @@ pub enum NetworkIpVlanMode {
     L3s,
 }
 
-/// nipart VRF configuration.
+/// public VRF configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkVrfConfig {
@@ -2382,14 +2388,14 @@ pub struct NetworkVrfConfig {
     pub port: Option<Vec<NetworkVrfPort>>,
 }
 
-/// nipart VRF port.
+/// public VRF port.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkVrfPort {
     pub name: String,
 }
 
-/// nipart VXLAN configuration.
+/// public VXLAN configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkVxlanConfig {
@@ -2406,7 +2412,7 @@ pub struct NetworkVxlanConfig {
     pub learning: Option<bool>,
 }
 
-/// nipart WireGuard configuration.
+/// public WireGuard configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkWireguardConfig {
@@ -2420,7 +2426,7 @@ pub struct NetworkWireguardConfig {
     pub peers: Option<Vec<NetworkWireguardPeer>>,
 }
 
-/// nipart WireGuard peer.
+/// public WireGuard peer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkWireguardPeer {
@@ -2435,14 +2441,14 @@ pub struct NetworkWireguardPeer {
     pub persistent_keepalive: Option<u16>,
 }
 
-/// nipart veth configuration.
+/// public veth configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkVethConfig {
     pub peer: String,
 }
 
-/// nipart Linux bridge configuration.
+/// public Linux bridge configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkBridgeConfig {
@@ -2458,7 +2464,7 @@ pub struct NetworkBridgeConfig {
     pub datapath_type: Option<String>,
 }
 
-/// nipart bridge port entry.
+/// public bridge port entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkBridgePort {
@@ -2471,7 +2477,7 @@ pub struct NetworkBridgePort {
     pub external_ids: Option<BTreeMap<String, String>>,
 }
 
-/// nipart OVS port VLAN policy.
+/// public OVS port VLAN policy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkOvsVlan {
@@ -2483,7 +2489,7 @@ pub struct NetworkOvsVlan {
     pub trunks: Vec<u16>,
 }
 
-/// nipart OVS port bond policy.
+/// public OVS port bond policy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkOvsBond {
@@ -2497,7 +2503,7 @@ pub struct NetworkOvsBond {
     pub downdelay: Option<u32>,
 }
 
-/// nipart bridge options used by Zyri.
+/// public bridge options used by Zyri.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkBridgeOptions {
@@ -2511,7 +2517,7 @@ pub struct NetworkBridgeOptions {
     pub multicast_snooping: Option<bool>,
 }
 
-/// nipart bridge STP options used by Zyri.
+/// public bridge STP options used by Zyri.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkBridgeStpOptions {
@@ -2527,7 +2533,7 @@ pub struct NetworkBridgeStpOptions {
     pub priority: Option<u16>,
 }
 
-/// nipart bond configuration.
+/// public bond configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkBondConfig {
@@ -2539,14 +2545,14 @@ pub struct NetworkBondConfig {
     pub options: Option<NetworkBondOptions>,
 }
 
-/// nipart bond port entry.
+/// public bond port entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkBondPort {
     pub name: String,
 }
 
-/// nipart bond options used by Zyri.
+/// public bond options used by Zyri.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkBondOptions {
@@ -2562,7 +2568,7 @@ pub struct NetworkBondOptions {
     pub use_carrier: Option<bool>,
 }
 
-/// nipart bond mode.
+/// public bond mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum NetworkBondMode {
@@ -2576,7 +2582,7 @@ pub enum NetworkBondMode {
     BalanceAlb,
 }
 
-/// nipart interface type values emitted by Zyri.
+/// public interface type values emitted by Zyri.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum NetworkInterfaceType {
@@ -2601,7 +2607,7 @@ pub enum NetworkInterfaceType {
     Wireguard,
 }
 
-/// nipart interface matching identifier.
+/// public interface matching identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum NetworkInterfaceIdentifier {
@@ -2609,7 +2615,7 @@ pub enum NetworkInterfaceIdentifier {
     MacAddress,
 }
 
-/// nipart `auto-connect` value.
+/// public `auto-connect` value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum NetworkAutoConnect {
@@ -2623,7 +2629,7 @@ pub enum NetworkAutoConnect {
     },
 }
 
-/// nipart interface administrative state.
+/// public interface administrative state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum NetworkInterfaceState {
@@ -2635,7 +2641,7 @@ pub enum NetworkInterfaceState {
     DownIgnore,
 }
 
-/// nipart `link-state` values.
+/// public `link-state` values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum NetworkLinkState {
@@ -2647,7 +2653,7 @@ pub enum NetworkLinkState {
     Unknown,
 }
 
-/// nipart IPv4 interface configuration.
+/// public IPv4 interface configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkIpv4 {
@@ -2671,7 +2677,7 @@ pub struct NetworkIpv4 {
     pub auto_route_metric: Option<i64>,
 }
 
-/// nipart IPv6 interface configuration.
+/// public IPv6 interface configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkIpv6 {
@@ -2689,7 +2695,7 @@ pub struct NetworkIpv6 {
     pub addresses: Option<Vec<NetworkIpAddr>>,
 }
 
-/// nipart IP address entry.
+/// public IP address entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkIpAddr {
@@ -2711,7 +2717,7 @@ pub struct NetworkIpAddr {
     pub preferred_life_time: Option<String>,
 }
 
-/// nipart running route entry.
+/// public running route entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkRoute {
@@ -2733,7 +2739,7 @@ pub struct NetworkRoute {
     pub source: Option<String>,
 }
 
-/// nipart desired route state.
+/// public desired route state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum NetworkRouteState {
@@ -2742,7 +2748,7 @@ pub enum NetworkRouteState {
     Saved,
 }
 
-/// nipart non-unicast route types.
+/// public non-unicast route types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum NetworkRouteType {
@@ -2751,7 +2757,7 @@ pub enum NetworkRouteType {
     Prohibit,
 }
 
-/// nipart running route-rule entry.
+/// public running route-rule entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkRouteRule {
@@ -2791,7 +2797,7 @@ pub struct NetworkRouteRule {
     pub suppress_prefix_length: Option<u32>,
 }
 
-/// nipart address family for route rules.
+/// public address family for route rules.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize,
 )]
@@ -2801,7 +2807,7 @@ pub enum NetworkAddressFamily {
     Ipv6,
 }
 
-/// nipart route-rule action.
+/// public route-rule action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum NetworkRouteRuleAction {
@@ -2810,7 +2816,7 @@ pub enum NetworkRouteRuleAction {
     Prohibit,
 }
 
-/// nipart query-only Wi-Fi state values.
+/// public query-only Wi-Fi state values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum NetworkWifiState {
@@ -2821,7 +2827,7 @@ pub enum NetworkWifiState {
     Unknown,
 }
 
-/// nipart simplified Wi-Fi authentication type.
+/// public simplified Wi-Fi authentication type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NetworkWifiAuthType {
     #[serde(rename = "OPEN")]
@@ -2873,7 +2879,7 @@ pub struct NetworkWifiConfig {
 fn interface_from_observed(
     link: &ObservedLink,
     snapshot: &ObservedSnapshot,
-    wifi_links: &BTreeMap<&str, &crate::WifiLinkStatus>,
+    wifi_links: &BTreeMap<&str, &WifiLinkView<'_>>,
 ) -> NetworkInterface {
     let iface_type = if link.wifi_phy.is_some() {
         NetworkInterfaceType::WifiPhy
@@ -2898,30 +2904,27 @@ fn interface_from_observed(
         }
     };
     let wifi = wifi_links.get(link.name.as_str()).and_then(|wifi_link| {
-        wifi_link
-            .observed
-            .as_ref()
-            .map(|observed| NetworkWifiConfig {
-                ssid: observed.ssid.clone(),
-                state: Some(wifi_state(wifi_link.state)),
-                auth_type: Some(wifi_auth_type(observed.security)),
-                bssid: (!observed.bssid.is_empty())
-                    .then(|| observed.bssid.to_ascii_uppercase()),
-                password: None,
-                hidden: false,
-                base_iface: None,
-                generation: None,
-                frequency_mhz: observed.frequency_mhz,
-                rx_bitrate_mb: None,
-                tx_bitrate_mb: None,
-                signal_dbm: observed
-                    .signal_dbm
-                    .and_then(|value| i16::try_from(value).ok()),
-                signal_percent: observed
-                    .signal_dbm
-                    .and_then(|value| i16::try_from(value).ok())
-                    .map(wifi_signal_percent),
-            })
+        wifi_link.observed.map(|observed| NetworkWifiConfig {
+            ssid: observed.ssid.clone(),
+            state: Some(wifi_state(wifi_link.state)),
+            auth_type: Some(wifi_auth_type(observed.security)),
+            bssid: (!observed.bssid.is_empty())
+                .then(|| observed.bssid.to_ascii_uppercase()),
+            password: None,
+            hidden: false,
+            base_iface: None,
+            generation: None,
+            frequency_mhz: observed.frequency_mhz,
+            rx_bitrate_mb: None,
+            tx_bitrate_mb: None,
+            signal_dbm: observed
+                .signal_dbm
+                .and_then(|value| i16::try_from(value).ok()),
+            signal_percent: observed
+                .signal_dbm
+                .and_then(|value| i16::try_from(value).ok())
+                .map(wifi_signal_percent),
+        })
     });
     NetworkInterface {
         name: link.name.clone(),
@@ -3215,7 +3218,7 @@ fn wifi_auth_type(security: WifiSecurity) -> NetworkWifiAuthType {
     }
 }
 
-/// Returns nipart's signal percentage for one dBm value.
+/// Returns the shared signal percentage for one dBm value.
 #[must_use]
 pub fn wifi_signal_percent(dbm: i16) -> u8 {
     let dbm = dbm.clamp(-100, -50);

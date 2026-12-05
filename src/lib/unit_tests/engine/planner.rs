@@ -8,9 +8,9 @@ use super::{
     plan_profile_restore, verify_plan,
 };
 use crate::{
-    Dhcp4Config, Dhcp4Route, DhcpLease4, InterfaceKind, InterfaceProfile,
-    IpPrefix, LinkId, LinkIncarnation, LinkSelector, LinkUdevState,
-    NETWORK_STATE_VERSION, NetworkNamespaceId, NetworkState, ObservedAddress,
+    DESIRED_STATE_VERSION, DesiredState, Dhcp4Config, Dhcp4Route, DhcpLease4,
+    InterfaceKind, InterfaceProfile, IpPrefix, LinkId, LinkIncarnation,
+    LinkSelector, LinkUdevState, NetworkNamespaceId, ObservedAddress,
     ObservedLink, ObservedRoute, ObservedRule, ObservedSnapshot, RouteId,
     RuleId, StaticRoute, StaticRule, UdevState, WifiDesired,
     WifiPhyObservation, WifiProfile, WifiSecurity,
@@ -71,9 +71,9 @@ fn address() -> IpPrefix {
         .expect("address")
 }
 
-fn desired() -> NetworkState {
-    NetworkState {
-        version: NETWORK_STATE_VERSION,
+fn desired() -> DesiredState {
+    DesiredState {
+        version: DESIRED_STATE_VERSION,
         wifi: Vec::new(),
         virtual_links: Vec::new(),
         profiles: vec![InterfaceProfile {
@@ -476,7 +476,7 @@ fn removed_profile_plans_managed_address_and_route_cleanup() {
         lifetime_seconds: None,
     });
 
-    let plan = plan_apply(&NetworkState::empty(), Some(&previous), &observed)
+    let plan = plan_apply(&DesiredState::empty(), Some(&previous), &observed)
         .expect("cleanup plan");
     assert!(plan.resources.iter().any(|resource| {
         resource.operations.iter().any(|operation| {
@@ -838,7 +838,7 @@ fn dhcp_replacement_swaps_the_default_route() {
     )));
 }
 
-fn missing_selector(name: &str) -> NetworkState {
+fn missing_selector(name: &str) -> DesiredState {
     let mut state = desired();
     state.profiles[0].selector = LinkSelector::Name(name.to_owned());
     state

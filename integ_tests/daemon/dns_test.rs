@@ -16,16 +16,15 @@ use std::{
 
 use rstest::rstest;
 use zyri::{
-    DnsCacheDesired, DnsGroupDesired, DnsUpstreamDesired, InterfaceKind,
-    InterfaceProfile, LinkSelector, NETWORK_STATE_VERSION, NetworkState,
+    DESIRED_STATE_VERSION, DesiredState, DnsCacheDesired, DnsGroupDesired,
+    DnsUpstreamDesired, InterfaceKind, InterfaceProfile, LinkSelector,
     ResolverDesired,
 };
 use zyri_integ_tests::support::{
     NetworkNamespace, TestDirectory, netns, test_directory,
 };
-use zyri_ipc::{
-    Client, Command, JobState, NetworkState as NipartNetworkState, ReplyPayload,
-};
+use zyri_ipc::{Client, Command, JobState, ReplyPayload};
+use zyri_schema::NetworkState as PublicNetworkState;
 use zyrid::{Daemon, DaemonConfig};
 
 #[rstest]
@@ -61,8 +60,8 @@ fn resolver_and_cache_lifecycle(
         let mut client = Client::connect(&socket).expect("connect client");
 
         // Static resolver ownership replaces the symlink.
-        let mut desired = NetworkState {
-            version: NETWORK_STATE_VERSION,
+        let mut desired = DesiredState {
+            version: DESIRED_STATE_VERSION,
             profiles: vec![loopback_profile()],
             wifi: Vec::new(),
             virtual_links: Vec::new(),
@@ -191,12 +190,12 @@ fn cache_config(upstream: SocketAddr) -> DnsCacheDesired {
     }
 }
 
-fn apply(client: &mut Client, desired: NetworkState) {
+fn apply(client: &mut Client, desired: DesiredState) {
     let job = match client
         .execute(
             Command::Apply {
-                configuration: zyri_ipc::to_yaml(
-                    &NipartNetworkState::from_network_state(&desired),
+                configuration_yaml: zyri_schema::to_yaml(
+                    &PublicNetworkState::from_network_state(&desired),
                 )
                 .expect("configuration YAML"),
                 job_deadline_ms: 30_000,

@@ -4,12 +4,13 @@ use std::{env, path::PathBuf, process::Command};
 
 use serde_json::Value;
 
-const PACKAGES: [&str; 5] = [
+const PACKAGES: [&str; 6] = [
     "zyri",
     "zyri-cli",
     "zyri-daemon",
     "zyri-ipc",
     "zyri-netconf",
+    "zyri-schema",
 ];
 
 fn workspace_root() -> PathBuf {
@@ -142,6 +143,55 @@ fn cli_dependencies_respect_the_architecture_boundary() {
 
     assert_eq!(
         dependencies,
-        vec!["clap".to_owned(), "zyri".to_owned(), "zyri-ipc".to_owned(),]
+        vec![
+            "clap".to_owned(),
+            "zyri".to_owned(),
+            "zyri-ipc".to_owned(),
+            "zyri-schema".to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn ipc_does_not_depend_on_the_public_schema() {
+    let metadata = metadata();
+    let ipc = package(&metadata, "zyri-ipc");
+    let dependencies: Vec<_> = ipc["dependencies"]
+        .as_array()
+        .expect("dependencies array")
+        .iter()
+        .map(|dependency| {
+            dependency["name"]
+                .as_str()
+                .expect("dependency name")
+                .to_owned()
+        })
+        .collect();
+
+    assert!(
+        !dependencies.iter().any(|name| name == "zyri-schema"),
+        "zyri-ipc must transport opaque YAML, not depend on the schema"
+    );
+}
+
+#[test]
+fn schema_does_not_depend_on_ipc() {
+    let metadata = metadata();
+    let schema = package(&metadata, "zyri-schema");
+    let dependencies: Vec<_> = schema["dependencies"]
+        .as_array()
+        .expect("dependencies array")
+        .iter()
+        .map(|dependency| {
+            dependency["name"]
+                .as_str()
+                .expect("dependency name")
+                .to_owned()
+        })
+        .collect();
+
+    assert!(
+        !dependencies.iter().any(|name| name == "zyri-ipc"),
+        "the public schema must not depend on the wire transport crate"
     );
 }

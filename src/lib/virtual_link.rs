@@ -9,7 +9,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Error, ErrorCode, InterfaceKind, InterfaceProfile, NetworkState,
+    DesiredState, Error, ErrorCode, InterfaceKind, InterfaceProfile,
     Retryability,
 };
 
@@ -880,7 +880,7 @@ impl BondOptions {
 
 /// Validates virtual-link ownership, ports, and controller cycles.
 pub(crate) fn validate_virtual_links(
-    state: &NetworkState,
+    state: &DesiredState,
 ) -> Result<(), Error> {
     let profiles = state
         .profiles
@@ -952,7 +952,7 @@ pub(crate) fn validate_virtual_links(
     validate_graph(state)
 }
 
-fn validate_graph(state: &NetworkState) -> Result<(), Error> {
+fn validate_graph(state: &DesiredState) -> Result<(), Error> {
     let mut parent = std::collections::BTreeMap::new();
     for link in &state.virtual_links {
         for port in link.config.ports() {

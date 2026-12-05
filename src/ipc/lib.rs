@@ -9,7 +9,6 @@ mod encoding;
 mod error;
 mod frame;
 mod handshake;
-mod network_state;
 mod reply;
 mod request;
 mod secret;
@@ -23,7 +22,7 @@ pub use constants::{
     MAX_FRAME_BYTES, MAX_REQUEST_DEADLINE_MS, PROTOCOL_VERSION,
     REDACTED_SECRET, model_contract_version,
 };
-pub use encoding::{from_yaml, to_json_pretty, to_yaml};
+pub use encoding::to_json_pretty;
 pub use error::{ConnectionFailure, protocol_error};
 pub use frame::{
     FrameError, read_frame, read_frame_with_deadline,
@@ -31,18 +30,6 @@ pub use frame::{
     write_frame_with_deadline, write_frame_with_deadline_and_cancel,
 };
 pub use handshake::{ClientHello, ServerHello};
-pub use network_state::{
-    NETWORK_STATE_VERSION, NetworkAddressFamily, NetworkBondConfig,
-    NetworkBondMode, NetworkBondOptions, NetworkBondPort, NetworkBridgeConfig,
-    NetworkBridgeOptions, NetworkBridgePort, NetworkBridgeStpOptions,
-    NetworkDnsClient, NetworkDnsResolver, NetworkInterface,
-    NetworkInterfaceState, NetworkInterfaceType, NetworkIpAddr, NetworkIpv4,
-    NetworkIpv6, NetworkLinkState, NetworkRoute, NetworkRouteRule,
-    NetworkRouteRuleAction, NetworkRouteRules, NetworkRouteType, NetworkRoutes,
-    NetworkState, NetworkStateSection, NetworkVethConfig, NetworkWifiAuthType,
-    NetworkWifiConfig, NetworkWifiState, merge_network_states,
-    network_state_section_to_yaml, network_state_to_yaml, wifi_signal_percent,
-};
 pub use reply::{Reply, ReplyPayload, ReplyResult};
 pub use request::{ApplyOptions, Command, JobId, Request, RequestId};
 pub use secret::SecretValue;
