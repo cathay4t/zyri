@@ -2,9 +2,9 @@
 
 ## Status
 
-Implemented for the interface model. Route, route-rule, and DNS apply views
-are still aggregated at document level; remaining work is listed in
-`TODO.md`.
+Implemented for interfaces, routes, route rules, and DNS resolver state.
+Partial applications are merged into the saved configuration and only the
+affected resources are planned.
 
 ## Contents
 
@@ -158,9 +158,9 @@ Required implementation properties:
 - A successful apply must not rewrite durable state with meaningless churn.
 - Secret handling must not change the managed state across repeated applies.
 
-The complete-document rule supports idempotency: resources explicitly
-declared are desired, `state: absent` resources are removed, and omitted
-resources are not part of the desired configuration.
+Partial-apply semantics support idempotency: resources explicitly declared are
+merged with their saved configuration, `state: absent` resources are removed,
+and omitted resources keep their previous desired state.
 
 ## Public schema
 
@@ -267,6 +267,9 @@ MergedNetworkState
     current: NetworkState
     saved: Option<NetworkState>
     ifaces: MergedInterfaces
+    routes: MergedRoutes
+    route_rules: MergedRouteRules
+    dns_resolver: MergedDnsResolver
     observed: ObservedSnapshot
 ```
 
@@ -293,9 +296,10 @@ Generated full documents:
 - `gen_state_for_save()`
 - `generate_revert()`
 
-A diff is generated, not stored as another long-lived field. The per-interface
+A diff is generated, not stored as another long-lived field. The per-resource
 views are the source of truth for generating the apply, verify, diff, save,
-and revert documents.
+and revert documents. Routes and route rules are additive; DNS configuration
+merges field by field.
 
 Important invariants:
 
@@ -311,9 +315,13 @@ Important invariants:
 - Ignored resources must appear in `for_save` but not in `for_apply`,
   `for_verify`, or `for_revert`.
 
-The interface apply context exposes field-level `for_apply`, `for_verify`,
-`for_save`, and `for_revert` views. The daemon derives the current
-`NetworkState` from `ObservedSnapshot` before building the merged context.
+The apply context exposes field-level views for interfaces, routes, route
+rules, and DNS. The daemon derives the current `NetworkState` from
+`ObservedSnapshot` before building the merged context and uses the merged
+saved state as the apply and persistence target. Virtual-link, controller, and
+WireGuard auxiliary phases receive only the changed interfaces and their
+dependencies, so an unrelated partial apply cannot recreate or remove saved
+links that it did not mention.
 
 ## No-plugin design
 
@@ -505,17 +513,14 @@ Completed:
   persistence, and output.
 - `DesiredState` and `InterfaceProfile` were removed.
 - Concrete `XxxInterface` types live in `src/lib/ifaces/`.
-- `MergedNetworkState` provides per-interface merged views.
+- `MergedNetworkState` provides per-resource merged views for interfaces,
+  routes, route rules, and DNS.
 - The daemon, persistence, CLI, schema crate, and tests use `NetworkState`.
 
 Remaining:
 
-1. Add per-resource merged views for routes, route rules, and DNS instead of
-   carrying whole desired lists in the apply state.
-2. Make route and route-rule application diffs field-level against the current
-   observation.
-3. Expand compatibility tests against external nipart/nmstate documents.
-4. Decide whether `wait-online` is accepted in the first compatibility set or
+1. Expand compatibility tests against external nipart/nmstate documents.
+2. Decide whether `wait-online` is accepted in the first compatibility set or
    rejected explicitly.
 
 ## Open questions

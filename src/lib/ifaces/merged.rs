@@ -6,7 +6,8 @@ use serde_json::Value;
 
 use super::{Interface, Interfaces};
 use crate::{
-    Error, LinkSelector, NetworkRoutes, NetworkState, ObservedSnapshot,
+    Error, LinkSelector, MergedDnsResolver, MergedRouteRules, MergedRoutes,
+    NetworkRoutes, NetworkState, ObservedSnapshot,
     engine::planner::{Plan, plan_merged, verify_plan},
 };
 
@@ -245,6 +246,9 @@ pub struct MergedNetworkState {
     pub current: NetworkState,
     pub saved: Option<NetworkState>,
     pub ifaces: MergedInterfaces,
+    pub routes: MergedRoutes,
+    pub route_rules: MergedRouteRules,
+    pub dns_resolver: MergedDnsResolver,
     pub observed: ObservedSnapshot,
 }
 
@@ -262,13 +266,32 @@ impl MergedNetworkState {
             saved.validate()?;
         }
         let ifaces = MergedInterfaces::new(&desired, &current, saved.as_ref())?;
-        Ok(Self {
+        let routes =
+            MergedRoutes::new(&desired.routes, &current, saved.as_ref());
+        let route_rules = MergedRouteRules::new(
+            &desired.route_rules,
+            &current,
+            saved.as_ref(),
+        );
+        let dns_resolver = MergedDnsResolver::new(
+            desired.dns_resolver.as_ref(),
+            saved.as_ref(),
+        );
+        let merged = Self {
             desired,
             current,
             saved,
             ifaces,
+            routes,
+            route_rules,
+            dns_resolver,
             observed,
-        })
+        };
+        merged
+            .gen_state_for_save()
+            .without_absent_profiles()
+            .validate_resource_references()?;
+        Ok(merged)
     }
 
     /// Builds the current state from an observed snapshot and merges it.
@@ -291,15 +314,65 @@ impl MergedNetworkState {
         verify_plan(&self.plan()?, observed)
     }
 
+    /// Generates the scoped state used by virtual-link, controller, and
+    /// WireGuard auxiliary phases.
+    ///
+    /// Only interfaces changed by this apply and their dependency profiles are
+    /// included. Saved profiles that merely happen to reference a missing link
+    /// must not be created by an unrelated partial apply.
+    #[must_use]
+    pub fn gen_aux_state(&self) -> NetworkState {
+        let committed = self.gen_state_for_save().without_absent_profiles();
+        let mut profiles = self.aux_changed_profiles();
+        extend_aux_dependencies(&committed, &mut profiles);
+        scope_interfaces(&committed, &profiles)
+    }
+
+    /// Generates the scoped previous state for auxiliary phases.
+    #[must_use]
+    pub fn gen_aux_previous(&self) -> Option<NetworkState> {
+        let saved = self.saved.as_ref()?;
+        let mut profiles = self.aux_changed_profiles();
+        extend_aux_dependencies(saved, &mut profiles);
+        Some(scope_interfaces(saved, &profiles))
+    }
+
+    /// Returns whether an affected interface uses MACsec.
+    #[must_use]
+    pub fn aux_touches_macsec(&self) -> bool {
+        self.gen_aux_state()
+            .profiles()
+            .any(|profile| profile.iface_type() == crate::InterfaceType::Macsec)
+    }
+
+    fn aux_changed_profiles(&self) -> std::collections::BTreeSet<String> {
+        self.ifaces
+            .iter()
+            .filter(|entry| entry.is_changed())
+            .filter_map(|entry| {
+                entry
+                    .for_apply
+                    .as_ref()
+                    .or(entry.desired.as_ref())
+                    .map(|interface| interface.profile_id().to_owned())
+            })
+            .chain(
+                self.desired
+                    .profiles()
+                    .map(|interface| interface.profile_id().to_owned()),
+            )
+            .collect()
+    }
+
     /// Generates one full state containing only the changes to apply.
     #[must_use]
     pub fn gen_state_for_apply(&self) -> NetworkState {
         NetworkState {
             version: self.desired.version,
             description: None,
-            routes: self.desired.routes.clone(),
-            route_rules: self.desired.route_rules.clone(),
-            dns_resolver: self.desired.dns_resolver.clone(),
+            routes: self.routes.gen_state_for_apply(),
+            route_rules: self.route_rules.gen_state_for_apply(),
+            dns_resolver: self.dns_resolver.gen_state_for_apply(),
             interfaces: self.ifaces.gen_state_for_apply(),
         }
     }
@@ -310,9 +383,9 @@ impl MergedNetworkState {
         NetworkState {
             version: self.desired.version,
             description: None,
-            routes: self.desired.routes.clone(),
-            route_rules: self.desired.route_rules.clone(),
-            dns_resolver: self.desired.dns_resolver.clone(),
+            routes: self.routes.gen_state_for_verify(),
+            route_rules: self.route_rules.gen_state_for_verify(),
+            dns_resolver: self.dns_resolver.desired.clone(),
             interfaces: self.ifaces.gen_state_for_verify(),
         }
     }
@@ -327,9 +400,9 @@ impl MergedNetworkState {
                     .as_ref()
                     .and_then(|saved| saved.description.clone())
             }),
-            routes: self.desired.routes.clone(),
-            route_rules: self.desired.route_rules.clone(),
-            dns_resolver: self.desired.dns_resolver.clone(),
+            routes: self.routes.for_save.clone(),
+            route_rules: self.route_rules.for_save.clone(),
+            dns_resolver: self.dns_resolver.gen_state_for_save(),
             interfaces: self.ifaces.gen_state_for_save(),
         }
     }
@@ -366,6 +439,77 @@ impl MergedNetworkState {
             interfaces: self.ifaces.gen_state_for_revert(),
         }
     }
+}
+
+fn extend_aux_dependencies(
+    state: &NetworkState,
+    profiles: &mut std::collections::BTreeSet<String>,
+) {
+    loop {
+        let mut added = false;
+        for profile_id in profiles.clone() {
+            let Some(interface) = profile_by_any_name(state, &profile_id)
+            else {
+                continue;
+            };
+            let mut dependencies = interface
+                .virtual_link()
+                .ok()
+                .flatten()
+                .map(|link| {
+                    link.dependencies()
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if let Some(base) =
+                interface.wifi().and_then(|wifi| wifi.base_iface.clone())
+            {
+                dependencies.push(base);
+            }
+            for dependency in dependencies {
+                let Some(interface) = profile_by_any_name(state, &dependency)
+                else {
+                    continue;
+                };
+                if profiles.insert(interface.profile_id().to_owned()) {
+                    added = true;
+                }
+            }
+        }
+        if !added {
+            return;
+        }
+    }
+}
+
+fn scope_interfaces(
+    state: &NetworkState,
+    profiles: &std::collections::BTreeSet<String>,
+) -> NetworkState {
+    let mut scoped = NetworkState::empty();
+    scoped.version = state.version;
+    scoped.description = state.description.clone();
+    for profile in profiles {
+        if let Some(interface) = profile_by_any_name(state, profile) {
+            scoped.interfaces.push(interface.clone());
+        }
+    }
+    scoped
+}
+
+fn profile_by_any_name<'a>(
+    state: &'a NetworkState,
+    name: &str,
+) -> Option<&'a Interface> {
+    state.profile(name).or_else(|| {
+        state.profiles().find(|profile| {
+            profile.name() == name
+                || profile.base().kernel_iface_name == name
+                || profile.profile_id() == name
+        })
+    })
 }
 
 fn default_interface() -> Interface {

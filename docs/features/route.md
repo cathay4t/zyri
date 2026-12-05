@@ -31,8 +31,8 @@ table, a policy-routing table, a next-hop gateway, or a non-unicast route type.
 
 ## Common YAML configurations
 
-The examples below focus on this feature. Merge them into a complete
-desired document before applying; an apply replaces the complete
+The examples below focus on this feature. They can be applied as a partial
+document; resources and properties omitted from it keep their saved
 configuration.
 
 ### Default gateway
@@ -76,8 +76,8 @@ routes:
     state: absent
 ```
 
-Use `state: absent` in a complete desired document. Unset fields in an absent
-route act as wildcards for matching routes to delete.
+Use `state: absent` in a partial document. Unset fields in an absent route act
+as wildcards for matching routes to delete.
 
 ## Properties
 
@@ -94,11 +94,11 @@ Ignored when applying.
 The desired static routes. Contains routes from universe or link scope, and only
 from protocols `boot` and `static`.
 
-`routes.config` is the complete desired route list for the document. A route
-that is omitted from a complete apply is removed if it was previously managed.
-To delete a route explicitly, set `state` to `absent`. Fields omitted from an
-absent route act as wildcards. For example, this removes all routes whose next
-hop is interface `eth1`:
+`routes.config` is additive. Listed routes are added or updated; omitting a
+route, or applying an empty `config` list, preserves the saved route. To delete
+a route explicitly, set `state` to `absent`. Fields omitted from an absent
+route act as wildcards. For example, this removes all routes whose next hop is
+interface `eth1`:
 
 ```yaml
 routes:
@@ -107,12 +107,13 @@ routes:
     state: absent
 ```
 
-To change a route, either replace its entry in the complete document or remove
-the old entry and add the new one in the same transaction.
+When a listed route matches a saved route but omits fields such as `metric` or
+`table-id`, the saved values are inherited. To change a route identity, add the
+new route and remove the old one with `state: absent` in the same transaction.
 
 ### `state`: Route state
 
-Used when applying a complete document:
+Used when applying a partial document:
 
 - `absent`: mark a route entry for removal. Omitted fields act as wildcards
   for matching routes to delete.

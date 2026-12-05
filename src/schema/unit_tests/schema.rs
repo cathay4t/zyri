@@ -90,6 +90,40 @@ interfaces:
 }
 
 #[test]
+fn dns_fragments_merge_field_by_field() {
+    let base: NetworkState = from_yaml(
+        br#"version: 1
+dns-resolver:
+  config:
+    server:
+    - 192.0.2.53
+    search:
+    - old.example
+    options:
+    - ndots:2
+"#,
+    )
+    .expect("base DNS");
+    let fragment: NetworkState = from_yaml(
+        br#"version: 1
+dns-resolver:
+  config:
+    search:
+    - new.example
+"#,
+    )
+    .expect("DNS fragment");
+    let merged = merge_network_states(base, fragment).expect("merge");
+    let resolver = merged.resolver().expect("resolver");
+    assert_eq!(
+        resolver.servers,
+        vec!["192.0.2.53".parse::<std::net::IpAddr>().expect("server")]
+    );
+    assert_eq!(resolver.search_domains, ["new.example"]);
+    assert_eq!(resolver.options, ["ndots:2"]);
+}
+
+#[test]
 fn extracted_secrets_round_trip_through_public_yaml() {
     let yaml = r#"
 version: 1

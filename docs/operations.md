@@ -64,9 +64,10 @@ zyri job status <job-id> --wait
 zyri cancel <job-id>
 ```
 
-An apply is a complete desired document. It replaces the complete committed
-configuration, validates it, schedules a job, applies changes in dependency
-order, verifies the result, and commits or rolls back.
+An apply is a partial desired document. It is merged into the committed
+configuration, validates the effective result, schedules a job, applies changes
+in dependency order, verifies the result, and commits or rolls back. Omitted
+resources keep their saved configuration.
 
 `zyri apply` runs the mutation through a job. Use `zyri jobs` and
 `zyri job status` to inspect recent jobs. A client disconnect does not cancel

@@ -3,7 +3,7 @@
 ## Contents
 
 - [Top-level sections](#top-level-sections)
-- [Complete-document semantics](#complete-document-semantics)
+- [Partial-apply semantics](#partial-apply-semantics)
 - [Interface fields](#interface-fields)
 - [Address fields](#address-fields)
 - [Route fields](#route-fields)
@@ -38,15 +38,28 @@ dns-resolver:
 `routes.running` and `dns-resolver.running` are query-only sections emitted by
 `zyri show`. Desired input should use `config`, not `running`.
 
-## Complete-document semantics
+## Partial-apply semantics
 
-Each apply replaces the complete committed desired configuration. Resources
-omitted from the document are no longer desired and are removed during the
-transaction. To change one resource, start from the output of
-`zyri show -s`, edit that document, and apply the complete result.
+An apply is merged into the committed saved configuration. Resources and
+properties omitted from the document keep their saved value. A fragment that
+contains only the resource being changed is valid and does not remove unrelated
+interfaces, routes, rules, or DNS configuration.
 
-Do not apply a fragment that contains only the resource being changed. A
-fragment would remove the other managed resources that are absent from it.
+An empty document is a no-op. The merge rules are:
+
+- `interfaces`: only the listed profiles are touched. Undefined properties of a
+  listed profile are inherited from its saved profile.
+- `routes.config` and `route-rules.config`: additive. Listed entries are added
+  or updated. `state: absent` removes matching entries. An omitted or empty
+  `config` list preserves the saved entries.
+- `dns-resolver.config`: field-level merge. An omitted `server`, `search`, or
+  `options` field keeps its saved value; `config: {}` clears all three.
+- `dns-resolver.cache`: an omitted cache keeps the saved cache. Set
+  `cache.enabled: false` to disable it.
+- `description`: an omitted description keeps the saved description.
+
+Use `state: absent` to remove an interface, route, or route rule. To stop DNS
+resolver ownership, apply an explicit empty `dns-resolver: {}` object.
 
 ## Interface fields
 
@@ -140,9 +153,9 @@ route-rules:
 
 ## Apply semantics
 
-Each apply is a complete desired document. Use explicit entries for resources
-that must exist and `state: absent` for resources that must be removed. The
-daemon validates the complete document before changing the kernel.
+Each apply is a partial desired document. Listed resources are merged with the
+saved configuration, and `state: absent` removes resources. The daemon
+validates the effective merged document before changing the kernel.
 
 Apply one or more YAML files as one desired-state operation:
 

@@ -48,8 +48,8 @@ failover parameters.
 
 ## Common YAML configurations
 
-The examples below focus on this feature. Merge them into a complete
-desired document before applying; an apply replaces the complete
+The examples below focus on this feature. They can be applied as a partial
+document; resources and properties omitted from it keep their saved
 configuration.
 
 ### Active-backup bond

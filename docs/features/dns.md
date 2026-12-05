@@ -28,13 +28,19 @@ configuration has two layers:
 - `dns-resolver.config` describes the resolver file that Zyri owns.
 - `dns-resolver.cache` enables the local cache and its upstream groups.
 
+An omitted `dns-resolver` section or `config` field preserves the saved value.
+Fields inside `config` merge independently. `config: {}` clears the static
+resolver content, and an explicit empty `dns-resolver: {}` object stops
+resolver ownership. An omitted `cache` preserves the saved cache; set
+`cache.enabled: false` to disable it.
+
 The cache is a daemon feature. Zyri is daemon-only, so both the standard
 resolver and the cache are available through `zyrid`.
 
 ## Common YAML configurations
 
-The examples below focus on this feature. Merge them into a complete
-desired document before applying; an apply replaces the complete
+The examples below focus on this feature. They can be applied as a partial
+document; resources and properties omitted from it keep their saved
 configuration.
 
 ### Standard resolver file
@@ -95,7 +101,9 @@ Do not set `running` in a desired document. Use `config`.
 
 ### `config`: Desired resolver file
 
-The resolver file that Zyri should write. The section supports:
+The resolver file that Zyri should write. Undefined fields keep their saved
+value; set a field to an empty list to clear just that field. The section
+supports:
 
 - `search`: DNS search domains.
 - `server`: resolver nameservers in priority order.
@@ -107,8 +115,9 @@ is rejected.
 
 ### `cache.enabled`: Enable the DNS cache
 
-Set to `true` to run the local cache. The default is `false`. A disabled cache
-still allows Zyri to manage the standard resolver file.
+Set to `true` to run the local cache. An omitted cache preserves the saved
+cache; `enabled: false` disables it. A disabled cache still allows Zyri to
+manage the standard resolver file.
 
 ### `cache.bind`: Cache bind address
 

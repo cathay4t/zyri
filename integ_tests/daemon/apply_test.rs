@@ -13,8 +13,9 @@ use std::{
 
 use rstest::rstest;
 use zyri::{
-    Interface, InterfaceState, IpFamily, IpPrefix, NetworkState, StaticRoute,
-    StaticRule,
+    Interface, InterfaceState, IpFamily, IpPrefix, NetworkRoute,
+    NetworkRouteRule, NetworkRouteRules, NetworkRouteState, NetworkRoutes,
+    NetworkState, StaticRoute, StaticRule,
 };
 use zyri_integ_tests::support::{
     NetworkNamespace, TestDirectory, netns, test_directory,
@@ -197,7 +198,7 @@ fn apply_is_transactional_and_idempotent(
             "completed recovery journal was not removed"
         );
 
-        let empty = NetworkState::empty();
+        let empty = cleanup_configuration();
         let cleanup = start_apply(&mut client, empty.clone());
         let cleanup = wait_for_job(&mut client, cleanup);
         assert_eq!(
@@ -237,6 +238,128 @@ fn apply_is_transactional_and_idempotent(
         stop.store(true, Ordering::Release);
         daemon_thread.join().expect("daemon lifecycle");
     });
+}
+
+#[rstest]
+fn partial_route_apply_preserves_interface_configuration(
+    netns: NetworkNamespace,
+    test_directory: TestDirectory,
+) {
+    netns.run(
+        "partial_route_apply_preserves_interface_configuration",
+        || {
+            let directory = test_directory.path();
+            let socket = directory.join("control.sock");
+            let state_directory = directory.join("state");
+            let (stop, daemon_thread) = start_daemon(&socket, &state_directory);
+            wait_for_socket(&socket);
+            let mut client = Client::connect(&socket).expect("connect client");
+
+            let initial: PublicNetworkState = zyri_schema::from_yaml(
+                br#"
+version: 1
+interfaces:
+- name: papply0
+  type: dummy
+  state: up
+  mtu: 1400
+routes:
+  config:
+  - destination: 198.51.100.0/24
+    next-hop-interface: papply0
+    table-id: 100
+"#,
+            )
+            .expect("initial partial-apply configuration");
+            let job = start_apply(&mut client, initial);
+            let job = wait_for_job(&mut client, job);
+            assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+
+            let fragment: PublicNetworkState = zyri_schema::from_yaml(
+                br#"
+version: 1
+routes:
+  config:
+  - destination: 203.0.113.0/24
+    next-hop-interface: papply0
+    table-id: 100
+"#,
+            )
+            .expect("route-only fragment");
+            let job = start_apply(&mut client, fragment);
+            let job = wait_for_job(&mut client, job);
+            assert_eq!(
+                job.state,
+                JobState::Succeeded,
+                "partial route apply failed: {:?}",
+                job.error
+            );
+
+            let ReplyPayload::DesiredConfiguration {
+                configuration_yaml: Some(saved_yaml),
+                ..
+            } = execute(
+                &mut client,
+                Command::ShowConfig {
+                    include_secrets: false,
+                },
+            )
+            else {
+                panic!("unexpected saved configuration reply");
+            };
+            let saved: PublicNetworkState =
+                zyri_schema::from_yaml(saved_yaml.as_bytes())
+                    .expect("parse saved configuration");
+            let saved_interface =
+                saved.profile("papply0").expect("saved dummy");
+            assert_eq!(saved_interface.mtu().expect("saved MTU"), Some(1400));
+            let saved_routes = saved.configured_routes().expect("saved routes");
+            assert!(saved_routes.iter().any(|route| {
+                route.destination.is_some_and(|destination| {
+                    destination.to_string() == "198.51.100.0/24"
+                })
+            }));
+            assert!(saved_routes.iter().any(|route| {
+                route.destination.is_some_and(|destination| {
+                    destination.to_string() == "203.0.113.0/24"
+                })
+            }));
+            assert!(
+                saved_interface.base().ipv4.is_none()
+                    && saved_interface.base().ipv6.is_none(),
+                "route-only apply changed unrelated IP configuration"
+            );
+
+            let status = match execute(
+                &mut client,
+                Command::Status {
+                    include_secrets: false,
+                    fresh: true,
+                },
+            ) {
+                ReplyPayload::Status { status } => status,
+                _ => panic!("unexpected status reply"),
+            };
+            let observed = status.observed.expect("fresh observation");
+            let observed_dummy = observed
+                .links
+                .iter()
+                .find(|link| link.name == "papply0")
+                .expect("running dummy");
+            assert_eq!(observed_dummy.mtu, Some(1400));
+            assert!(observed.routes.iter().any(|route| {
+                route.id.table == 100
+                    && route.destination.is_some_and(|destination| {
+                        destination.address
+                            == IpAddr::V4(Ipv4Addr::new(203, 0, 113, 0))
+                            && destination.prefix_len == 24
+                    })
+            }));
+
+            stop.store(true, Ordering::Release);
+            daemon_thread.join().expect("daemon lifecycle");
+        },
+    );
 }
 
 fn start_daemon(
@@ -355,6 +478,49 @@ fn wait_for_restored_state(client: &mut Client) {
         );
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+fn cleanup_configuration() -> NetworkState {
+    let mut state = NetworkState::from_interfaces(vec![Interface::Loopback(
+        zyri::LoopbackInterface {
+            base: zyri::BaseInterface {
+                name: "lo".to_owned(),
+                kernel_iface_name: "lo".to_owned(),
+                profile_name: Some("loopback".to_owned()),
+                state: InterfaceState::Absent,
+                ..zyri::BaseInterface::default()
+            },
+        },
+    )]);
+    state.routes = NetworkRoutes {
+        running: None,
+        config: Some(vec![NetworkRoute {
+            state: Some(NetworkRouteState::Absent),
+            destination: None,
+            next_hop_interface: Some("loopback".to_owned()),
+            next_hop_address: None,
+            metric: None,
+            table_id: None,
+            route_type: None,
+            source: None,
+        }]),
+    };
+    state.route_rules = Some(NetworkRouteRules {
+        config: Some(vec![NetworkRouteRule {
+            state: Some(NetworkRouteState::Absent),
+            family: Some(zyri::NetworkAddressFamily::Ipv4),
+            source: None,
+            destination: None,
+            priority: Some(4242),
+            table_id: Some(100),
+            fwmark: None,
+            fwmask: None,
+            action: None,
+            iif: None,
+            suppress_prefix_length: None,
+        }]),
+    });
+    state
 }
 
 fn missing_configuration() -> NetworkState {

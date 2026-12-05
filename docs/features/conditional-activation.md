@@ -21,8 +21,8 @@ trusted Wi-Fi network.
 
 ## Common YAML configurations
 
-The examples below focus on this feature. Merge them into a complete
-desired document before applying; an apply replaces the complete
+The examples below focus on this feature. They can be applied as a partial
+document; resources and properties omitted from it keep their saved
 configuration.
 
 ### Follow carrier state
@@ -134,7 +134,8 @@ A profile with `auto-connect: false` is still saved and visible in
 `zyri show -s`. It is activated by the apply that submits it, but it is
 not automatically activated by later boot, carrier, or Wi-Fi events.
 
-Use `zyri up <profile>` or another complete apply to activate it again. Use
+Use `zyri up <profile>` or an apply that includes the profile to activate it
+again. Use
 `zyri down <profile>` to deactivate it without deleting the saved profile.
 
 ### Wi-Fi conditions

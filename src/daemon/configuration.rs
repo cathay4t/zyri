@@ -956,8 +956,22 @@ impl ConfigurationService {
         if let Some(previous) = previous.as_ref() {
             resolved_desired.inherit_wireguard_saved_values(previous);
         }
-        let committed_desired = resolved_desired.without_absent_profiles();
-        let desired = &resolved_desired;
+        let preliminary_merged = match MergedNetworkState::from_observed(
+            resolved_desired.clone(),
+            previous.clone(),
+            observed.clone(),
+        ) {
+            Ok(merged) => merged,
+            Err(error) => {
+                return Err(with_job(error, context.id()));
+            }
+        };
+        let committed_desired = preliminary_merged
+            .gen_state_for_save()
+            .without_absent_profiles();
+        let aux_desired = preliminary_merged.gen_aux_state();
+        let aux_previous = preliminary_merged.gen_aux_previous();
+        let desired = &aux_desired;
         let committed_desired = &committed_desired;
         let job_id = context.id().to_string();
         let base_revision_text = base_revision.to_string();
@@ -980,7 +994,7 @@ impl ConfigurationService {
         let mut compensation = Vec::new();
         let link_plan = match plan_virtual_link_phase(
             desired,
-            previous.as_ref(),
+            aux_previous.as_ref(),
             &observed,
         ) {
             Ok(plan) => plan,
@@ -1043,18 +1057,20 @@ impl ConfigurationService {
                 }
             };
         }
-        let wireguard_plan =
-            match plan_wireguard_phase(desired, previous.as_ref(), &observed) {
-                Ok(plan) => plan,
-                Err(error) => {
-                    let _ = self.compensate_plans(context, &compensation);
-                    if journal_transaction {
-                        let _ =
-                            self.persistence.finish_transaction(transaction_id);
-                    }
-                    return Err(with_job(error, context.id()));
+        let wireguard_plan = match plan_wireguard_phase(
+            desired,
+            aux_previous.as_ref(),
+            &observed,
+        ) {
+            Ok(plan) => plan,
+            Err(error) => {
+                let _ = self.compensate_plans(context, &compensation);
+                if journal_transaction {
+                    let _ = self.persistence.finish_transaction(transaction_id);
                 }
-            };
+                return Err(with_job(error, context.id()));
+            }
+        };
         if !wireguard_plan.is_empty() {
             if let Err(error) = self.execute_aux_plan(context, &wireguard_plan)
             {
@@ -1077,16 +1093,12 @@ impl ConfigurationService {
                 }
             };
         }
-        if desired
-            .virtual_links()
-            .iter()
-            .any(|link| link.config.is_macsec())
-        {
+        if preliminary_merged.aux_touches_macsec() {
             let synced = self
-                .sync_macsec(desired, &observed)
+                .sync_macsec(committed_desired, &observed)
                 .map_err(|error| with_job(error, context.id()))
                 .and_then(|()| {
-                    self.fresh_macsec(context, desired)
+                    self.fresh_macsec(context, committed_desired)
                         .map_err(|error| with_job(error, context.id()))
                 });
             match synced {
@@ -1102,7 +1114,7 @@ impl ConfigurationService {
             }
         }
         let merged = match MergedNetworkState::from_observed(
-            desired.clone(),
+            resolved_desired.clone(),
             previous.clone(),
             observed.clone(),
         ) {

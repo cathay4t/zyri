@@ -14,9 +14,10 @@ long-running daemon, `zyrid`, and one command-line client, `zyri`.
 
 Zyri uses the version 1 YAML schema shared by nipart and nmstate. A single
 document describes interfaces, addresses, routes, route rules, resolver
-settings, and Wi-Fi profiles. Each apply replaces the complete committed
-desired configuration. Zyri applies the document transactionally, persists the
-committed state, and restores it after a daemon restart.
+settings, and Wi-Fi profiles. Each apply is merged into the committed
+configuration, so omitted resources keep their saved value. Zyri applies the
+effective document transactionally, persists the merged state, and restores it
+after a daemon restart.
 
 Unlike nipart, Zyri has no plugin loading model. All supported capabilities
 are built into the daemon and reported by `zyri capabilities`. Zyri is a

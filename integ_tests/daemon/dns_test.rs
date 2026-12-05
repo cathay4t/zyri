@@ -83,7 +83,7 @@ fn resolver_and_cache_lifecycle(
 
         // Disabling resolver management restores the captured symlink.
         let mut disabled = desired.clone();
-        disabled.dns_resolver = None;
+        disabled.dns_resolver = Some(NetworkDnsResolver::default());
         apply(&mut client, disabled);
         assert!(resolver.is_symlink(), "restored resolver is not a symlink");
         assert_eq!(
@@ -136,7 +136,10 @@ fn resolver_and_cache_lifecycle(
             .dns_resolver
             .as_mut()
             .expect("dns resolver")
-            .cache = None;
+            .cache = Some(NetworkDnsCache {
+            enabled: false,
+            ..NetworkDnsCache::default()
+        });
         apply(&mut client, without_cache);
         let content = fs::read_to_string(&resolver).expect("read resolver");
         assert!(content.contains("nameserver 192.0.2.53\n"));

@@ -84,6 +84,11 @@ zyri apply host.yml dns.yml --timeout 60s
 One or more YAML files can be passed to a single apply. The files are combined
 into one desired-state operation.
 
+An apply is partial: resources and properties omitted from the supplied files
+keep their saved configuration, and an empty document is a no-op. Use
+`state: absent` to remove an interface, route, or route rule. Use an explicit
+empty `dns-resolver: {}` object to stop resolver ownership.
+
 ### Verification and rollback
 
 By default, Zyri verifies the resulting state after applying it. If apply or

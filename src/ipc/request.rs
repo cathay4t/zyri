@@ -115,7 +115,7 @@ pub enum Command {
     Cancel {
         job_id: JobId,
     },
-    /// Validates and applies a complete desired configuration asynchronously.
+    /// Validates and applies a partial desired configuration asynchronously.
     Apply {
         /// Opaque public YAML network state.
         configuration_yaml: String,

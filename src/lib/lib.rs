@@ -10,6 +10,7 @@ mod error;
 mod event;
 pub mod ifaces;
 mod ipv6;
+mod merged;
 mod network_state;
 mod observed;
 mod resolver;
@@ -57,6 +58,7 @@ pub use ipv6::{
     RaPrefix, RaRoute, RaRouter, RaSearchDomain, RouterAdvertisementFacts,
     ipv6_route_table,
 };
+pub use merged::{MergedDnsResolver, MergedRouteRules, MergedRoutes};
 pub use network_state::{
     NETWORK_STATE_VERSION, NetworkAddressFamily, NetworkDnsCache,
     NetworkDnsClient, NetworkDnsDoh, NetworkDnsFallback, NetworkDnsGroup,

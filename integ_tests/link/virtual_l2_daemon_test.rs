@@ -45,7 +45,7 @@ fn virtual_l2_apply_and_remove(
             String::from_utf8_lossy(&details.stdout).contains("master m06br")
         );
 
-        let empty = PublicNetworkState::empty();
+        let empty = cleanup_configuration();
         let job_id = start_public_apply(&mut client, empty);
         let job = wait_for_job(&mut client, job_id);
         assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
@@ -79,6 +79,23 @@ interfaces:
     peer: m06peer
 "#;
     zyri_schema::from_yaml(yaml.as_bytes()).expect("parse configuration")
+}
+
+fn cleanup_configuration() -> PublicNetworkState {
+    let yaml = r#"
+version: 1
+interfaces:
+- name: m06dummy
+  type: dummy
+  state: absent
+- name: m06br
+  type: linux-bridge
+  state: absent
+- name: m06veth
+  type: veth
+  state: absent
+"#;
+    zyri_schema::from_yaml(yaml.as_bytes()).expect("parse cleanup")
 }
 
 fn start_apply(

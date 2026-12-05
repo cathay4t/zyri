@@ -6,6 +6,8 @@ single daemon, `zyrid`, and one command-line client, `zyri`.
 ## Included
 
 - Static IPv4 and IPv6 addresses, routes, route rules, and default gateways.
+- Partial applies: omitted interfaces, routes, rules, and DNS settings keep
+  their saved configuration.
 - DHCPv4 acquisition, renewal, expiry, release, and saved-lease recovery.
 - IPv6 router advertisements, SLAAC, and basic DHCPv6.
 - Wi-Fi personal networks through shuli, including reconnect and resume

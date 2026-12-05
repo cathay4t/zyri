@@ -18,6 +18,13 @@ use zyrid::{Daemon, DaemonConfig};
 
 const PRIVATE_KEY: &str = "6LTHiAM4vgKEgi5vm30f/EBIEWFDmySkTc9EWCcIqEs=";
 const PEER_KEY: &str = "8bdQrVLqiw3ZoHCucNh1YfH0iCWuyStniRr8t7H24Fk=";
+const CLEANUP_YAML: &str = r#"
+version: 1
+interfaces:
+- name: wg0
+  type: wireguard
+  state: absent
+"#;
 const PRESHARED_KEY: &str = "TqIkTsTSxWJ1vSnhUW2oXFAtB5l9hRFWdgn2BrKX3ik=";
 
 const WIREGUARD_DOC: &str = include_str!("../../docs/features/wireguard.md");
@@ -140,10 +147,7 @@ interfaces:
             let peers = config.peers.expect("peers");
             assert_eq!(peers.len(), 1);
             assert_eq!(peers[0].public_key.as_deref(), Some(PEER_KEY));
-            assert_eq!(
-                peers[0].preshared_key.as_deref(),
-                Some(PRESHARED_KEY)
-            );
+            assert_eq!(peers[0].preshared_key.as_deref(), Some(PRESHARED_KEY));
         });
 
         let shown = match client
@@ -164,7 +168,7 @@ interfaces:
         assert!(!shown.contains("protocol-version"), "{shown}");
         assert!(!shown.contains("public-key: JKoss"), "{shown}");
 
-        let cleanup = start_public_apply(&mut client, NetworkState::empty());
+        let cleanup = start_apply(&mut client, CLEANUP_YAML);
         let cleanup = wait_for_job(&mut client, cleanup);
         assert_eq!(
             cleanup.state,
@@ -228,7 +232,7 @@ fn documented_host_to_host_tunnel_applies(
             assert_eq!(allowed_ips[0].prefix_length, 24);
         });
 
-        let cleanup = start_public_apply(&mut client, NetworkState::empty());
+        let cleanup = start_apply(&mut client, CLEANUP_YAML);
         let cleanup = wait_for_job(&mut client, cleanup);
         assert_eq!(
             cleanup.state,
@@ -321,8 +325,7 @@ interfaces:
                 );
             });
 
-            let cleanup =
-                start_public_apply(&mut client, NetworkState::empty());
+            let cleanup = start_apply(&mut client, CLEANUP_YAML);
             let cleanup = wait_for_job(&mut client, cleanup);
             assert_eq!(
                 cleanup.state,
@@ -426,7 +429,7 @@ interfaces:
         };
         assert!(shown.contains(PEER_KEY), "{shown}");
 
-        let cleanup = start_public_apply(&mut client, NetworkState::empty());
+        let cleanup = start_apply(&mut client, CLEANUP_YAML);
         let cleanup = wait_for_job(&mut client, cleanup);
         assert_eq!(
             cleanup.state,
@@ -532,7 +535,7 @@ interfaces:
         assert!(shown.contains(PRIVATE_KEY), "{shown}");
         assert!(shown.contains(PRESHARED_KEY), "{shown}");
 
-        let cleanup = start_public_apply(&mut client, NetworkState::empty());
+        let cleanup = start_apply(&mut client, CLEANUP_YAML);
         let cleanup = wait_for_job(&mut client, cleanup);
         assert_eq!(
             cleanup.state,
@@ -550,16 +553,18 @@ fn absent_wireguard_is_removed_after_external_deletion(
     netns: NetworkNamespace,
     test_directory: TestDirectory,
 ) {
-    netns.run("absent_wireguard_is_removed_after_external_deletion", || {
-        let directory = test_directory.path();
-        let socket = directory.join("control.sock");
-        let state_directory = directory.join("state");
-        let (stop, daemon_thread) = start_daemon(&socket, &state_directory);
-        wait_for_socket(&socket);
-        let mut client = Client::connect(&socket).expect("connect");
+    netns.run(
+        "absent_wireguard_is_removed_after_external_deletion",
+        || {
+            let directory = test_directory.path();
+            let socket = directory.join("control.sock");
+            let state_directory = directory.join("state");
+            let (stop, daemon_thread) = start_daemon(&socket, &state_directory);
+            wait_for_socket(&socket);
+            let mut client = Client::connect(&socket).expect("connect");
 
-        let initial = format!(
-            r#"
+            let initial = format!(
+                r#"
 version: 1
 interfaces:
 - name: wg0
@@ -569,54 +574,58 @@ interfaces:
     private-key: {PRIVATE_KEY}
     listen-port: 51820
 "#
-        );
-        let job = start_apply(&mut client, &initial);
-        let job = wait_for_job(&mut client, job);
-        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
-        assert!(ip_show("wg0"), "initial apply did not create wg0");
+            );
+            let job = start_apply(&mut client, &initial);
+            let job = wait_for_job(&mut client, job);
+            assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+            assert!(ip_show("wg0"), "initial apply did not create wg0");
 
-        let status = ProcessCommand::new("ip")
-            .args(["link", "del", "wg0"])
-            .status()
-            .expect("delete wg0");
-        assert!(status.success(), "out-of-band deletion failed: {status}");
-        assert!(!ip_show("wg0"), "wg0 was not deleted out of band");
+            let status = ProcessCommand::new("ip")
+                .args(["link", "del", "wg0"])
+                .status()
+                .expect("delete wg0");
+            assert!(status.success(), "out-of-band deletion failed: {status}");
+            assert!(!ip_show("wg0"), "wg0 was not deleted out of band");
 
-        let absent = r#"
+            let absent = r#"
 version: 1
 interfaces:
 - name: wg0
   type: wireguard
   state: absent
 "#;
-        let job = start_apply(&mut client, absent);
-        let job = wait_for_job(&mut client, job);
-        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+            let job = start_apply(&mut client, absent);
+            let job = wait_for_job(&mut client, job);
+            assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
 
-        let shown = match client
-            .execute(
-                Command::ShowConfig {
-                    include_secrets: false,
-                },
-                30_000,
-            )
-            .expect("show saved")
-        {
-            ReplyPayload::DesiredConfiguration {
-                configuration_yaml: Some(yaml),
-                ..
-            } => yaml,
-            _ => panic!("unexpected show config reply"),
-        };
-        assert!(!shown.contains("wg0"), "saved config still has wg0: {shown}");
+            let shown = match client
+                .execute(
+                    Command::ShowConfig {
+                        include_secrets: false,
+                    },
+                    30_000,
+                )
+                .expect("show saved")
+            {
+                ReplyPayload::DesiredConfiguration {
+                    configuration_yaml: Some(yaml),
+                    ..
+                } => yaml,
+                _ => panic!("unexpected show config reply"),
+            };
+            assert!(
+                !shown.contains("wg0"),
+                "saved config still has wg0: {shown}"
+            );
 
-        let job = start_apply(&mut client, absent);
-        let job = wait_for_job(&mut client, job);
-        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+            let job = start_apply(&mut client, absent);
+            let job = wait_for_job(&mut client, job);
+            assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
 
-        stop.store(true, Ordering::Release);
-        daemon_thread.join().expect("daemon lifecycle");
-    });
+            stop.store(true, Ordering::Release);
+            daemon_thread.join().expect("daemon lifecycle");
+        },
+    );
 }
 
 #[rstest]
@@ -687,7 +696,7 @@ interfaces:
         };
         assert!(shown.contains(PRIVATE_KEY), "{shown}");
 
-        let cleanup = start_public_apply(&mut client, NetworkState::empty());
+        let cleanup = start_apply(&mut client, CLEANUP_YAML);
         let cleanup = wait_for_job(&mut client, cleanup);
         assert_eq!(
             cleanup.state,
@@ -715,11 +724,6 @@ fn start_apply(client: &mut Client, yaml: &str) -> JobId {
         ReplyPayload::Job { job } => job.id,
         _ => panic!("apply did not return a job"),
     }
-}
-
-fn start_public_apply(client: &mut Client, state: NetworkState) -> JobId {
-    let yaml = zyri_schema::network_state_to_yaml(&state).expect("YAML");
-    start_apply(client, &yaml)
 }
 
 fn wait_for_job(client: &mut Client, job_id: JobId) -> zyri_ipc::JobDetails {

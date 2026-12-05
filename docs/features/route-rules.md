@@ -27,8 +27,8 @@ nmstate `route-rules` schema.
 
 ## Common YAML configurations
 
-The examples below focus on this feature. Merge them into a complete
-desired document before applying; an apply replaces the complete
+The examples below focus on this feature. They can be applied as a partial
+document; resources and properties omitted from it keep their saved
 configuration.
 
 ### Source-based policy routing
@@ -97,22 +97,23 @@ route-rules:
     state: absent
 ```
 
-Apply `state: absent` in a complete desired document. Unset match fields act as
+Apply `state: absent` in a partial document. Unset match fields act as
 wildcards for selecting rules to remove.
 
 ## Properties
 
 ### `config`: Desired route rules
 
-The complete list of policy-routing rules requested by the document. A rule
-uses the match fields in this list and selects `route-table` or an `action`.
+The policy-routing rules requested by the document. Rules are additive: a
+listed rule is added or updated, and omitted rules are preserved. A rule uses
+the match fields in this list and selects `route-table` or an `action`.
 
-When a rule is no longer needed, remove it from the complete document or mark
-the matching entry with `state: absent`.
+When a rule is no longer needed, mark the matching entry with
+`state: absent`.
 
 ### `state`: Rule state
 
-Used when applying a complete document:
+Used when applying a partial document:
 
 - `absent`: remove a rule matching the specified fields.
 - `ignore`: leave a rule unmanaged by Zyri.
@@ -187,11 +188,11 @@ address family.
 
 ## Behavior notes
 
-- Route rules and their target routes should be applied in the same complete
-  document so the kernel never uses a rule with no usable route.
+- Route rules and their target routes should be applied in the same
+  transaction so the kernel never uses a rule with no usable route.
 - Avoid overlapping rules with the same priority unless the wildcard behavior
   is intentional.
 - Rule ordering is part of the policy. Review priorities when adding a rule
   that must run before or after an existing rule.
 - Removing a rule does not remove routes from the target table. Remove unused
-  routes explicitly in the complete document.
+  routes explicitly with `state: absent`.

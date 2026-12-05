@@ -34,8 +34,8 @@ Open vSwitch support requires the `ovs` capability. Query
 
 ## Common YAML configurations
 
-The examples below focus on this feature. Merge them into a complete
-desired document before applying; an apply replaces the complete
+The examples below focus on this feature. They can be applied as a partial
+document; resources and properties omitted from it keep their saved
 configuration.
 
 ### Bridge with two physical ports
@@ -219,5 +219,5 @@ properties. Physical port interfaces normally do not need an IP address.
 - OVS port aggregation support depends on the OVS version and datapath.
 - A port cannot belong to two bridges at the same time.
 - Removing an OVS bridge removes its ports and internal interface. Review the
-  effect on other profiles before applying a complete document.
+  effect on other profiles before marking a bridge `state: absent`.
 - OVS state is not available when the `ovs` capability is disabled.

@@ -50,8 +50,22 @@ fn ovs_bridge_apply_and_remove(root: Root, test_directory: TestDirectory) {
             status.ovs
         );
 
-        let job_id =
-            start_public_apply(&mut client, PublicNetworkState::empty());
+        let cleanup = format!(
+            r#"
+version: 1
+interfaces:
+- name: {port}
+  type: dummy
+  state: absent
+- name: {bridge}
+  type: ovs-bridge
+  state: absent
+"#
+        );
+        let job_id = start_apply(
+            &mut client,
+            zyri_schema::from_yaml(cleanup.as_bytes()).expect("cleanup"),
+        );
         let job = wait_for_job(&mut client, job_id);
         assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
         assert!(!ip_show(&bridge));

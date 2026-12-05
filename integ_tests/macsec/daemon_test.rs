@@ -102,6 +102,12 @@ interfaces:
   state: up
   veth:
     peer: m14db-peer
+- name: m14dmac0
+  type: macsec
+  state: absent
+- name: m14dmac1
+  type: macsec
+  state: absent
 "#;
     zyri_schema::from_yaml(yaml.as_bytes()).expect("parse parents")
 }

@@ -46,7 +46,7 @@ fn virtual_l3_apply_and_remove(
         ] {
             assert!(ip_show(name), "missing {name}");
         }
-        let empty = PublicNetworkState::empty();
+        let empty = cleanup_configuration();
         let job_id = start_public_apply(&mut client, empty);
         let job = wait_for_job(&mut client, job_id);
         assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
@@ -113,6 +113,32 @@ interfaces:
     );
     zyri_schema::from_yaml(yaml.as_bytes()).expect("parse configuration")
 }
+fn cleanup_configuration() -> PublicNetworkState {
+    let yaml = r#"
+version: 1
+interfaces:
+- name: m07base
+  type: dummy
+  state: absent
+- name: m07vlan
+  type: vlan
+  state: absent
+- name: m07ipvlan
+  type: ipvlan
+  state: absent
+- name: m07vrf
+  type: vrf
+  state: absent
+- name: m07vxlan
+  type: vxlan
+  state: absent
+- name: m07wg
+  type: wireguard
+  state: absent
+"#;
+    zyri_schema::from_yaml(yaml.as_bytes()).expect("parse cleanup")
+}
+
 fn start_apply(
     client: &mut Client,
     configuration: PublicNetworkState,

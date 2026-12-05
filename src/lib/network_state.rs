@@ -513,6 +513,7 @@ impl NetworkState {
 
     /// Converts configured policy rules into planner rules.
     pub fn configured_rules(&self) -> Result<Vec<StaticRule>, Error> {
+        let aliases = self.kernel_profile_aliases();
         let rules = self
             .route_rules
             .as_ref()
@@ -581,7 +582,9 @@ impl NetworkState {
                     table,
                     source,
                     destination,
-                    iifname: rule.iif.clone(),
+                    iifname: rule.iif.as_ref().map(|iif| {
+                        aliases.get(iif).cloned().unwrap_or_else(|| iif.clone())
+                    }),
                     oifname: None,
                     fwmark: rule.fwmark,
                     fwmask: rule.fwmask,
@@ -601,11 +604,15 @@ impl NetworkState {
 
     /// Returns DNS cache policy.
     pub fn cache(&self) -> Result<Option<DnsCacheDesired>, Error> {
-        self.dns_resolver
+        let Some(cache) = self
+            .dns_resolver
             .as_ref()
             .and_then(|dns| dns.cache.as_ref())
-            .map(desired_dns_cache)
-            .transpose()
+            .filter(|cache| cache.enabled)
+        else {
+            return Ok(None);
+        };
+        desired_dns_cache(cache).map(Some)
     }
 
     /// Returns a redacted copy with all secret material replaced.
@@ -734,8 +741,10 @@ impl NetworkState {
                 [
                     interface.profile_id().to_owned(),
                     interface.name().to_owned(),
+                    interface.base().kernel_iface_name.clone(),
                 ]
             })
+            .filter(|name| !name.is_empty())
             .collect::<HashSet<_>>();
         let mut state = self.clone();
         state.interfaces = Interfaces::from_vec(
@@ -841,12 +850,10 @@ impl NetworkState {
         let mut route_ids = HashSet::new();
         for route in self.configured_routes()? {
             route.validate()?;
-            if !profiles.contains(route.profile.as_str()) {
-                return Err(invalid(format!(
-                    "static route references unknown profile {:?}",
-                    route.profile
-                )));
-            }
+            // A partial apply may add a route to a profile that exists in the
+            // saved configuration but is omitted from this document. The
+            // merged apply validates affected route targets against the
+            // effective interface set.
             if !route_ids.insert(route) {
                 return Err(invalid("duplicate static route"));
             }
@@ -863,6 +870,31 @@ impl NetworkState {
         }
         if let Some(cache) = self.cache()? {
             cache.validate()?;
+            // Interface references are validated after merging with saved
+            // configuration, because a partial DNS document may reference a
+            // profile that is not repeated in the same document.
+        }
+        Ok(())
+    }
+
+    /// Validates route and DNS interface references against this state.
+    ///
+    /// This is separate from [`Self::validate`] because partial desired
+    /// documents may reference profiles that only exist in the saved state.
+    pub(crate) fn validate_resource_references(&self) -> Result<(), Error> {
+        let profiles = self
+            .profiles()
+            .map(Interface::profile_id)
+            .collect::<HashSet<_>>();
+        for route in self.configured_routes()? {
+            if !profiles.contains(route.profile.as_str()) {
+                return Err(invalid(format!(
+                    "static route references unknown profile {:?}",
+                    route.profile
+                )));
+            }
+        }
+        if let Some(cache) = self.cache()? {
             cache.validate_references(&profiles)?;
         }
         Ok(())
@@ -944,6 +976,26 @@ impl NetworkState {
             }
             if let Some(profile_name) = &interface.base().profile_name {
                 aliases.insert(profile_name.clone(), profile);
+            }
+        }
+        aliases
+    }
+
+    fn kernel_profile_aliases(&self) -> BTreeMap<String, String> {
+        let mut aliases = BTreeMap::new();
+        for interface in self.interfaces.profiles() {
+            let kernel = if interface.base().kernel_iface_name.is_empty() {
+                interface.name().to_owned()
+            } else {
+                interface.base().kernel_iface_name.clone()
+            };
+            aliases.insert(interface.name().to_owned(), kernel.clone());
+            aliases.insert(interface.profile_id().to_owned(), kernel);
+            if !interface.base().kernel_iface_name.is_empty() {
+                aliases.insert(
+                    interface.base().kernel_iface_name.clone(),
+                    interface.base().kernel_iface_name.clone(),
+                );
             }
         }
         aliases
@@ -1566,8 +1618,25 @@ pub fn merge_network_states(
         if next_dns.running.is_some() {
             dns.running = next_dns.running;
         }
-        if next_dns.config.is_some() {
-            dns.config = next_dns.config;
+        if let Some(next_config) = next_dns.config {
+            if next_config.server.is_none()
+                && next_config.search.is_none()
+                && next_config.options.is_none()
+            {
+                dns.config = Some(NetworkDnsClient::default());
+            } else {
+                let mut config = dns.config.take().unwrap_or_default();
+                if next_config.server.is_some() {
+                    config.server = next_config.server;
+                }
+                if next_config.search.is_some() {
+                    config.search = next_config.search;
+                }
+                if next_config.options.is_some() {
+                    config.options = next_config.options;
+                }
+                dns.config = Some(config);
+            }
         }
         if next_dns.cache.is_some() {
             dns.cache = next_dns.cache;
@@ -1638,7 +1707,9 @@ where
 }
 
 /// Route state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize,
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum NetworkRouteState {
     Absent,
@@ -1647,7 +1718,9 @@ pub enum NetworkRouteState {
 }
 
 /// Non-unicast route type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize,
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum NetworkRouteType {
     Blackhole,
@@ -1656,7 +1729,9 @@ pub enum NetworkRouteType {
 }
 
 /// One desired or running route entry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize,
+)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkRoute {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1678,7 +1753,9 @@ pub struct NetworkRoute {
 }
 
 /// One desired or running route rule.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize,
+)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkRouteRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1716,7 +1793,9 @@ pub enum NetworkAddressFamily {
 }
 
 /// Route-rule action.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize,
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum NetworkRouteRuleAction {
     Blackhole,

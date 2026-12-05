@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use crate::{
     AddressId, Dhcp4Route, DhcpLease4, Error, ErrorCode, ErrorContext,
     Interface, InterfaceKind, IpFamily, IpPrefix, LinkId, NetworkNamespaceId,
-    NetworkState, ObservedLink, ObservedRoute, ObservedRule, ObservedSnapshot,
-    Retryability, StaticRoute, StaticRule, UdevState, VirtualLinkConfig,
-    dhcp4_route_table, engine::leases::ResourceLeaseKey,
+    NetworkRoutes, NetworkState, ObservedLink, ObservedRoute, ObservedRule,
+    ObservedSnapshot, Retryability, StaticRoute, StaticRule, UdevState,
+    VirtualLinkConfig, dhcp4_route_table, engine::leases::ResourceLeaseKey,
 };
 
 /// A static route resolved to one live link incarnation.
@@ -1741,44 +1741,321 @@ pub(crate) fn mac_equal(left: &str, right: &str) -> bool {
 #[path = "../unit_tests/engine/planner.rs"]
 mod tests;
 
-/// Plans one merged network state using its per-interface `for_apply` views.
+/// Plans one merged network state using its per-resource apply views.
+///
+/// Partial applies only resolve and touch resources affected by the desired
+/// document. Saved profiles that were not mentioned are deliberately kept out
+/// of the planning scope so an unplugged or otherwise unavailable unrelated
+/// profile cannot fail this apply.
 pub fn plan_merged(merged: &crate::MergedNetworkState) -> Result<Plan, Error> {
-    let mut apply_state = merged.gen_state_for_apply();
-    let route_profiles = merged
-        .desired
-        .configured_routes()?
-        .into_iter()
-        .map(|route| route.profile)
-        .chain(
+    let routes_changed = merged.routes.is_changed();
+    let rules_changed = merged.route_rules.is_changed();
+    let interface_changes = merged
+        .ifaces
+        .iter()
+        .filter(|entry| entry.is_changed())
+        .collect::<Vec<_>>();
+    if interface_changes.is_empty() && !routes_changed && !rules_changed {
+        return Ok(Plan::default());
+    }
+
+    let committed = merged.gen_state_for_save().without_absent_profiles();
+    let mut removed_profiles = BTreeSet::new();
+    for entry in &interface_changes {
+        if !entry.is_absent() {
+            continue;
+        }
+        let profile = entry
+            .for_apply
+            .as_ref()
+            .or(entry.desired.as_ref())
+            .or(entry.current.as_ref());
+        let Some(profile) = profile else {
+            continue;
+        };
+        removed_profiles.insert(profile.profile_id().to_owned());
+        removed_profiles.insert(profile.name().to_owned());
+        if !profile.base().kernel_iface_name.is_empty() {
+            removed_profiles.insert(profile.base().kernel_iface_name.clone());
+        }
+    }
+    let rules_need_cleanup = removed_profiles.iter().any(|profile| {
+        merged
+            .saved
+            .as_ref()
+            .and_then(|saved| saved.route_rules.as_ref())
+            .and_then(|rules| rules.config.as_ref())
+            .is_some_and(|rules| {
+                rules
+                    .iter()
+                    .any(|rule| rule.iif.as_deref() == Some(profile.as_str()))
+            })
+    });
+    let route_scope = routes_changed || !removed_profiles.is_empty();
+    let rule_scope = rules_changed || rules_need_cleanup;
+    let mut desired = NetworkState::empty();
+    desired.version = committed.version;
+    let mut previous = NetworkState::empty();
+    previous.version = committed.version;
+    let mut desired_profiles = BTreeSet::new();
+    let mut previous_profiles = BTreeSet::new();
+    let mut full_profiles = BTreeSet::new();
+
+    for entry in &interface_changes {
+        let Some(interface) =
+            entry.for_apply.as_ref().or(entry.desired.as_ref())
+        else {
+            continue;
+        };
+        let profile = interface.profile_id().to_owned();
+        if let Some(desired_interface) = committed.profile(&profile) {
+            desired_profiles.insert(profile.clone());
+            full_profiles.insert(profile.clone());
+            desired.interfaces.push(desired_interface.clone());
+        }
+        if let Some(saved_interface) = merged
+            .saved
+            .as_ref()
+            .and_then(|saved| saved.profile(&profile))
+        {
+            previous_profiles.insert(profile);
+            previous.interfaces.push(saved_interface.clone());
+        }
+    }
+
+    if route_scope {
+        desired.routes = if routes_changed {
+            merged.routes.gen_state_for_plan()
+        } else {
+            committed.routes.clone()
+        };
+        previous.routes = if routes_changed {
+            merged.routes.gen_state_for_previous()
+        } else {
             merged
                 .saved
                 .as_ref()
-                .map(NetworkState::configured_routes)
-                .transpose()?
-                .unwrap_or_default()
-                .into_iter()
-                .map(|route| route.profile),
-        )
-        .collect::<BTreeSet<_>>();
-    for profile in merged.desired.profiles() {
-        if route_profiles.contains(profile.profile_id())
-            && apply_state.profile(profile.profile_id()).is_none()
-        {
-            apply_state.interfaces.push(profile.clone());
+                .map_or_else(NetworkRoutes::default, |saved| {
+                    saved.routes.clone()
+                })
+        };
+        for target in merged.routes.changed_profiles() {
+            let Some(profile) = profile_by_route_target(&committed, target)
+            else {
+                let positive_request =
+                    merged.routes.for_apply.as_ref().is_some_and(|routes| {
+                        routes.iter().any(|route| {
+                            !route.state.is_some_and(|state| {
+                                state == crate::NetworkRouteState::Absent
+                            }) && route.next_hop_interface.as_deref()
+                                == Some(target)
+                        })
+                    });
+                if absent_profile_matches(&merged.desired, target)
+                    && !positive_request
+                {
+                    // The profile is intentionally absent. Its saved routes
+                    // were removed from the effective state and the saved
+                    // profile is already in the previous scope, so
+                    // `plan_removed_profiles` handles the cleanup.
+                    continue;
+                }
+                if !positive_request
+                    && let Some(current_profile) =
+                        profile_by_route_target(&merged.current, target)
+                {
+                    // Removing a running route through an interface that is
+                    // not managed by this document does not need a saved
+                    // profile.
+                    let profile_id = current_profile.profile_id().to_owned();
+                    if desired_profiles.insert(profile_id.clone()) {
+                        desired.interfaces.push(planning_context_profile(
+                            current_profile,
+                            &merged.observed,
+                        ));
+                    }
+                    continue;
+                }
+                return Err(invalid(format!(
+                    "route references unknown or absent profile {target:?}"
+                )));
+            };
+            let profile_id = profile.profile_id().to_owned();
+            if desired.profile(&profile_id).is_none() {
+                desired_profiles.insert(profile_id.clone());
+                desired.interfaces.push(
+                    if full_profiles.contains(&profile_id) {
+                        profile.clone()
+                    } else {
+                        planning_context_profile(profile, &merged.observed)
+                    },
+                );
+            }
+            if let Some(saved_interface) = merged
+                .saved
+                .as_ref()
+                .and_then(|saved| saved.profile(&profile_id))
+                && previous.profile(&profile_id).is_none()
+            {
+                previous_profiles.insert(profile_id);
+                previous.interfaces.push(planning_context_profile(
+                    saved_interface,
+                    &merged.observed,
+                ));
+            }
         }
     }
-    let wifi_context = apply_state
+
+    if rule_scope {
+        desired.route_rules = if rules_changed {
+            merged.route_rules.gen_state_for_plan()
+        } else {
+            committed.route_rules.clone()
+        };
+        previous.route_rules = if rules_changed {
+            merged.route_rules.gen_state_for_previous()
+        } else {
+            merged
+                .saved
+                .as_ref()
+                .and_then(|saved| saved.route_rules.clone())
+        };
+        let rule_targets = desired
+            .route_rules
+            .as_ref()
+            .and_then(|rules| rules.config.as_ref())
+            .into_iter()
+            .flatten()
+            .chain(
+                previous
+                    .route_rules
+                    .as_ref()
+                    .and_then(|rules| rules.config.as_ref())
+                    .into_iter()
+                    .flatten(),
+            )
+            .filter_map(|rule| rule.iif.clone())
+            .collect::<BTreeSet<_>>();
+        for target in rule_targets {
+            if desired.profile(&target).is_some() {
+                continue;
+            }
+            let Some(profile) = profile_by_route_target(&committed, &target)
+            else {
+                continue;
+            };
+            let profile_id = profile.profile_id().to_owned();
+            if desired_profiles.insert(profile_id.clone()) {
+                desired.interfaces.push(
+                    if full_profiles.contains(&profile_id) {
+                        profile.clone()
+                    } else {
+                        planning_context_profile(profile, &merged.observed)
+                    },
+                );
+            }
+            if let Some(saved_interface) = merged
+                .saved
+                .as_ref()
+                .and_then(|saved| saved.profile(&profile_id))
+                && previous_profiles.insert(profile_id.clone())
+            {
+                previous.interfaces.push(planning_context_profile(
+                    saved_interface,
+                    &merged.observed,
+                ));
+            }
+        }
+    }
+
+    let mut wifi_context = desired
         .interfaces
         .iter()
         .filter_map(|interface| interface.wifi())
         .filter_map(|wifi| wifi.base_iface.clone())
         .collect::<BTreeSet<_>>();
-    for profile in wifi_context {
-        if apply_state.profile(&profile).is_none()
-            && let Some(interface) = merged.desired.profile(&profile)
-        {
-            apply_state.interfaces.push(interface.clone());
+    loop {
+        let mut added = false;
+        for profile in std::mem::take(&mut wifi_context) {
+            if desired.profile(&profile).is_some() {
+                continue;
+            }
+            let Some(interface) = profile_by_route_target(&committed, &profile)
+            else {
+                continue;
+            };
+            let profile_id = interface.profile_id().to_owned();
+            if desired_profiles.insert(profile_id.clone()) {
+                desired.interfaces.push(interface.clone());
+                added = true;
+            }
+            if let Some(saved_interface) = merged
+                .saved
+                .as_ref()
+                .and_then(|saved| saved.profile(&profile_id))
+                && previous_profiles.insert(profile_id.clone())
+            {
+                previous.interfaces.push(saved_interface.clone());
+            }
+            if let Some(base) =
+                interface.wifi().and_then(|wifi| wifi.base_iface.clone())
+            {
+                wifi_context.insert(base);
+            }
+        }
+        if !added && wifi_context.is_empty() {
+            break;
         }
     }
-    plan_apply(&apply_state, merged.saved.as_ref(), &merged.observed)
+
+    plan_apply(&desired, Some(&previous), &merged.observed)
+}
+
+fn absent_profile_matches(state: &NetworkState, target: &str) -> bool {
+    state.profiles().any(|profile| {
+        profile.base().state.is_absent()
+            && (profile.profile_id() == target
+                || profile.name() == target
+                || profile.base().kernel_iface_name == target)
+    })
+}
+
+fn profile_by_route_target<'a>(
+    state: &'a NetworkState,
+    target: &str,
+) -> Option<&'a Interface> {
+    state.profile(target).or_else(|| {
+        state.profiles().find(|profile| {
+            profile.name() == target
+                || profile.base().kernel_iface_name == target
+                || profile.profile_id() == target
+        })
+    })
+}
+
+/// Builds an identity-only interface used to resolve a route target without
+/// applying unrelated properties from the saved profile.
+fn planning_context_profile(
+    profile: &Interface,
+    observed: &ObservedSnapshot,
+) -> Interface {
+    let mut context = profile.clone();
+    let base = context.base_mut();
+    if base.identifier == Some(crate::InterfaceIdentifier::MacAddress)
+        && base.permanent_mac_address.is_none()
+    {
+        base.permanent_mac_address = base.mac_address.clone();
+    }
+    base.description = None;
+    base.auto_connect = None;
+    base.mtu = None;
+    base.mac_address = None;
+    base.ipv4 = None;
+    base.ipv6 = None;
+    base.state = match resolve_profile(profile, observed) {
+        Ok(link) if link.admin_up => crate::InterfaceState::Up,
+        Ok(_) => crate::InterfaceState::Down,
+        Err(_) => crate::InterfaceState::Up,
+    };
+    context
 }

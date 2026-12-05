@@ -298,11 +298,19 @@ interfaces:
                 .any(|iface| iface.name() == "qgnoverify")
         );
         assert!(
-            !saved
+            saved
                 .interfaces
                 .iter()
                 .any(|iface| iface.name() == "qgsaved"),
-            "a complete document replaces the previous saved state"
+            "a partial apply must preserve unrelated saved profiles"
+        );
+        assert!(
+            saved
+                .dns_resolver
+                .as_ref()
+                .and_then(|dns| dns.config.as_ref())
+                .is_some(),
+            "a partial apply must preserve unrelated DNS configuration"
         );
 
         let memory = write_config(
@@ -335,6 +343,12 @@ interfaces:
                 .any(|iface| iface.name() == "qgnoverify")
         );
         assert!(
+            saved
+                .interfaces
+                .iter()
+                .any(|iface| iface.name() == "qgsaved")
+        );
+        assert!(
             !saved
                 .interfaces
                 .iter()
@@ -352,6 +366,13 @@ interfaces:
                 .iter()
                 .any(|iface| iface.name() == "qgnoverify"),
             "durable state survives a daemon restart"
+        );
+        assert!(
+            saved
+                .interfaces
+                .iter()
+                .any(|iface| iface.name() == "qgsaved"),
+            "partial applies are merged into durable state"
         );
         assert!(
             !saved
