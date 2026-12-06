@@ -56,3 +56,6 @@ nl-macsec = { path = "../netlink/nl-macsec" }
 
 [patch."https://github.com/rust-netlink/netlink-packet-macsec"]
 netlink-packet-macsec = { path = "../netlink/netlink-packet-macsec" }
+
+[patch.crates-io.wl-nl80211]
+git = "https://github.com/rust-netlink/wl-nl80211.git"
