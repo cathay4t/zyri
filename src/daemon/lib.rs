@@ -15,7 +15,6 @@ mod notify;
 mod observation;
 mod persistence;
 mod server;
-mod signals;
 mod wifi;
 
 pub use capabilities::{
@@ -26,7 +25,6 @@ pub use features::{enabled_features, version_summary};
 pub use jobs::{JobManager, JobManagerConfig, RuntimeEvent};
 pub use notify::{notify_ready, notify_stopping};
 pub use server::{DEFAULT_CONFIG_DIRECTORY, Daemon, DaemonConfig, StopHandle};
-pub use signals::{install_signal_handlers, signal_requested};
 pub use zyri_netconf::{
     dns as dns_backend, ipsec as ipsec_backend, linux as linux_backend,
     macsec as macsec_backend, ovs as ovs_backend, wifi as wifi_backend,

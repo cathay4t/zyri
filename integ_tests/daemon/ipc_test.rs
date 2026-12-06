@@ -5,10 +5,7 @@ use std::{
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::{Command as ProcessCommand, Stdio},
-    sync::{
-        Arc,
-        atomic::Ordering,
-    },
+    sync::{Arc, atomic::Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -341,8 +338,12 @@ fn raw_request_ids_are_echoed_and_zero_is_rejected(
 }
 
 #[rstest]
-fn sigterm_stops_foreground_daemon_and_removes_socket(
+#[case(libc::SIGTERM, "SIGTERM")]
+#[case(libc::SIGINT, "SIGINT")]
+fn shutdown_signal_stops_foreground_daemon_and_removes_socket(
     test_directory: TestDirectory,
+    #[case] signal: libc::c_int,
+    #[case] signal_name: &str,
 ) {
     let directory = test_directory;
     let socket = directory.socket();
@@ -366,12 +367,11 @@ fn sigterm_stops_foreground_daemon_and_removes_socket(
 
     // SAFETY: the PID belongs to the child process created above and the
     // signal only requests its graceful foreground shutdown.
-    let result =
-        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    let result = unsafe { libc::kill(child.id() as libc::pid_t, signal) };
     assert_eq!(
         result,
         0,
-        "send SIGTERM: {}",
+        "send {signal_name}: {}",
         std::io::Error::last_os_error()
     );
     let status = child.wait().expect("wait for zyrid");

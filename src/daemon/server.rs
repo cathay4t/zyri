@@ -364,10 +364,6 @@ impl Daemon {
         let active_clients = Arc::new(AtomicUsize::new(0));
         let mut clients: Vec<JoinHandle<()>> = Vec::new();
         while !self.stop.load(Ordering::Acquire) {
-            if crate::signal_requested() {
-                self.stop.store(true, Ordering::Release);
-                break;
-            }
             if !wait_for_activity(&self.listener, &self.wakeup_reader)? {
                 continue;
             }

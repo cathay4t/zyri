@@ -21,6 +21,7 @@ libc.workspace = true
 log.workspace = true
 nix.workspace = true
 serde.workspace = true
+tokio.workspace = true
 zyri.workspace = true
 zyri-ipc.workspace = true
 zyri-schema.workspace = true

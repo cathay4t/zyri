@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{path::PathBuf, process::ExitCode};
+use std::{path::PathBuf, process::ExitCode, sync::atomic::Ordering};
 
+use tokio::signal::unix::{Signal, SignalKind, signal};
 use zyri_ipc::{DEFAULT_SOCKET_PATH, RestorePolicy};
 use zyrid::{Daemon, DaemonConfig};
 
-fn main() -> ExitCode {
+#[tokio::main]
+async fn main() -> ExitCode {
     init_logging();
-    match run() {
+    match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             log::error!(target: "zyrid", "zyrid: {error}");
@@ -28,7 +30,7 @@ fn init_logging() {
     builder.target(env_logger::Target::Stderr).init();
 }
 
-fn run() -> Result<(), zyri::Error> {
+async fn run() -> Result<(), zyri::Error> {
     let mut socket_path = std::env::var_os("ZYRI_SOCKET")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET_PATH));
@@ -100,9 +102,7 @@ fn run() -> Result<(), zyri::Error> {
         }
     }
 
-    zyrid::install_signal_handlers().map_err(|error| {
-        zyri::Error::from_io("install signal handlers", &error)
-    })?;
+    let (mut sigterm, mut sigint) = install_shutdown_signal_handlers()?;
     let daemon = Daemon::bind(
         DaemonConfig {
             socket_path: socket_path.clone(),
@@ -119,10 +119,45 @@ fn run() -> Result<(), zyri::Error> {
         zyrid::version_summary(),
         socket_path.display()
     );
+    let stop = daemon.stop_handle();
     zyrid::notify_ready()?;
-    let result = daemon.run();
+    let shutdown = tokio::spawn(async move {
+        tokio::select! {
+            _ = sigterm.recv() => {
+                log::info!(target: "zyrid", "SIGTERM requested shutdown");
+            }
+            _ = sigint.recv() => {
+                log::info!(target: "zyrid", "SIGINT requested shutdown");
+            }
+        }
+        stop.store(true, Ordering::Release);
+    });
+    let join_result = tokio::task::spawn_blocking(move || daemon.run()).await;
+    shutdown.abort();
+    let _ = shutdown.await;
+    let result = match join_result {
+        Ok(result) => result,
+        Err(error) => Err(zyri::Error::new(
+            zyri::ErrorCode::Internal,
+            format!("zyrid lifecycle task failed: {error}"),
+            zyri::Retryability::Never,
+        )),
+    };
     zyrid::notify_stopping();
     result
+}
+
+fn install_shutdown_signal_handlers() -> Result<(Signal, Signal), zyri::Error> {
+    // SIGKILL cannot be caught or handled. The service manager escalates to
+    // SIGKILL only after the configured stop timeout; startup recovery owns
+    // cleanup for that case.
+    let sigterm = signal(SignalKind::terminate()).map_err(|error| {
+        zyri::Error::from_io("install SIGTERM handler", &error)
+    })?;
+    let sigint = signal(SignalKind::interrupt()).map_err(|error| {
+        zyri::Error::from_io("install SIGINT handler", &error)
+    })?;
+    Ok((sigterm, sigint))
 }
 
 fn invalid_argument(message: impl Into<String>) -> zyri::Error {
