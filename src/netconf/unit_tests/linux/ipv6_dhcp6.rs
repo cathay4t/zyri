@@ -2,10 +2,7 @@
 
 use std::net::{IpAddr, Ipv6Addr};
 
-use zyri::{
-    Dhcp6Mode, IpPrefix, LinkId, LinkIncarnation, LinkUdevState,
-    NetworkNamespaceId, ObservedLink, UdevState,
-};
+use zyri::{BaseInterface, Dhcp6Mode, EthernetInterface, Interface, IpPrefix};
 
 use super::{
     ADVERTISE, Dhcp6ExchangeRequest, OPTION_CLIENT_ID, OPTION_DNS_SERVERS,
@@ -17,38 +14,23 @@ use super::{
 
 const XID: [u8; 3] = [1, 2, 3];
 
-fn link() -> ObservedLink {
-    ObservedLink {
-        id: LinkId::new(
-            NetworkNamespaceId::new(1, 2),
-            7,
-            LinkIncarnation::new(3),
-        ),
+fn link() -> Interface {
+    let base = BaseInterface {
         name: "eth0".to_owned(),
-        alternative_names: Vec::new(),
-        kind: Some("ethernet".to_owned()),
-        controller: None,
+        kernel_iface_name: "eth0".to_owned(),
+        state: zyri::InterfaceState::Up,
         mtu: Some(1500),
-        hardware_address: Some("02:00:00:00:00:07".to_owned()),
-        permanent_mac: Some("02:00:00:00:00:07".to_owned()),
-        sysfs_path: None,
-        admin_up: true,
+        mac_address: Some("02:00:00:00:00:07".to_owned()),
+        permanent_mac_address: Some("02:00:00:00:00:07".to_owned()),
+        ifindex: 7,
         carrier: true,
-        running: true,
-        oper_state: "UP".to_owned(),
-        udev: LinkUdevState {
-            state: UdevState::Ready,
-            identity: None,
-            initialized_usec: None,
-        },
-        wifi_phy: None,
-        address_network_key: None,
-        phy_authorized: true,
-    }
+        ..BaseInterface::default()
+    };
+    Interface::Ethernet(EthernetInterface { base })
 }
 
 fn request<'a>(
-    link: &'a ObservedLink,
+    link: &'a Interface,
     onlink_prefixes: &'a [IpPrefix],
 ) -> Dhcp6ExchangeRequest<'a> {
     Dhcp6ExchangeRequest {

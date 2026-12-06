@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use zyri::{
-    ChangeNotify, Error, ErrorCode, ErrorContext, InterfaceKind, LinkSelector,
-    NetworkState, ObservedLink, ObservedSnapshot, Retryability, WifiLinkState,
+    ChangeNotify, Error, ErrorCode, ErrorContext, Interface, InterfaceKind,
+    LinkSelector, NetworkState, Retryability, WifiLinkState,
     engine::classify_profile,
 };
 use zyri_ipc::{WifiLinkStatus, WifiStatus};
@@ -41,7 +41,7 @@ impl WifiManager {
     pub(crate) fn reconcile(
         &mut self,
         desired: &NetworkState,
-        snapshot: &ObservedSnapshot,
+        snapshot: &NetworkState,
     ) -> Result<(), Error> {
         if !self.enabled {
             self.shutdown();
@@ -73,7 +73,7 @@ impl WifiManager {
     }
 
     /// Applies the Wi-Fi association overlay to one observed snapshot.
-    pub(crate) fn overlay(&self, snapshot: &mut ObservedSnapshot) {
+    pub(crate) fn overlay(&self, snapshot: &mut NetworkState) {
         if let Some(service) = self.service.as_ref() {
             service.runtime().overlay(snapshot);
         }
@@ -84,7 +84,7 @@ impl WifiManager {
         &mut self,
         enabled: bool,
         desired: &NetworkState,
-        snapshot: &ObservedSnapshot,
+        snapshot: &NetworkState,
     ) -> Result<(), Error> {
         self.enabled = enabled;
         if enabled {
@@ -128,11 +128,11 @@ impl WifiManager {
     pub(crate) fn status<F>(
         &self,
         desired: &NetworkState,
-        snapshot: &ObservedSnapshot,
+        snapshot: &NetworkState,
         mut l3_status: F,
     ) -> WifiStatus
     where
-        F: FnMut(&zyri::Interface, &ObservedLink) -> (bool, Option<Error>),
+        F: FnMut(&zyri::Interface, &Interface) -> (bool, Option<Error>),
     {
         let now = unix_time_ms();
         let runtime = self
@@ -153,10 +153,10 @@ impl WifiManager {
             let Some(interface) = interface else {
                 continue;
             };
-            let observed_link = snapshot
-                .links
-                .iter()
-                .find(|link| link.name == interface && link.wifi_phy.is_some());
+            let observed_link = snapshot.interfaces.iter().find(|link| {
+                link.name() == interface
+                    && link.iface_type() == zyri::InterfaceType::WifiPhy
+            });
             let mut runtime_link = runtime
                 .links
                 .get(&interface)
@@ -204,7 +204,7 @@ impl WifiManager {
             links.push(WifiLinkStatus {
                 profile: profile.profile_id().to_owned(),
                 interface,
-                link: observed_link.map(|link| link.id),
+                link: observed_link.map(zyri::Interface::link_id),
                 state,
                 association_generation: runtime_link.association_generation,
                 scan_generation: runtime_link.scan_generation,
@@ -234,7 +234,7 @@ impl WifiManager {
 #[must_use]
 pub(crate) fn configs_from_network_state(
     desired: &NetworkState,
-    snapshot: &ObservedSnapshot,
+    snapshot: &NetworkState,
 ) -> Vec<WifiInterfaceConfig> {
     let mut configs = BTreeMap::new();
     for wifi in &desired.wifi() {
@@ -262,7 +262,7 @@ pub(crate) fn configs_from_network_state(
 
 fn interface_name(
     profile: &zyri::Interface,
-    snapshot: &ObservedSnapshot,
+    snapshot: &NetworkState,
 ) -> Option<String> {
     let selector = profile.selector().ok()?;
     match selector {

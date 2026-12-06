@@ -5,14 +5,13 @@ use std::sync::Arc;
 use nl_udev::{UdevError, UdevMonitor};
 use udev::Device;
 use zyri::{
-    Error, ErrorCode, LinkUdevState, ObservationFacet, ObservationSource,
-    Retryability, UdevState,
+    Error, ErrorCode, ObservationFacet, ObservationSource, Retryability,
 };
 
 use super::Shared;
 
 pub(crate) struct UdevProbe {
-    pub state: LinkUdevState,
+    pub ready: bool,
     pub warning: Option<String>,
 }
 
@@ -83,11 +82,7 @@ fn event_requires_refresh(
 pub(crate) fn probe(name: &str, available: bool) -> UdevProbe {
     if !available {
         return UdevProbe {
-            state: LinkUdevState {
-                state: UdevState::Unavailable,
-                identity: None,
-                initialized_usec: None,
-            },
+            ready: true,
             warning: None,
         };
     }
@@ -98,11 +93,7 @@ pub(crate) fn probe(name: &str, available: bool) -> UdevProbe {
             Ok(device) => device,
             Err(error) => {
                 return UdevProbe {
-                    state: LinkUdevState {
-                        state: UdevState::KernelSeen,
-                        identity: None,
-                        initialized_usec: None,
-                    },
+                    ready: false,
                     warning: Some(format!(
                         "udev data for link {name} is not available: {error}"
                     )),
@@ -110,35 +101,17 @@ pub(crate) fn probe(name: &str, available: bool) -> UdevProbe {
             }
         };
 
-    let initialized_usec = device
-        .property_value("USEC_INITIALIZED")
-        .and_then(|value| value.to_str())
-        .and_then(|value| value.parse().ok());
-    let identity = device.syspath().display().to_string();
     let name_matches = device
         .property_value("ID_NET_NAME")
         .and_then(|value| value.to_str())
         .is_none_or(|value| value == name);
-    let state = readiness_state(device.is_initialized(), name_matches);
     let warning = (!name_matches).then(|| {
         format!("udev data for link {name} names a different current interface")
     });
 
     UdevProbe {
-        state: LinkUdevState {
-            state,
-            identity: Some(identity),
-            initialized_usec,
-        },
+        ready: device.is_initialized() && name_matches,
         warning,
-    }
-}
-
-fn readiness_state(initialized: bool, name_matches: bool) -> UdevState {
-    if initialized && name_matches {
-        UdevState::Ready
-    } else {
-        UdevState::Pending
     }
 }
 

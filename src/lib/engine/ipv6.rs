@@ -6,9 +6,9 @@ use std::{
 };
 
 use crate::{
-    Dhcp6Mode, DhcpLease6, Error, ErrorCode, ErrorContext, Interface, IpFamily,
-    IpPrefix, LinkSelector, ObservedLink, ObservedSnapshot, Retryability,
-    RouterAdvertisementFacts,
+    Dhcp6Mode, DhcpLease6, Error, ErrorCode, ErrorContext, Interface,
+    InterfaceType, IpFamily, IpPrefix, LinkId, LinkSelector, NetworkRoute,
+    NetworkState, Retryability, RouterAdvertisementFacts, WifiState,
     engine::{
         leases::ResourceLeaseKey,
         planner::{
@@ -54,7 +54,7 @@ pub type Dhcp6GenerationTracker = SessionGenerationTracker<Ipv6SessionIdentity>;
 /// Builds the identity used by router discovery.
 pub fn ra_session_identity(
     profile: &Interface,
-    link: &ObservedLink,
+    link: &Interface,
 ) -> Result<Ipv6SessionIdentity, Error> {
     let config = profile.ipv6_config().ok_or_else(|| {
         invalid(format!(
@@ -74,7 +74,7 @@ pub fn ra_session_identity(
 /// Builds the identity used by DHCPv6.
 pub fn dhcp6_session_identity(
     profile: &Interface,
-    link: &ObservedLink,
+    link: &Interface,
 ) -> Result<Ipv6SessionIdentity, Error> {
     let config = profile.ipv6_config().ok_or_else(|| {
         invalid(format!(
@@ -93,28 +93,33 @@ pub fn dhcp6_session_identity(
 
 fn ipv6_session_identity(
     profile: &Interface,
-    link: &ObservedLink,
+    link: &Interface,
 ) -> Result<Ipv6SessionIdentity, Error> {
-    if !link.is_l3_authorized() {
+    if link.iface_type() == InterfaceType::WifiPhy
+        && !link
+            .wifi()
+            .and_then(|wifi| wifi.state)
+            .is_some_and(|state| state == WifiState::Completed)
+    {
         return Err(Error::new(
             ErrorCode::PermissionDenied,
             format!(
                 "PHY owner has not authorized IPv6 on link {:?}",
-                link.name
+                link.name()
             ),
             Retryability::AfterExternalChange,
         ));
     }
     Ok(Ipv6SessionIdentity {
         profile: profile.profile_id().to_owned(),
-        link: link.id,
+        link: LinkId::new(link.base().ifindex),
         network_key: ipv6_network_key(link)?,
         profile_generation: ipv6_profile_generation(profile),
     })
 }
 
 /// Derives a durable address-network key that excludes volatile BSSID data.
-pub fn ipv6_network_key(link: &ObservedLink) -> Result<String, Error> {
+pub fn ipv6_network_key(link: &Interface) -> Result<String, Error> {
     crate::engine::dhcp::dhcp4_network_key(link)
 }
 
@@ -220,13 +225,15 @@ impl Ipv6KernelState {
 #[must_use]
 pub fn ra_kernel_state(
     profile: &Interface,
-    link: &ObservedLink,
+    link: &Interface,
     facts: Option<&RouterAdvertisementFacts>,
     dad_retry: u32,
     now_unix_ms: u64,
 ) -> Ipv6KernelState {
-    let mut state =
-        Ipv6KernelState::empty(profile.profile_id().to_owned(), link.id);
+    let mut state = Ipv6KernelState::empty(
+        profile.profile_id().to_owned(),
+        LinkId::new(link.base().ifindex),
+    );
     let Some(config) = profile.ipv6_config().filter(|config| config.ra) else {
         return state;
     };
@@ -249,7 +256,7 @@ pub fn ra_kernel_state(
             prefix_address,
             profile.profile_id(),
             &facts.network_key,
-            &link.name,
+            link.name(),
             facts.profile_generation,
             dad_retry,
         );
@@ -258,7 +265,7 @@ pub fn ra_kernel_state(
         }
         state.addresses.push(Ipv6ManagedAddress {
             id: crate::AddressId {
-                link: link.id,
+                link: LinkId::new(link.base().ifindex),
                 address: IpAddr::V6(address),
                 prefix_len: 64,
             },
@@ -269,7 +276,8 @@ pub fn ra_kernel_state(
 
     if let Some(router) = facts.selected_router(now_unix_ms) {
         state.routes.push(ManagedRoute {
-            link: link.id,
+            link: LinkId::new(link.base().ifindex),
+            link_name: link.name().to_owned(),
             family: IpFamily::Ipv6,
             destination: None,
             gateway: Some(IpAddr::V6(router.address)),
@@ -288,7 +296,8 @@ pub fn ra_kernel_state(
             continue;
         }
         state.routes.push(ManagedRoute {
-            link: link.id,
+            link: LinkId::new(link.base().ifindex),
+            link_name: link.name().to_owned(),
             family: IpFamily::Ipv6,
             destination: Some(route.destination),
             gateway: Some(IpAddr::V6(route.gateway)),
@@ -395,7 +404,7 @@ pub fn plan_ipv6_kernel_state(
     profile: &Interface,
     previous: Option<&Ipv6KernelState>,
     next: Option<&Ipv6KernelState>,
-    observed: &ObservedSnapshot,
+    observed: &NetworkState,
 ) -> Result<Plan, Error> {
     if let Some(state) = previous {
         validate_state(profile, state)?;
@@ -514,7 +523,10 @@ pub fn plan_ipv6_kernel_state(
         }) {
             continue;
         }
-        if observed.routes.iter().any(|route| old.matches(route)) {
+        if running_routes(observed)
+            .iter()
+            .any(|route| old.matches(route))
+        {
             group.operations.push(PlannedOperation::new(
                 NetworkOperation::RemoveRoute(old.clone()),
                 NetworkOperation::AddRoute(old.clone()),
@@ -528,35 +540,58 @@ pub fn plan_ipv6_kernel_state(
     for new in new_routes {
         let previous_route =
             old_routes.iter().find(|old| route_identity_eq(old, new));
-        let observed_present =
-            observed.routes.iter().any(|route| new.matches(route));
+        let observed_present = running_routes(observed)
+            .iter()
+            .any(|route| new.matches(route));
         let replacing_previous = previous_route.is_some_and(|old| {
             old.gateway != new.gateway
                 || old.metric != new.metric
                 || old.lifetime_seconds != new.lifetime_seconds
         });
         if !observed_present {
-            let conflict = observed.routes.iter().any(|route| {
-                route.output_link == Some(link)
-                    && route.id.family == new.family
-                    && route.destination == new.destination
-                    && route.id.table == new.table
-                    && route.id.priority == new.metric
+            let link_name = link_name_for(observed, link).unwrap_or_default();
+            let conflict = running_routes(observed).iter().any(|route| {
+                route.next_hop_interface.as_deref() == Some(link_name)
+                    && parse_network_prefix(
+                        route.destination.as_deref().unwrap_or_default(),
+                    ) == Some(new.destination.unwrap_or_else(|| {
+                        IpPrefix::new(
+                            IpAddr::V6(::std::net::Ipv6Addr::UNSPECIFIED),
+                            0,
+                        )
+                        .expect("default IPv6 prefix")
+                    }))
+                    && route.table_id == Some(new.table)
+                    && route.metric == new.metric.map(i64::from)
                     && !replacing_previous
             });
             if conflict {
-                let conflicting = observed.routes.iter().find(|route| {
-                    route.output_link == Some(link)
-                        && route.id.family == new.family
-                        && route.destination == new.destination
-                        && route.id.table == new.table
-                        && route.id.priority == new.metric
-                });
-                if let Some(conflicting) =
-                    conflicting.filter(|route| route.protocol == "ra")
-                {
-                    let managed =
-                        managed_route_from_observed(link, conflicting);
+                let conflicting =
+                    running_routes(observed).iter().find(|route| {
+                        route.next_hop_interface.as_deref() == Some(link_name)
+                            && parse_network_prefix(
+                                route
+                                    .destination
+                                    .as_deref()
+                                    .unwrap_or_default(),
+                            ) == Some(new.destination.unwrap_or_else(|| {
+                                IpPrefix::new(
+                                    IpAddr::V6(
+                                        ::std::net::Ipv6Addr::UNSPECIFIED,
+                                    ),
+                                    0,
+                                )
+                                .expect("default IPv6 prefix")
+                            }))
+                            && route.table_id == Some(new.table)
+                            && route.metric == new.metric.map(i64::from)
+                    });
+                if let Some(conflicting) = conflicting {
+                    let managed = managed_route_from_observed(
+                        link,
+                        link_name,
+                        conflicting,
+                    );
                     group.operations.push(PlannedOperation::new(
                         NetworkOperation::RemoveRoute(managed.clone()),
                         NetworkOperation::AddRoute(managed),
@@ -597,10 +632,11 @@ pub fn plan_ipv6_kernel_state(
     let old_mtu = previous.and_then(|state| state.mtu.as_ref());
     let new_mtu = next.and_then(|state| state.mtu.as_ref());
     let observed_mtu = observed
-        .links
+        .interfaces
         .iter()
-        .find(|item| item.id == link)
-        .and_then(|item| item.mtu);
+        .find(|item| LinkId::new(item.base().ifindex) == link)
+        .and_then(|item| item.base().mtu)
+        .and_then(|value| u32::try_from(value).ok());
     if let Some(new_mtu) = new_mtu
         && observed_mtu != Some(new_mtu.mtu)
     {
@@ -699,38 +735,89 @@ fn route_identity_eq(left: &ManagedRoute, right: &ManagedRoute) -> bool {
         && left.metric == right.metric
 }
 
-fn address_exists(observed: &ObservedSnapshot, id: &crate::AddressId) -> bool {
-    observed.addresses.iter().any(|address| {
-        address.id.link == id.link
-            && address.address == id.address
-            && address.prefix_len == id.prefix_len
-    })
+fn address_exists(observed: &NetworkState, id: &crate::AddressId) -> bool {
+    interface_address(observed, id).is_some()
 }
 
 fn managed_route_from_observed(
     link: crate::LinkId,
-    route: &crate::ObservedRoute,
+    link_name: &str,
+    route: &NetworkRoute,
 ) -> ManagedRoute {
     ManagedRoute {
         link,
-        family: route.id.family,
-        destination: route.destination,
-        gateway: route.gateway,
-        preferred_source: route.source,
-        table: route.id.table,
-        metric: route.id.priority,
+        link_name: link_name.to_owned(),
+        family: route
+            .destination
+            .as_deref()
+            .and_then(parse_network_prefix)
+            .map(|prefix| prefix.family())
+            .unwrap_or(IpFamily::Ipv6),
+        destination: route
+            .destination
+            .as_deref()
+            .and_then(parse_network_prefix),
+        gateway: route
+            .next_hop_address
+            .as_deref()
+            .and_then(|value| value.parse().ok())
+            .filter(|address: &IpAddr| !address.is_unspecified()),
+        preferred_source: route
+            .source
+            .as_deref()
+            .and_then(|value| value.parse().ok()),
+        table: route.table_id.unwrap_or_else(ipv6_route_table),
+        metric: route.metric.and_then(|value| u32::try_from(value).ok()),
         protocol: ManagedRouteProtocol::Ra,
-        lifetime_seconds: route.lifetime_seconds,
+        lifetime_seconds: None,
     }
 }
 
-fn address_present(observed: &ObservedSnapshot, id: &crate::AddressId) -> bool {
-    observed.addresses.iter().any(|address| {
-        address.id.link == id.link
-            && address.address == id.address
-            && address.prefix_len == id.prefix_len
-            && !address.is_dad_failed()
-    })
+fn address_present(observed: &NetworkState, id: &crate::AddressId) -> bool {
+    interface_address(observed, id).is_some()
+}
+
+fn interface_address<'a>(
+    observed: &'a NetworkState,
+    id: &crate::AddressId,
+) -> Option<&'a crate::IpAddrConfig> {
+    let interface = observed
+        .interfaces
+        .iter()
+        .find(|interface| LinkId::new(interface.base().ifindex) == id.link)?;
+    let base = interface.base();
+    base.ipv4
+        .as_ref()
+        .and_then(|ipv4| ipv4.addresses.as_deref())
+        .into_iter()
+        .flatten()
+        .chain(
+            base.ipv6
+                .as_ref()
+                .and_then(|ipv6| ipv6.addresses.as_deref())
+                .into_iter()
+                .flatten(),
+        )
+        .find(|address| {
+            address.ip == id.address && address.prefix_length == id.prefix_len
+        })
+}
+
+fn link_name_for(observed: &NetworkState, link: LinkId) -> Option<&str> {
+    observed
+        .interfaces
+        .iter()
+        .find(|interface| LinkId::new(interface.base().ifindex) == link)
+        .map(Interface::name)
+}
+
+fn running_routes(observed: &NetworkState) -> &[NetworkRoute] {
+    observed.routes.running.as_deref().unwrap_or_default()
+}
+
+fn parse_network_prefix(value: &str) -> Option<IpPrefix> {
+    let (address, prefix_len) = value.split_once('/')?;
+    IpPrefix::new(address.parse().ok()?, prefix_len.parse().ok()?).ok()
 }
 
 fn prefix_contains(

@@ -1,16 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    fs,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    os::unix::fs::MetadataExt,
     process::{Command, ExitStatus},
     time::{Duration, Instant},
 };
 
 use rstest::rstest;
 use zyri::{
-    AddressId, IpFamily, IpPrefix, LinkId, LinkIncarnation, NetworkNamespaceId,
+    AddressId, IpFamily, IpPrefix, LinkId,
     engine::{ManagedRoute, ManagedRule, NetworkOperation},
 };
 use zyri_integ_tests::support::{NetworkNamespace, netns};
@@ -23,12 +21,7 @@ fn static_ipv4_ipv6_links_addresses_routes_and_rules(netns: NetworkNamespace) {
     netns.run("static_ipv4_ipv6_links_addresses_routes_and_rules", || {
         run_ip(&["link", "add", LINK, "type", "dummy"]);
         run_ip(&["link", "set", LINK, "up"]);
-        let link = LinkId::new(
-            current_namespace(),
-            ifindex(LINK),
-            LinkIncarnation::new(1),
-        );
-        link_incarnation_is_not_kernel_visible(link);
+        let link = LinkId::new(ifindex(LINK));
         let executor = NetworkExecutor::new();
         let deadline = || Instant::now() + Duration::from_secs(3);
 
@@ -66,6 +59,7 @@ fn static_ipv4_ipv6_links_addresses_routes_and_rules(netns: NetworkNamespace) {
 
         let ipv4_route = ManagedRoute {
             link,
+            link_name: LINK.to_owned(),
             family: IpFamily::Ipv4,
             destination: Some(
                 IpPrefix::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 0)), 24)
@@ -80,6 +74,7 @@ fn static_ipv4_ipv6_links_addresses_routes_and_rules(netns: NetworkNamespace) {
         };
         let ipv6_route = ManagedRoute {
             link,
+            link_name: LINK.to_owned(),
             family: IpFamily::Ipv6,
             destination: Some(
                 IpPrefix::new(
@@ -111,7 +106,6 @@ fn static_ipv4_ipv6_links_addresses_routes_and_rules(netns: NetworkNamespace) {
             .expect("add IPv6 route");
 
         let rule = ManagedRule {
-            network_namespace: current_namespace(),
             family: IpFamily::Ipv4,
             priority: Some(4242),
             table: 100,
@@ -184,11 +178,6 @@ fn static_ipv4_ipv6_links_addresses_routes_and_rules(netns: NetworkNamespace) {
     });
 }
 
-fn link_incarnation_is_not_kernel_visible(link: LinkId) {
-    assert_ne!(link.ifindex, 0);
-    assert_eq!(link.incarnation, LinkIncarnation::new(1));
-}
-
 fn run_ip(arguments: &[&str]) {
     let status = Command::new("ip")
         .args(arguments)
@@ -230,10 +219,4 @@ fn ifindex(name: &str) -> u32 {
         .trim()
         .parse()
         .expect("parse ifindex")
-}
-
-fn current_namespace() -> NetworkNamespaceId {
-    let metadata =
-        fs::metadata("/proc/self/ns/net").expect("network namespace");
-    NetworkNamespaceId::new(metadata.dev(), metadata.ino())
 }

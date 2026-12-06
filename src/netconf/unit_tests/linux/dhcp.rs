@@ -4,8 +4,8 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use mozim::{DhcpV4ClasslessRoute, DhcpV4Lease};
 use zyri::{
-    Dhcp4Config, Dhcp4Route, DhcpLease4, IpPrefix, LinkId, LinkIncarnation,
-    LinkUdevState, NetworkNamespaceId, ObservedLink, UdevState,
+    BaseInterface, Dhcp4Config, Dhcp4Route, DhcpLease4, EthernetInterface,
+    Interface, IpPrefix,
 };
 
 use super::{
@@ -13,34 +13,19 @@ use super::{
     mozim_lease_from_saved, prefix_from_mask,
 };
 
-fn link() -> ObservedLink {
-    ObservedLink {
-        id: LinkId::new(
-            NetworkNamespaceId::new(1, 2),
-            7,
-            LinkIncarnation::new(3),
-        ),
+fn link() -> Interface {
+    let base = BaseInterface {
         name: "eth0".to_owned(),
-        alternative_names: Vec::new(),
-        kind: Some("ethernet".to_owned()),
-        controller: None,
+        kernel_iface_name: "eth0".to_owned(),
+        state: zyri::InterfaceState::Up,
         mtu: Some(1500),
-        hardware_address: Some("02:00:00:00:00:07".to_owned()),
-        permanent_mac: Some("02:00:00:00:00:07".to_owned()),
-        sysfs_path: None,
-        admin_up: true,
+        mac_address: Some("02:00:00:00:00:07".to_owned()),
+        permanent_mac_address: Some("02:00:00:00:00:07".to_owned()),
+        ifindex: 7,
         carrier: true,
-        running: true,
-        oper_state: "UP".to_owned(),
-        udev: LinkUdevState {
-            state: UdevState::Ready,
-            identity: None,
-            initialized_usec: None,
-        },
-        wifi_phy: None,
-        address_network_key: None,
-        phy_authorized: true,
-    }
+        ..BaseInterface::default()
+    };
+    Interface::Ethernet(EthernetInterface { base })
 }
 
 #[allow(clippy::field_reassign_with_default)]
@@ -228,7 +213,7 @@ fn saved_lease_is_restored_for_mozim_reboot_and_release() {
 fn saved_lease() -> DhcpLease4 {
     DhcpLease4 {
         profile: "lan".to_owned(),
-        link: link().id,
+        link: link().link_id(),
         network_key: "wired:mac:020000000007".to_owned(),
         profile_generation: 9,
         address: IpPrefix::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 24)

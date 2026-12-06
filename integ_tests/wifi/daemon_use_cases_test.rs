@@ -627,19 +627,27 @@ fn live_priority_selection_switches_ssid(
         // The last wifi-cfg entry gets the highest generated priority.
         session.apply(&wifi_cfg_networks(
             &client,
-            &[(FALLBACK_SSID, None), (PRIORITY_SSID, Some(PSK))],
+            &[
+                (FALLBACK_SSID, None, false),
+                (PRIORITY_SSID, Some(PSK), false),
+            ],
         ));
         wait_for_wifi(&session, PRIORITY_SSID);
 
-        // Removing the preferred profile switches the same client to the
-        // remaining saved network.
-        session.apply(&wifi_cfg_networks(&client, &[(FALLBACK_SSID, None)]));
+        // Removing the preferred profile explicitly switches the same client
+        // to the remaining saved network.
+        session.apply(&wifi_cfg_networks(
+            &client,
+            &[(FALLBACK_SSID, None, false), (PRIORITY_SSID, Some(PSK), true)],
+        ));
         wait_for_wifi(&session, FALLBACK_SSID);
 
         // Saving only the preferred profile switches back, matching
         // nipart's client-reuse case.
-        session
-            .apply(&wifi_cfg_networks(&client, &[(PRIORITY_SSID, Some(PSK))]));
+        session.apply(&wifi_cfg_networks(
+            &client,
+            &[(FALLBACK_SSID, None, true), (PRIORITY_SSID, Some(PSK), false)],
+        ));
         wait_for_wifi(&session, PRIORITY_SSID);
 
         session.apply(EMPTY_CONFIGURATION);
@@ -738,11 +746,13 @@ fn wait_for_dhcp_bound(session: &Session, profile: &str) {
 
 fn wifi_cfg_networks(
     interface: &str,
-    networks: &[(&str, Option<&str>)],
+    networks: &[(&str, Option<&str>, bool)],
 ) -> String {
     let mut entries = Vec::new();
-    for (index, (ssid, password)) in networks.iter().enumerate() {
-        let auto_connect = if index == 0 {
+    let first_active = networks.iter().position(|(_, _, absent)| !absent);
+    for (index, (ssid, password, absent)) in networks.iter().enumerate() {
+        let state = if *absent { "absent" } else { "up" };
+        let auto_connect = if Some(index) == first_active {
             "    auto-connect: true\n"
         } else {
             ""
@@ -753,7 +763,7 @@ fn wifi_cfg_networks(
         entries.push(format!(
             r#"  - name: {ssid}
     type: wifi-cfg
-    state: up
+    state: {state}
 {auto_connect}    wifi:
       ssid: {ssid}
 {password_line}      base-iface: {interface}
@@ -1088,17 +1098,25 @@ impl Session {
 }
 
 fn wait_for_wifi(session: &Session, ssid: &str) {
-    wait_for(
-        &format!("Wi-Fi status to report {ssid}"),
-        common::WAIT,
-        || {
-            session.status().wifi.links.iter().any(|link| {
-                link.observed
-                    .as_ref()
-                    .is_some_and(|observed| observed.ssid == ssid)
-            })
-        },
-    );
+    let deadline = std::time::Instant::now() + common::WAIT;
+    let mut last_links = Vec::new();
+    loop {
+        let status = session.status();
+        if status.wifi.links.iter().any(|link| {
+            link.observed
+                .as_ref()
+                .is_some_and(|observed| observed.ssid == ssid)
+        }) {
+            break;
+        }
+        last_links.clone_from(&status.wifi.links);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for Wi-Fi status to report {ssid}: {:?}",
+            last_links
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
     let link = session
         .status()
         .wifi

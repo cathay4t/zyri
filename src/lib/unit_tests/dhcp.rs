@@ -3,16 +3,12 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 use super::{Dhcp4Config, Dhcp4Route, DhcpLease4};
-use crate::{IpPrefix, LinkId, LinkIncarnation, NetworkNamespaceId};
+use crate::{IpPrefix, LinkId};
 
 fn lease() -> DhcpLease4 {
     DhcpLease4 {
         profile: "lan".to_owned(),
-        link: LinkId::new(
-            NetworkNamespaceId::new(1, 2),
-            7,
-            LinkIncarnation::new(8),
-        ),
+        link: LinkId::new(7),
         network_key: "mac:020000000001".to_owned(),
         profile_generation: 9,
         address: IpPrefix::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 24)
@@ -44,8 +40,7 @@ fn valid_lease_round_trips_and_rebinds_to_a_live_link() {
         serde_json::from_slice(&encoded).expect("deserialize");
     assert_eq!(decoded, lease);
 
-    let live =
-        LinkId::new(NetworkNamespaceId::new(1, 2), 7, LinkIncarnation::new(99));
+    let live = LinkId::new(7);
     let restored = lease.with_link(live);
     assert_eq!(restored.link, live);
     assert_eq!(restored.address, lease.address);

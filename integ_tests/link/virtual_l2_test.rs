@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    fs,
-    os::unix::fs::MetadataExt,
     process::{Command, ExitStatus},
     time::{Duration, Instant},
 };
@@ -10,7 +8,7 @@ use std::{
 use rstest::rstest;
 use zyri::{
     BondMode, BondOptions, BridgeOptions, InterfaceKind, LinkId,
-    LinkIncarnation, NetworkNamespaceId, VirtualLinkConfig,
+    VirtualLinkConfig,
     engine::{ManagedVirtualLink, NetworkOperation},
 };
 use zyri_integ_tests::support::{NetworkNamespace, netns};
@@ -22,7 +20,6 @@ fn link(
     config: VirtualLinkConfig,
 ) -> ManagedVirtualLink {
     ManagedVirtualLink {
-        network_namespace: current_namespace(),
         profile: name.to_owned(),
         name: name.to_owned(),
         kind,
@@ -89,26 +86,10 @@ fn virtual_l2_links_are_created_attached_and_deleted(netns: NetworkNamespace) {
                 .contains("m06v1")
         );
 
-        let dummy_id = LinkId::new(
-            current_namespace(),
-            ifindex("m06d0"),
-            LinkIncarnation::new(1),
-        );
-        let veth_id = LinkId::new(
-            current_namespace(),
-            ifindex("m06v0"),
-            LinkIncarnation::new(1),
-        );
-        let bridge_id = LinkId::new(
-            current_namespace(),
-            ifindex("m06br0"),
-            LinkIncarnation::new(1),
-        );
-        let bond_id = LinkId::new(
-            current_namespace(),
-            ifindex("m06b0"),
-            LinkIncarnation::new(1),
-        );
+        let dummy_id = LinkId::new(ifindex("m06d0"));
+        let veth_id = LinkId::new(ifindex("m06v0"));
+        let bridge_id = LinkId::new(ifindex("m06br0"));
+        let bond_id = LinkId::new(ifindex("m06b0"));
         executor
             .execute(
                 &NetworkOperation::SetController {
@@ -194,10 +175,4 @@ fn ifindex(name: &str) -> u32 {
         .trim()
         .parse()
         .expect("parse ifindex")
-}
-
-fn current_namespace() -> NetworkNamespaceId {
-    let metadata =
-        fs::metadata("/proc/self/ns/net").expect("network namespace");
-    NetworkNamespaceId::new(metadata.dev(), metadata.ino())
 }

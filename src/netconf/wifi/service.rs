@@ -17,8 +17,8 @@ use shuli_wifi::{
     WifiInterface,
 };
 use zyri::{
-    ChangeNotify, Error, ErrorCode, ErrorContext, ObservedSnapshot,
-    Retryability, WifiLinkState, WifiObserved, WifiRfkillState, WifiSecurity,
+    ChangeNotify, Error, ErrorCode, ErrorContext, NetworkState, Retryability,
+    WifiLinkState, WifiObserved, WifiRfkillState, WifiSecurity,
     format_mac_address,
 };
 
@@ -39,7 +39,7 @@ pub struct WifiRuntimeSnapshot {
 
 impl WifiRuntimeSnapshot {
     /// Applies the current Wi-Fi association overlay to an observed snapshot.
-    pub fn overlay(&self, snapshot: &mut ObservedSnapshot) {
+    pub fn overlay(&self, snapshot: &mut NetworkState) {
         apply_wifi_overlay(snapshot, &self.links);
     }
 }

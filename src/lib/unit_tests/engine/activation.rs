@@ -2,41 +2,14 @@
 
 use super::ActivationTracker;
 use crate::{
-    AutoConnect, InterfaceKind, IpPrefix, LinkId, LinkIncarnation,
-    LinkSelector, LinkUdevState, NetworkNamespaceId, NetworkState,
-    ObservedLink, ObservedSnapshot, UdevState, WifiDesired, WifiPhyObservation,
-    WifiProfile, WifiSecurity,
-    tests::support::{interface, state},
+    AutoConnect, Interface, InterfaceKind, IpPrefix, LinkSelector,
+    NetworkState, WifiDesired, WifiNetworkConfig, WifiProfile, WifiSecurity,
+    WifiState,
+    tests::support::{interface, live_interface, running_state, state},
 };
 
-fn namespace() -> NetworkNamespaceId {
-    NetworkNamespaceId::new(21, 22)
-}
-
-fn link(incarnation: u64, carrier: bool) -> ObservedLink {
-    ObservedLink {
-        id: LinkId::new(namespace(), 7, LinkIncarnation::new(incarnation)),
-        name: "eth0".to_owned(),
-        alternative_names: Vec::new(),
-        kind: Some("ethernet".to_owned()),
-        controller: None,
-        mtu: Some(1500),
-        hardware_address: Some("02:00:00:00:00:01".to_owned()),
-        permanent_mac: Some("02:00:00:00:00:01".to_owned()),
-        sysfs_path: None,
-        admin_up: true,
-        carrier,
-        running: carrier,
-        oper_state: if carrier { "UP" } else { "DOWN" }.to_owned(),
-        udev: LinkUdevState {
-            state: UdevState::Ready,
-            identity: None,
-            initialized_usec: None,
-        },
-        wifi_phy: None,
-        address_network_key: None,
-        phy_authorized: true,
-    }
+fn link(_incarnation: u64, carrier: bool) -> Interface {
+    live_interface(7, "eth0", InterfaceKind::Ethernet, carrier)
 }
 
 fn state_for(
@@ -70,32 +43,20 @@ fn desired() -> NetworkState {
     state_for(InterfaceKind::Ethernet, true, Vec::new())
 }
 
-fn snapshot(link: ObservedLink) -> ObservedSnapshot {
-    ObservedSnapshot {
-        generation: 1,
-        captured_at_unix_ms: 1,
-        network_namespace: namespace(),
-        links: vec![link],
-        addresses: Vec::new(),
-        routes: Vec::new(),
-        rules: Vec::new(),
-        wifi_phys: Vec::new(),
-        counts: Default::default(),
-        truncated: Vec::new(),
-        warnings: Vec::new(),
-    }
+fn snapshot(link: Interface) -> NetworkState {
+    running_state(vec![link])
 }
 
 #[test]
 fn wifi_profiles_without_auto_connect_wait_for_an_explicit_apply() {
-    let mut link = link(1, true);
-    link.wifi_phy = Some(WifiPhyObservation {
-        name: "phy0".to_owned(),
-        index: Some(0),
-        device_path: None,
-        mac_address: Some("02:00:00:00:00:01".to_owned()),
-    });
-    link.address_network_key = Some("ssid:486f6d65".to_owned());
+    let mut link = live_interface(7, "eth0", InterfaceKind::Wifi, true);
+    if let Interface::WifiPhy(interface) = &mut link {
+        interface.wifi = Some(WifiNetworkConfig {
+            ssid: "Home".to_owned(),
+            state: Some(WifiState::Completed),
+            ..WifiNetworkConfig::default()
+        });
+    }
     let wifi = vec![WifiDesired {
         profile: "lan".to_owned(),
         enabled: true,
@@ -142,17 +103,6 @@ fn carrier_down_does_not_activate() {
     let observed = snapshot(link(1, false));
     let tracker = ActivationTracker::new();
     assert!(tracker.pending(&desired(), &observed, 1).is_empty());
-}
-
-#[test]
-fn link_reincarnation_is_a_new_activation_identity() {
-    let desired = desired();
-    let mut tracker = ActivationTracker::new();
-    let first = tracker.pending(&desired, &snapshot(link(1, true)), 1);
-    tracker.mark_attempted(first[0].link, 1);
-    let second = tracker.pending(&desired, &snapshot(link(2, true)), 1);
-    assert_eq!(second.len(), 1);
-    assert_ne!(first[0].link, second[0].link);
 }
 
 #[test]

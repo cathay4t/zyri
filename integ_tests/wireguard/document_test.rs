@@ -10,10 +10,10 @@ use std::{
 
 use rstest::rstest;
 use zyri_integ_tests::support::{
-    NetworkNamespace, TestDirectory, netns, test_directory,
+    Binary, NetworkNamespace, TestDirectory, netns, test_directory,
 };
 use zyri_ipc::{Client, Command, JobId, JobState, ReplyPayload, RestorePolicy};
-use zyri_schema::NetworkState;
+use zyri_schema::{Interface, NetworkState};
 use zyrid::{Daemon, DaemonConfig};
 
 const PRIVATE_KEY: &str = "6LTHiAM4vgKEgi5vm30f/EBIEWFDmySkTc9EWCcIqEs=";
@@ -203,6 +203,89 @@ fn documented_host_to_host_tunnel_applies(
         assert!(
             addresses.contains("10.200.0.2/24"),
             "missing documented address: {addresses}"
+        );
+
+        let running = match client
+            .execute(Command::ShowRunning, 30_000)
+            .expect("show running state")
+        {
+            ReplyPayload::RunningState { state_yaml } => state_yaml,
+            reply => panic!("unexpected running state reply: {reply:?}"),
+        };
+        let state = zyri_schema::from_yaml::<NetworkState>(running.as_bytes())
+            .expect("parse running state");
+        let Interface::Wireguard(interface) = state
+            .interfaces
+            .iter()
+            .find(|interface| interface.name() == "wg0")
+            .expect("wg0 running state")
+        else {
+            panic!("wg0 is not reported as WireGuard");
+        };
+        let wireguard = interface
+            .wireguard
+            .as_ref()
+            .expect("running state has no WireGuard configuration");
+        assert!(wireguard.public_key.is_some(), "{running}");
+        assert!(wireguard.private_key.is_none());
+        assert!(running.contains(zyri_schema::HIDE_SECRET_STR), "{running}");
+        assert_eq!(wireguard.listen_port, Some(51820));
+        let peers = wireguard.peers.as_ref().expect("running peers");
+        assert_eq!(peers.len(), 1);
+        let peer = &peers[0];
+        assert_eq!(peer.public_key, PEER_KEY);
+        assert_eq!(
+            peer.endpoint,
+            Some("198.51.100.20:51820".parse().expect("endpoint"))
+        );
+        assert_eq!(peer.persistent_keepalive, Some(25));
+        assert_eq!(
+            peer.allowed_ips.as_ref().expect("allowed IPs")[0]
+                .ip
+                .to_string(),
+            "10.200.0.0"
+        );
+        assert_eq!(
+            peer.allowed_ips.as_ref().expect("allowed IPs")[0].prefix_length,
+            24
+        );
+        assert!(!running.contains(PRIVATE_KEY), "{running}");
+
+        let cli_output = ProcessCommand::new(Binary::Zyri.path())
+            .arg("--socket")
+            .arg(&socket)
+            .args(["show", "wg0"])
+            .output()
+            .expect("run zyri show wg0");
+        assert!(
+            cli_output.status.success(),
+            "zyri show wg0 failed: {}",
+            String::from_utf8_lossy(&cli_output.stderr)
+        );
+        let cli_yaml = String::from_utf8_lossy(&cli_output.stdout);
+        assert!(cli_yaml.contains("wireguard:"), "{cli_yaml}");
+        assert!(cli_yaml.contains(PEER_KEY), "{cli_yaml}");
+        assert!(!cli_yaml.contains(PRIVATE_KEY), "{cli_yaml}");
+        let cli_state = zyri_schema::from_yaml::<NetworkState>(
+            cli_output.stdout.as_slice(),
+        )
+        .expect("parse zyri show wg0 output");
+        let Interface::Wireguard(cli_interface) = cli_state
+            .interfaces
+            .iter()
+            .find(|interface| interface.name() == "wg0")
+            .expect("wg0 in zyri show output")
+        else {
+            panic!("wg0 is not reported as WireGuard by zyri show");
+        };
+        let cli_wireguard = cli_interface
+            .wireguard
+            .as_ref()
+            .expect("zyri show output has no WireGuard configuration");
+        assert_eq!(cli_wireguard.listen_port, Some(51820));
+        assert_eq!(
+            cli_wireguard.peers.as_ref().expect("CLI peers")[0].endpoint,
+            Some("198.51.100.20:51820".parse().expect("endpoint"))
         );
 
         let runtime = tokio::runtime::Builder::new_current_thread()

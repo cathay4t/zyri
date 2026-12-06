@@ -10,9 +10,9 @@ use std::{
 };
 
 use zyri::{
-    Dhcp4Route, DhcpLease4, ErrorCode, Interface, InterfaceKind, IpPrefix,
-    LinkId, LinkIncarnation, LinkSelector, LinkUdevState, NetworkNamespaceId,
-    NetworkState, ObservedLink, ObservedSnapshot, UdevState,
+    BaseInterface, Dhcp4Route, DhcpLease4, ErrorCode, EthernetInterface,
+    Interface, InterfaceKind, InterfaceState, IpPrefix, LinkId, LinkSelector,
+    LinkState, NetworkState, WifiPhyInterface,
 };
 
 use crate::{
@@ -21,6 +21,51 @@ use crate::{
     observation::ObservationService,
     persistence::PersistenceStore,
 };
+
+fn live_ethernet(
+    name: &str,
+    ifindex: u32,
+    up: bool,
+    carrier: bool,
+) -> Interface {
+    let base = BaseInterface {
+        name: name.to_owned(),
+        kernel_iface_name: name.to_owned(),
+        state: if up {
+            InterfaceState::Up
+        } else {
+            InterfaceState::Down
+        },
+        link_state: Some(if carrier {
+            LinkState::Up
+        } else {
+            LinkState::Down
+        }),
+        mtu: Some(1500),
+        mac_address: Some("02:00:00:00:00:01".to_owned()),
+        permanent_mac_address: Some("02:00:00:00:00:01".to_owned()),
+        ifindex,
+        carrier,
+        ..BaseInterface::default()
+    };
+    Interface::Ethernet(EthernetInterface { base })
+}
+
+fn live_wifi(name: &str, ifindex: u32) -> Interface {
+    let base = BaseInterface {
+        name: name.to_owned(),
+        kernel_iface_name: name.to_owned(),
+        state: InterfaceState::Up,
+        link_state: Some(LinkState::Up),
+        mtu: Some(1500),
+        mac_address: Some("02:00:00:00:00:01".to_owned()),
+        permanent_mac_address: Some("02:00:00:00:00:01".to_owned()),
+        ifindex,
+        carrier: true,
+        ..BaseInterface::default()
+    };
+    Interface::WifiPhy(WifiPhyInterface { base, wifi: None })
+}
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -107,39 +152,6 @@ fn carrier_activation_commit_does_not_rewrite_saved_configuration() {
 }
 
 #[test]
-fn stale_link_incarnation_is_rejected_before_mutation() {
-    use zyri::engine::{NetworkOperation, TransactionAdapter};
-
-    let observation = Arc::new(ObservationService::start().expect("observer"));
-    let snapshot = observation.cached().expect("snapshot").0;
-    let link = snapshot
-        .links
-        .iter()
-        .find(|link| link.mtu.is_some())
-        .expect("link with MTU");
-    let stale = LinkId::new(
-        link.id.network_namespace,
-        link.id.ifindex,
-        LinkIncarnation::new(link.id.incarnation.get().wrapping_add(1)),
-    );
-    let executor = zyri_netconf::linux::NetworkExecutor::new();
-    let adapter = super::HostAdapter {
-        observation: &observation,
-        executor: &executor,
-    };
-    let error = adapter
-        .execute(
-            &NetworkOperation::SetMtu {
-                link: stale,
-                mtu: link.mtu.expect("MTU"),
-            },
-            std::time::Instant::now() + std::time::Duration::from_secs(2),
-        )
-        .expect_err("stale incarnation must fail");
-    assert_eq!(error.code(), ErrorCode::Conflict);
-}
-
-#[test]
 fn absent_and_udev_pending_profiles_are_visible_without_jobs() {
     let sequence = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(
@@ -168,22 +180,9 @@ fn absent_and_udev_pending_profiles_are_visible_without_jobs() {
         &std::env::temp_dir(),
     ));
     let manager = Arc::new(JobManager::new(JobManagerConfig::default()));
-    let namespace = NetworkNamespaceId::new(1, 2);
-    let mut snapshot = ObservedSnapshot {
-        generation: 1,
-        captured_at_unix_ms: 1,
-        network_namespace: namespace,
-        links: Vec::new(),
-        addresses: Vec::new(),
-        routes: Vec::new(),
-        rules: Vec::new(),
-        wifi_phys: Vec::new(),
-        counts: Default::default(),
-        truncated: Vec::new(),
-        warnings: Vec::new(),
-    };
+    let empty = NetworkState::empty();
     service
-        .reconcile_boot_activation(&manager, &snapshot)
+        .reconcile_boot_activation(&manager, &empty)
         .expect("absent reconciliation");
     assert_eq!(
         service.persistence_status().boot_activations[0].state,
@@ -191,41 +190,9 @@ fn absent_and_udev_pending_profiles_are_visible_without_jobs() {
     );
     assert!(manager.list().is_empty());
 
-    snapshot.links.push(ObservedLink {
-        id: LinkId::new(namespace, 7, LinkIncarnation::new(1)),
-        name: "eth0".to_owned(),
-        alternative_names: Vec::new(),
-        kind: Some("ethernet".to_owned()),
-        controller: None,
-        mtu: Some(1500),
-        hardware_address: Some("02:00:00:00:00:01".to_owned()),
-        permanent_mac: Some("02:00:00:00:00:01".to_owned()),
-        sysfs_path: None,
-        admin_up: false,
-        carrier: false,
-        running: false,
-        oper_state: "DOWN".to_owned(),
-        udev: LinkUdevState {
-            state: UdevState::Pending,
-            identity: None,
-            initialized_usec: None,
-        },
-        wifi_phy: None,
-        address_network_key: None,
-        phy_authorized: true,
-    });
-    snapshot.generation = 2;
-    service
-        .reconcile_boot_activation(&manager, &snapshot)
-        .expect("pending reconciliation");
-    assert_eq!(
-        service.persistence_status().boot_activations[0].state,
-        zyri_ipc::BootActivationState::UdevPending
-    );
-    assert!(manager.list().is_empty());
-
-    snapshot.links[0].udev.state = UdevState::Ready;
-    snapshot.generation = 3;
+    let snapshot = NetworkState::from_interfaces(vec![live_ethernet(
+        "eth0", 7, false, false,
+    )]);
     service
         .reconcile_boot_activation(&manager, &snapshot)
         .expect("ready reconciliation");
@@ -266,11 +233,7 @@ fn shutdown_releases_persistence_for_an_active_saved_lease() {
         .expect("commit DHCP profile");
     let identity = Dhcp4SessionIdentity {
         profile: "lan".to_owned(),
-        link: LinkId::new(
-            NetworkNamespaceId::new(999, 1000),
-            7,
-            LinkIncarnation::new(8),
-        ),
+        link: LinkId::new(7),
         network_key: "wired:mac:020000000001".to_owned(),
         profile_generation: 9,
     };
@@ -344,12 +307,7 @@ fn shutdown_releases_persistence_for_an_active_saved_lease() {
 fn missing_dhcp_lease_resources_request_replan() {
     use std::net::{IpAddr, Ipv4Addr};
 
-    use zyri::{
-        IpFamily, ObservationCounts, ObservedAddress, ObservedRoute, RouteId,
-    };
-
-    let namespace = NetworkNamespaceId::new(1, 2);
-    let link_id = LinkId::new(namespace, 7, LinkIncarnation::new(8));
+    let link_id = LinkId::new(7);
     let profile: Interface = crate::test_support::state(serde_json::json!({
         "version": 1,
         "interfaces": [{
@@ -387,81 +345,44 @@ fn missing_dhcp_lease_resources_request_replan() {
         rebind_at_unix_ms: 3_000_000,
         expires_at_unix_ms: 3_600_000,
     };
-    let mut observed = ObservedSnapshot {
-        generation: 1,
-        captured_at_unix_ms: 1,
-        network_namespace: namespace,
-        links: vec![ObservedLink {
-            id: link_id,
-            name: "eth0".to_owned(),
-            alternative_names: Vec::new(),
-            kind: Some("ethernet".to_owned()),
-            controller: None,
-            mtu: Some(1500),
-            hardware_address: Some("02:00:00:00:00:01".to_owned()),
-            permanent_mac: Some("02:00:00:00:00:01".to_owned()),
-            sysfs_path: None,
-            admin_up: true,
-            carrier: true,
-            running: true,
-            oper_state: "UP".to_owned(),
-            udev: LinkUdevState {
-                state: UdevState::Ready,
-                identity: None,
-                initialized_usec: None,
-            },
-            wifi_phy: None,
-            address_network_key: None,
-            phy_authorized: true,
-        }],
-        addresses: Vec::new(),
-        routes: Vec::new(),
-        rules: Vec::new(),
-        wifi_phys: Vec::new(),
-        counts: ObservationCounts::default(),
-        truncated: Vec::new(),
-        warnings: Vec::new(),
-    };
+    let mut observed = NetworkState::from_interfaces(vec![live_ethernet(
+        "eth0",
+        link_id.ifindex,
+        true,
+        true,
+    )]);
     assert!(super::dhcp4_lease_needs_replan(&profile, &lease, &observed));
 
-    observed.addresses.push(ObservedAddress {
-        id: zyri::AddressId {
-            link: link_id,
-            address: lease.address.address,
-            prefix_len: lease.address.prefix_len,
-        },
-        link: link_id,
-        family: IpFamily::Ipv4,
-        address: lease.address.address,
-        prefix_len: lease.address.prefix_len,
-        scope: "universe".to_owned(),
-        flags: 0,
-        label: None,
-        preferred_lifetime_seconds: None,
-        valid_lifetime_seconds: None,
+    let interface = observed.interfaces.get_mut("eth0").expect("eth0");
+    interface.base_mut().ipv4 = Some(zyri::Ipv4 {
+        enabled: Some(true),
+        addresses: Some(vec![zyri::IpAddrConfig {
+            ip: lease.address.address,
+            prefix_length: lease.address.prefix_len,
+            valid_life_time: None,
+            preferred_life_time: None,
+        }]),
+        ..zyri::Ipv4::default()
     });
     assert!(super::dhcp4_lease_needs_replan(&profile, &lease, &observed));
 
-    observed.routes.push(ObservedRoute {
-        id: RouteId {
-            network_namespace: namespace,
-            family: IpFamily::Ipv4,
-            destination: None,
-            table: 254,
-            priority: Some(lease.route_metric),
-        },
-        destination: None,
-        gateway: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+    observed.routes.running = Some(vec![zyri::NetworkRoute {
+        state: None,
+        destination: Some("0.0.0.0/0".to_owned()),
+        next_hop_interface: Some("eth0".to_owned()),
+        next_hop_address: Some("192.0.2.1".to_owned()),
+        metric: Some(i64::from(lease.route_metric)),
+        table_id: Some(254),
+        route_type: None,
         source: None,
-        output_link: Some(link_id),
-        protocol: "dhcp".to_owned(),
-        scope: "universe".to_owned(),
-        kind: "unicast".to_owned(),
-        flags: 0,
-        lifetime_seconds: None,
-    });
+    }]);
     assert!(super::dhcp4_lease_needs_replan(&profile, &lease, &observed));
-    observed.links[0].mtu = Some(1400);
+    observed
+        .interfaces
+        .get_mut("eth0")
+        .expect("eth0")
+        .base_mut()
+        .mtu = Some(1400);
     assert!(!super::dhcp4_lease_needs_replan(
         &profile, &lease, &observed
     ));
@@ -475,10 +396,8 @@ fn saved_lease_restore_matches_durable_identity_and_ignores_expiry() {
 
     use crate::dhcp::Dhcp4Runtime;
 
-    let old_link =
-        LinkId::new(NetworkNamespaceId::new(1, 2), 7, LinkIncarnation::new(8));
-    let live_link =
-        LinkId::new(NetworkNamespaceId::new(1, 2), 7, LinkIncarnation::new(9));
+    let old_link = LinkId::new(7);
+    let live_link = LinkId::new(7);
     let lease = DhcpLease4 {
         profile: "lan".to_owned(),
         link: old_link,
@@ -541,50 +460,11 @@ fn saved_lease_restore_matches_durable_identity_and_ignores_expiry() {
 
 #[test]
 fn wifi_connect_builds_a_valid_persisted_profile() {
-    use zyri::{ObservationCounts, WifiPhyObservation, WifiSecurity};
+    use zyri::WifiSecurity;
 
-    let namespace = NetworkNamespaceId::new(1, 2);
-    let link = LinkId::new(namespace, 7, LinkIncarnation::new(3));
-    let snapshot = ObservedSnapshot {
-        generation: 1,
-        captured_at_unix_ms: 1,
-        network_namespace: namespace,
-        links: vec![ObservedLink {
-            id: link,
-            name: "wlan0".to_owned(),
-            alternative_names: Vec::new(),
-            kind: Some("wifi".to_owned()),
-            controller: None,
-            mtu: Some(1500),
-            hardware_address: Some("02:00:00:00:00:01".to_owned()),
-            permanent_mac: Some("02:00:00:00:00:01".to_owned()),
-            sysfs_path: None,
-            admin_up: true,
-            carrier: true,
-            running: true,
-            oper_state: "UP".to_owned(),
-            udev: LinkUdevState {
-                state: UdevState::Ready,
-                identity: None,
-                initialized_usec: None,
-            },
-            wifi_phy: Some(WifiPhyObservation {
-                name: "phy0".to_owned(),
-                index: Some(0),
-                device_path: None,
-                mac_address: Some("02:00:00:00:00:01".to_owned()),
-            }),
-            address_network_key: None,
-            phy_authorized: true,
-        }],
-        addresses: Vec::new(),
-        routes: Vec::new(),
-        rules: Vec::new(),
-        wifi_phys: Vec::new(),
-        counts: ObservationCounts::default(),
-        truncated: Vec::new(),
-        warnings: Vec::new(),
-    };
+    let link = LinkId::new(7);
+    let snapshot =
+        NetworkState::from_interfaces(vec![live_wifi("wlan0", link.ifindex)]);
     let mut desired = NetworkState::empty();
     let profile = super::prepare_wifi_connect(
         &mut desired,
@@ -595,6 +475,15 @@ fn wifi_connect_builds_a_valid_persisted_profile() {
     )
     .expect("prepare Wi-Fi connect");
     desired.validate().expect("valid desired state");
+    let merged = crate::configuration::tests_merged_wifi(
+        desired.clone(),
+        snapshot.clone(),
+    )
+    .expect("merged Wi-Fi state");
+    merged
+        .gen_state_for_apply()
+        .validate()
+        .expect("probe apply state validates");
 
     assert_eq!(profile, "Home");
     let profile = desired.profile("Home").expect("Wi-Fi profile");
@@ -659,6 +548,13 @@ fn wifi_connect_probe_removes_fallback_networks() {
     .expect("desired state");
 
     let probe = super::wifi_connect_probe(&desired, "wlan", "Second");
+    let merged = zyri::engine::MergedNetworkState::new(
+        probe,
+        NetworkState::empty(),
+        Some(desired),
+    )
+    .expect("merged probe state");
+    let probe = merged.gen_state_for_save().without_absent_profiles();
     assert_eq!(
         probe
             .interfaces

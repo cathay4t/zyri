@@ -129,24 +129,9 @@ fn apply_is_transactional_and_idempotent(
             _ => panic!("unexpected status reply"),
         };
         let observed = status.observed.expect("fresh observation");
-        assert!(observed.addresses.iter().any(|address| {
-            address.address == IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))
-                && address.prefix_len == 32
-        }));
-        assert!(observed.routes.iter().any(|route| {
-            route.id.table == 100
-                && route.id.family == IpFamily::Ipv4
-                && route.destination.is_some_and(|destination| {
-                    destination.address
-                        == IpAddr::V4(Ipv4Addr::new(203, 0, 113, 0))
-                        && destination.prefix_len == 24
-                })
-        }));
-        assert!(observed.rules.iter().any(|rule| {
-            rule.id.priority == Some(4242)
-                && rule.id.table == 100
-                && rule.action == "to_table"
-        }));
+        assert!(has_address(&observed, "198.51.100.10", 32));
+        assert!(has_route(&observed, 100, "203.0.113.0/24"));
+        assert!(has_rule(&observed, 4242, 100));
         assert_eq!(status.persistence.source, PersistenceSource::Primary);
         assert!(status.persistence.quarantined_files.is_empty());
         assert_eq!(status.secret_material.serialized(), "[redacted]");
@@ -219,21 +204,9 @@ fn apply_is_transactional_and_idempotent(
             _ => panic!("unexpected status reply"),
         };
         let observed = status.observed.expect("fresh observation");
-        assert!(!observed.addresses.iter().any(|address| {
-            address.address == IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))
-                && address.prefix_len == 32
-        }));
-        assert!(!observed.routes.iter().any(|route| {
-            route.id.table == 100
-                && route.destination.is_some_and(|destination| {
-                    destination.address
-                        == IpAddr::V4(Ipv4Addr::new(203, 0, 113, 0))
-                        && destination.prefix_len == 24
-                })
-        }));
-        assert!(!observed.rules.iter().any(|rule| {
-            rule.id.priority == Some(4242) && rule.id.table == 100
-        }));
+        assert!(!has_address(&observed, "198.51.100.10", 32));
+        assert!(!has_route(&observed, 100, "203.0.113.0/24"));
+        assert!(!has_rule(&observed, 4242, 100));
 
         stop.store(true, Ordering::Release);
         daemon_thread.join().expect("daemon lifecycle");
@@ -342,24 +315,63 @@ routes:
             };
             let observed = status.observed.expect("fresh observation");
             let observed_dummy = observed
-                .links
-                .iter()
-                .find(|link| link.name == "papply0")
+                .interface_by_name("papply0")
                 .expect("running dummy");
-            assert_eq!(observed_dummy.mtu, Some(1400));
-            assert!(observed.routes.iter().any(|route| {
-                route.id.table == 100
-                    && route.destination.is_some_and(|destination| {
-                        destination.address
-                            == IpAddr::V4(Ipv4Addr::new(203, 0, 113, 0))
-                            && destination.prefix_len == 24
-                    })
-            }));
+            assert_eq!(observed_dummy.base().mtu, Some(1400));
+            assert!(has_route(&observed, 100, "203.0.113.0/24"));
 
             stop.store(true, Ordering::Release);
             daemon_thread.join().expect("daemon lifecycle");
         },
     );
+}
+
+fn has_address(state: &NetworkState, address: &str, prefix_len: u8) -> bool {
+    let address = address.parse::<IpAddr>().expect("test address");
+    state.interfaces.iter().any(|interface| {
+        interface
+            .base()
+            .ipv4
+            .as_ref()
+            .and_then(|ipv4| ipv4.addresses.as_deref())
+            .into_iter()
+            .flatten()
+            .chain(
+                interface
+                    .base()
+                    .ipv6
+                    .as_ref()
+                    .and_then(|ipv6| ipv6.addresses.as_deref())
+                    .into_iter()
+                    .flatten(),
+            )
+            .any(|item| item.ip == address && item.prefix_length == prefix_len)
+    })
+}
+
+fn has_route(state: &NetworkState, table: u32, destination: &str) -> bool {
+    state
+        .routes
+        .running
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .any(|route| {
+            route.table_id == Some(table)
+                && route.destination.as_deref() == Some(destination)
+        })
+}
+
+fn has_rule(state: &NetworkState, priority: i64, table: u32) -> bool {
+    state
+        .route_rules
+        .as_ref()
+        .and_then(|rules| rules.running.as_deref())
+        .unwrap_or_default()
+        .iter()
+        .any(|rule| {
+            rule.priority == Some(priority) && rule.table_id == Some(table)
+        })
 }
 
 fn start_daemon(
@@ -451,24 +463,10 @@ fn wait_for_restored_state(client: &mut Client) {
             panic!("unexpected status reply");
         };
         let observed = status.observed.expect("fresh observation");
-        if observed.addresses.iter().any(|address| {
-            address.address == IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))
-                && address.prefix_len == 32
-        }) && observed.routes.iter().any(|route| {
-            route.id.table == 100
-                && route.destination.is_some_and(|destination| {
-                    destination.address
-                        == IpAddr::V4(Ipv4Addr::new(203, 0, 113, 0))
-                        && destination.prefix_len == 24
-                })
-        }) && observed
-            .rules
-            .iter()
-            .any(|rule| rule.id.priority == Some(4242) && rule.id.table == 100)
-            && !observed.addresses.iter().any(|address| {
-                address.address == IpAddr::V4(Ipv4Addr::new(198, 51, 100, 11))
-                    && address.prefix_len == 32
-            })
+        if has_address(&observed, "198.51.100.10", 32)
+            && has_route(&observed, 100, "203.0.113.0/24")
+            && has_rule(&observed, 4242, 100)
+            && !has_address(&observed, "198.51.100.11", 32)
         {
             return;
         }
@@ -506,6 +504,7 @@ fn cleanup_configuration() -> NetworkState {
         }]),
     };
     state.route_rules = Some(NetworkRouteRules {
+        running: None,
         config: Some(vec![NetworkRouteRule {
             state: Some(NetworkRouteState::Absent),
             family: Some(zyri::NetworkAddressFamily::Ipv4),

@@ -1,17 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    fs,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    os::unix::fs::MetadataExt,
     process::{Command, ExitStatus},
     time::{Duration, Instant},
 };
 
 use rstest::rstest;
 use zyri::{
-    InterfaceKind, IpPrefix, IpVlanMode, LinkId, LinkIncarnation,
-    NetworkNamespaceId, VirtualLinkConfig, WireguardPeer, WireguardSecret,
+    InterfaceKind, IpPrefix, IpVlanMode, LinkId, VirtualLinkConfig,
+    WireguardPeer, WireguardSecret,
     engine::{ManagedVirtualLink, NetworkOperation},
 };
 use zyri_integ_tests::support::{NetworkNamespace, netns};
@@ -27,7 +25,6 @@ fn link(
     config: VirtualLinkConfig,
 ) -> ManagedVirtualLink {
     ManagedVirtualLink {
-        network_namespace: current_namespace(),
         profile: name.to_owned(),
         name: name.to_owned(),
         kind,
@@ -136,11 +133,7 @@ fn virtual_l3_and_wireguard_are_created_and_configured(
             ] {
                 assert!(ip_show(name), "missing {name}");
             }
-            let wg_link = LinkId::new(
-                current_namespace(),
-                ifindex("m07wg"),
-                LinkIncarnation::new(1),
-            );
+            let wg_link = LinkId::new(ifindex("m07wg"));
             executor
                 .execute(
                     &NetworkOperation::SetWireguard {
@@ -219,10 +212,4 @@ fn assert_output_success(
         status.success(),
         "{program} {arguments:?} failed with {status}"
     );
-}
-
-fn current_namespace() -> NetworkNamespaceId {
-    let metadata =
-        fs::metadata("/proc/self/ns/net").expect("network namespace");
-    NetworkNamespaceId::new(metadata.dev(), metadata.ino())
 }

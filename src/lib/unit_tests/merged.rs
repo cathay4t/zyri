@@ -3,91 +3,39 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 use crate::{
-    BaseInterface, EthernetInterface, Interface, InterfaceState, IpFamily,
-    IpPrefix, LinkId, LinkIncarnation, LinkSelector, LinkUdevState,
-    MergedNetworkState, NetworkDnsClient, NetworkDnsResolver,
-    NetworkNamespaceId, NetworkRoute, NetworkRouteRule, NetworkRouteRules,
-    NetworkRoutes, NetworkState, ObservedLink, ObservedRoute, ObservedRule,
-    ObservedSnapshot, RouteId, RuleId, StaticRoute, UdevState,
-    engine::NetworkOperation, tests::support::interface,
+    BaseInterface, EthernetInterface, Interface, InterfaceKind, InterfaceState,
+    IpFamily, IpPrefix, LinkSelector, MergedNetworkState, NetworkDnsClient,
+    NetworkDnsResolver, NetworkRoute, NetworkRouteRule, NetworkRouteRules,
+    NetworkRoutes, NetworkState, StaticRoute,
+    engine::NetworkOperation,
+    tests::support::{interface, live_interface, running_state},
 };
 
 const DESTINATION: &str = "198.51.100.0/24";
 
-fn namespace() -> NetworkNamespaceId {
-    NetworkNamespaceId::new(1, 2)
-}
-
-fn link_id() -> LinkId {
-    LinkId::new(namespace(), 7, LinkIncarnation::new(3))
-}
-
-fn snapshot() -> ObservedSnapshot {
-    ObservedSnapshot {
-        generation: 1,
-        captured_at_unix_ms: 1,
-        network_namespace: namespace(),
-        links: vec![ObservedLink {
-            id: link_id(),
-            name: "eth0".to_owned(),
-            alternative_names: Vec::new(),
-            kind: Some("ethernet".to_owned()),
-            controller: None,
-            mtu: Some(1500),
-            hardware_address: Some("02:00:00:00:00:01".to_owned()),
-            permanent_mac: Some("02:00:00:00:00:01".to_owned()),
-            sysfs_path: None,
-            admin_up: true,
-            carrier: true,
-            running: true,
-            oper_state: "UP".to_owned(),
-            udev: LinkUdevState {
-                state: UdevState::Ready,
-                identity: None,
-                initialized_usec: None,
-            },
-            wifi_phy: None,
-            address_network_key: None,
-            phy_authorized: true,
-        }],
-        addresses: Vec::new(),
-        routes: Vec::new(),
-        rules: Vec::new(),
-        wifi_phys: Vec::new(),
-        counts: Default::default(),
-        truncated: Vec::new(),
-        warnings: Vec::new(),
-    }
+fn snapshot() -> NetworkState {
+    running_state(vec![live_interface(
+        7,
+        "eth0",
+        InterfaceKind::Ethernet,
+        true,
+    )])
 }
 
 fn observed_route(
     destination: &str,
     gateway: Option<&str>,
     metric: Option<u32>,
-) -> ObservedRoute {
-    let (address, prefix) = destination.split_once('/').expect("prefix");
-    let destination = IpPrefix::new(
-        address.parse().expect("destination"),
-        prefix.parse().expect("prefix length"),
-    )
-    .expect("prefix");
-    ObservedRoute {
-        id: RouteId {
-            network_namespace: namespace(),
-            family: IpFamily::Ipv4,
-            destination: Some(destination),
-            table: 100,
-            priority: metric,
-        },
-        destination: Some(destination),
-        gateway: gateway.map(|value| value.parse().expect("gateway")),
+) -> NetworkRoute {
+    NetworkRoute {
+        state: None,
+        destination: Some(destination.to_owned()),
+        next_hop_interface: Some("eth0".to_owned()),
+        next_hop_address: gateway.map(str::to_owned),
+        metric: metric.map(i64::from),
+        table_id: Some(100),
+        route_type: None,
         source: None,
-        output_link: Some(link_id()),
-        protocol: "static".to_owned(),
-        scope: "universe".to_owned(),
-        kind: "unicast".to_owned(),
-        flags: 0,
-        lifetime_seconds: None,
     }
 }
 
@@ -156,13 +104,8 @@ fn partial_interface_apply_preserves_unrelated_resources() {
     let mut desired =
         NetworkState::from_interfaces(vec![base_interface("eth0", "lan")]);
     desired.interfaces.get_mut("lan").unwrap().base_mut().mtu = Some(1500);
-    let merged = MergedNetworkState::new(
-        desired,
-        NetworkState::from_observed(&snapshot(), &[]),
-        Some(saved),
-        snapshot(),
-    )
-    .expect("merged");
+    let merged = MergedNetworkState::new(desired, snapshot(), Some(saved))
+        .expect("merged");
 
     let apply = merged.gen_state_for_apply();
     assert!(apply.routes.config.is_none());
@@ -212,18 +155,14 @@ fn route_only_partial_apply_uses_saved_interface_and_is_additive() {
     desired.validate().expect("partial route state is valid");
 
     let mut observed = snapshot();
-    observed.routes.push(observed_route(
-        DESTINATION,
-        Some("198.51.100.1"),
-        Some(42),
-    ));
-    let merged = MergedNetworkState::new(
-        desired,
-        NetworkState::from_observed(&observed, &[]),
-        Some(saved),
-        observed,
-    )
-    .expect("merged");
+    observed
+        .routes
+        .running
+        .get_or_insert_with(Vec::new)
+        .push(observed_route(DESTINATION, Some("198.51.100.1"), Some(42)));
+    let merged =
+        MergedNetworkState::new(desired, observed.clone(), Some(saved))
+            .expect("merged");
     let durable = merged.gen_state_for_save();
     assert!(durable.profile("lan").is_some());
     let routes = durable.configured_routes().expect("routes");
@@ -267,13 +206,8 @@ fn empty_route_config_preserves_saved_routes() {
         },
         ..NetworkState::empty()
     };
-    let merged = MergedNetworkState::new(
-        desired,
-        NetworkState::from_observed(&snapshot(), &[]),
-        Some(saved),
-        snapshot(),
-    )
-    .expect("merged");
+    let merged = MergedNetworkState::new(desired, snapshot(), Some(saved))
+        .expect("merged");
     assert!(!merged.routes.is_changed());
     assert_eq!(
         merged
@@ -303,18 +237,14 @@ fn absent_route_removes_only_matching_saved_route() {
         }]),
     };
     let mut observed = snapshot();
-    observed.routes.push(observed_route(
-        DESTINATION,
-        Some("198.51.100.1"),
-        Some(42),
-    ));
-    let merged = MergedNetworkState::new(
-        desired,
-        NetworkState::from_observed(&observed, &[]),
-        Some(saved),
-        observed,
-    )
-    .expect("merged");
+    observed
+        .routes
+        .running
+        .get_or_insert_with(Vec::new)
+        .push(observed_route(DESTINATION, Some("198.51.100.1"), Some(42)));
+    let merged =
+        MergedNetworkState::new(desired, observed.clone(), Some(saved))
+            .expect("merged");
     assert!(merged.routes.is_changed());
     assert!(
         merged
@@ -348,13 +278,8 @@ fn partial_route_reapply_inherits_saved_metric() {
             source: None,
         }]),
     };
-    let merged = MergedNetworkState::new(
-        desired,
-        NetworkState::from_observed(&snapshot(), &[]),
-        Some(saved),
-        snapshot(),
-    )
-    .expect("merged");
+    let merged = MergedNetworkState::new(desired, snapshot(), Some(saved))
+        .expect("merged");
     let routes = merged
         .gen_state_for_save()
         .configured_routes()
@@ -369,6 +294,7 @@ fn route_rule_changes_are_additive_and_remove_by_filter() {
     let saved = saved_with_resources();
     let mut desired = NetworkState::empty();
     desired.route_rules = Some(NetworkRouteRules {
+        running: None,
         config: Some(vec![NetworkRouteRule {
             state: None,
             family: Some(crate::NetworkAddressFamily::Ipv4),
@@ -383,13 +309,8 @@ fn route_rule_changes_are_additive_and_remove_by_filter() {
             suppress_prefix_length: None,
         }]),
     });
-    let merged = MergedNetworkState::new(
-        desired,
-        NetworkState::from_observed(&snapshot(), &[]),
-        Some(saved),
-        snapshot(),
-    )
-    .expect("merged");
+    let merged = MergedNetworkState::new(desired, snapshot(), Some(saved))
+        .expect("merged");
     assert_eq!(
         merged
             .gen_state_for_save()
@@ -401,6 +322,7 @@ fn route_rule_changes_are_additive_and_remove_by_filter() {
 
     let mut remove = NetworkState::empty();
     remove.route_rules = Some(NetworkRouteRules {
+        running: None,
         config: Some(vec![NetworkRouteRule {
             state: Some(crate::NetworkRouteState::Absent),
             family: Some(crate::NetworkAddressFamily::Ipv4),
@@ -417,9 +339,8 @@ fn route_rule_changes_are_additive_and_remove_by_filter() {
     });
     let merged = MergedNetworkState::new(
         remove,
-        NetworkState::from_observed(&snapshot(), &[]),
-        Some(saved_with_resources()),
         snapshot(),
+        Some(saved_with_resources()),
     )
     .expect("merged");
     assert!(
@@ -445,13 +366,9 @@ fn dns_fields_merge_partially_and_empty_object_disables_ownership() {
         cache: None,
     });
     let desired_for_repeat = desired.clone();
-    let merged = MergedNetworkState::new(
-        desired,
-        NetworkState::from_observed(&snapshot(), &[]),
-        Some(saved.clone()),
-        snapshot(),
-    )
-    .expect("merged");
+    let merged =
+        MergedNetworkState::new(desired, snapshot(), Some(saved.clone()))
+            .expect("merged");
     let durable = merged.gen_state_for_save();
     let resolver = durable.resolver().expect("resolver");
     assert_eq!(
@@ -461,51 +378,32 @@ fn dns_fields_merge_partially_and_empty_object_disables_ownership() {
     assert_eq!(resolver.search_domains, vec!["new.example"]);
     assert_eq!(resolver.options, vec!["ndots:2"]);
 
-    let repeated = MergedNetworkState::new(
-        desired_for_repeat,
-        NetworkState::from_observed(&snapshot(), &[]),
-        Some(durable),
-        snapshot(),
-    )
-    .expect("repeated merged");
+    let repeated =
+        MergedNetworkState::new(desired_for_repeat, snapshot(), Some(durable))
+            .expect("repeated merged");
     assert!(!repeated.dns_resolver.is_changed());
     assert!(!repeated.gen_state_for_apply().dns_resolver.is_some());
 
     let mut disable = NetworkState::empty();
     disable.dns_resolver = Some(NetworkDnsResolver::default());
-    let merged = MergedNetworkState::new(
-        disable,
-        NetworkState::from_observed(&snapshot(), &[]),
-        Some(saved),
-        snapshot(),
-    )
-    .expect("merged");
+    let merged = MergedNetworkState::new(disable, snapshot(), Some(saved))
+        .expect("merged");
     assert!(merged.gen_state_for_save().dns_resolver.is_none());
 }
 
-fn observed_rule(source: &str) -> ObservedRule {
-    let (address, prefix) = source.split_once('/').expect("prefix");
-    ObservedRule {
-        id: RuleId {
-            network_namespace: namespace(),
-            family: IpFamily::Ipv4,
-            priority: Some(200),
-            table: 100,
-        },
-        source: Some(
-            IpPrefix::new(
-                address.parse().expect("source"),
-                prefix.parse().expect("prefix length"),
-            )
-            .expect("prefix"),
-        ),
+fn observed_rule(source: &str) -> NetworkRouteRule {
+    NetworkRouteRule {
+        state: None,
+        family: Some(crate::NetworkAddressFamily::Ipv4),
+        source: Some(source.to_owned()),
         destination: None,
-        iifname: Some("eth0".to_owned()),
-        oifname: None,
+        priority: Some(200),
+        table_id: Some(100),
         fwmark: None,
         fwmask: None,
-        action: "to_table".to_owned(),
-        flags: 0,
+        action: None,
+        iif: Some("eth0".to_owned()),
+        suppress_prefix_length: None,
     }
 }
 
@@ -522,14 +420,15 @@ fn absent_interface_cleans_up_rules_bound_to_it() {
     absent.base_mut().state = crate::InterfaceState::Absent;
     let desired = NetworkState::from_interfaces(vec![absent]);
     let mut observed = snapshot();
-    observed.rules.push(observed_rule("192.0.2.10/32"));
-    let merged = MergedNetworkState::new(
-        desired,
-        NetworkState::from_observed(&observed, &[]),
-        Some(saved),
-        observed,
-    )
-    .expect("merged");
+    observed
+        .route_rules
+        .get_or_insert_with(NetworkRouteRules::default)
+        .running
+        .get_or_insert_with(Vec::new)
+        .push(observed_rule("192.0.2.10/32"));
+    let merged =
+        MergedNetworkState::new(desired, observed.clone(), Some(saved))
+            .expect("merged");
     let plan = merged.plan().expect("plan");
     assert!(plan.resources.iter().any(|resource| {
         resource.operations.iter().any(|operation| {
@@ -555,18 +454,13 @@ fn absent_route_can_remove_a_route_on_a_current_only_profile() {
         }]),
     };
     let mut observed = snapshot();
-    observed.routes.push(observed_route(
-        DESTINATION,
-        Some("198.51.100.1"),
-        Some(42),
-    ));
-    let merged = MergedNetworkState::new(
-        desired,
-        NetworkState::from_observed(&observed, &[]),
-        None,
-        observed,
-    )
-    .expect("merged");
+    observed
+        .routes
+        .running
+        .get_or_insert_with(Vec::new)
+        .push(observed_route(DESTINATION, Some("198.51.100.1"), Some(42)));
+    let merged = MergedNetworkState::new(desired, observed.clone(), None)
+        .expect("merged");
     let plan = merged.plan().expect("plan");
     assert!(plan.resources.iter().any(|resource| {
         resource.operations.iter().any(|operation| {
@@ -594,13 +488,8 @@ fn positive_route_to_absent_profile_is_rejected() {
             source: None,
         }]),
     };
-    let merged = MergedNetworkState::new(
-        desired,
-        NetworkState::from_observed(&snapshot(), &[]),
-        Some(saved),
-        snapshot(),
-    )
-    .expect("merged");
+    let merged = MergedNetworkState::new(desired, snapshot(), Some(saved))
+        .expect("merged");
     let error = merged.plan().expect_err("positive route to absent profile");
     assert_eq!(error.code(), crate::ErrorCode::InvalidRequest);
 }
@@ -612,18 +501,14 @@ fn absent_interface_cleans_up_its_saved_routes() {
     absent.base_mut().state = crate::InterfaceState::Absent;
     let desired = NetworkState::from_interfaces(vec![absent]);
     let mut observed = snapshot();
-    observed.routes.push(observed_route(
-        DESTINATION,
-        Some("198.51.100.1"),
-        Some(42),
-    ));
-    let merged = MergedNetworkState::new(
-        desired,
-        NetworkState::from_observed(&observed, &[]),
-        Some(saved),
-        observed,
-    )
-    .expect("merged");
+    observed
+        .routes
+        .running
+        .get_or_insert_with(Vec::new)
+        .push(observed_route(DESTINATION, Some("198.51.100.1"), Some(42)));
+    let merged =
+        MergedNetworkState::new(desired, observed.clone(), Some(saved))
+            .expect("merged");
     let plan = merged.plan().expect("plan");
     assert!(plan.resources.iter().any(|resource| {
         resource.operations.iter().any(|operation| {
@@ -650,13 +535,8 @@ fn omitted_saved_profiles_are_not_in_auxiliary_phases() {
     let mut desired =
         NetworkState::from_interfaces(vec![base_interface("eth0", "lan")]);
     desired.interfaces.get_mut("lan").unwrap().base_mut().mtu = Some(1500);
-    let merged = MergedNetworkState::new(
-        desired,
-        NetworkState::from_observed(&snapshot(), &[]),
-        Some(saved),
-        snapshot(),
-    )
-    .expect("merged");
+    let merged = MergedNetworkState::new(desired, snapshot(), Some(saved))
+        .expect("merged");
     let aux = merged.gen_aux_state();
     assert!(aux.profile("ghost0").is_none());
     let previous = merged.gen_aux_previous().expect("aux previous");
@@ -681,13 +561,8 @@ fn omitted_saved_profile_is_not_planned_by_partial_apply() {
     let mut desired =
         NetworkState::from_interfaces(vec![base_interface("eth0", "lan")]);
     desired.interfaces.get_mut("lan").unwrap().base_mut().mtu = Some(1500);
-    let merged = MergedNetworkState::new(
-        desired,
-        NetworkState::from_observed(&snapshot(), &[]),
-        Some(saved),
-        snapshot(),
-    )
-    .expect("merged");
+    let merged = MergedNetworkState::new(desired, snapshot(), Some(saved))
+        .expect("merged");
     merged
         .plan()
         .expect("unrelated saved profile must not be resolved");

@@ -7,7 +7,7 @@ use serde_json::Value;
 use super::{Interface, Interfaces};
 use crate::{
     Error, LinkSelector, MergedDnsResolver, MergedRouteRules, MergedRoutes,
-    NetworkRoutes, NetworkState, ObservedSnapshot,
+    NetworkRoutes, NetworkState,
     engine::planner::{Plan, plan_merged, verify_plan},
 };
 
@@ -249,7 +249,6 @@ pub struct MergedNetworkState {
     pub routes: MergedRoutes,
     pub route_rules: MergedRouteRules,
     pub dns_resolver: MergedDnsResolver,
-    pub observed: ObservedSnapshot,
 }
 
 impl MergedNetworkState {
@@ -259,7 +258,6 @@ impl MergedNetworkState {
         desired: NetworkState,
         current: NetworkState,
         saved: Option<NetworkState>,
-        observed: ObservedSnapshot,
     ) -> Result<Self, Error> {
         desired.validate()?;
         if let Some(saved) = &saved {
@@ -285,7 +283,6 @@ impl MergedNetworkState {
             routes,
             route_rules,
             dns_resolver,
-            observed,
         };
         merged
             .gen_state_for_save()
@@ -294,14 +291,13 @@ impl MergedNetworkState {
         Ok(merged)
     }
 
-    /// Builds the current state from an observed snapshot and merges it.
+    /// Builds the merged state from desired, saved, and current running state.
     pub fn from_observed(
         desired: NetworkState,
         saved: Option<NetworkState>,
-        observed: ObservedSnapshot,
+        current: NetworkState,
     ) -> Result<Self, Error> {
-        let current = NetworkState::from_observed(&observed, &[]);
-        Self::new(desired, current, saved, observed)
+        Self::new(desired, current, saved)
     }
 
     /// Produces the ordered plan for applying this merged state.
@@ -310,7 +306,7 @@ impl MergedNetworkState {
     }
 
     /// Verifies a plan against a fresh observation.
-    pub fn verify(&self, observed: &ObservedSnapshot) -> Result<(), Error> {
+    pub fn verify(&self, observed: &NetworkState) -> Result<(), Error> {
         verify_plan(&self.plan()?, observed)
     }
 
@@ -502,8 +498,11 @@ fn scope_interfaces(
     let mut scoped = NetworkState::empty();
     scoped.version = state.version;
     scoped.description = state.description.clone();
+    let mut seen = std::collections::HashSet::new();
     for profile in profiles {
-        if let Some(interface) = profile_by_any_name(state, profile) {
+        if let Some(interface) = profile_by_any_name(state, profile)
+            && seen.insert(interface.profile_id().to_owned())
+        {
             scoped.interfaces.push(interface.clone());
         }
     }
@@ -584,8 +583,42 @@ fn merge_interface(
                 crate::Retryability::Never,
             )
         })?;
+    clear_cross_ssid_wifi_facts(saved, desired, &mut merged);
     preserve_wireguard_secrets(saved, desired, &mut merged);
     Ok(merged)
+}
+
+/// A Wi-Fi passphrase and BSSID pin belong to one SSID. When a partial apply
+/// changes the SSID, inheriting association-specific values from the saved
+/// network can turn an open network into a stale WPA attempt or pin the new
+/// SSID to the old access point.
+fn clear_cross_ssid_wifi_facts(
+    saved: &Interface,
+    desired: &Interface,
+    merged: &mut Interface,
+) {
+    let (Some(saved), Some(desired)) = (saved.wifi(), desired.wifi()) else {
+        return;
+    };
+    if saved.ssid == desired.ssid {
+        return;
+    }
+    let Some(merged) = wifi_config_mut(merged) else {
+        return;
+    };
+    merged.auth_type = desired.auth_type;
+    merged.bssid.clone_from(&desired.bssid);
+    merged.password.clone_from(&desired.password);
+}
+
+fn wifi_config_mut(
+    interface: &mut Interface,
+) -> Option<&mut crate::WifiNetworkConfig> {
+    match interface {
+        Interface::WifiPhy(interface) => interface.wifi.as_mut(),
+        Interface::WifiCfg(interface) => interface.wifi.as_mut(),
+        _ => None,
+    }
 }
 
 fn preserve_wireguard_secrets(

@@ -4,7 +4,7 @@
 
 use std::{fmt, sync::Arc, time::Instant};
 
-use crate::{LinkId, NetworkNamespaceId};
+use crate::LinkId;
 
 /// Unique identifier for one concrete event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -109,8 +109,6 @@ pub enum EventResource {
     Link(LinkId),
     /// One configured logical profile.
     Profile(String),
-    /// One network namespace.
-    Namespace(NetworkNamespaceId),
     /// No single resource, for example daemon shutdown.
     Global,
 }

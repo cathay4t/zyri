@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use zyri::{
-    Error, ErrorCode, LinkId, LinkIncarnation, LinkUdevState,
-    NetworkNamespaceId, ObservedLink, ObservedSnapshot, Retryability,
-    UdevState, WifiLinkState, WifiObserved, WifiPhyObservation, WifiProfile,
-    WifiRfkillState, WifiSecurity,
+    BaseInterface, Error, ErrorCode, Interface, InterfaceState, LinkState,
+    NetworkState, Retryability, WifiLinkState, WifiObserved, WifiPhyInterface,
+    WifiProfile, WifiRfkillState, WifiSecurity, WifiState,
 };
 
 use super::{
@@ -43,55 +42,25 @@ fn associated(ssid: &str, bssid: &str) -> WifiObserved {
     }
 }
 
-fn link() -> ObservedLink {
-    ObservedLink {
-        id: LinkId::new(
-            NetworkNamespaceId::new(1, 2),
-            7,
-            LinkIncarnation::new(3),
-        ),
+fn link() -> Interface {
+    let base = BaseInterface {
         name: "wlan0".to_owned(),
-        alternative_names: Vec::new(),
-        kind: Some("wlan".to_owned()),
-        controller: None,
+        kernel_iface_name: "wlan0".to_owned(),
+        state: InterfaceState::Up,
+        link_state: Some(LinkState::Down),
         mtu: Some(1500),
-        hardware_address: Some("02:00:00:00:00:01".to_owned()),
-        permanent_mac: Some("02:00:00:00:00:01".to_owned()),
+        mac_address: Some("02:00:00:00:00:01".to_owned()),
+        permanent_mac_address: Some("02:00:00:00:00:01".to_owned()),
         sysfs_path: Some("/sys/devices/wlan0".to_owned()),
-        admin_up: true,
+        ifindex: 7,
         carrier: false,
-        running: false,
-        oper_state: "DOWN".to_owned(),
-        udev: LinkUdevState {
-            state: UdevState::Ready,
-            identity: None,
-            initialized_usec: None,
-        },
-        wifi_phy: Some(WifiPhyObservation {
-            name: "phy0".to_owned(),
-            index: Some(0),
-            device_path: None,
-            mac_address: Some("02:00:00:00:00:01".to_owned()),
-        }),
-        address_network_key: None,
-        phy_authorized: true,
-    }
+        ..BaseInterface::default()
+    };
+    Interface::WifiPhy(WifiPhyInterface { base, wifi: None })
 }
 
-fn snapshot() -> ObservedSnapshot {
-    ObservedSnapshot {
-        generation: 1,
-        captured_at_unix_ms: 1,
-        network_namespace: NetworkNamespaceId::new(1, 2),
-        links: vec![link()],
-        addresses: Vec::new(),
-        routes: Vec::new(),
-        rules: Vec::new(),
-        wifi_phys: vec![link().wifi_phy.expect("wifi phy")],
-        counts: zyri::ObservationCounts::default(),
-        truncated: Vec::new(),
-        warnings: Vec::new(),
-    }
+fn snapshot() -> NetworkState {
+    NetworkState::from_interfaces(vec![link()])
 }
 
 #[test]
@@ -185,17 +154,16 @@ fn overlay_authorizes_only_associated_wifi_links() {
     runtime.insert("wlan0".to_owned(), wifi.clone());
     let mut observed = snapshot();
     apply_wifi_overlay(&mut observed, &runtime);
-    assert!(!observed.links[0].carrier);
-    assert!(!observed.links[0].phy_authorized);
-    assert!(observed.links[0].address_network_key.is_none());
+    let interface = observed.interface_by_name("wlan0").expect("wlan0");
+    assert!(!interface.base().carrier);
 
     wifi.associated(associated("Home", "02:00:00:00:00:01"), 1_000);
     runtime.insert("wlan0".to_owned(), wifi);
     apply_wifi_overlay(&mut observed, &runtime);
-    assert!(observed.links[0].carrier);
-    assert!(observed.links[0].phy_authorized);
+    let interface = observed.interface_by_name("wlan0").expect("wlan0");
+    assert!(interface.base().carrier);
     assert_eq!(
-        observed.links[0].address_network_key.as_deref(),
-        Some("ssid:486f6d65")
+        interface.wifi().and_then(|wifi| wifi.state),
+        Some(WifiState::Completed)
     );
 }

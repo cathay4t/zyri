@@ -8,50 +8,23 @@ use super::{
     slaac_address,
 };
 use crate::{
-    Dhcp6Address, Dhcp6Mode, DhcpLease6, InterfaceKind, IpPrefix, Ipv6Config,
-    LinkId, LinkIncarnation, LinkSelector, LinkUdevState, NetworkNamespaceId,
-    ObservedLink, ObservedRoute, ObservedSnapshot, RaDnsServer, RaMtu,
-    RaPreference, RaPrefix, RaRouter, RaSearchDomain, RouteId,
-    RouterAdvertisementFacts, UdevState,
+    Dhcp6Address, Dhcp6Mode, DhcpLease6, Interface, InterfaceKind, IpPrefix,
+    Ipv6Config, LinkId, LinkSelector, NetworkRoute, NetworkState, RaDnsServer,
+    RaMtu, RaPreference, RaPrefix, RaRouter, RaSearchDomain,
+    RouterAdvertisementFacts,
     engine::planner::{
         ManagedRoute, ManagedRouteProtocol, NetworkExpectation,
         NetworkOperation,
     },
-    tests::support::interface,
+    tests::support::{interface, live_interface, running_state},
 };
 
-fn namespace() -> NetworkNamespaceId {
-    NetworkNamespaceId::new(1, 2)
-}
-
 fn link_id() -> LinkId {
-    LinkId::new(namespace(), 7, LinkIncarnation::new(8))
+    LinkId::new(7)
 }
 
-fn observed_link() -> ObservedLink {
-    ObservedLink {
-        id: link_id(),
-        name: "eth0".to_owned(),
-        alternative_names: Vec::new(),
-        kind: Some("ethernet".to_owned()),
-        controller: None,
-        mtu: Some(1500),
-        hardware_address: Some("02:00:00:00:00:07".to_owned()),
-        permanent_mac: Some("02:00:00:00:00:07".to_owned()),
-        sysfs_path: None,
-        admin_up: true,
-        carrier: true,
-        running: true,
-        oper_state: "UP".to_owned(),
-        udev: LinkUdevState {
-            state: UdevState::Ready,
-            identity: None,
-            initialized_usec: None,
-        },
-        wifi_phy: None,
-        address_network_key: None,
-        phy_authorized: true,
-    }
+fn observed_link() -> Interface {
+    live_interface(7, "eth0", InterfaceKind::Ethernet, true)
 }
 
 fn profile() -> crate::Interface {
@@ -74,20 +47,8 @@ fn profile() -> crate::Interface {
     )
 }
 
-fn snapshot() -> ObservedSnapshot {
-    ObservedSnapshot {
-        generation: 1,
-        captured_at_unix_ms: 1,
-        network_namespace: namespace(),
-        links: vec![observed_link()],
-        addresses: Vec::new(),
-        routes: Vec::new(),
-        rules: Vec::new(),
-        wifi_phys: Vec::new(),
-        counts: Default::default(),
-        truncated: Vec::new(),
-        warnings: Vec::new(),
-    }
+fn snapshot() -> NetworkState {
+    running_state(vec![observed_link()])
 }
 
 fn facts() -> RouterAdvertisementFacts {
@@ -256,40 +217,13 @@ fn dhcp6_state_uses_onlink_prefixes_and_removal_is_planned() {
 }
 
 #[test]
-fn dad_failed_addresses_are_still_removed() {
-    let profile = profile();
-    let state =
-        ra_kernel_state(&profile, &observed_link(), Some(&facts()), 0, 10_000);
-    let mut observed = snapshot();
-    observed.addresses.push(crate::ObservedAddress {
-        id: state.addresses[0].id.clone(),
-        link: link_id(),
-        family: crate::IpFamily::Ipv6,
-        address: state.addresses[0].id.address,
-        prefix_len: 64,
-        scope: "universe".to_owned(),
-        flags: crate::IFA_F_DADFAILED,
-        label: None,
-        preferred_lifetime_seconds: Some(3600),
-        valid_lifetime_seconds: Some(7200),
-    });
-    let empty =
-        super::Ipv6KernelState::empty(state.profile.clone(), state.link);
-    let plan =
-        plan_ipv6_kernel_state(&profile, Some(&state), Some(&empty), &observed)
-            .expect("remove DAD-failed address");
-    assert!(plan.resources[0].operations.iter().any(|operation| {
-        matches!(operation.operation, NetworkOperation::RemoveAddress(_))
-    }));
-}
-
-#[test]
 fn gateway_change_removes_the_old_route_before_adding_the_new_one() {
     let profile = profile();
     let mut previous =
         Ipv6KernelState::empty(profile.profile_id().to_owned(), link_id());
     previous.routes.push(ManagedRoute {
         link: link_id(),
+        link_name: "eth0".to_owned(),
         family: crate::IpFamily::Ipv6,
         destination: None,
         gateway: Some(IpAddr::V6("fe80::1".parse().expect("router"))),
@@ -307,24 +241,16 @@ fn gateway_change_removes_the_old_route_before_adding_the_new_one() {
     });
     let mut observed = snapshot();
     let old = &previous.routes[0];
-    observed.routes.push(ObservedRoute {
-        id: RouteId {
-            network_namespace: namespace(),
-            family: crate::IpFamily::Ipv6,
-            destination: None,
-            table: 254,
-            priority: Some(1024),
-        },
-        destination: None,
-        gateway: old.gateway,
+    observed.routes.running = Some(vec![NetworkRoute {
+        state: None,
+        destination: Some("::/0".to_owned()),
+        next_hop_interface: Some("eth0".to_owned()),
+        next_hop_address: old.gateway.map(|gateway| gateway.to_string()),
+        metric: Some(1024),
+        table_id: Some(254),
+        route_type: None,
         source: None,
-        output_link: Some(link_id()),
-        protocol: "ra".to_owned(),
-        scope: "universe".to_owned(),
-        kind: "unicast".to_owned(),
-        flags: 0,
-        lifetime_seconds: Some(1800),
-    });
+    }]);
     let plan = plan_ipv6_kernel_state(
         &profile,
         Some(&previous),

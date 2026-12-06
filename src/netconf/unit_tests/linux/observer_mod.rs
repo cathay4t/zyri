@@ -2,9 +2,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use zyri::{
-    ErrorCode, NetworkNamespaceId, ObservationFacet, ObservationSource,
-};
+use zyri::{ErrorCode, ObservationFacet, ObservationSource};
 
 use super::{ObserverConfig, ObserverHandle, Shared};
 
@@ -23,10 +21,7 @@ fn invalid_observer_policy_is_rejected_without_starting_a_task() {
 
 #[tokio::test]
 async fn burst_events_leave_one_coalesced_refresh_signal() {
-    let shared = Arc::new(Shared::new(
-        NetworkNamespaceId::new(1, 2),
-        ObserverConfig::default(),
-    ));
+    let shared = Arc::new(Shared::new(ObserverConfig::default()));
     for _ in 0..50 {
         shared.observation(
             ObservationSource::Rtnetlink,

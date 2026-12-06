@@ -2,7 +2,7 @@
 
 use std::{fs, io};
 
-use zyri::{Error, ErrorCode, ObservedLink, Retryability};
+use zyri::{Error, ErrorCode, Interface, Retryability};
 
 /// Linux host preparation for userspace IPv6 autoconfiguration.
 #[derive(Debug, Clone, Copy, Default)]
@@ -19,11 +19,11 @@ impl Ipv6Host {
     /// is the only component that installs RA-derived state.
     pub fn disable_kernel_autoconf(
         &self,
-        link: &ObservedLink,
+        link: &Interface,
     ) -> Result<(), Error> {
         for setting in ["accept_ra", "autoconf"] {
             let path =
-                format!("/proc/sys/net/ipv6/conf/{}/{}", link.name, setting);
+                format!("/proc/sys/net/ipv6/conf/{}/{}", link.name(), setting);
             match fs::write(&path, b"0") {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -32,7 +32,7 @@ impl Ipv6Host {
                         format!(
                             "IPv6 is unavailable on link {:?}: {path} is \
                              missing",
-                            link.name
+                            link.name()
                         ),
                         Retryability::Never,
                     )

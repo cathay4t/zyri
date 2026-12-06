@@ -29,7 +29,7 @@ pub use ipv6::{
 };
 pub use leases::{ResourceLease, ResourceLeaseKey, ResourceLeaseManager};
 pub use planner::{
-    ManagedAddress, ManagedRoute, ManagedRouteProtocol, ManagedRule,
+    LiveLink, ManagedAddress, ManagedRoute, ManagedRouteProtocol, ManagedRule,
     ManagedVirtualLink, NetworkExpectation, NetworkOperation, Plan,
     PlannedOperation, ProfileBootObservation, ProfileBootState, ResourcePlan,
     classify_profile, operation_is_satisfied, plan_apply, plan_boot_rules,

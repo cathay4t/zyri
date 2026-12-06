@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use zyri::{
-    DhcpLease4, Error, ObservedLink,
+    DhcpLease4, Error, Interface,
     engine::{
         Dhcp4GenerationTracker, Dhcp4SessionIdentity, Dhcp4SessionSelection,
     },
@@ -31,7 +31,7 @@ pub(crate) struct Dhcp4JobRequest {
     pub identity: Dhcp4SessionIdentity,
     pub generation: u64,
     pub kind: Dhcp4JobKind,
-    pub link: ObservedLink,
+    pub link: Interface,
     pub previous: Option<DhcpLease4>,
     pub cleanup: Option<DhcpLease4>,
     pub restore: Option<DhcpLease4>,

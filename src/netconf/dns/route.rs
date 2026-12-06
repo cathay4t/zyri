@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use zyri::{Error, IpFamily, LinkId, ObservedSnapshot};
+use zyri::{Error, IpFamily, LinkId, NetworkState};
 
 /// Kernel-selected path to one upstream nameserver.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,7 +25,7 @@ pub trait DnsEnvironment: Send + Sync {
     fn resolve_interface(
         &self,
         profile: &str,
-        observed: Option<&ObservedSnapshot>,
+        observed: Option<&NetworkState>,
     ) -> Option<String>;
 
     /// Performs one kernel route lookup for the upstream.
@@ -34,6 +34,6 @@ pub trait DnsEnvironment: Send + Sync {
         address: std::net::IpAddr,
         interface: Option<&str>,
         mark: Option<u32>,
-        observed: Option<&ObservedSnapshot>,
+        observed: Option<&NetworkState>,
     ) -> Result<RoutePath, Error>;
 }

@@ -400,6 +400,21 @@ pub struct BaseInterface {
     pub ipv4: Option<Ipv4>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipv6: Option<Ipv6>,
+    /// Kernel ifindex for a running interface. Ignored by the YAML schema.
+    #[serde(skip)]
+    pub ifindex: u32,
+    /// Kernel link kind details used only while resolving a running link.
+    #[serde(skip)]
+    pub alternative_names: Vec<String>,
+    /// Kernel sysfs path used only while resolving a running link.
+    #[serde(skip)]
+    pub sysfs_path: Option<String>,
+    /// Whether the kernel currently reports carrier.
+    #[serde(skip)]
+    pub carrier: bool,
+    /// Controller interface name for a running port.
+    #[serde(skip)]
+    pub controller: Option<String>,
 }
 
 impl BaseInterface {

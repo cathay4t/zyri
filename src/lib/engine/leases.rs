@@ -5,24 +5,22 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
-use crate::{Error, ErrorCode, LinkId, NetworkNamespaceId, Retryability};
+use crate::{Error, ErrorCode, LinkId, Retryability};
 
 /// Resource identity guarded by an in-memory operation lease.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ResourceLeaseKey {
     /// One live link and every link-scoped resource below it.
     Link(LinkId),
-    /// Namespace-wide policy-routing rules.
-    NamespaceRules(NetworkNamespaceId),
+    /// Global policy-routing rules.
+    GlobalRules,
 }
 
 impl std::fmt::Display for ResourceLeaseKey {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Link(link) => write!(formatter, "link {link}"),
-            Self::NamespaceRules(namespace) => {
-                write!(formatter, "rules in network namespace {namespace}")
-            }
+            Self::GlobalRules => formatter.write_str("global rules"),
         }
     }
 }

@@ -7,10 +7,10 @@ use super::{
     RaDnsServer, RaMtu, RaPreference, RaPrefix, RaRouter, RaSearchDomain,
     RouterAdvertisementFacts,
 };
-use crate::{IpPrefix, LinkId, LinkIncarnation, NetworkNamespaceId};
+use crate::{IpPrefix, LinkId};
 
 fn link() -> LinkId {
-    LinkId::new(NetworkNamespaceId::new(1, 2), 3, LinkIncarnation::new(4))
+    LinkId::new(3)
 }
 
 fn prefix(value: &str, length: u8) -> IpPrefix {
@@ -154,7 +154,6 @@ fn dhcp6_lease_round_trips_and_rebinds() {
     assert_eq!(decoded, lease);
     assert!(!lease.needs_renewal_at(99_000));
     assert!(lease.needs_renewal_at(100_000));
-    let live =
-        LinkId::new(NetworkNamespaceId::new(1, 2), 9, LinkIncarnation::new(10));
+    let live = LinkId::new(9);
     assert_eq!(lease.with_link(live).link, live);
 }

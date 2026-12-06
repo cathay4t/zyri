@@ -9,25 +9,20 @@ use std::{
 };
 
 use rstest::rstest;
-use zyri::{IpPrefix, ObservedSnapshot};
+use zyri::{IpPrefix, NetworkState};
 use zyri_integ_tests::support::{NetworkNamespace, netns};
 use zyri_netconf::linux::{ObserverConfig, ObserverHandle};
 
 #[rstest]
-fn cached_snapshot_contains_current_namespace_state() {
+fn cached_state_contains_current_namespace_state() {
     let observer = ObserverHandle::start(ObserverConfig::default())
         .expect("start observed-state service");
-    let snapshot = observer.snapshot().expect("cached snapshot");
-    assert_ne!(snapshot.network_namespace.inode, 0);
-    assert!(has_link(&snapshot, "lo"));
-    assert_snapshot_consistency(&snapshot);
+    let state = observer.snapshot().expect("cached state");
+    assert!(has_link(&state, "lo"));
+    assert_state_consistency(&state);
 
-    let fresh = observer
-        .fresh(Duration::from_secs(3))
-        .expect("fresh snapshot");
-    assert!(fresh.generation >= snapshot.generation);
-    assert!(fresh.captured_at_unix_ms > 0);
-    assert_snapshot_consistency(&fresh);
+    let fresh = observer.fresh(Duration::from_secs(3)).expect("fresh state");
+    assert_state_consistency(&fresh);
 }
 
 #[rstest]
@@ -38,76 +33,51 @@ fn network_observer_tracks_cached_and_fresh_state(netns: NetworkNamespace) {
 
         let observer = ObserverHandle::start(ObserverConfig::default())
             .expect("start observed-state service");
-        let initial = observer.snapshot().expect("initial snapshot");
-        assert_ne!(initial.network_namespace.device, 0);
-        assert_ne!(initial.network_namespace.inode, 0);
+        let initial = observer.snapshot().expect("initial state");
         assert!(has_link(&initial, "lo"));
         assert!(has_link(&initial, "dummy0"));
-        assert_snapshot_consistency(&initial);
+        assert_state_consistency(&initial);
 
         run_ip(&["address", "add", "192.0.2.10/24", "dev", "dummy0"]);
         run_ip(&["route", "add", "198.51.100.0/24", "dev", "dummy0"]);
-        let changed = observer
-            .wait_for_change(initial.generation, Duration::from_secs(3))
-            .expect("wait for published generation");
-        assert!(changed.generation > initial.generation);
         let cached =
-            wait_for_snapshot(&observer, Duration::from_secs(3), |snapshot| {
-                has_address(snapshot, "192.0.2.10", 24)
-                    && snapshot.routes.iter().any(|route| {
-                        route.destination.is_some_and(|destination| {
-                            destination
-                                == IpPrefix::new(
-                                    IpAddr::V4(Ipv4Addr::new(198, 51, 100, 0)),
-                                    24,
-                                )
-                                .expect("valid prefix")
+            wait_for_state(&observer, Duration::from_secs(3), |state| {
+                has_address(state, "192.0.2.10", 24)
+                    && state
+                        .routes
+                        .running
+                        .as_deref()
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|route| {
+                            route.destination.as_deref()
+                                == Some("198.51.100.0/24")
                         })
-                    })
             });
-        assert!(cached.generation > initial.generation);
-        assert_snapshot_consistency(&cached);
+        assert_state_consistency(&cached);
 
         run_ip(&["address", "add", "192.0.2.20/32", "dev", "dummy0"]);
-        let fresh = observer
-            .fresh(Duration::from_secs(3))
-            .expect("fresh snapshot");
-        assert!(fresh.generation >= cached.generation);
+        let fresh =
+            observer.fresh(Duration::from_secs(3)).expect("fresh state");
         assert!(has_address(&fresh, "192.0.2.20", 32));
-        assert_snapshot_consistency(&fresh);
+        assert_state_consistency(&fresh);
 
         run_ip(&["address", "del", "192.0.2.20/32", "dev", "dummy0"]);
         let after_delete = observer
             .fresh(Duration::from_secs(3))
-            .expect("fresh snapshot after address deletion");
+            .expect("fresh state after address deletion");
         assert!(!has_address(&after_delete, "192.0.2.20", 32));
 
-        let previous = after_delete
-            .links
-            .iter()
-            .find(|link| link.name == "dummy0")
-            .expect("dummy0 before replacement")
-            .id;
         run_ip(&["link", "delete", "dummy0"]);
-        wait_for_snapshot(&observer, Duration::from_secs(3), |snapshot| {
-            !has_link(snapshot, "dummy0")
+        wait_for_state(&observer, Duration::from_secs(3), |state| {
+            !has_link(state, "dummy0")
         });
         run_ip(&["link", "add", "dummy0", "type", "dummy"]);
         let recreated =
-            wait_for_snapshot(&observer, Duration::from_secs(3), |snapshot| {
-                has_link(snapshot, "dummy0")
+            wait_for_state(&observer, Duration::from_secs(3), |state| {
+                has_link(state, "dummy0")
             });
-        let replacement = recreated
-            .links
-            .iter()
-            .find(|link| link.name == "dummy0")
-            .expect("replacement dummy0")
-            .id;
-        assert_ne!(previous.incarnation, replacement.incarnation);
-        if previous.ifindex == replacement.ifindex {
-            assert_ne!(previous, replacement);
-        }
-        assert_snapshot_consistency(&recreated);
+        assert_state_consistency(&recreated);
 
         let health = observer.health();
         assert!(health.source_events > 0);
@@ -136,60 +106,61 @@ fn assert_ip_success(status: ExitStatus, arguments: &[&str]) {
     assert!(status.success(), "ip {arguments:?} failed with {status}");
 }
 
-fn has_link(snapshot: &ObservedSnapshot, name: &str) -> bool {
-    snapshot.links.iter().any(|link| link.name == name)
+fn has_link(state: &NetworkState, name: &str) -> bool {
+    state.interface_by_name(name).is_some()
 }
 
-fn has_address(
-    snapshot: &ObservedSnapshot,
-    address: &str,
-    prefix_len: u8,
-) -> bool {
+fn has_address(state: &NetworkState, address: &str, prefix_len: u8) -> bool {
     let address = address.parse::<IpAddr>().expect("valid expected address");
-    snapshot.addresses.iter().any(|observed| {
-        observed.address == address && observed.prefix_len == prefix_len
+    state.interfaces.iter().any(|interface| {
+        interface
+            .base()
+            .ipv4
+            .as_ref()
+            .and_then(|ipv4| ipv4.addresses.as_deref())
+            .into_iter()
+            .flatten()
+            .chain(
+                interface
+                    .base()
+                    .ipv6
+                    .as_ref()
+                    .and_then(|ipv6| ipv6.addresses.as_deref())
+                    .into_iter()
+                    .flatten(),
+            )
+            .any(|item| item.ip == address && item.prefix_length == prefix_len)
     })
 }
 
-fn wait_for_snapshot(
+fn wait_for_state(
     observer: &ObserverHandle,
     timeout: Duration,
-    predicate: impl Fn(&ObservedSnapshot) -> bool,
-) -> ObservedSnapshot {
+    predicate: impl Fn(&NetworkState) -> bool,
+) -> NetworkState {
     let deadline = Instant::now() + timeout;
     loop {
-        let snapshot = observer.snapshot().expect("cached snapshot");
-        if predicate(&snapshot) {
-            return snapshot;
+        let state = observer.snapshot().expect("cached state");
+        if predicate(&state) {
+            return state;
         }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for observed snapshot condition"
+            "timed out waiting for observed-state condition"
         );
         thread::sleep(Duration::from_millis(20));
     }
 }
 
-fn assert_snapshot_consistency(snapshot: &ObservedSnapshot) {
-    let link_ids = snapshot
-        .links
+fn assert_state_consistency(state: &NetworkState) {
+    let link_ids = state
+        .interfaces
         .iter()
-        .map(|link| link.id)
+        .map(|interface| interface.link_id())
         .collect::<HashSet<_>>();
-    assert!(link_ids.len() == snapshot.links.len());
-    assert!(snapshot.links.iter().all(|link| {
-        link.id.network_namespace == snapshot.network_namespace
-    }));
-    assert!(snapshot.addresses.iter().all(|address| {
-        address.id.link == address.link && link_ids.contains(&address.link)
-    }));
-    assert!(snapshot.routes.iter().all(|route| {
-        route.id.network_namespace == snapshot.network_namespace
-            && route
-                .output_link
-                .is_none_or(|link| link_ids.contains(&link))
-    }));
-    assert!(snapshot.rules.iter().all(|rule| {
-        rule.id.network_namespace == snapshot.network_namespace
-    }));
+    assert_eq!(link_ids.len(), state.interfaces.len());
+    for interface in &state.interfaces {
+        assert!(!interface.name().is_empty());
+        assert_ne!(interface.base().ifindex, 0);
+    }
 }

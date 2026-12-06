@@ -5,12 +5,12 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use super::{ResolverFacts, ResolverSource};
 use crate::{
     Dhcp4Route, Dhcp6Address, DhcpLease4, DhcpLease6,
-    IPV6_RA_DEFAULT_ROUTE_METRIC, IpPrefix, LinkId, LinkIncarnation,
-    NetworkNamespaceId, RaDnsServer, RaSearchDomain, RouterAdvertisementFacts,
+    IPV6_RA_DEFAULT_ROUTE_METRIC, IpPrefix, LinkId, RaDnsServer,
+    RaSearchDomain, RouterAdvertisementFacts,
 };
 
 fn link() -> LinkId {
-    LinkId::new(NetworkNamespaceId::new(1, 2), 3, LinkIncarnation::new(4))
+    LinkId::new(3)
 }
 
 fn dhcp4() -> DhcpLease4 {

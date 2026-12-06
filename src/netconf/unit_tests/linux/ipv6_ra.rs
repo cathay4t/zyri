@@ -2,44 +2,26 @@
 
 use std::net::{IpAddr, Ipv6Addr};
 
-use zyri::{
-    LinkId, LinkIncarnation, LinkUdevState, NetworkNamespaceId, ObservedLink,
-    UdevState,
-};
+use zyri::{BaseInterface, EthernetInterface, Interface};
 
 use super::{
     OPTION_DNSSL, OPTION_MTU, OPTION_PREFIX_INFORMATION, OPTION_RDNSS,
     OPTION_ROUTE_INFORMATION, RaSolicitRequest, parse_advertisement,
 };
 
-fn link() -> ObservedLink {
-    ObservedLink {
-        id: LinkId::new(
-            NetworkNamespaceId::new(1, 2),
-            7,
-            LinkIncarnation::new(3),
-        ),
+fn link() -> Interface {
+    let base = BaseInterface {
         name: "eth0".to_owned(),
-        alternative_names: Vec::new(),
-        kind: Some("ethernet".to_owned()),
-        controller: None,
+        kernel_iface_name: "eth0".to_owned(),
+        state: zyri::InterfaceState::Up,
         mtu: Some(1500),
-        hardware_address: Some("02:00:00:00:00:07".to_owned()),
-        permanent_mac: Some("02:00:00:00:00:07".to_owned()),
-        sysfs_path: None,
-        admin_up: true,
+        mac_address: Some("02:00:00:00:00:07".to_owned()),
+        permanent_mac_address: Some("02:00:00:00:00:07".to_owned()),
+        ifindex: 7,
         carrier: true,
-        running: true,
-        oper_state: "UP".to_owned(),
-        udev: LinkUdevState {
-            state: UdevState::Ready,
-            identity: None,
-            initialized_usec: None,
-        },
-        wifi_phy: None,
-        address_network_key: None,
-        phy_authorized: true,
-    }
+        ..BaseInterface::default()
+    };
+    Interface::Ethernet(EthernetInterface { base })
 }
 
 fn advertisement(options: &[(u8, Vec<u8>)]) -> Vec<u8> {

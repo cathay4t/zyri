@@ -14,65 +14,28 @@ use super::{
     execute_plan_without_verify,
 };
 use crate::{
-    Error, ErrorCode, Interface, InterfaceKind, IpFamily, IpPrefix, LinkId,
-    LinkIncarnation, LinkSelector, LinkUdevState, NetworkNamespaceId,
-    NetworkState, ObservedAddress, ObservedLink, ObservedRoute,
-    ObservedSnapshot, Retryability, RouteId, StaticRoute, UdevState,
+    Error, ErrorCode, Interface, InterfaceKind, IpFamily, IpPrefix,
+    LinkSelector, NetworkRoute, NetworkState, Retryability, StaticRoute,
     engine::{
         leases::ResourceLeaseManager,
         planner::{NetworkOperation, plan_apply},
     },
-    tests::support::{interface, state},
+    tests::support::{interface, live_interface, running_state, state},
 };
 
-fn namespace() -> NetworkNamespaceId {
-    NetworkNamespaceId::new(11, 12)
+fn link(index: u32, name: &str) -> Interface {
+    let mut interface =
+        live_interface(index, name, InterfaceKind::Ethernet, true);
+    interface.base_mut().state = crate::InterfaceState::Down;
+    interface.base_mut().mac_address =
+        Some(format!("02:00:00:00:00:{index:02x}"));
+    interface.base_mut().permanent_mac_address =
+        Some(format!("02:00:00:00:00:{index:02x}"));
+    interface
 }
 
-fn link_id(index: u32) -> LinkId {
-    LinkId::new(namespace(), index, LinkIncarnation::new(u64::from(index)))
-}
-
-fn link(index: u32, name: &str) -> ObservedLink {
-    ObservedLink {
-        id: link_id(index),
-        name: name.to_owned(),
-        alternative_names: Vec::new(),
-        kind: Some("ethernet".to_owned()),
-        controller: None,
-        mtu: Some(1500),
-        hardware_address: Some(format!("02:00:00:00:00:{index:02x}")),
-        permanent_mac: Some(format!("02:00:00:00:00:{index:02x}")),
-        sysfs_path: None,
-        admin_up: false,
-        carrier: true,
-        running: false,
-        oper_state: "DOWN".to_owned(),
-        udev: LinkUdevState {
-            state: UdevState::Ready,
-            identity: None,
-            initialized_usec: None,
-        },
-        wifi_phy: None,
-        address_network_key: None,
-        phy_authorized: true,
-    }
-}
-
-fn initial_snapshot() -> ObservedSnapshot {
-    ObservedSnapshot {
-        generation: 1,
-        captured_at_unix_ms: 1,
-        network_namespace: namespace(),
-        links: vec![link(1, "eth0"), link(2, "eth1")],
-        addresses: Vec::new(),
-        routes: Vec::new(),
-        rules: Vec::new(),
-        wifi_phys: Vec::new(),
-        counts: Default::default(),
-        truncated: Vec::new(),
-        warnings: Vec::new(),
-    }
+fn initial_snapshot() -> NetworkState {
+    running_state(vec![link(1, "eth0"), link(2, "eth1")])
 }
 
 fn profile(index: u32) -> Interface {
@@ -113,7 +76,7 @@ fn desired(indices: &[u32]) -> NetworkState {
 }
 
 struct FakeAdapter {
-    snapshot: Mutex<ObservedSnapshot>,
+    snapshot: Mutex<NetworkState>,
     fail_at: Mutex<Option<usize>>,
     fail_always: AtomicBool,
     fail_after_apply: AtomicBool,
@@ -124,7 +87,7 @@ struct FakeAdapter {
 }
 
 impl FakeAdapter {
-    fn new(snapshot: ObservedSnapshot) -> Self {
+    fn new(snapshot: NetworkState) -> Self {
         Self {
             snapshot: Mutex::new(snapshot),
             fail_at: Mutex::new(None),
@@ -202,7 +165,7 @@ impl TransactionAdapter for FakeAdapter {
         Ok(())
     }
 
-    fn observe(&self, _deadline: Instant) -> Result<ObservedSnapshot, Error> {
+    fn observe(&self, _deadline: Instant) -> Result<NetworkState, Error> {
         Ok(self
             .snapshot
             .lock()
@@ -211,102 +174,133 @@ impl TransactionAdapter for FakeAdapter {
     }
 }
 
-fn apply_operation(
-    snapshot: &mut ObservedSnapshot,
-    operation: &NetworkOperation,
-) {
+fn apply_operation(snapshot: &mut NetworkState, operation: &NetworkOperation) {
     match operation {
         NetworkOperation::SetAdminState { link, up } => {
-            if let Some(item) =
-                snapshot.links.iter_mut().find(|item| item.id == *link)
+            if let Some(interface) = snapshot
+                .interfaces
+                .as_mut_slice()
+                .iter_mut()
+                .find(|interface| interface.link_id() == *link)
             {
-                item.admin_up = *up;
+                interface.base_mut().state = if *up {
+                    crate::InterfaceState::Up
+                } else {
+                    crate::InterfaceState::Down
+                };
             }
         }
         NetworkOperation::AddAddress(id) => {
-            if !snapshot.addresses.iter().any(|item| item.id == *id) {
-                snapshot.addresses.push(ObservedAddress {
-                    id: id.clone(),
-                    link: id.link,
-                    family: IpFamily::of(id.address),
-                    address: id.address,
-                    prefix_len: id.prefix_len,
-                    scope: "universe".to_owned(),
-                    flags: 0,
-                    label: None,
-                    preferred_lifetime_seconds: None,
-                    valid_lifetime_seconds: None,
+            let Some(interface) = snapshot
+                .interfaces
+                .as_mut_slice()
+                .iter_mut()
+                .find(|interface| interface.link_id() == id.link)
+            else {
+                return;
+            };
+            let base = interface.base_mut();
+            let family = IpFamily::of(id.address);
+            let addresses = match family {
+                IpFamily::Ipv4 => base
+                    .ipv4
+                    .get_or_insert_with(|| crate::Ipv4 {
+                        enabled: Some(true),
+                        ..crate::Ipv4::default()
+                    })
+                    .addresses
+                    .get_or_insert_with(Vec::new),
+                IpFamily::Ipv6 => base
+                    .ipv6
+                    .get_or_insert_with(|| crate::Ipv6 {
+                        enabled: Some(true),
+                        ..crate::Ipv6::default()
+                    })
+                    .addresses
+                    .get_or_insert_with(Vec::new),
+            };
+            if !addresses.iter().any(|address| {
+                address.ip == id.address
+                    && address.prefix_length == id.prefix_len
+            }) {
+                addresses.push(crate::IpAddrConfig {
+                    ip: id.address,
+                    prefix_length: id.prefix_len,
+                    valid_life_time: None,
+                    preferred_life_time: None,
                 });
             }
         }
         NetworkOperation::AddAddressWithLifetime(address) => {
-            let id = &address.id;
-            if let Some(item) =
-                snapshot.addresses.iter_mut().find(|item| item.id == *id)
-            {
-                item.preferred_lifetime_seconds =
-                    address.preferred_lifetime_seconds;
-                item.valid_lifetime_seconds = address.valid_lifetime_seconds;
-            } else {
-                snapshot.addresses.push(ObservedAddress {
-                    id: id.clone(),
-                    link: id.link,
-                    family: IpFamily::of(id.address),
-                    address: id.address,
-                    prefix_len: id.prefix_len,
-                    scope: "universe".to_owned(),
-                    flags: 0,
-                    label: None,
-                    preferred_lifetime_seconds: address
-                        .preferred_lifetime_seconds,
-                    valid_lifetime_seconds: address.valid_lifetime_seconds,
-                });
-            }
+            apply_operation(
+                snapshot,
+                &NetworkOperation::AddAddress(address.id.clone()),
+            );
         }
         NetworkOperation::RemoveAddress(id) => {
-            snapshot.addresses.retain(|item| item.id != *id);
-        }
-        NetworkOperation::AddRoute(route) => {
-            if !snapshot.routes.iter().any(|item| {
-                item.output_link == Some(route.link)
-                    && item.destination == route.destination
-                    && item.gateway == route.gateway
-                    && item.id.table == route.table
-            }) {
-                snapshot.routes.push(ObservedRoute {
-                    id: RouteId {
-                        network_namespace: namespace(),
-                        family: route.family,
-                        destination: route.destination,
-                        table: route.table,
-                        priority: route.metric,
-                    },
-                    destination: route.destination,
-                    gateway: route.gateway,
-                    source: route.preferred_source,
-                    output_link: Some(route.link),
-                    protocol: match route.protocol {
-                        crate::engine::planner::ManagedRouteProtocol::Static => {
-                            "static"
-                        }
-                        crate::engine::planner::ManagedRouteProtocol::Dhcp => "dhcp",
-                        crate::engine::planner::ManagedRouteProtocol::Ra => "ra",
-                    }
-                    .to_owned(),
-                    scope: "universe".to_owned(),
-                    kind: "unicast".to_owned(),
-                    flags: 0,
-                    lifetime_seconds: None,
+            let Some(interface) = snapshot
+                .interfaces
+                .as_mut_slice()
+                .iter_mut()
+                .find(|interface| interface.link_id() == id.link)
+            else {
+                return;
+            };
+            let base = interface.base_mut();
+            for addresses in [
+                base.ipv4.as_mut().and_then(|ipv4| ipv4.addresses.as_mut()),
+                base.ipv6.as_mut().and_then(|ipv6| ipv6.addresses.as_mut()),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                addresses.retain(|address| {
+                    address.ip != id.address
+                        || address.prefix_length != id.prefix_len
                 });
             }
         }
+        NetworkOperation::AddRoute(route) => {
+            snapshot.routes.running.get_or_insert_with(Vec::new).push(
+                NetworkRoute {
+                    state: None,
+                    destination: Some(route.destination.map_or_else(
+                        || match route.family {
+                            IpFamily::Ipv4 => "0.0.0.0/0".to_owned(),
+                            IpFamily::Ipv6 => "::/0".to_owned(),
+                        },
+                        |destination| destination.to_string(),
+                    )),
+                    next_hop_interface: Some(route.link_name.clone()),
+                    next_hop_address: route
+                        .gateway
+                        .map(|gateway| gateway.to_string()),
+                    metric: route.metric.map(i64::from),
+                    table_id: Some(route.table),
+                    route_type: None,
+                    source: route
+                        .preferred_source
+                        .map(|source| source.to_string()),
+                },
+            );
+        }
         NetworkOperation::RemoveRoute(route) => {
-            snapshot.routes.retain(|item| {
-                !(item.output_link == Some(route.link)
-                    && item.destination == route.destination
-                    && item.gateway == route.gateway
-                    && item.id.table == route.table)
-            });
+            if let Some(routes) = snapshot.routes.running.as_mut() {
+                routes.retain(|item| {
+                    item.next_hop_interface.as_deref()
+                        != Some(route.link_name.as_str())
+                        || item.destination
+                            != Some(route.destination.map_or_else(
+                                || match route.family {
+                                    IpFamily::Ipv4 => "0.0.0.0/0".to_owned(),
+                                    IpFamily::Ipv6 => "::/0".to_owned(),
+                                },
+                                |destination| destination.to_string(),
+                            ))
+                        || network_gateway(item) != route.gateway
+                        || item.table_id != Some(route.table)
+                });
+            }
         }
         NetworkOperation::SetMtu { .. }
         | NetworkOperation::SetMacAddress { .. }
@@ -317,6 +311,14 @@ fn apply_operation(
         | NetworkOperation::SetController { .. }
         | NetworkOperation::SetWireguard { .. } => {}
     }
+}
+
+fn network_gateway(route: &NetworkRoute) -> Option<std::net::IpAddr> {
+    route
+        .next_hop_address
+        .as_deref()
+        .and_then(|value| value.parse().ok())
+        .filter(|address: &std::net::IpAddr| !address.is_unspecified())
 }
 
 fn hooks() -> SimpleHooks {
@@ -438,9 +440,16 @@ fn failed_acknowledgement_rolls_back_the_observed_mutation() {
         .expect_err("operation acknowledgement must fail");
     assert_eq!(error.code(), ErrorCode::Io);
     let observed = adapter.observe(Instant::now()).expect("final state");
-    assert!(!observed.links[0].admin_up);
-    assert!(observed.addresses.is_empty());
-    assert!(observed.routes.is_empty());
+    assert!(
+        !observed
+            .interfaces
+            .get("eth0")
+            .expect("eth0")
+            .base()
+            .state
+            .is_up()
+    );
+    assert!(observed.routes.running.as_ref().is_none_or(Vec::is_empty));
     assert!(!leases.is_leased(plan.resources[0].lease));
 }
 

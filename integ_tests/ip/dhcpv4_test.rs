@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    fs,
     net::{IpAddr, Ipv4Addr},
-    os::unix::fs::MetadataExt,
     process::{Child, Command, ExitStatus},
     thread,
     time::{Duration, Instant},
@@ -11,8 +9,8 @@ use std::{
 
 use rstest::rstest;
 use zyri::{
-    Dhcp4Config, ErrorCode, LinkId, LinkIncarnation, LinkUdevState,
-    NetworkNamespaceId, ObservedLink, UdevState,
+    BaseInterface, Dhcp4Config, ErrorCode, EthernetInterface, Interface,
+    InterfaceState, LinkState,
 };
 use zyri_integ_tests::support::{NetworkNamespace, netns};
 use zyri_netconf::linux::{Dhcp4Client, Dhcp4ExchangeRequest};
@@ -212,34 +210,20 @@ fn start_dnsmasq() -> ChildGuard {
     ChildGuard::new(command.spawn().expect("start dnsmasq"))
 }
 
-fn observed_link() -> ObservedLink {
-    ObservedLink {
-        id: LinkId::new(
-            current_namespace(),
-            ifindex(CLIENT),
-            LinkIncarnation::new(1),
-        ),
+fn observed_link() -> Interface {
+    let base = BaseInterface {
         name: CLIENT.to_owned(),
-        alternative_names: Vec::new(),
-        kind: Some("ethernet".to_owned()),
-        controller: None,
+        kernel_iface_name: CLIENT.to_owned(),
+        state: InterfaceState::Up,
+        link_state: Some(LinkState::Up),
         mtu: Some(1500),
-        hardware_address: Some("02:00:00:00:08:01".to_owned()),
-        permanent_mac: Some("02:00:00:00:08:01".to_owned()),
-        sysfs_path: None,
-        admin_up: true,
+        mac_address: Some("02:00:00:00:08:01".to_owned()),
+        permanent_mac_address: Some("02:00:00:00:08:01".to_owned()),
+        ifindex: ifindex(CLIENT),
         carrier: true,
-        running: true,
-        oper_state: "UP".to_owned(),
-        udev: LinkUdevState {
-            state: UdevState::Ready,
-            identity: None,
-            initialized_usec: None,
-        },
-        wifi_phy: None,
-        address_network_key: None,
-        phy_authorized: true,
-    }
+        ..BaseInterface::default()
+    };
+    Interface::Ethernet(EthernetInterface { base })
 }
 
 fn run_ip(arguments: &[&str]) {
@@ -283,12 +267,6 @@ fn ifindex(name: &str) -> u32 {
         .trim()
         .parse()
         .expect("parse ifindex")
-}
-
-fn current_namespace() -> NetworkNamespaceId {
-    let metadata =
-        fs::metadata("/proc/self/ns/net").expect("network namespace");
-    NetworkNamespaceId::new(metadata.dev(), metadata.ino())
 }
 
 struct ChildGuard {

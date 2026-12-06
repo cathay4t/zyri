@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    fs,
     net::{IpAddr, Ipv4Addr},
-    os::unix::fs::MetadataExt,
     time::{Duration, Instant},
 };
 
 use zyri::{
-    AddressId, IpFamily, LinkId, LinkIncarnation, NetworkNamespaceId,
+    AddressId, IpFamily, LinkId,
     engine::{ManagedRule, NetworkOperation},
 };
 
@@ -18,7 +16,7 @@ use super::{
 };
 
 fn link() -> LinkId {
-    LinkId::new(NetworkNamespaceId::new(1, 1), 7, LinkIncarnation::new(1))
+    LinkId::new(7)
 }
 
 #[test]
@@ -37,6 +35,7 @@ fn address_deletion_message_has_index_address_and_prefix() {
 fn ipv4_default_route_message_has_gateway_table_and_metric() {
     let route = zyri::engine::ManagedRoute {
         link: link(),
+        link_name: "eth0".to_owned(),
         family: IpFamily::Ipv4,
         destination: None,
         gateway: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
@@ -64,6 +63,7 @@ fn ipv4_default_route_message_has_gateway_table_and_metric() {
 fn dhcp_route_message_uses_the_dhcp_kernel_protocol() {
     let route = zyri::engine::ManagedRoute {
         link: link(),
+        link_name: "eth0".to_owned(),
         family: IpFamily::Ipv4,
         destination: None,
         gateway: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
@@ -83,7 +83,6 @@ fn dhcp_route_message_uses_the_dhcp_kernel_protocol() {
 #[test]
 fn rule_message_contains_firewall_mask() {
     let rule = ManagedRule {
-        network_namespace: NetworkNamespaceId::new(1, 1),
         family: IpFamily::Ipv4,
         priority: Some(1000),
         table: 100,
@@ -105,12 +104,7 @@ fn rule_message_contains_firewall_mask() {
 
 #[test]
 fn expired_deadline_fails_before_opening_netlink() {
-    let metadata = fs::metadata("/proc/self/ns/net").expect("namespace");
-    let current_link = LinkId::new(
-        NetworkNamespaceId::new(metadata.dev(), metadata.ino()),
-        7,
-        LinkIncarnation::new(1),
-    );
+    let current_link = LinkId::new(7);
     let error = NetworkExecutor::new()
         .execute(
             &NetworkOperation::SetAdminState {

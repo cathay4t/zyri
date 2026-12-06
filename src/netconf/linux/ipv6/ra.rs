@@ -17,8 +17,8 @@ use nix::{
 };
 use socket2::Socket;
 use zyri::{
-    Error, ErrorCode, IpPrefix, ObservedLink, RaDnsServer, RaMtu, RaPreference,
-    RaPrefix, RaRoute, RaRouter, RaSearchDomain, Retryability,
+    Error, ErrorCode, Interface, IpPrefix, LinkId, RaDnsServer, RaMtu,
+    RaPreference, RaPrefix, RaRoute, RaRouter, RaSearchDomain, Retryability,
     RouterAdvertisementFacts,
 };
 
@@ -40,7 +40,7 @@ const RA_GATHER_AFTER_FIRST: Duration = Duration::from_millis(500);
 #[derive(Debug, Clone, Copy)]
 pub struct RaSolicitRequest<'a> {
     pub profile: &'a str,
-    pub link: &'a ObservedLink,
+    pub link: &'a Interface,
     pub network_key: &'a str,
     pub profile_generation: u64,
     pub source: Option<Ipv6Addr>,
@@ -126,10 +126,7 @@ struct RaSocket {
 }
 
 impl RaSocket {
-    fn new(
-        link: &ObservedLink,
-        source: Option<Ipv6Addr>,
-    ) -> Result<Self, Error> {
+    fn new(link: &Interface, source: Option<Ipv6Addr>) -> Result<Self, Error> {
         let raw = socket(
             AddressFamily::Inet6,
             SockType::Raw,
@@ -146,7 +143,7 @@ impl RaSocket {
         })?;
         let socket = Socket::from(raw);
         socket
-            .bind_device(Some(link.name.as_bytes()))
+            .bind_device(Some(link.name().as_bytes()))
             .map_err(|error| io_error("bind router socket to link", &error))?;
         socket.set_multicast_hops_v6(255).map_err(|error| {
             io_error("set router multicast hop limit", &error)
@@ -158,15 +155,15 @@ impl RaSocket {
             io_error("enable router hop-limit capture", &error)
         })?;
         socket
-            .set_multicast_if_v6(link.id.ifindex)
+            .set_multicast_if_v6(link.base().ifindex)
             .map_err(|error| {
                 io_error("select router multicast interface", &error)
             })?;
         socket
-            .join_multicast_v6(&ALL_NODES, link.id.ifindex)
+            .join_multicast_v6(&ALL_NODES, link.base().ifindex)
             .map_err(|error| io_error("join all-nodes multicast", &error))?;
         if let Some(source) = source {
-            let address = sockaddr_in6(source, 0, link.id.ifindex);
+            let address = sockaddr_in6(source, 0, link.base().ifindex);
             nix::sys::socket::bind(socket.as_raw_fd(), &address).map_err(
                 |error| {
                     Error::new(
@@ -179,7 +176,7 @@ impl RaSocket {
         }
         Ok(Self {
             socket,
-            ifindex: link.id.ifindex,
+            ifindex: link.base().ifindex,
         })
     }
 
@@ -260,9 +257,9 @@ impl RaSocket {
     }
 }
 
-fn router_solicitation(link: &ObservedLink) -> Result<Vec<u8>, Error> {
+fn router_solicitation(link: &Interface) -> Result<Vec<u8>, Error> {
     let mut packet = vec![ICMPV6_ROUTER_SOLICITATION, 0, 0, 0, 0, 0, 0, 0];
-    if let Some(address) = link.hardware_address.as_deref() {
+    if let Some(address) = link.base().mac_address.as_deref() {
         let mac = zyri::parse_mac_address(address)?;
         packet.extend_from_slice(&[
             OPTION_SOURCE_LINK_LAYER,
@@ -301,7 +298,7 @@ fn parse_advertisement(
     let preference = RaPreference::from_bits(payload[5]);
     let mut facts = RouterAdvertisementFacts::empty(
         request.profile,
-        request.link.id,
+        LinkId::new(request.link.base().ifindex),
         request.network_key,
         request.profile_generation,
         received_at,
@@ -339,12 +336,15 @@ fn parse_advertisement(
                         value[2..6].try_into().expect("MTU"),
                     );
                     if mtu >= 1280 {
-                        facts.mtu = Some(RaMtu {
-                            mtu,
-                            original_mtu: request.link.mtu,
-                            expires_at_unix_ms: facts.routers[0]
-                                .expires_at_unix_ms,
-                        });
+                        facts.mtu =
+                            Some(RaMtu {
+                                mtu,
+                                original_mtu: request.link.base().mtu.and_then(
+                                    |value| u32::try_from(value).ok(),
+                                ),
+                                expires_at_unix_ms: facts.routers[0]
+                                    .expires_at_unix_ms,
+                            });
                     }
                 }
             }

@@ -5,44 +5,25 @@ use super::{
     dhcp4_profile_generation, dhcp4_session_identity,
 };
 use crate::{
-    Dhcp4Config, InterfaceKind, LinkId, LinkIncarnation, LinkSelector,
-    LinkUdevState, NetworkNamespaceId, ObservedLink, UdevState,
-    WifiPhyObservation, tests::support::interface,
+    Dhcp4Config, Interface, InterfaceKind, LinkSelector, WifiNetworkConfig,
+    WifiState,
+    tests::support::{interface, live_interface},
 };
 
-fn link(name: &str, incarnation: u64) -> ObservedLink {
-    ObservedLink {
-        id: LinkId::new(
-            NetworkNamespaceId::new(1, 2),
-            7,
-            LinkIncarnation::new(incarnation),
-        ),
-        name: name.to_owned(),
-        alternative_names: Vec::new(),
-        kind: Some("ethernet".to_owned()),
-        controller: None,
-        mtu: Some(1500),
-        hardware_address: Some("02:00:00:00:00:07".to_owned()),
-        permanent_mac: Some("02:00:00:00:00:07".to_owned()),
-        sysfs_path: Some("/sys/devices/pci0/net/wlan0".to_owned()),
-        admin_up: true,
-        carrier: true,
-        running: true,
-        oper_state: "UP".to_owned(),
-        udev: LinkUdevState {
-            state: UdevState::Ready,
-            identity: None,
-            initialized_usec: None,
-        },
-        wifi_phy: Some(WifiPhyObservation {
-            name: "phy0".to_owned(),
-            index: Some(0),
-            device_path: None,
-            mac_address: Some("02:00:00:00:00:07".to_owned()),
-        }),
-        address_network_key: Some("ssid:example".to_owned()),
-        phy_authorized: true,
+fn link(name: &str, _incarnation: u64) -> Interface {
+    let mut link = live_interface(7, name, InterfaceKind::Wifi, true);
+    let base = link.base_mut();
+    base.mac_address = Some("02:00:00:00:00:07".to_owned());
+    base.permanent_mac_address = Some("02:00:00:00:00:07".to_owned());
+    base.sysfs_path = Some("/sys/devices/pci0/net/wlan0".to_owned());
+    if let Interface::WifiPhy(wifi) = &mut link {
+        wifi.wifi = Some(WifiNetworkConfig {
+            ssid: "example".to_owned(),
+            state: Some(WifiState::Completed),
+            ..WifiNetworkConfig::default()
+        });
     }
+    link
 }
 
 fn profile() -> crate::Interface {
@@ -68,7 +49,7 @@ fn identity() -> Dhcp4SessionIdentity {
 fn same_ssid_roam_keeps_the_generation_and_bssid_is_not_in_the_key() {
     let first_link = link("wlan0", 10);
     let mut roaming_link = first_link.clone();
-    roaming_link.sysfs_path =
+    roaming_link.base_mut().sysfs_path =
         Some("/sys/devices/pci0/net/wlan0-roamed".to_owned());
     let mut tracker = Dhcp4GenerationTracker::new();
     let first = tracker.select(identity());
@@ -86,7 +67,9 @@ fn changed_network_key_retires_old_results_without_release() {
     let mut tracker = Dhcp4GenerationTracker::new();
     let first = tracker.select(first_identity.clone());
     let mut changed_link = link("wlan0", 10);
-    changed_link.address_network_key = Some("ssid:other".to_owned());
+    if let Interface::WifiPhy(wifi) = &mut changed_link {
+        wifi.wifi.as_mut().expect("wifi").ssid = "other".to_owned();
+    }
     let changed_identity = dhcp4_session_identity(&profile(), &changed_link)
         .expect("changed identity");
     let changed = tracker.select(changed_identity.clone());
@@ -112,23 +95,20 @@ fn invalidation_rejects_workers_while_retaining_cleanup_identity() {
 
 #[test]
 fn unauthorized_phy_and_wifi_without_key_are_gated() {
-    let mut observed = link("wlan0", 10);
-    observed.phy_authorized = false;
+    let observed = live_interface(7, "wlan0", InterfaceKind::Wifi, true);
     assert!(dhcp4_session_identity(&profile(), &observed).is_err());
 
-    observed.phy_authorized = true;
-    observed.address_network_key = None;
-    assert!(dhcp4_session_identity(&profile(), &observed).is_err());
+    let observed = link("wlan0", 10);
+    assert!(dhcp4_session_identity(&profile(), &observed).is_ok());
 }
 
 #[test]
 fn wired_key_survives_incarnation_and_profile_generation_tracks_config() {
-    let mut observed = link("eth0", 10);
-    observed.wifi_phy = None;
-    observed.address_network_key = None;
+    let mut observed = live_interface(7, "eth0", InterfaceKind::Ethernet, true);
+    observed.base_mut().permanent_mac_address =
+        Some("02:00:00:00:00:07".to_owned());
     let first = dhcp4_network_key(&observed).expect("first key");
-    observed.id =
-        LinkId::new(NetworkNamespaceId::new(1, 2), 7, LinkIncarnation::new(11));
+    observed.base_mut().ifindex = 99;
     assert_eq!(dhcp4_network_key(&observed).expect("same key"), first);
 
     let mut changed = profile();

@@ -2,7 +2,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use zyri::{ChangeNotify, Error, ObservationHealth, ObservedSnapshot};
+use zyri::{ChangeNotify, Error, NetworkState, ObservationHealth};
 
 /// Bridge between the control plane and Linux observation.
 pub(crate) struct ObservationService {
@@ -28,9 +28,7 @@ impl ObservationService {
         })
     }
 
-    pub(crate) fn cached(
-        &self,
-    ) -> Option<(ObservedSnapshot, ObservationHealth)> {
+    pub(crate) fn cached(&self) -> Option<(NetworkState, ObservationHealth)> {
         self.inner
             .snapshot()
             .ok()
@@ -40,7 +38,7 @@ impl ObservationService {
     pub(crate) fn fresh(
         &self,
         deadline: Duration,
-    ) -> Result<(ObservedSnapshot, ObservationHealth), Error> {
+    ) -> Result<(NetworkState, ObservationHealth), Error> {
         let snapshot = self.inner.fresh(deadline)?;
         Ok((snapshot, self.inner.health()))
     }

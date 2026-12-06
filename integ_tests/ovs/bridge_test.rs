@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{
-    os::unix::fs::MetadataExt, process::Command, thread, time::Duration,
-};
+use std::{process::Command, thread, time::Duration};
 
 use rstest::rstest;
 use zyri::{
-    InterfaceKind, NetworkNamespaceId, OvsPort, VirtualLinkConfig,
-    engine::ManagedVirtualLink,
+    InterfaceKind, OvsPort, VirtualLinkConfig, engine::ManagedVirtualLink,
 };
 use zyri_integ_tests::support::{Root, root};
 use zyri_netconf::ovs::OvsClient;
@@ -29,7 +26,6 @@ fn ovs_bridge_and_port_lifecycle(root: Root) {
         ))
         .expect("connect OVSDB");
         let link = ManagedVirtualLink {
-            network_namespace: NetworkNamespaceId::new(0, 0),
             profile: bridge.clone(),
             name: bridge.clone(),
             kind: InterfaceKind::OvsBridge,
@@ -66,9 +62,4 @@ fn ovs_bridge_and_port_lifecycle(root: Root) {
         let _ = Command::new("ip").args(["link", "del", &port]).status();
         thread::sleep(Duration::from_millis(20));
     });
-}
-
-fn _namespace() -> NetworkNamespaceId {
-    let metadata = std::fs::metadata("/proc/self/ns/net").expect("ns");
-    NetworkNamespaceId::new(metadata.dev(), metadata.ino())
 }

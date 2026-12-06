@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use zyri::{
-    DhcpLease6, Error, ObservedLink, RouterAdvertisementFacts,
+    DhcpLease6, Error, Interface, RouterAdvertisementFacts,
     engine::{
         Dhcp6GenerationTracker, Ipv6KernelState, Ipv6SessionIdentity,
         Ipv6SessionSelection, RaGenerationTracker,
@@ -43,7 +43,7 @@ pub(crate) struct Ipv6JobRequest {
     pub identity: Ipv6SessionIdentity,
     pub generation: u64,
     pub kind: Ipv6JobKind,
-    pub link: ObservedLink,
+    pub link: Interface,
     pub facts: Option<RouterAdvertisementFacts>,
     pub previous_kernel: Option<Ipv6KernelState>,
     pub previous_lease: Option<DhcpLease6>,

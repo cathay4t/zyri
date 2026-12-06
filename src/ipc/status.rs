@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use zyri::{
     ContractVersion, DhcpLease4, DhcpLease6, DnsCacheStatus, Error, LinkId,
-    ObservationHealth, ObservedSnapshot, ResolverFacts, ResolverStatus,
+    NetworkState, ObservationHealth, ResolverFacts, ResolverStatus,
     RouterAdvertisementFacts, WifiLinkState, WifiObserved, WifiRfkillState,
 };
 
@@ -311,7 +311,7 @@ pub struct Status {
     pub resolver: ResolverFacts,
     pub resolver_file: ResolverStatus,
     pub dns_cache: DnsCacheStatus,
-    pub observed: Option<ObservedSnapshot>,
+    pub observed: Option<NetworkState>,
     pub observation: Option<ObservationHealth>,
 }
 

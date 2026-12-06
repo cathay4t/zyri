@@ -3,14 +3,10 @@
 use std::sync::{Arc, Barrier};
 
 use super::{ResourceLeaseKey, ResourceLeaseManager};
-use crate::{ErrorCode, LinkId, LinkIncarnation, NetworkNamespaceId};
+use crate::{ErrorCode, LinkId};
 
 fn link(index: u32) -> ResourceLeaseKey {
-    ResourceLeaseKey::Link(LinkId::new(
-        NetworkNamespaceId::new(1, 2),
-        index,
-        LinkIncarnation::new(u64::from(index)),
-    ))
+    ResourceLeaseKey::Link(LinkId::new(index))
 }
 
 #[test]

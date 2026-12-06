@@ -14,7 +14,7 @@ use std::{
 
 use zyri::{
     DnsCacheDesired, DnsGroupDesired, DnsUpstreamDesired, Error, IpFamily,
-    ObservedSnapshot, RoutePathStatus,
+    NetworkState, RoutePathStatus,
 };
 
 use super::{
@@ -178,7 +178,7 @@ impl DnsEnvironment for FakeEnvironment {
     fn resolve_interface(
         &self,
         _profile: &str,
-        _observed: Option<&ObservedSnapshot>,
+        _observed: Option<&NetworkState>,
     ) -> Option<String> {
         self.interface.lock().expect("interface").clone()
     }
@@ -188,7 +188,7 @@ impl DnsEnvironment for FakeEnvironment {
         address: IpAddr,
         _interface: Option<&str>,
         _mark: Option<u32>,
-        _observed: Option<&ObservedSnapshot>,
+        _observed: Option<&NetworkState>,
     ) -> Result<RoutePath, Error> {
         Ok(self
             .paths

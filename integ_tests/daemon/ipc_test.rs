@@ -124,9 +124,8 @@ fn client_commands_and_non_root_redaction_work(test_directory: TestDirectory) {
     };
     assert!(!status.access.privileged);
     assert_eq!(status.secret_material.serialized(), "[redacted]");
-    let observed = status.observed.expect("cached observed snapshot");
-    assert!(!observed.links.is_empty());
-    assert_ne!(observed.network_namespace.inode, 0);
+    let observed = status.observed.expect("cached network state");
+    assert!(!observed.interfaces.is_empty());
     assert!(
         status
             .observation
@@ -147,8 +146,11 @@ fn client_commands_and_non_root_redaction_work(test_directory: TestDirectory) {
         panic!("unexpected fresh status payload");
     };
     assert!(
-        fresh.observed.expect("fresh observed snapshot").generation
-            >= observed.generation
+        !fresh
+            .observed
+            .expect("fresh network state")
+            .interfaces
+            .is_empty()
     );
 
     let secret_error = client

@@ -4,16 +4,118 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::{
     AddressId, Dhcp4Route, DhcpLease4, Error, ErrorCode, ErrorContext,
-    Interface, InterfaceKind, IpFamily, IpPrefix, LinkId, NetworkNamespaceId,
-    NetworkRoutes, NetworkState, ObservedLink, ObservedRoute, ObservedRule,
-    ObservedSnapshot, Retryability, StaticRoute, StaticRule, UdevState,
-    VirtualLinkConfig, dhcp4_route_table, engine::leases::ResourceLeaseKey,
+    Interface, InterfaceKind, InterfaceType, IpFamily, IpPrefix, LinkId,
+    NetworkRoute, NetworkRouteRule, NetworkRoutes, NetworkState, Retryability,
+    StaticRoute, StaticRule, VirtualLinkConfig, dhcp4_route_table,
+    engine::leases::ResourceLeaseKey,
 };
+
+/// Borrowed planner view of one running interface.
+#[derive(Clone, Copy)]
+pub struct LiveLink<'a> {
+    pub interface: &'a Interface,
+    pub id: LinkId,
+    pub name: &'a str,
+    pub kind: Option<&'a str>,
+    pub admin_up: bool,
+    pub carrier: bool,
+    pub mtu: Option<u32>,
+    pub wifi_phy: bool,
+}
+
+impl<'a> LiveLink<'a> {
+    fn new(interface: &'a Interface) -> Self {
+        let base = interface.base();
+        Self {
+            interface,
+            id: LinkId::new(base.ifindex),
+            name: interface.name(),
+            kind: Some(interface.iface_type().as_str()),
+            admin_up: base.state.is_up(),
+            carrier: base.carrier,
+            mtu: base.mtu.and_then(|value| u32::try_from(value).ok()),
+            wifi_phy: interface.iface_type() == InterfaceType::WifiPhy,
+        }
+    }
+
+    fn is_l3_authorized(&self) -> bool {
+        self.wifi_phy
+            && self
+                .interface
+                .wifi()
+                .and_then(|wifi| wifi.state)
+                .is_some_and(|state| state == crate::WifiState::Completed)
+    }
+}
+
+pub(crate) fn live_links(
+    observed: &NetworkState,
+) -> impl Iterator<Item = LiveLink<'_>> {
+    observed.interfaces.iter().map(LiveLink::new)
+}
+
+fn running_routes(observed: &NetworkState) -> &[NetworkRoute] {
+    observed.routes.running.as_deref().unwrap_or_default()
+}
+
+fn running_rules(observed: &NetworkState) -> &[NetworkRouteRule] {
+    observed
+        .route_rules
+        .as_ref()
+        .and_then(|rules| rules.running.as_deref())
+        .unwrap_or_default()
+}
+
+fn link_by_id(observed: &NetworkState, id: LinkId) -> Option<LiveLink<'_>> {
+    live_links(observed).find(|link| link.id == id)
+}
+
+fn link_by_name<'a>(
+    observed: &'a NetworkState,
+    name: &str,
+) -> Option<LiveLink<'a>> {
+    live_links(observed).find(|link| link.name == name)
+}
+
+fn network_family(family: IpFamily) -> crate::NetworkAddressFamily {
+    match family {
+        IpFamily::Ipv4 => crate::NetworkAddressFamily::Ipv4,
+        IpFamily::Ipv6 => crate::NetworkAddressFamily::Ipv6,
+    }
+}
+
+fn parse_prefix(value: &str) -> Option<IpPrefix> {
+    let (address, prefix_len) = value.split_once('/')?;
+    IpPrefix::new(address.parse().ok()?, prefix_len.parse().ok()?).ok()
+}
+
+pub(crate) fn route_destination_matches(
+    expected: Option<IpPrefix>,
+    observed: Option<&str>,
+    _family: IpFamily,
+) -> bool {
+    let parsed = observed.and_then(parse_prefix);
+    match expected {
+        None => parsed.is_some_and(|prefix| {
+            prefix.prefix_len == 0 && prefix.address.is_unspecified()
+        }),
+        Some(expected) => parsed == Some(expected),
+    }
+}
+
+fn route_gateway(route: &NetworkRoute) -> Option<std::net::IpAddr> {
+    route
+        .next_hop_address
+        .as_deref()
+        .and_then(|value| value.parse().ok())
+        .filter(|address: &std::net::IpAddr| !address.is_unspecified())
+}
 
 /// A static route resolved to one live link incarnation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagedRoute {
     pub link: LinkId,
+    pub link_name: String,
     pub family: IpFamily,
     pub destination: Option<IpPrefix>,
     pub gateway: Option<std::net::IpAddr>,
@@ -33,32 +135,18 @@ pub enum ManagedRouteProtocol {
     Ra,
 }
 
-impl ManagedRouteProtocol {
-    const fn observation_name(self) -> &'static str {
-        match self {
-            Self::Static => "static",
-            Self::Dhcp => "dhcp",
-            Self::Ra => "ra",
-        }
-    }
-
-    fn observed_protocol_matches(self, observation_name: &str) -> bool {
-        // Kernel boot routes are treated as static routes by the public
-        // schema, so an identical running boot route already satisfies a
-        // desired static route.
-        observation_name == self.observation_name()
-            || (self == Self::Static && observation_name == "boot")
-    }
-}
+impl ManagedRouteProtocol {}
 
 impl ManagedRoute {
     fn from_config(
         profile: &Interface,
         link: LinkId,
+        link_name: &str,
         route: &StaticRoute,
     ) -> Result<Self, Error> {
         Ok(Self {
             link,
+            link_name: link_name.to_owned(),
             family: StaticRoute::family(route).map_err(|_| {
                 invalid(format!(
                     "route on profile {:?} does not identify one address \
@@ -78,12 +166,14 @@ impl ManagedRoute {
 
     fn from_observation(
         link: LinkId,
+        link_name: &str,
         family: IpFamily,
         route: &StaticRoute,
-        observed: &ObservedRoute,
+        observed: &NetworkRoute,
     ) -> Self {
         Self {
             link,
+            link_name: link_name.to_owned(),
             family,
             destination: route.destination,
             gateway: route.gateway,
@@ -96,38 +186,53 @@ impl ManagedRoute {
         .with_observed_facts(observed)
     }
 
-    fn with_observed_facts(mut self, observed: &ObservedRoute) -> Self {
+    fn with_observed_facts(mut self, observed: &NetworkRoute) -> Self {
         if self.destination.is_none() {
-            self.destination = observed.destination;
+            self.destination =
+                observed.destination.as_deref().and_then(parse_prefix);
         }
         if self.gateway.is_none() {
-            self.gateway = observed.gateway;
+            self.gateway = route_gateway(observed);
         }
         if self.preferred_source.is_none() {
-            self.preferred_source = observed.source;
+            self.preferred_source = observed
+                .source
+                .as_deref()
+                .and_then(|value| value.parse().ok());
         }
         self
     }
 
-    pub(crate) fn matches(&self, observed: &ObservedRoute) -> bool {
-        observed.id.family == self.family
-            && observed.output_link == Some(self.link)
-            && observed.destination == self.destination
-            && observed.gateway == self.gateway
-            && observed.source == self.preferred_source
-            && observed.id.table == self.table
-            && observed.id.priority == self.metric
-            && observed.kind == "unicast"
-            && self
-                .protocol
-                .observed_protocol_matches(observed.protocol.as_str())
+    pub(crate) fn matches(&self, observed: &NetworkRoute) -> bool {
+        let destination =
+            observed.destination.as_deref().and_then(parse_prefix);
+        let family = destination
+            .map(IpPrefix::family)
+            .or_else(|| route_gateway(observed).map(IpFamily::of))
+            .unwrap_or(self.family);
+        family == self.family
+            && observed.next_hop_interface.as_deref()
+                == Some(self.link_name.as_str())
+            && route_destination_matches(
+                self.destination,
+                observed.destination.as_deref(),
+                self.family,
+            )
+            && route_gateway(observed) == self.gateway
+            && observed
+                .source
+                .as_deref()
+                .and_then(|value| value.parse().ok())
+                == self.preferred_source
+            && observed.table_id == Some(self.table)
+            && observed.metric == self.metric.map(i64::from)
+            && observed.route_type.is_none()
     }
 }
 
 /// A policy routing rule resolved to the current namespace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagedRule {
-    pub network_namespace: NetworkNamespaceId,
     pub family: IpFamily,
     pub priority: Option<u32>,
     pub table: u32,
@@ -140,12 +245,8 @@ pub struct ManagedRule {
 }
 
 impl ManagedRule {
-    fn from_config(
-        network_namespace: NetworkNamespaceId,
-        rule: &StaticRule,
-    ) -> Self {
+    fn from_config(rule: &StaticRule) -> Self {
         Self {
-            network_namespace,
             family: rule.family,
             priority: rule.priority,
             table: rule.table,
@@ -158,18 +259,16 @@ impl ManagedRule {
         }
     }
 
-    fn matches(&self, observed: &ObservedRule) -> bool {
-        observed.id.network_namespace == self.network_namespace
-            && observed.id.family == self.family
-            && observed.id.priority == self.priority
-            && observed.id.table == self.table
-            && observed.source == self.source
-            && observed.destination == self.destination
-            && observed.iifname == self.iifname
-            && observed.oifname == self.oifname
+    fn matches(&self, observed: &NetworkRouteRule) -> bool {
+        observed.family == Some(network_family(self.family))
+            && observed.priority == self.priority.map(i64::from)
+            && observed.table_id == Some(self.table)
+            && observed.source == self.source.map(|value| value.to_string())
+            && observed.destination
+                == self.destination.map(|value| value.to_string())
+            && observed.iif == self.iifname
             && observed.fwmark == self.fwmark
             && observed.fwmask == self.fwmask
-            && observed.action == "to_table"
     }
 }
 
@@ -186,7 +285,6 @@ pub struct ManagedAddress {
 /// One virtual link resolved to its namespace and kernel name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagedVirtualLink {
-    pub network_namespace: NetworkNamespaceId,
     pub profile: String,
     pub name: String,
     pub kind: InterfaceKind,
@@ -270,8 +368,8 @@ impl NetworkOperation {
                 )
             }
             Self::AddRule(rule) | Self::RemoveRule(rule) => format!(
-                "{} family {:?} priority {:?} table {}",
-                rule.network_namespace, rule.family, rule.priority, rule.table
+                "family {:?} priority {:?} table {}",
+                rule.family, rule.priority, rule.table
             ),
             Self::CreateVirtualLink(link) | Self::DeleteVirtualLink(link) => {
                 format!("virtual link {}/{}", link.profile, link.name)
@@ -404,7 +502,7 @@ impl Plan {
 pub fn plan_apply(
     desired: &NetworkState,
     previous: Option<&NetworkState>,
-    observed: &ObservedSnapshot,
+    observed: &NetworkState,
 ) -> Result<Plan, Error> {
     desired.validate()?;
     if let Some(previous) = previous {
@@ -522,7 +620,7 @@ pub fn plan_apply(
 pub fn plan_carrier_activation(
     desired: &NetworkState,
     previous: Option<&NetworkState>,
-    observed: &ObservedSnapshot,
+    observed: &NetworkState,
     link: LinkId,
 ) -> Result<Option<Plan>, Error> {
     desired.validate()?;
@@ -581,7 +679,7 @@ pub fn plan_carrier_activation(
 /// cannot prevent unrelated profiles from being restored.
 pub fn plan_profile_restore(
     desired: &NetworkState,
-    observed: &ObservedSnapshot,
+    observed: &NetworkState,
     profile_id: &str,
 ) -> Result<Plan, Error> {
     desired.validate()?;
@@ -617,7 +715,7 @@ pub fn plan_profile_restore(
 /// resource.
 pub fn plan_boot_rules(
     desired: &NetworkState,
-    observed: &ObservedSnapshot,
+    observed: &NetworkState,
     active_profiles: &BTreeSet<String>,
 ) -> Result<Plan, Error> {
     desired.validate()?;
@@ -639,7 +737,7 @@ pub fn plan_boot_rules(
 /// Plans global routing rules that are independent of any link readiness.
 pub fn plan_global_rules(
     desired: &NetworkState,
-    observed: &ObservedSnapshot,
+    observed: &NetworkState,
 ) -> Result<Plan, Error> {
     desired.validate()?;
     let mut groups = BTreeMap::new();
@@ -665,7 +763,7 @@ pub fn plan_dhcp4_lease(
     profile: &Interface,
     previous: Option<&DhcpLease4>,
     next: Option<&DhcpLease4>,
-    observed: &ObservedSnapshot,
+    observed: &NetworkState,
 ) -> Result<Plan, Error> {
     if profile.dhcp4().is_none() && next.is_some() {
         return Err(invalid(format!(
@@ -702,6 +800,8 @@ pub fn plan_dhcp4_lease(
     let lease_key = ResourceLeaseKey::Link(link);
     let mut group =
         ResourcePlan::new(lease_key, Some(profile.profile_id().to_owned()));
+    let link_name = link_by_id(observed, link)
+        .map_or_else(String::new, |link| link.name.to_owned());
     let old_address = previous.map(|lease| AddressId {
         link,
         address: lease.address.address,
@@ -714,8 +814,12 @@ pub fn plan_dhcp4_lease(
     });
     let address_changes = old_address != new_address;
 
-    let old_routes = previous.map(dhcp4_managed_routes).unwrap_or_default();
-    let new_routes = next.map(dhcp4_managed_routes).unwrap_or_default();
+    let old_routes = previous
+        .map(|lease| dhcp4_managed_routes(lease, &link_name))
+        .unwrap_or_default();
+    let new_routes = next
+        .map(|lease| dhcp4_managed_routes(lease, &link_name))
+        .unwrap_or_default();
     for (old, managed) in &old_routes {
         if next.zip(previous).is_some_and(|(next, previous)| {
             next.address == previous.address
@@ -723,8 +827,9 @@ pub fn plan_dhcp4_lease(
         }) {
             continue;
         }
-        let present =
-            observed.routes.iter().any(|route| managed.matches(route));
+        let present = running_routes(observed)
+            .iter()
+            .any(|route| managed.matches(route));
         if present {
             group.operations.push(PlannedOperation::new(
                 NetworkOperation::RemoveRoute(managed.clone()),
@@ -777,20 +882,11 @@ pub fn plan_dhcp4_lease(
         None
     };
     let desired_mtu = next_mtu.or(restore_mtu);
-    if desired_mtu
-        != observed
-            .links
-            .iter()
-            .find(|item| item.id == link)
-            .and_then(|item| item.mtu)
+    let observed_link = link_by_id(observed, link);
+    if desired_mtu != observed_link.and_then(|item| item.mtu)
         && let Some(mtu) = desired_mtu
     {
-        let Some(old_mtu) = observed
-            .links
-            .iter()
-            .find(|item| item.id == link)
-            .and_then(|item| item.mtu)
-        else {
+        let Some(old_mtu) = observed_link.and_then(|item| item.mtu) else {
             return Err(Error::new(
                 ErrorCode::DependencyUnavailable,
                 format!(
@@ -825,7 +921,10 @@ pub fn plan_dhcp4_lease(
     }
 
     for (_, managed) in &new_routes {
-        if observed.routes.iter().any(|route| managed.matches(route)) {
+        if running_routes(observed)
+            .iter()
+            .any(|route| managed.matches(route))
+        {
             group.expectations.push(NetworkExpectation::Route {
                 route: managed.clone(),
                 present: true,
@@ -837,14 +936,20 @@ pub fn plan_dhcp4_lease(
                 && old.destination == managed.destination
                 && old.table == managed.table
                 && old.metric == managed.metric
-                && observed.routes.iter().any(|route| old.matches(route))
+                && running_routes(observed)
+                    .iter()
+                    .any(|route| old.matches(route))
         });
-        let conflict = observed.routes.iter().any(|route| {
-            route.output_link == Some(link)
-                && route.id.family == managed.family
-                && route.destination == managed.destination
-                && route.id.table == managed.table
-                && route.id.priority == managed.metric
+        let conflict = running_routes(observed).iter().any(|route| {
+            route.next_hop_interface.as_deref()
+                == Some(managed.link_name.as_str())
+                && route_destination_matches(
+                    managed.destination,
+                    route.destination.as_deref(),
+                    managed.family,
+                )
+                && route.table_id == Some(managed.table)
+                && route.metric == managed.metric.map(i64::from)
                 && !replacing_previous
         });
         if conflict {
@@ -862,11 +967,7 @@ pub fn plan_dhcp4_lease(
                     .with_operation("plan_dhcp4_route")
                     .with_profile(profile.profile_id())
                     .with_interface(
-                        observed
-                            .links
-                            .iter()
-                            .find(|item| item.id == link)
-                            .map_or("unknown", |item| item.name.as_str()),
+                        observed_link.map_or("unknown", |item| item.name),
                     ),
             ));
         }
@@ -891,7 +992,10 @@ pub fn plan_dhcp4_lease(
     })
 }
 
-fn dhcp4_managed_routes(lease: &DhcpLease4) -> Vec<(Dhcp4Route, ManagedRoute)> {
+fn dhcp4_managed_routes(
+    lease: &DhcpLease4,
+    link_name: &str,
+) -> Vec<(Dhcp4Route, ManagedRoute)> {
     lease
         .routes
         .iter()
@@ -907,6 +1011,7 @@ fn dhcp4_managed_routes(lease: &DhcpLease4) -> Vec<(Dhcp4Route, ManagedRoute)> {
                     preferred_source: None,
                     table: dhcp4_route_table(),
                     metric: Some(lease.route_metric),
+                    link_name: link_name.to_owned(),
                     protocol: ManagedRouteProtocol::Dhcp,
                     lifetime_seconds: None,
                 },
@@ -919,9 +1024,6 @@ fn dhcp4_managed_routes(lease: &DhcpLease4) -> Vec<(Dhcp4Route, ManagedRoute)> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileBootState {
     Absent,
-    KernelSeen,
-    UdevPending,
-    UdevUnavailable,
     Ambiguous,
     Ready,
 }
@@ -938,7 +1040,7 @@ pub struct ProfileBootObservation {
 #[must_use]
 pub fn classify_profile(
     profile: &Interface,
-    observed: &ObservedSnapshot,
+    observed: &NetworkState,
 ) -> ProfileBootObservation {
     let Ok(selector) = profile.selector() else {
         return ProfileBootObservation {
@@ -947,10 +1049,8 @@ pub fn classify_profile(
             link_name: None,
         };
     };
-    let matches = observed
-        .links
-        .iter()
-        .filter(|link| selector.matches(link))
+    let matches = live_links(observed)
+        .filter(|link| selector.matches(link.interface))
         .collect::<Vec<_>>();
     let [link] = matches.as_slice() else {
         return ProfileBootObservation {
@@ -963,35 +1063,25 @@ pub fn classify_profile(
             link_name: None,
         };
     };
-    let state = if !profile_kind_matches(profile, link) {
-        ProfileBootState::Ambiguous
-    } else if !requires_udev_ready(profile) {
-        ProfileBootState::Ready
-    } else {
-        match link.udev.state {
-            UdevState::KernelSeen => ProfileBootState::KernelSeen,
-            UdevState::Pending => ProfileBootState::UdevPending,
-            UdevState::Unavailable => ProfileBootState::UdevUnavailable,
-            UdevState::Ready => ProfileBootState::Ready,
-        }
-    };
     ProfileBootObservation {
-        state,
+        state: if profile_kind_matches(profile, *link) {
+            ProfileBootState::Ready
+        } else {
+            ProfileBootState::Ambiguous
+        },
         link: Some(link.id),
-        link_name: Some(link.name.clone()),
+        link_name: Some(link.name.to_owned()),
     }
 }
 
-/// Resolves one profile to exactly one applicable observed link.
+/// Resolves one profile to exactly one applicable running interface.
 pub fn resolve_profile<'a>(
     profile: &Interface,
-    observed: &'a ObservedSnapshot,
-) -> Result<&'a ObservedLink, Error> {
+    observed: &'a NetworkState,
+) -> Result<LiveLink<'a>, Error> {
     let selector = profile.selector()?;
-    let matches = observed
-        .links
-        .iter()
-        .filter(|link| selector.matches(link))
+    let matches = live_links(observed)
+        .filter(|link| selector.matches(link.interface))
         .collect::<Vec<_>>();
     let link = match matches.as_slice() {
         [] => {
@@ -1021,24 +1111,6 @@ pub fn resolve_profile<'a>(
             ));
         }
     };
-    if !link.is_ready() && requires_udev_ready(profile) {
-        return Err(Error::new(
-            ErrorCode::DependencyUnavailable,
-            format!(
-                "profile {:?} matched link {:?} before udev readiness",
-                profile.profile_id(),
-                link.name
-            ),
-            Retryability::AfterDelay,
-        )
-        .with_context(
-            ErrorContext::default()
-                .with_operation("resolve_profile")
-                .with_interface(&link.name)
-                .with_profile(profile.profile_id())
-                .with_resource_id(link.id.to_string()),
-        ));
-    }
     if !profile_kind_matches(profile, link) {
         return Err(conflict(
             format!(
@@ -1046,7 +1118,7 @@ pub fn resolve_profile<'a>(
                 profile.profile_id(),
                 profile.kind().ok(),
                 link.name,
-                link.kind
+                link.interface.iface_type()
             ),
             profile,
         ));
@@ -1054,64 +1126,26 @@ pub fn resolve_profile<'a>(
     Ok(link)
 }
 
-fn requires_udev_ready(profile: &Interface) -> bool {
-    matches!(
-        profile.kind().ok(),
-        Some(
-            InterfaceKind::Loopback
-                | InterfaceKind::Ethernet
-                | InterfaceKind::Wifi
-        )
-    )
-}
-
-fn profile_kind_matches(profile: &Interface, link: &ObservedLink) -> bool {
-    match profile.kind().ok() {
-        None => false,
-        Some(kind) => match kind {
-            InterfaceKind::Loopback => {
-                link.name == "lo" || link.kind.as_deref() == Some("loopback")
-            }
-            InterfaceKind::Ethernet => {
-                link.name != "lo"
-                    && link.wifi_phy.is_none()
-                    && matches!(link.kind.as_deref(), None | Some("ethernet"))
-            }
-            InterfaceKind::Wifi => link.wifi_phy.is_some(),
-            InterfaceKind::Dummy => link.kind.as_deref() == Some("dummy"),
-            InterfaceKind::Veth => link.kind.as_deref() == Some("veth"),
-            InterfaceKind::Bridge => link.kind.as_deref() == Some("bridge"),
-            InterfaceKind::Bond => link.kind.as_deref() == Some("bond"),
-            InterfaceKind::Vlan => link.kind.as_deref() == Some("vlan"),
-            InterfaceKind::IpVlan => link.kind.as_deref() == Some("ipvlan"),
-            InterfaceKind::Vrf => link.kind.as_deref() == Some("vrf"),
-            InterfaceKind::Vxlan => link.kind.as_deref() == Some("vxlan"),
-            InterfaceKind::WireGuard => {
-                link.kind.as_deref() == Some("wireguard")
-            }
-            InterfaceKind::Macsec => link.kind.as_deref() == Some("macsec"),
-            InterfaceKind::OvsBridge => matches!(
-                link.kind.as_deref(),
-                Some("openvswitch" | "ovs" | "ovs_bridge")
-            ),
-        },
+fn profile_kind_matches(profile: &Interface, link: LiveLink<'_>) -> bool {
+    match (profile.kind(), link.interface.kind()) {
+        (Ok(expected), Ok(actual)) => expected == actual,
+        _ => false,
     }
 }
 
 /// Wi-Fi layer-3 work is authorized by shuli association rather than the
 /// kernel carrier bit alone.
-fn link_l3_ready(profile: &Interface, link: &ObservedLink) -> bool {
-    profile.kind().ok() != Some(InterfaceKind::Wifi)
-        || (link.phy_authorized && link.address_network_key.is_some())
+fn link_l3_ready(profile: &Interface, link: LiveLink<'_>) -> bool {
+    profile.kind().ok() != Some(InterfaceKind::Wifi) || link.is_l3_authorized()
 }
 
 #[allow(clippy::too_many_arguments)]
 fn plan_profile(
     desired: &NetworkState,
     previous: Option<&NetworkState>,
-    observed: &ObservedSnapshot,
+    observed: &NetworkState,
     profile: &Interface,
-    link: &ObservedLink,
+    link: LiveLink<'_>,
     include_link: bool,
     include_l3: bool,
     groups: &mut BTreeMap<ResourceLeaseKey, ResourcePlan>,
@@ -1143,7 +1177,7 @@ fn plan_profile(
 
 fn plan_link(
     profile: &Interface,
-    link: &ObservedLink,
+    link: LiveLink<'_>,
     group: &mut ResourcePlan,
 ) -> Result<(), Error> {
     if link.admin_up != profile.up() {
@@ -1191,13 +1225,11 @@ fn plan_link(
             .push(NetworkExpectation::LinkMtu { link: link.id, mtu });
     }
 
+    let hardware_address = link.interface.base().mac_address.as_deref();
     if let Some(address) = profile.mac_address()
-        && !link
-            .hardware_address
-            .as_deref()
-            .is_some_and(|actual| mac_equal(actual, address))
+        && !hardware_address.is_some_and(|actual| mac_equal(actual, address))
     {
-        let Some(old_address) = &link.hardware_address else {
+        let Some(old_address) = hardware_address else {
             return Err(Error::new(
                 ErrorCode::DependencyUnavailable,
                 format!(
@@ -1215,7 +1247,7 @@ fn plan_link(
             },
             NetworkOperation::SetMacAddress {
                 link: link.id,
-                address: old_address.clone(),
+                address: old_address.to_owned(),
             },
         ));
     }
@@ -1231,8 +1263,8 @@ fn plan_link(
 fn plan_addresses(
     desired_addresses: &[IpPrefix],
     previous_profile: Option<&Interface>,
-    link: &ObservedLink,
-    observed: &ObservedSnapshot,
+    link: LiveLink<'_>,
+    observed: &NetworkState,
     group: &mut ResourcePlan,
     include_additions: bool,
 ) {
@@ -1287,8 +1319,8 @@ fn plan_routes(
     desired: &NetworkState,
     previous: Option<&NetworkState>,
     profile: &Interface,
-    link: &ObservedLink,
-    observed: &ObservedSnapshot,
+    link: LiveLink<'_>,
+    observed: &NetworkState,
     group: &mut ResourcePlan,
     include_additions: bool,
 ) -> Result<(), Error> {
@@ -1319,18 +1351,15 @@ fn plan_routes(
                 profile.profile_id()
             ))
         })?;
-        let observed_route = observed.routes.iter().find(|route| {
-            route.output_link == Some(link.id)
-                && route.id.family == family
-                && route.destination == old.destination
-                && route.gateway == old.gateway
-                && route.source == old.preferred_source
-                && route.id.table == old.table
-                && route.id.priority == old.metric
-        });
+        let managed =
+            ManagedRoute::from_config(profile, link.id, link.name, old)?;
+        let observed_route = running_routes(observed)
+            .iter()
+            .find(|route| managed.matches(route));
         if let Some(observed_route) = observed_route {
             let managed = ManagedRoute::from_observation(
                 link.id,
+                link.name,
                 family,
                 old,
                 observed_route,
@@ -1350,14 +1379,22 @@ fn plan_routes(
         return Ok(());
     }
     for route in current_routes {
-        let managed = ManagedRoute::from_config(profile, link.id, route)?;
-        if !observed.routes.iter().any(|item| managed.matches(item)) {
-            if observed.routes.iter().any(|item| {
-                item.output_link == Some(link.id)
-                    && item.id.family == managed.family
-                    && item.destination == managed.destination
-                    && item.id.table == managed.table
-                    && item.id.priority == managed.metric
+        let managed =
+            ManagedRoute::from_config(profile, link.id, link.name, route)?;
+        if !running_routes(observed)
+            .iter()
+            .any(|item| managed.matches(item))
+        {
+            if running_routes(observed).iter().any(|item| {
+                item.next_hop_interface.as_deref()
+                    == Some(managed.link_name.as_str())
+                    && route_destination_matches(
+                        managed.destination,
+                        item.destination.as_deref(),
+                        managed.family,
+                    )
+                    && item.table_id == Some(managed.table)
+                    && item.metric == managed.metric.map(i64::from)
             }) {
                 return Err(Error::new(
                     ErrorCode::Conflict,
@@ -1373,7 +1410,7 @@ fn plan_routes(
                     ErrorContext::default()
                         .with_operation("plan_route")
                         .with_profile(profile.profile_id())
-                        .with_interface(&link.name),
+                        .with_interface(link.name),
                 ));
             }
             group.operations.push(PlannedOperation::new(
@@ -1392,8 +1429,8 @@ fn plan_routes(
 fn plan_all_previous_routes(
     previous: &NetworkState,
     profile: &Interface,
-    link: &ObservedLink,
-    observed: &ObservedSnapshot,
+    link: LiveLink<'_>,
+    observed: &NetworkState,
     group: &mut ResourcePlan,
 ) -> Result<(), Error> {
     for route in previous
@@ -1407,19 +1444,17 @@ fn plan_all_previous_routes(
                 profile.profile_id()
             ))
         })?;
-        let Some(observed_route) = observed.routes.iter().find(|item| {
-            item.output_link == Some(link.id)
-                && item.id.family == family
-                && item.destination == route.destination
-                && item.gateway == route.gateway
-                && item.source == route.preferred_source
-                && item.id.table == route.table
-                && item.id.priority == route.metric
-        }) else {
+        let managed =
+            ManagedRoute::from_config(profile, link.id, link.name, route)?;
+        let Some(observed_route) = running_routes(observed)
+            .iter()
+            .find(|item| managed.matches(item))
+        else {
             continue;
         };
         let managed = ManagedRoute::from_observation(
             link.id,
+            link.name,
             family,
             route,
             observed_route,
@@ -1439,7 +1474,7 @@ fn plan_all_previous_routes(
 fn plan_removed_profiles(
     desired: &NetworkState,
     previous: Option<&NetworkState>,
-    observed: &ObservedSnapshot,
+    observed: &NetworkState,
     claimed_links: &BTreeSet<LinkId>,
     groups: &mut BTreeMap<ResourceLeaseKey, ResourcePlan>,
 ) -> Result<(), Error> {
@@ -1477,13 +1512,12 @@ fn plan_removed_profiles(
 fn plan_rule_changes(
     desired: &NetworkState,
     previous: Option<&NetworkState>,
-    observed: &ObservedSnapshot,
+    observed: &NetworkState,
     active_profiles: &BTreeSet<&str>,
     include_global: bool,
     groups: &mut BTreeMap<ResourceLeaseKey, ResourcePlan>,
 ) -> Result<(), Error> {
-    let namespace = observed.network_namespace;
-    let lease = ResourceLeaseKey::NamespaceRules(namespace);
+    let lease = ResourceLeaseKey::GlobalRules;
     let mut group = ResourcePlan::new(lease, None);
     let desired_rules = desired.configured_rules()?;
     let previous_rules = previous
@@ -1495,8 +1529,11 @@ fn plan_rule_changes(
         if desired_rules.contains(old) {
             continue;
         }
-        let managed = ManagedRule::from_config(namespace, old);
-        if observed.rules.iter().any(|rule| managed.matches(rule)) {
+        let managed = ManagedRule::from_config(old);
+        if running_rules(observed)
+            .iter()
+            .any(|rule| managed.matches(rule))
+        {
             group.operations.push(PlannedOperation::new(
                 NetworkOperation::RemoveRule(managed.clone()),
                 NetworkOperation::AddRule(managed.clone()),
@@ -1512,12 +1549,15 @@ fn plan_rule_changes(
         if !include_global {
             continue;
         }
-        let managed = ManagedRule::from_config(namespace, rule);
-        if !observed.rules.iter().any(|item| managed.matches(item)) {
-            if observed.rules.iter().any(|item| {
-                item.id.family == managed.family
-                    && item.id.priority == managed.priority
-                    && item.id.table == managed.table
+        let managed = ManagedRule::from_config(rule);
+        if !running_rules(observed)
+            .iter()
+            .any(|item| managed.matches(item))
+        {
+            if running_rules(observed).iter().any(|item| {
+                item.family == Some(network_family(managed.family))
+                    && item.priority == managed.priority.map(i64::from)
+                    && item.table_id == Some(managed.table)
             }) {
                 return Err(Error::new(
                     ErrorCode::Conflict,
@@ -1532,10 +1572,7 @@ fn plan_rule_changes(
                     ErrorContext::default()
                         .with_operation("plan_rule")
                         .with_profile("global")
-                        .with_resource_id(format!(
-                            "{namespace:?} family {:?}",
-                            rule.family
-                        )),
+                        .with_resource_id(format!("family {:?}", rule.family)),
                 ));
             }
             group.operations.push(PlannedOperation::new(
@@ -1554,12 +1591,26 @@ fn plan_rule_changes(
     Ok(())
 }
 
-fn address_present(observed: &ObservedSnapshot, id: &AddressId) -> bool {
-    observed.addresses.iter().any(|address| {
-        address.id.link == id.link
-            && address.address == id.address
-            && address.prefix_len == id.prefix_len
-    })
+fn address_present(observed: &NetworkState, id: &AddressId) -> bool {
+    let Some(link) = link_by_id(observed, id.link) else {
+        return false;
+    };
+    let base = link.interface.base();
+    base.ipv4
+        .as_ref()
+        .and_then(|ipv4| ipv4.addresses.as_deref())
+        .into_iter()
+        .flatten()
+        .chain(
+            base.ipv6
+                .as_ref()
+                .and_then(|ipv6| ipv6.addresses.as_deref())
+                .into_iter()
+                .flatten(),
+        )
+        .any(|address| {
+            address.ip == id.address && address.prefix_length == id.prefix_len
+        })
 }
 
 fn conflict(message: impl Into<String>, profile: &Interface) -> Error {
@@ -1580,10 +1631,7 @@ fn invalid(message: impl Into<String>) -> Error {
 }
 
 /// Verifies every expectation against one post-apply observed snapshot.
-pub fn verify_plan(
-    plan: &Plan,
-    observed: &ObservedSnapshot,
-) -> Result<(), Error> {
+pub fn verify_plan(plan: &Plan, observed: &NetworkState) -> Result<(), Error> {
     for resource in &plan.resources {
         for expectation in &resource.expectations {
             if !expectation_matches(expectation, observed) {
@@ -1612,43 +1660,54 @@ pub fn verify_plan(
 
 fn expectation_matches(
     expectation: &NetworkExpectation,
-    observed: &ObservedSnapshot,
+    observed: &NetworkState,
 ) -> bool {
-    let link = |id: LinkId| observed.links.iter().find(|link| link.id == id);
     match expectation {
         NetworkExpectation::LinkUp { link: id, up } => {
-            link(*id).is_some_and(|link| link.admin_up == *up)
+            link_by_id(observed, *id).is_some_and(|link| link.admin_up == *up)
         }
         NetworkExpectation::LinkMtu { link: id, mtu } => {
-            link(*id).is_some_and(|link| link.mtu == Some(*mtu))
+            link_by_id(observed, *id).is_some_and(|link| link.mtu == Some(*mtu))
         }
-        NetworkExpectation::LinkMac { link: id, address } => link(*id)
-            .is_some_and(|link| {
-                link.hardware_address
+        NetworkExpectation::LinkMac { link: id, address } => {
+            link_by_id(observed, *id).is_some_and(|link| {
+                link.interface
+                    .base()
+                    .mac_address
                     .as_deref()
                     .is_some_and(|actual| mac_equal(actual, address))
-            }),
+            })
+        }
         NetworkExpectation::Address { id, present } => {
             address_present(observed, id) == *present
         }
-        NetworkExpectation::LinkKind { name, kind } => observed
-            .links
-            .iter()
-            .find(|link| link.name == *name)
-            .is_some_and(|link| observed_kind_matches(link, *kind)),
-        NetworkExpectation::LinkAbsent { name } => {
-            !observed.links.iter().any(|link| link.name == *name)
+        NetworkExpectation::LinkKind { name, kind } => {
+            link_by_name(observed, name)
+                .is_some_and(|link| observed_kind_matches(link, *kind))
         }
-        NetworkExpectation::Controller { port, controller } => observed
-            .links
-            .iter()
-            .find(|link| link.id == *port)
-            .is_some_and(|link| link.controller == *controller),
+        NetworkExpectation::LinkAbsent { name } => {
+            link_by_name(observed, name).is_none()
+        }
+        NetworkExpectation::Controller { port, controller } => {
+            let Some(link) = link_by_id(observed, *port) else {
+                return false;
+            };
+            let controller_name = controller
+                .and_then(|id| link_by_id(observed, id))
+                .map(|link| link.name);
+            link.interface.base().controller.as_deref() == controller_name
+        }
         NetworkExpectation::Route { route, present } => {
-            observed.routes.iter().any(|item| route.matches(item)) == *present
+            running_routes(observed)
+                .iter()
+                .any(|item| route.matches(item))
+                == *present
         }
         NetworkExpectation::Rule { rule, present } => {
-            observed.rules.iter().any(|item| rule.matches(item)) == *present
+            running_rules(observed)
+                .iter()
+                .any(|item| rule.matches(item))
+                == *present
         }
     }
 }
@@ -1656,85 +1715,58 @@ fn expectation_matches(
 /// Returns whether one operation's target state is present in an observation.
 pub fn operation_is_satisfied(
     operation: &NetworkOperation,
-    observed: &ObservedSnapshot,
+    observed: &NetworkState,
 ) -> bool {
     match operation {
-        NetworkOperation::SetAdminState { link, up } => observed
-            .links
-            .iter()
-            .find(|item| item.id == *link)
-            .is_some_and(|item| item.admin_up == *up),
-        NetworkOperation::SetMtu { link, mtu } => observed
-            .links
-            .iter()
-            .find(|item| item.id == *link)
+        NetworkOperation::SetAdminState { link, up } => {
+            link_by_id(observed, *link).is_some_and(|item| item.admin_up == *up)
+        }
+        NetworkOperation::SetMtu { link, mtu } => link_by_id(observed, *link)
             .is_some_and(|item| item.mtu == Some(*mtu)),
-        NetworkOperation::SetMacAddress { link, address } => observed
-            .links
-            .iter()
-            .find(|item| item.id == *link)
-            .and_then(|item| item.hardware_address.as_deref())
-            .is_some_and(|actual| mac_equal(actual, address)),
+        NetworkOperation::SetMacAddress { link, address } => {
+            link_by_id(observed, *link)
+                .and_then(|item| item.interface.base().mac_address.clone())
+                .is_some_and(|actual| mac_equal(&actual, address))
+        }
         NetworkOperation::AddAddress(id) => address_present(observed, id),
         NetworkOperation::AddAddressWithLifetime(ManagedAddress {
             id, ..
         }) => address_present(observed, id),
         NetworkOperation::RemoveAddress(id) => !address_present(observed, id),
-        NetworkOperation::AddRoute(route) => {
-            observed.routes.iter().any(|item| route.matches(item))
-        }
-        NetworkOperation::RemoveRoute(route) => {
-            !observed.routes.iter().any(|item| route.matches(item))
-        }
-        NetworkOperation::AddRule(rule) => {
-            observed.rules.iter().any(|item| rule.matches(item))
-        }
-        NetworkOperation::RemoveRule(rule) => {
-            !observed.rules.iter().any(|item| rule.matches(item))
-        }
-        NetworkOperation::CreateVirtualLink(link) => observed
-            .links
+        NetworkOperation::AddRoute(route) => running_routes(observed)
             .iter()
-            .find(|item| item.name == link.name)
-            .is_some_and(|item| observed_kind_matches(item, link.kind)),
+            .any(|item| route.matches(item)),
+        NetworkOperation::RemoveRoute(route) => !running_routes(observed)
+            .iter()
+            .any(|item| route.matches(item)),
+        NetworkOperation::AddRule(rule) => running_rules(observed)
+            .iter()
+            .any(|item| rule.matches(item)),
+        NetworkOperation::RemoveRule(rule) => !running_rules(observed)
+            .iter()
+            .any(|item| rule.matches(item)),
+        NetworkOperation::CreateVirtualLink(link) => {
+            link_by_name(observed, &link.name)
+                .is_some_and(|item| observed_kind_matches(item, link.kind))
+        }
         NetworkOperation::DeleteVirtualLink(link) => {
-            !observed.links.iter().any(|item| item.name == link.name)
+            link_by_name(observed, &link.name).is_none()
         }
-        NetworkOperation::SetController { port, controller } => observed
-            .links
-            .iter()
-            .find(|item| item.id == *port)
-            .is_some_and(|item| item.controller == *controller),
+        NetworkOperation::SetController { port, controller } => {
+            let Some(item) = link_by_id(observed, *port) else {
+                return false;
+            };
+            let controller_name = controller
+                .and_then(|id| link_by_id(observed, id))
+                .map(|link| link.name);
+            item.interface.base().controller.as_deref() == controller_name
+        }
         NetworkOperation::SetWireguard { .. } => true,
     }
 }
 
-fn observed_kind_matches(link: &ObservedLink, kind: InterfaceKind) -> bool {
-    match kind {
-        InterfaceKind::Loopback => {
-            link.name == "lo" || link.kind.as_deref() == Some("loopback")
-        }
-        InterfaceKind::Ethernet => {
-            link.name != "lo"
-                && link.wifi_phy.is_none()
-                && matches!(link.kind.as_deref(), None | Some("ethernet"))
-        }
-        InterfaceKind::Wifi => link.wifi_phy.is_some(),
-        InterfaceKind::Dummy => link.kind.as_deref() == Some("dummy"),
-        InterfaceKind::Veth => link.kind.as_deref() == Some("veth"),
-        InterfaceKind::Bridge => link.kind.as_deref() == Some("bridge"),
-        InterfaceKind::Bond => link.kind.as_deref() == Some("bond"),
-        InterfaceKind::Vlan => link.kind.as_deref() == Some("vlan"),
-        InterfaceKind::IpVlan => link.kind.as_deref() == Some("ipvlan"),
-        InterfaceKind::Vrf => link.kind.as_deref() == Some("vrf"),
-        InterfaceKind::Vxlan => link.kind.as_deref() == Some("vxlan"),
-        InterfaceKind::WireGuard => link.kind.as_deref() == Some("wireguard"),
-        InterfaceKind::Macsec => link.kind.as_deref() == Some("macsec"),
-        InterfaceKind::OvsBridge => matches!(
-            link.kind.as_deref(),
-            Some("openvswitch" | "ovs" | "ovs_bridge")
-        ),
-    }
+fn observed_kind_matches(link: LiveLink<'_>, kind: InterfaceKind) -> bool {
+    link.interface.kind().ok() == Some(kind)
 }
 
 pub(crate) fn mac_equal(left: &str, right: &str) -> bool {
@@ -1818,8 +1850,9 @@ pub fn plan_merged(merged: &crate::MergedNetworkState) -> Result<Plan, Error> {
             continue;
         };
         let profile = interface.profile_id().to_owned();
-        if let Some(desired_interface) = committed.profile(&profile) {
-            desired_profiles.insert(profile.clone());
+        if let Some(desired_interface) = committed.profile(&profile)
+            && desired_profiles.insert(profile.clone())
+        {
             full_profiles.insert(profile.clone());
             desired.interfaces.push(desired_interface.clone());
         }
@@ -1827,8 +1860,8 @@ pub fn plan_merged(merged: &crate::MergedNetworkState) -> Result<Plan, Error> {
             .saved
             .as_ref()
             .and_then(|saved| saved.profile(&profile))
+            && previous_profiles.insert(profile)
         {
-            previous_profiles.insert(profile);
             previous.interfaces.push(saved_interface.clone());
         }
     }
@@ -1881,7 +1914,7 @@ pub fn plan_merged(merged: &crate::MergedNetworkState) -> Result<Plan, Error> {
                     if desired_profiles.insert(profile_id.clone()) {
                         desired.interfaces.push(planning_context_profile(
                             current_profile,
-                            &merged.observed,
+                            &merged.current,
                         ));
                     }
                     continue;
@@ -1897,7 +1930,7 @@ pub fn plan_merged(merged: &crate::MergedNetworkState) -> Result<Plan, Error> {
                     if full_profiles.contains(&profile_id) {
                         profile.clone()
                     } else {
-                        planning_context_profile(profile, &merged.observed)
+                        planning_context_profile(profile, &merged.current)
                     },
                 );
             }
@@ -1910,7 +1943,7 @@ pub fn plan_merged(merged: &crate::MergedNetworkState) -> Result<Plan, Error> {
                 previous_profiles.insert(profile_id);
                 previous.interfaces.push(planning_context_profile(
                     saved_interface,
-                    &merged.observed,
+                    &merged.current,
                 ));
             }
         }
@@ -1960,7 +1993,7 @@ pub fn plan_merged(merged: &crate::MergedNetworkState) -> Result<Plan, Error> {
                     if full_profiles.contains(&profile_id) {
                         profile.clone()
                     } else {
-                        planning_context_profile(profile, &merged.observed)
+                        planning_context_profile(profile, &merged.current)
                     },
                 );
             }
@@ -1972,7 +2005,7 @@ pub fn plan_merged(merged: &crate::MergedNetworkState) -> Result<Plan, Error> {
             {
                 previous.interfaces.push(planning_context_profile(
                     saved_interface,
-                    &merged.observed,
+                    &merged.current,
                 ));
             }
         }
@@ -2018,7 +2051,7 @@ pub fn plan_merged(merged: &crate::MergedNetworkState) -> Result<Plan, Error> {
         }
     }
 
-    plan_apply(&desired, Some(&previous), &merged.observed)
+    plan_apply(&desired, Some(&previous), &merged.current)
 }
 
 fn absent_profile_matches(state: &NetworkState, target: &str) -> bool {
@@ -2047,7 +2080,7 @@ fn profile_by_route_target<'a>(
 /// applying unrelated properties from the saved profile.
 fn planning_context_profile(
     profile: &Interface,
-    observed: &ObservedSnapshot,
+    observed: &NetworkState,
 ) -> Interface {
     let mut context = profile.clone();
     let base = context.base_mut();

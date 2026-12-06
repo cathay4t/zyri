@@ -71,12 +71,8 @@ pub use network_state::{
     network_state_section_to_yaml, network_state_to_yaml, wifi_signal_percent,
 };
 pub use observed::{
-    AddressId, IFA_F_DADFAILED, IFA_F_TENTATIVE, IpFamily, IpPrefix, LinkId,
-    LinkIncarnation, LinkSelector, LinkUdevState, NetworkNamespaceId,
-    NormalizedObservation, ObservationCounts, ObservationFacet,
-    ObservationHealth, ObservationSource, ObservationWarning, ObservedAddress,
-    ObservedLink, ObservedResource, ObservedRoute, ObservedRule,
-    ObservedSnapshot, RouteId, RuleId, UdevState, WifiPhyObservation,
+    AddressId, IpFamily, IpPrefix, LinkId, LinkSelector, ObservationFacet,
+    ObservationHealth, ObservationSource,
 };
 pub use resolver::{
     ResolverFacts, ResolverProfileFacts, ResolverSearchDomain, ResolverServer,

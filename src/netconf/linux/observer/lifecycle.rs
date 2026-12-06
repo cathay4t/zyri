@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    collections::VecDeque,
-    fs,
-    os::unix::fs::MetadataExt,
     sync::{
         Arc, Condvar, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
@@ -15,11 +12,11 @@ use std::{
 
 use tokio::sync::{Notify, mpsc as tokio_mpsc};
 use zyri::{
-    ChangeNotify, Error, ErrorCode, NetworkNamespaceId, ObservationFacet,
-    ObservationHealth, ObservationSource, ObservedSnapshot, Retryability,
+    ChangeNotify, Error, ErrorCode, NetworkState, ObservationFacet,
+    ObservationHealth, ObservationSource, Retryability,
 };
 
-use super::{dump, incarnation::IncarnationTracker, monitor, udev};
+use super::{dump, monitor, udev};
 
 const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_REFRESH_INTERVAL: Duration = Duration::from_secs(64);
@@ -94,8 +91,7 @@ impl ObserverHandle {
     /// snapshot.
     pub fn start(config: ObserverConfig) -> Result<Self, Error> {
         config.validate()?;
-        let shared =
-            Arc::new(Shared::new(current_network_namespace()?, config.clone()));
+        let shared = Arc::new(Shared::new(config.clone()));
         let (fresh_tx, fresh_rx) = tokio_mpsc::channel(FRESH_QUEUE_CAPACITY);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let worker_shared = Arc::clone(&shared);
@@ -161,19 +157,18 @@ impl ObserverHandle {
         }
     }
 
-    /// Returns the latest cached snapshot.
-    pub fn snapshot(&self) -> Result<ObservedSnapshot, Error> {
-        let snapshot = self.shared.cache.read().map_or_else(
-            |poisoned| poisoned.into_inner().clone(),
-            |cache| cache.clone(),
-        );
-        snapshot.ok_or_else(|| {
-            Error::new(
-                ErrorCode::DependencyUnavailable,
-                "observed snapshot is not available",
-                Retryability::AfterDelay,
-            )
-        })
+    /// Returns the latest cached running network state.
+    pub fn snapshot(&self) -> Result<NetworkState, Error> {
+        self.shared
+            .cached_state()
+            .map(|cached| cached.state)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::DependencyUnavailable,
+                    "observed network state is not available",
+                    Retryability::AfterDelay,
+                )
+            })
     }
 
     /// Returns current observer health and coalescing counters.
@@ -183,7 +178,7 @@ impl ObserverHandle {
     }
 
     /// Requests and waits for one direct kernel query.
-    pub fn fresh(&self, deadline: Duration) -> Result<ObservedSnapshot, Error> {
+    pub fn fresh(&self, deadline: Duration) -> Result<NetworkState, Error> {
         if deadline.is_zero() {
             return Err(Error::new(
                 ErrorCode::Timeout,
@@ -232,7 +227,7 @@ impl ObserverHandle {
         &self,
         generation: u64,
         timeout: Duration,
-    ) -> Result<ObservedSnapshot, Error> {
+    ) -> Result<NetworkState, Error> {
         let deadline = Instant::now() + timeout;
         let mut published = self
             .shared
@@ -240,10 +235,10 @@ impl ObserverHandle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
-            if let Some(snapshot) = self.shared.cached_snapshot()
-                && snapshot.generation > generation
+            if let Some(cached) = self.shared.cached_state()
+                && cached.generation > generation
             {
-                return Ok(snapshot);
+                return Ok(cached.state);
             }
             let now = Instant::now();
             if now >= deadline || self.shared.stop_requested() {
@@ -284,13 +279,11 @@ impl Drop for ObserverHandle {
 
 pub(crate) struct Shared {
     config: ObserverConfig,
-    pub(super) network_namespace: NetworkNamespaceId,
-    cache: RwLock<Option<ObservedSnapshot>>,
+    cache: RwLock<Option<CachedState>>,
     health: Mutex<ObservationHealth>,
     stop: AtomicBool,
     source_events: AtomicU64,
     refresh_count: AtomicU64,
-    retired_ifindices: Mutex<VecDeque<u32>>,
     pending_facets: AtomicU8,
     pub(super) dirty: Notify,
     published: Condvar,
@@ -299,20 +292,21 @@ pub(crate) struct Shared {
     pub(super) force_disconnect: Notify,
 }
 
+#[derive(Clone)]
+pub(crate) struct CachedState {
+    pub generation: u64,
+    pub state: NetworkState,
+}
+
 impl Shared {
-    fn new(
-        network_namespace: NetworkNamespaceId,
-        config: ObserverConfig,
-    ) -> Self {
+    fn new(config: ObserverConfig) -> Self {
         Self {
             config,
-            network_namespace,
             cache: RwLock::new(None),
             health: Mutex::new(ObservationHealth::default()),
             stop: AtomicBool::new(false),
             source_events: AtomicU64::new(0),
             refresh_count: AtomicU64::new(0),
-            retired_ifindices: Mutex::new(VecDeque::new()),
             pending_facets: AtomicU8::new(0),
             dirty: Notify::new(),
             published: Condvar::new(),
@@ -341,12 +335,7 @@ impl Shared {
             mask = ALL_FACETS;
         }
         self.pending_facets.fetch_or(mask, Ordering::AcqRel);
-        if let Some(ifindex) = retired_ifindex {
-            self.retired_ifindices
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push_back(ifindex);
-        }
+        let _ = retired_ifindex;
         self.source_events.fetch_add(1, Ordering::AcqRel);
         self.refresh_health();
         self.dirty.notify_one();
@@ -390,12 +379,13 @@ impl Shared {
             .last_error = Some(error);
     }
 
-    fn publish(&self, snapshot: ObservedSnapshot) {
-        let generation = snapshot.generation;
+    fn publish(&self, state: NetworkState) {
+        let generation = self.next_snapshot_generation();
         *self
             .cache
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(snapshot);
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(CachedState { generation, state });
         self.refresh_count.fetch_add(1, Ordering::AcqRel);
         self.refresh_health();
         let _published = self
@@ -407,19 +397,11 @@ impl Shared {
         self.config.change.notify(generation);
     }
 
-    pub(super) fn cached_snapshot(&self) -> Option<ObservedSnapshot> {
+    pub(super) fn cached_state(&self) -> Option<CachedState> {
         self.cache
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
-    }
-
-    fn take_retired_ifindices(&self) -> Vec<u32> {
-        self.retired_ifindices
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .drain(..)
-            .collect()
     }
 
     fn take_pending_facets(&self) -> u8 {
@@ -455,14 +437,14 @@ impl Shared {
         self.stop.load(Ordering::Acquire)
     }
 
-    pub(super) fn next_snapshot_generation(&self) -> u64 {
+    fn next_snapshot_generation(&self) -> u64 {
         self.refresh_count.load(Ordering::Acquire).saturating_add(1)
     }
 }
 
 struct FreshRequest {
     expires_at: Instant,
-    reply: SyncSender<Result<ObservedSnapshot, Error>>,
+    reply: SyncSender<Result<NetworkState, Error>>,
 }
 
 async fn run_coordinator(
@@ -491,22 +473,15 @@ async fn run_coordinator(
         session,
     ));
 
-    let mut tracker = IncarnationTracker::new();
-    let first_snapshot = match dump::read_snapshot(
-        &shared,
-        &mut tracker,
-        udev_available,
-        ALL_FACETS,
-    )
-    .await
-    {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            let _ = ready.send(Err(error.clone()));
-            return Err(error);
-        }
-    };
-    shared.publish(first_snapshot);
+    let first_state =
+        match dump::read_snapshot(&shared, udev_available, ALL_FACETS).await {
+            Ok(state) => state,
+            Err(error) => {
+                let _ = ready.send(Err(error.clone()));
+                return Err(error);
+            }
+        };
+    shared.publish(first_state);
     let _ = ready.send(Ok(()));
 
     let mut interval = tokio::time::interval(config.refresh_interval);
@@ -527,23 +502,9 @@ async fn run_coordinator(
         if matches!(cause, RefreshCause::Dirty) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        refresh_coalesced(
-            &shared,
-            &config,
-            &mut tracker,
-            udev_available,
-            cause,
-        )
-        .await;
+        refresh_coalesced(&shared, &config, udev_available, cause).await;
     }
     Ok(())
-}
-
-fn current_network_namespace() -> Result<NetworkNamespaceId, Error> {
-    let metadata = fs::metadata("/proc/self/ns/net").map_err(|error| {
-        Error::from_io("inspect current network namespace", &error)
-    })?;
-    Ok(NetworkNamespaceId::new(metadata.dev(), metadata.ino()))
 }
 
 enum RefreshCause {
@@ -555,7 +516,6 @@ enum RefreshCause {
 async fn refresh_coalesced(
     shared: &Arc<Shared>,
     config: &ObserverConfig,
-    tracker: &mut IncarnationTracker,
     udev_available: bool,
     cause: RefreshCause,
 ) {
@@ -571,8 +531,7 @@ async fn refresh_coalesced(
         let remaining =
             request.expires_at.saturating_duration_since(Instant::now());
         let timeout = remaining.min(config.netlink_timeout);
-        let result =
-            refresh_once(shared, tracker, udev_available, timeout, None).await;
+        let result = refresh_once(shared, udev_available, timeout, None).await;
         let _ = request.reply.send(result);
         return;
     }
@@ -589,7 +548,6 @@ async fn refresh_coalesced(
         let before = shared.source_events.load(Ordering::Acquire);
         if let Err(error) = refresh_once(
             shared,
-            tracker,
             udev_available,
             config.netlink_timeout,
             selection,
@@ -620,19 +578,14 @@ async fn refresh_coalesced(
 
 async fn refresh_once(
     shared: &Arc<Shared>,
-    tracker: &mut IncarnationTracker,
     udev_available: bool,
     limit: Duration,
     facets: Option<u8>,
-) -> Result<ObservedSnapshot, Error> {
-    for ifindex in shared.take_retired_ifindices() {
-        tracker.retire(ifindex);
-    }
-    let snapshot = tokio::time::timeout(
+) -> Result<NetworkState, Error> {
+    let state = tokio::time::timeout(
         limit,
         dump::read_snapshot(
             shared,
-            tracker,
             udev_available,
             facets.unwrap_or(ALL_FACETS),
         ),
@@ -645,8 +598,8 @@ async fn refresh_once(
             Retryability::AfterDelay,
         )
     })??;
-    shared.publish(snapshot.clone());
-    Ok(snapshot)
+    shared.publish(state.clone());
+    Ok(state)
 }
 
 #[cfg(test)]

@@ -12,10 +12,7 @@ use std::{
     thread,
 };
 
-use zyri::{
-    Dhcp4Route, DhcpLease4, ErrorCode, IpPrefix, LinkId, LinkIncarnation,
-    NetworkNamespaceId, NetworkState,
-};
+use zyri::{Dhcp4Route, DhcpLease4, ErrorCode, IpPrefix, LinkId, NetworkState};
 use zyri_ipc::{PersistenceSource, PersistenceState, RestorePolicy};
 
 use super::{
@@ -550,11 +547,7 @@ fn restarted_job_ids_do_not_overwrite_older_pending_transactions() {
 fn dhcp_lease() -> DhcpLease4 {
     DhcpLease4 {
         profile: "lan".to_owned(),
-        link: LinkId::new(
-            NetworkNamespaceId::new(1, 2),
-            7,
-            LinkIncarnation::new(9),
-        ),
+        link: LinkId::new(7),
         network_key: "wired:mac:020000000001".to_owned(),
         profile_generation: 11,
         address: IpPrefix::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 24)

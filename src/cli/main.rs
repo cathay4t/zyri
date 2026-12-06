@@ -1323,6 +1323,7 @@ fn filter_state_with_interfaces(
     let route_rules = state.route_rules.as_ref().and_then(|rules| {
         filter_rules(rules.config.as_deref(), &names).map(|config| {
             NetworkRouteRules {
+                running: None,
                 config: Some(config),
             }
         })

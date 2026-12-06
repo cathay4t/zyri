@@ -25,9 +25,7 @@ use zyri_ipc::{
     Reply, ReplyPayload, Request, RestorePolicy, ServerHello, Status,
     read_frame_with_deadline_and_cancel, write_frame_with_deadline_and_cancel,
 };
-use zyri_schema::{
-    NetworkDnsResolver, WifiLinkView, from_yaml, network_state_to_yaml,
-};
+use zyri_schema::{NetworkDnsResolver, from_yaml, network_state_to_yaml};
 
 use crate::{
     access::{PeerIdentity, authorize, peer_identity},
@@ -880,17 +878,7 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
                 Err(error) => return Reply::error(request_id, error),
             };
             configuration.overlay_wifi(&mut observed);
-            let wifi = configuration.wifi_status(Some(&observed));
-            let wifi_views = wifi
-                .links
-                .iter()
-                .map(|link| WifiLinkView {
-                    interface: &link.interface,
-                    state: link.state,
-                    observed: link.observed.as_ref(),
-                })
-                .collect::<Vec<_>>();
-            let mut state = NetworkState::from_observed(&observed, &wifi_views);
+            let mut state = observed;
             state.dns_resolver =
                 configuration.running_dns_resolver().map(|running| {
                     NetworkDnsResolver {
@@ -933,10 +921,12 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
             configuration.overlay_wifi(&mut observed);
             let wifi = configuration.wifi_status(Some(&observed));
             let available = observed
-                .links
+                .interfaces
                 .iter()
-                .filter(|link| link.wifi_phy.is_some())
-                .map(|link| link.name.clone())
+                .filter(|interface| {
+                    interface.iface_type() == zyri::InterfaceType::WifiPhy
+                })
+                .map(|interface| interface.name().to_owned())
                 .collect::<Vec<_>>();
             if let Some(interface) = interface.as_deref()
                 && !available.iter().any(|name| name == interface)

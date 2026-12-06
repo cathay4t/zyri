@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use zyri::{
-    LinkId, LinkIncarnation, NetworkNamespaceId, engine::Ipv6SessionIdentity,
-};
+use zyri::{LinkId, engine::Ipv6SessionIdentity};
 use zyri_ipc::{Dhcp6SessionState, RaSessionState};
 
 use super::Ipv6Runtime;
@@ -10,11 +8,7 @@ use super::Ipv6Runtime;
 fn identity(key: &str) -> Ipv6SessionIdentity {
     Ipv6SessionIdentity {
         profile: "lan".to_owned(),
-        link: LinkId::new(
-            NetworkNamespaceId::new(1, 2),
-            7,
-            LinkIncarnation::new(9),
-        ),
+        link: LinkId::new(7),
         network_key: key.to_owned(),
         profile_generation: 11,
     }

@@ -13,6 +13,40 @@ use crate::{
     WifiDesired, WifiNetworkConfig, WifiPhyInterface, WifiSecurity,
 };
 
+/// Builds one running interface for planner and verifier tests.
+pub(crate) fn live_interface(
+    ifindex: u32,
+    name: &str,
+    kind: InterfaceKind,
+    carrier: bool,
+) -> Interface {
+    let mut interface = interface(
+        name,
+        LinkSelector::Name(name.to_owned()),
+        kind,
+        true,
+        false,
+        Some(1500),
+        Some("02:00:00:00:00:01".to_owned()),
+        Vec::new(),
+        None,
+        None,
+    );
+    let base = interface.base_mut();
+    base.ifindex = ifindex;
+    base.carrier = carrier;
+    base.link_state = Some(if carrier {
+        crate::LinkState::Up
+    } else {
+        crate::LinkState::Down
+    });
+    interface
+}
+
+pub(crate) fn running_state(interfaces: Vec<Interface>) -> NetworkState {
+    NetworkState::from_interfaces(interfaces)
+}
+
 /// Builds one interface from the fields commonly used by planner tests.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn interface(
@@ -96,7 +130,46 @@ pub(crate) fn interface(
         InterfaceKind::Loopback => {
             Interface::Loopback(crate::LoopbackInterface { base })
         }
-        other => panic!("unsupported test interface kind {other:?}"),
+        InterfaceKind::Veth => {
+            Interface::Veth(crate::VethInterface { base, veth: None })
+        }
+        InterfaceKind::Bridge => {
+            Interface::LinuxBridge(crate::LinuxBridgeInterface {
+                base,
+                bridge: Some(crate::BridgeConfig::default()),
+            })
+        }
+        InterfaceKind::Bond => Interface::Bond(crate::BondInterface {
+            base,
+            bond: Some(crate::BondConfig::default()),
+        }),
+        InterfaceKind::Vlan => {
+            Interface::Vlan(crate::VlanInterface { base, vlan: None })
+        }
+        InterfaceKind::IpVlan => {
+            Interface::IpVlan(crate::IpVlanInterface { base, ipvlan: None })
+        }
+        InterfaceKind::Vrf => {
+            Interface::Vrf(crate::VrfInterface { base, vrf: None })
+        }
+        InterfaceKind::Vxlan => {
+            Interface::Vxlan(crate::VxlanInterface { base, vxlan: None })
+        }
+        InterfaceKind::WireGuard => {
+            Interface::Wireguard(crate::WireguardInterface {
+                base,
+                wireguard: None,
+            })
+        }
+        InterfaceKind::Macsec => {
+            Interface::Macsec(crate::MacsecInterface { base, macsec: None })
+        }
+        InterfaceKind::OvsBridge => {
+            Interface::OvsBridge(crate::OvsBridgeInterface {
+                base,
+                bridge: Some(crate::BridgeConfig::default()),
+            })
+        }
     }
 }
 

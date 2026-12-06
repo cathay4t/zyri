@@ -6,7 +6,7 @@ use std::{
 };
 
 use crate::{
-    Error, ErrorCause, ErrorCode, ErrorContext, ObservedSnapshot, Retryability,
+    Error, ErrorCause, ErrorCode, ErrorContext, NetworkState, Retryability,
     engine::{
         leases::ResourceLeaseManager,
         planner::{
@@ -28,7 +28,7 @@ pub trait TransactionAdapter {
     ) -> Result<(), Error>;
 
     /// Returns a fresh observation after all operations have been applied.
-    fn observe(&self, deadline: Instant) -> Result<ObservedSnapshot, Error>;
+    fn observe(&self, deadline: Instant) -> Result<NetworkState, Error>;
 }
 
 /// Job lifecycle callbacks used while the transaction runs.

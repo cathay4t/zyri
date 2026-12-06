@@ -3,14 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::{
-    Error, ErrorCode, ErrorContext, Interface, InterfaceKind, NetworkState,
-    ObservedLink, ObservedSnapshot, Retryability, VirtualLinkConfig,
-    VirtualLinkDesired,
+    Error, ErrorCode, Interface, InterfaceKind, NetworkState, Retryability,
+    VirtualLinkConfig, VirtualLinkDesired,
     engine::{
         ResourceLeaseKey,
         planner::{
-            ManagedVirtualLink, NetworkExpectation, NetworkOperation, Plan,
-            PlannedOperation, ResourcePlan,
+            LiveLink, ManagedVirtualLink, NetworkExpectation, NetworkOperation,
+            Plan, PlannedOperation, ResourcePlan, live_links, resolve_profile,
         },
     },
 };
@@ -19,7 +18,7 @@ use crate::{
 pub fn plan_virtual_link_phase(
     desired: &NetworkState,
     previous: Option<&NetworkState>,
-    observed: &ObservedSnapshot,
+    observed: &NetworkState,
 ) -> Result<Plan, Error> {
     desired.validate()?;
     if let Some(previous) = previous {
@@ -54,15 +53,17 @@ pub fn plan_virtual_link_phase(
             let Some(name) = profile_name(profile)? else {
                 continue;
             };
-            let Some(observed_link) = observed.links.iter().find(|item| {
-                item.name == name && observed_kind_matches(item, link.kind())
-            }) else {
+            let Ok(observed_link) = resolve_profile(profile, observed) else {
                 continue;
             };
+            if observed_link.name != name
+                || !observed_kind_matches(observed_link, link.kind())
+            {
+                continue;
+            }
             let managed = ManagedVirtualLink {
-                network_namespace: observed.network_namespace,
                 profile: link.profile.clone(),
-                name: observed_link.name.clone(),
+                name: observed_link.name.to_owned(),
                 kind: link.kind(),
                 parent: parent_name(previous, &link.config)?,
                 config: link.config.clone(),
@@ -91,7 +92,7 @@ pub fn plan_virtual_link_phase(
             )));
         };
         if let Some(existing) =
-            observed.links.iter().find(|item| item.name == name)
+            live_links(observed).find(|item| item.name == name)
         {
             if !removed_names.contains(&name)
                 && observed_kind_matches(existing, link.kind())
@@ -104,9 +105,9 @@ pub fn plan_virtual_link_phase(
                 return Err(Error::new(
                     ErrorCode::Conflict,
                     format!(
-                        "link {name:?} already exists with kind {:?}, not \
-                         requested kind {:?}",
-                        existing.kind,
+                        "link {name:?} already exists as {:?}, not requested \
+                         kind {:?}",
+                        existing.interface.iface_type(),
                         link.kind()
                     ),
                     Retryability::AfterExternalChange,
@@ -114,7 +115,6 @@ pub fn plan_virtual_link_phase(
             }
         }
         let managed = ManagedVirtualLink {
-            network_namespace: observed.network_namespace,
             profile: link.profile.clone(),
             name: name.clone(),
             kind: link.kind(),
@@ -142,7 +142,7 @@ pub fn plan_virtual_link_phase(
 /// Plans controller attachment and detachment after links exist.
 pub fn plan_controller_phase(
     desired: &NetworkState,
-    observed: &ObservedSnapshot,
+    observed: &NetworkState,
 ) -> Result<Plan, Error> {
     desired.validate()?;
     let virtual_links = desired.virtual_links();
@@ -168,8 +168,15 @@ pub fn plan_controller_phase(
     }
 
     let mut planned = BTreeMap::new();
-    for link in &observed.links {
-        let Some(controller) = link.controller else {
+    for link in live_links(observed) {
+        let Some(controller_name) = link.interface.base().controller.as_deref()
+        else {
+            continue;
+        };
+        let Some(controller) = live_links(observed)
+            .find(|item| item.name == controller_name)
+            .map(|item| item.id)
+        else {
             continue;
         };
         if !controllers.contains(&controller) {
@@ -179,7 +186,7 @@ pub fn plan_controller_phase(
             .profiles()
             .find(|profile| {
                 profile_name(profile).ok().flatten().as_deref()
-                    == Some(link.name.as_str())
+                    == Some(link.name)
             })
             .map(Interface::profile_id);
         let keep = profile
@@ -191,7 +198,7 @@ pub fn plan_controller_phase(
         if !keep {
             planned.insert(
                 link.id,
-                (None, Some(controller), Some(link.name.clone())),
+                (None, Some(controller), Some(link.name.to_owned())),
             );
         }
     }
@@ -203,13 +210,21 @@ pub fn plan_controller_phase(
         let controller = resolve_observed(desired, &link.profile, observed)?;
         for port in link.config.ports() {
             let port_link = resolve_observed(desired, port, observed)?;
-            if port_link.controller == Some(controller.id) {
+            let previous_controller =
+                port_link.interface.base().controller.as_deref().and_then(
+                    |name| {
+                        live_links(observed)
+                            .find(|item| item.name == name)
+                            .map(|item| item.id)
+                    },
+                );
+            if previous_controller == Some(controller.id) {
                 continue;
             }
             let entry = planned.entry(port_link.id).or_insert((
                 Some(controller.id),
-                port_link.controller,
-                Some(port_link.name.clone()),
+                previous_controller,
+                Some(port_link.name.to_owned()),
             ));
             entry.0 = Some(controller.id);
         }
@@ -289,31 +304,23 @@ fn visit_link<'a>(
 fn resolve_observed<'a>(
     state: &NetworkState,
     profile_id: &str,
-    observed: &'a ObservedSnapshot,
-) -> Result<&'a ObservedLink, Error> {
+    observed: &'a NetworkState,
+) -> Result<LiveLink<'a>, Error> {
     let profile = state.profile(profile_id).ok_or_else(|| {
         invalid(format!("unknown interface profile {profile_id:?}"))
     })?;
-    let selector = profile.selector()?;
     let kind = profile.kind()?;
-    observed
-        .links
-        .iter()
-        .find(|link| {
-            selector.matches(link) && observed_kind_matches(link, kind)
-        })
-        .ok_or_else(|| {
-            Error::new(
+    resolve_profile(profile, observed).and_then(|link| {
+        if observed_kind_matches(link, kind) {
+            Ok(link)
+        } else {
+            Err(Error::new(
                 ErrorCode::DependencyUnavailable,
-                format!("profile {profile_id:?} link is not present"),
+                format!("profile {profile_id:?} link has an unexpected kind"),
                 Retryability::AfterDelay,
-            )
-            .with_context(
-                ErrorContext::default()
-                    .with_operation("resolve_controller")
-                    .with_profile(profile_id),
-            )
-        })
+            ))
+        }
+    })
 }
 
 fn parent_name(
@@ -335,36 +342,12 @@ fn profile_name(profile: &Interface) -> Result<Option<String>, Error> {
     })
 }
 
-fn observed_kind_matches(link: &ObservedLink, kind: InterfaceKind) -> bool {
-    match kind {
-        InterfaceKind::Loopback => {
-            link.name == "lo" || link.kind.as_deref() == Some("loopback")
-        }
-        InterfaceKind::Ethernet => {
-            link.name != "lo"
-                && link.wifi_phy.is_none()
-                && matches!(link.kind.as_deref(), None | Some("ethernet"))
-        }
-        InterfaceKind::Wifi => link.wifi_phy.is_some(),
-        InterfaceKind::Dummy => link.kind.as_deref() == Some("dummy"),
-        InterfaceKind::Veth => link.kind.as_deref() == Some("veth"),
-        InterfaceKind::Bridge => link.kind.as_deref() == Some("bridge"),
-        InterfaceKind::Bond => link.kind.as_deref() == Some("bond"),
-        InterfaceKind::Vlan => link.kind.as_deref() == Some("vlan"),
-        InterfaceKind::IpVlan => link.kind.as_deref() == Some("ipvlan"),
-        InterfaceKind::Vrf => link.kind.as_deref() == Some("vrf"),
-        InterfaceKind::Vxlan => link.kind.as_deref() == Some("vxlan"),
-        InterfaceKind::WireGuard => link.kind.as_deref() == Some("wireguard"),
-        InterfaceKind::Macsec => link.kind.as_deref() == Some("macsec"),
-        InterfaceKind::OvsBridge => matches!(
-            link.kind.as_deref(),
-            Some("openvswitch" | "ovs" | "ovs_bridge")
-        ),
-    }
+fn observed_kind_matches(link: LiveLink<'_>, kind: InterfaceKind) -> bool {
+    link.interface.kind().ok() == Some(kind)
 }
 
 fn plan_from_parts(
-    observed: &ObservedSnapshot,
+    _observed: &NetworkState,
     operations: Vec<PlannedOperation>,
     expectations: Vec<NetworkExpectation>,
     profile: &str,
@@ -372,7 +355,7 @@ fn plan_from_parts(
     if operations.is_empty() && expectations.is_empty() {
         return Plan::default();
     }
-    let lease = ResourceLeaseKey::NamespaceRules(observed.network_namespace);
+    let lease = ResourceLeaseKey::GlobalRules;
     Plan {
         resources: vec![ResourcePlan {
             lease,
@@ -391,7 +374,7 @@ fn invalid(message: impl Into<String>) -> Error {
 pub fn plan_wireguard_phase(
     desired: &NetworkState,
     previous: Option<&NetworkState>,
-    observed: &ObservedSnapshot,
+    observed: &NetworkState,
 ) -> Result<Plan, Error> {
     let mut operations = Vec::new();
     let previous_virtual_links = previous

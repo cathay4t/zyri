@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    fs,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    os::unix::fs::MetadataExt,
     time::Instant,
 };
 
@@ -23,11 +21,10 @@ use rtnetlink::{
     },
 };
 use zyri::{
-    AddressId, Error, ErrorCause, ErrorCode, IpFamily, NetworkNamespaceId,
-    Retryability,
+    AddressId, Error, ErrorCause, ErrorCode, IpFamily, Retryability,
     engine::{
-        ManagedAddress, ManagedRoute, ManagedRouteProtocol, ManagedRule,
-        ManagedVirtualLink, NetworkOperation,
+        ManagedRoute, ManagedRouteProtocol, ManagedRule, ManagedVirtualLink,
+        NetworkOperation,
     },
     parse_mac_address,
 };
@@ -49,7 +46,6 @@ impl NetworkExecutor {
         operation: &NetworkOperation,
         deadline: Instant,
     ) -> Result<(), Error> {
-        validate_namespace(operation)?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(timeout_error());
@@ -720,50 +716,6 @@ fn rule_message(rule: &ManagedRule) -> RuleMessage {
         message.attributes.push(RuleAttribute::FwMask(mask));
     }
     message
-}
-
-fn validate_namespace(operation: &NetworkOperation) -> Result<(), Error> {
-    let expected = match operation {
-        NetworkOperation::SetAdminState { link, .. }
-        | NetworkOperation::SetMtu { link, .. }
-        | NetworkOperation::SetMacAddress { link, .. } => {
-            link.network_namespace
-        }
-        NetworkOperation::AddAddress(id)
-        | NetworkOperation::AddAddressWithLifetime(ManagedAddress {
-            id, ..
-        })
-        | NetworkOperation::RemoveAddress(id) => id.link.network_namespace,
-        NetworkOperation::AddRoute(route)
-        | NetworkOperation::RemoveRoute(route) => route.link.network_namespace,
-        NetworkOperation::AddRule(rule)
-        | NetworkOperation::RemoveRule(rule) => rule.network_namespace,
-        NetworkOperation::CreateVirtualLink(link)
-        | NetworkOperation::DeleteVirtualLink(link) => link.network_namespace,
-        NetworkOperation::SetController { port, .. }
-        | NetworkOperation::SetWireguard { link: port, .. } => {
-            port.network_namespace
-        }
-    };
-    let actual = current_namespace()?;
-    if expected != actual {
-        return Err(Error::new(
-            ErrorCode::Conflict,
-            format!(
-                "operation targets network namespace {expected}, but current \
-                 namespace is {actual}"
-            ),
-            Retryability::AfterExternalChange,
-        ));
-    }
-    Ok(())
-}
-
-fn current_namespace() -> Result<NetworkNamespaceId, Error> {
-    let metadata = fs::metadata("/proc/self/ns/net").map_err(|error| {
-        Error::from_io("inspect executor network namespace", &error)
-    })?;
-    Ok(NetworkNamespaceId::new(metadata.dev(), metadata.ino()))
 }
 
 fn netlink_error(error: rtnetlink::Error) -> Error {

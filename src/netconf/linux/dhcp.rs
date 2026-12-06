@@ -12,8 +12,8 @@ use mozim::{
     ErrorKind as MozimErrorKind,
 };
 use zyri::{
-    Dhcp4Config, Dhcp4Route, DhcpLease4, Error, ErrorCode, IpPrefix,
-    ObservedLink, Retryability, parse_mac_address,
+    Dhcp4Config, Dhcp4Route, DhcpLease4, Error, ErrorCode, Interface, IpPrefix,
+    LinkId, Retryability, parse_mac_address,
 };
 
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -22,7 +22,7 @@ const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
 #[derive(Debug, Clone, Copy)]
 pub struct Dhcp4ExchangeRequest<'a> {
     pub profile: &'a str,
-    pub link: &'a ObservedLink,
+    pub link: &'a Interface,
     pub config: &'a Dhcp4Config,
     pub network_key: &'a str,
     pub profile_generation: u64,
@@ -89,7 +89,7 @@ impl Dhcp4Client {
     /// Sends DHCPRELEASE for an active lease.
     pub fn release<F>(
         &self,
-        link: &ObservedLink,
+        link: &Interface,
         lease: &DhcpLease4,
         deadline: Instant,
         cancelled: F,
@@ -116,22 +116,22 @@ impl Dhcp4Client {
 }
 
 fn mozim_config(
-    link: &ObservedLink,
+    link: &Interface,
     config: &Dhcp4Config,
 ) -> Result<MozimDhcp4Config, Error> {
-    if link.id.ifindex == 0 {
+    if link.base().ifindex == 0 {
         return Err(invalid_request(
             "DHCPv4 cannot use an interface with index zero",
         ));
     }
     let hardware_address =
-        link.hardware_address.as_deref().ok_or_else(|| {
+        link.base().mac_address.as_deref().ok_or_else(|| {
             invalid_request("DHCPv4 link has no hardware address")
         })?;
     let mac = parse_mac_address(hardware_address)?;
-    let mut mozim = MozimDhcp4Config::new(&link.name);
+    let mut mozim = MozimDhcp4Config::new(link.name());
     mozim
-        .set_iface_index(link.id.ifindex)
+        .set_iface_index(link.base().ifindex)
         .set_iface_mac_raw(&mac)
         .map_err(|error| mozim_error("configure DHCPv4 client", error))?;
     if let Some(client_identifier) = config.client_identifier.as_deref() {
@@ -202,13 +202,17 @@ fn lease_from_mozim(
         request
             .previous
             .and_then(|lease| lease.original_mtu)
-            .or(request.link.mtu)
+            .or(request
+                .link
+                .base()
+                .mtu
+                .and_then(|value| u32::try_from(value).ok()))
     } else {
         None
     };
     let lease = DhcpLease4 {
         profile: request.profile.to_owned(),
-        link: request.link.id,
+        link: LinkId::new(request.link.base().ifindex),
         network_key: request.network_key.to_owned(),
         profile_generation: request.profile_generation,
         address: IpPrefix::new(IpAddr::V4(lease.yiaddr), prefix_len)?,

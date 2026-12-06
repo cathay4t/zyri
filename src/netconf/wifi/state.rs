@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use zyri::{
-    Error, ObservedSnapshot, WifiLinkState, WifiObserved, WifiProfile,
-    WifiRfkillState, wifi_network_key,
+    Error, Interface, LinkState, NetworkState, WifiAuthType, WifiLinkState,
+    WifiNetworkConfig, WifiObserved, WifiProfile, WifiRfkillState,
+    wifi_network_key,
 };
 
 /// Time spent in the verification state before an associated link is online.
@@ -224,22 +225,53 @@ impl WifiRuntimeLink {
 /// Only links managed by the Wi-Fi worker are changed. Wired and unrelated
 /// links retain the kernel-reported facts.
 pub fn apply_wifi_overlay(
-    snapshot: &mut ObservedSnapshot,
+    state: &mut NetworkState,
     runtime: &std::collections::BTreeMap<String, WifiRuntimeLink>,
 ) {
-    for link in &mut snapshot.links {
-        let Some(wifi) = runtime.get(&link.name) else {
+    for interface in state.interfaces.iter_mut() {
+        let Interface::WifiPhy(interface) = interface else {
+            continue;
+        };
+        let Some(wifi) = runtime.get(interface.base.name.as_str()) else {
             continue;
         };
         let associated = wifi.observed.is_some() && wifi.network_key.is_some();
-        link.carrier = associated;
-        link.running = associated;
-        link.phy_authorized = associated;
-        link.address_network_key = if associated {
-            wifi.network_key.clone()
+        interface.base.carrier = associated;
+        interface.base.link_state = Some(if associated {
+            LinkState::Up
         } else {
-            None
-        };
+            LinkState::Down
+        });
+        interface.wifi =
+            wifi.observed.as_ref().map(|observed| WifiNetworkConfig {
+                ssid: observed.ssid.clone(),
+                state: associated.then_some(zyri::WifiState::Completed),
+                auth_type: Some(wifi_auth_type(observed.security)),
+                bssid: (!observed.bssid.is_empty())
+                    .then(|| observed.bssid.to_ascii_uppercase()),
+                password: None,
+                hidden: false,
+                base_iface: None,
+                generation: None,
+                frequency_mhz: observed.frequency_mhz,
+                rx_bitrate_mb: None,
+                tx_bitrate_mb: None,
+                signal_dbm: observed
+                    .signal_dbm
+                    .and_then(|value| i16::try_from(value).ok()),
+                signal_percent: observed
+                    .signal_dbm
+                    .and_then(|value| i16::try_from(value).ok())
+                    .map(zyri::wifi_signal_percent),
+            });
+    }
+}
+
+fn wifi_auth_type(security: zyri::WifiSecurity) -> WifiAuthType {
+    match security {
+        zyri::WifiSecurity::Open => WifiAuthType::Open,
+        zyri::WifiSecurity::Wpa2Psk => WifiAuthType::Wpa2Psk,
+        zyri::WifiSecurity::Wpa3Psk => WifiAuthType::Wpa3Psk,
     }
 }
 

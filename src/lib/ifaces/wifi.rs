@@ -70,6 +70,7 @@ pub enum WifiAuthType {
 /// Wi-Fi details attached to one `wifi-phy` or `wifi-cfg` interface.
 #[derive(
     Clone,
+    Default,
     PartialEq,
     Eq,
     Serialize,

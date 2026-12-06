@@ -11,15 +11,12 @@ use serde::{Deserialize, Serialize};
 use zyri_derive::JsonDisplayHideSecrets;
 
 use crate::{
-    BaseInterface, BondConfig, BridgeConfig, BridgePort, DnsCacheDesired,
-    DnsGroupDesired, DnsUpstreamDesired, Error, ErrorCode, EthernetInterface,
-    Interface, InterfaceIdentifier, InterfaceState, InterfaceType, Interfaces,
-    IpFamily, IpPrefix, Ipv4, Ipv6, LinkId, LoopbackInterface, ObservedAddress,
-    ObservedLink, ObservedRoute, ObservedRule, ObservedSnapshot,
-    ResolverDesired, Retryability, StaticRoute, StaticRule, UnknownInterface,
-    VirtualLinkConfig, VirtualLinkDesired, WaitOnline, WifiAuthType,
-    WifiDesired, WifiLinkState, WifiNetworkConfig, WifiObserved, WifiProfile,
-    WifiSecurity, WifiState,
+    BaseInterface, DnsCacheDesired, DnsGroupDesired, DnsUpstreamDesired, Error,
+    ErrorCode, Interface, InterfaceIdentifier, InterfaceState, InterfaceType,
+    Interfaces, IpFamily, IpPrefix, LinkId, ResolverDesired, Retryability,
+    StaticRoute, StaticRule, UnknownInterface, VirtualLinkConfig,
+    VirtualLinkDesired, WaitOnline, WifiAuthType, WifiDesired, WifiLinkState,
+    WifiNetworkConfig, WifiObserved, WifiProfile, WifiSecurity, WifiState,
 };
 
 /// Network-state schema version emitted and accepted by Zyri.
@@ -104,6 +101,56 @@ impl NetworkState {
         }
     }
 
+    /// Returns one running interface by kernel ifindex identity.
+    #[must_use]
+    pub fn interface_by_id(&self, id: LinkId) -> Option<&Interface> {
+        self.interfaces
+            .iter()
+            .find(|interface| LinkId::new(interface.base().ifindex) == id)
+    }
+
+    /// Returns one running interface by kernel interface name.
+    #[must_use]
+    pub fn interface_by_name(&self, name: &str) -> Option<&Interface> {
+        self.interfaces
+            .iter()
+            .find(|interface| interface.name() == name)
+    }
+
+    /// Returns whether one running interface owns an address.
+    #[must_use]
+    pub fn interface_has_address(
+        &self,
+        id: LinkId,
+        address: IpAddr,
+        prefix_len: u8,
+    ) -> bool {
+        let Some(interface) = self.interface_by_id(id) else {
+            return false;
+        };
+        let base = interface.base();
+        base.ipv4
+            .as_ref()
+            .and_then(|ipv4| ipv4.addresses.as_deref())
+            .into_iter()
+            .flatten()
+            .chain(
+                base.ipv6
+                    .as_ref()
+                    .and_then(|ipv6| ipv6.addresses.as_deref())
+                    .into_iter()
+                    .flatten(),
+            )
+            .any(|item| item.ip == address && item.prefix_length == prefix_len)
+    }
+
+    /// Returns carrier state for one running interface.
+    #[must_use]
+    pub fn interface_carrier(&self, id: LinkId) -> Option<bool> {
+        self.interface_by_id(id)
+            .map(|interface| interface.base().carrier)
+    }
+
     /// Returns the configured profile with the requested stable ID.
     #[must_use]
     pub fn profile(&self, id: &str) -> Option<&Interface> {
@@ -183,6 +230,7 @@ impl NetworkState {
             })
             .collect::<Vec<_>>();
         self.route_rules = (!rules.is_empty()).then_some(NetworkRouteRules {
+            running: None,
             config: Some(rules),
         });
     }
@@ -253,18 +301,20 @@ impl NetworkState {
     /// declared PHY that is currently observed, then any observed PHY that is
     /// not excluded by a desired profile, and finally a declared PHY or the
     /// `wlan0` fallback when no observation is available.
-    fn unbound_wifi_phy(&self, observed: Option<&ObservedSnapshot>) -> String {
+    fn unbound_wifi_phy(&self, observed: Option<&NetworkState>) -> String {
         let eligible = |interface: &Interface| {
             interface.iface_type() == InterfaceType::WifiPhy
                 && interface.base().state == InterfaceState::Up
         };
         let observed_links = observed
-            .map(|snapshot| {
-                snapshot.links.iter().filter(|link| link.wifi_phy.is_some())
+            .map(|state| {
+                state.interfaces.iter().filter(|interface| {
+                    interface.iface_type() == InterfaceType::WifiPhy
+                })
             })
             .into_iter()
-            .flatten();
-        let observed_links = observed_links.collect::<Vec<_>>();
+            .flatten()
+            .collect::<Vec<_>>();
         if !observed_links.is_empty() {
             for interface in
                 self.profiles().filter(|interface| eligible(interface))
@@ -272,7 +322,10 @@ impl NetworkState {
                 let Ok(selector) = interface.selector() else {
                     continue;
                 };
-                if observed_links.iter().any(|link| selector.matches(link)) {
+                if observed_links
+                    .iter()
+                    .any(|observed| selector.matches(observed))
+                {
                     return interface.profile_id().to_owned();
                 }
             }
@@ -287,15 +340,15 @@ impl NetworkState {
             .flat_map(|selector| {
                 observed_links
                     .iter()
-                    .filter(move |link| selector.matches(link))
-                    .map(|link| link.name.as_str())
+                    .filter(move |observed| selector.matches(observed))
+                    .map(|observed| observed.name())
             })
             .collect::<std::collections::BTreeSet<_>>();
         if let Some(link) = observed_links
             .iter()
-            .find(|link| !ineligible_links.contains(link.name.as_str()))
+            .find(|link| !ineligible_links.contains(link.name()))
         {
-            return link.name.clone();
+            return link.name().to_owned();
         }
         if let Some(interface) =
             self.profiles().find(|interface| eligible(interface))
@@ -313,7 +366,7 @@ impl NetworkState {
     /// unbound `wifi-cfg` uses the first declared or observed Wi-Fi PHY.
     pub fn materialize_wifi_profiles(
         &mut self,
-        observed: Option<&ObservedSnapshot>,
+        observed: Option<&NetworkState>,
     ) {
         let first_phy = self.unbound_wifi_phy(observed);
         let mut aliases = self.profile_aliases();
@@ -346,21 +399,23 @@ impl NetworkState {
             if self.profile(&profile_id).is_none()
                 && !created.iter().any(|created| created == &profile_id)
             {
-                let observed_link = observed.and_then(|snapshot| {
-                    snapshot.links.iter().find(|link| {
-                        link.wifi_phy.is_some()
-                            && (link.name == requested
-                                || link.name == profile_id)
+                let observed_link = observed.and_then(|state| {
+                    state.interfaces.iter().find(|interface| {
+                        interface.iface_type() == InterfaceType::WifiPhy
+                            && (interface.name() == requested
+                                || interface.name() == profile_id)
                     })
                 });
                 let name = observed_link.map_or_else(
                     || profile_id.chars().take(15).collect::<String>(),
-                    |link| link.name.clone(),
+                    |interface| interface.name().to_owned(),
                 );
-                let permanent_mac = observed_link.and_then(|link| {
-                    link.permanent_mac
+                let permanent_mac = observed_link.and_then(|interface| {
+                    interface
+                        .base()
+                        .permanent_mac_address
                         .as_deref()
-                        .or(link.hardware_address.as_deref())
+                        .or(interface.base().mac_address.as_deref())
                         .filter(|value| !value.is_empty())
                         .map(str::to_owned)
                 });
@@ -370,7 +425,7 @@ impl NetworkState {
                 let base = BaseInterface {
                     name,
                     kernel_iface_name: observed_link
-                        .map(|link| link.name.clone())
+                        .map(|interface| interface.name().to_owned())
                         .unwrap_or_default(),
                     profile_name: Some(profile_id.clone()),
                     identifier,
@@ -956,8 +1011,21 @@ impl NetworkState {
                 ));
             }
             if !profiles.insert(profile) {
+                let duplicates = self
+                    .interfaces
+                    .iter()
+                    .filter(|interface| interface.profile_id() == profile)
+                    .map(|interface| {
+                        format!(
+                            "{} ({})",
+                            interface.name(),
+                            interface.iface_type().as_str()
+                        )
+                    })
+                    .collect::<Vec<_>>();
                 return Err(invalid(format!(
-                    "duplicate interface profile {profile:?}"
+                    "duplicate interface profile {profile:?}: {}",
+                    duplicates.join(", ")
                 )));
             }
         }
@@ -1028,70 +1096,6 @@ impl NetworkState {
             cache.validate_references(&profiles)?;
         }
         Ok(())
-    }
-
-    /// Converts one observed snapshot and its Wi-Fi overlay into the public
-    /// running-state schema.
-    #[must_use]
-    pub fn from_observed(
-        snapshot: &ObservedSnapshot,
-        wifi: &[WifiLinkView<'_>],
-    ) -> Self {
-        let links = snapshot
-            .links
-            .iter()
-            .map(|link| (link.id, link))
-            .collect::<BTreeMap<_, _>>();
-        let wifi_links = wifi
-            .iter()
-            .map(|link| (link.interface, link))
-            .collect::<BTreeMap<_, _>>();
-        let mut interfaces = snapshot
-            .links
-            .iter()
-            .map(|link| interface_from_observed(link, snapshot, &wifi_links))
-            .collect::<Vec<_>>();
-        interfaces.sort_by(|left, right| left.name().cmp(right.name()));
-
-        let mut running = snapshot
-            .routes
-            .iter()
-            .filter_map(|route| route_from_observed(route, &links))
-            .collect::<Vec<_>>();
-        running.sort_by(|left, right| {
-            left.destination
-                .cmp(&right.destination)
-                .then_with(|| left.table_id.cmp(&right.table_id))
-                .then_with(|| left.metric.cmp(&right.metric))
-        });
-
-        let mut rules = snapshot
-            .rules
-            .iter()
-            .map(rule_from_observed)
-            .collect::<Vec<_>>();
-        rules.sort_by(|left, right| {
-            left.family
-                .cmp(&right.family)
-                .then_with(|| left.priority.cmp(&right.priority))
-                .then_with(|| left.table_id.cmp(&right.table_id))
-        });
-        let route_rules = (!rules.is_empty()).then_some(NetworkRouteRules {
-            config: Some(rules),
-        });
-
-        Self {
-            version: NETWORK_STATE_VERSION,
-            description: None,
-            wait_online: None,
-            routes: NetworkRoutes {
-                running: Some(running),
-                config: None,
-            },
-            route_rules,
-            dns_resolver: None,
-            interfaces: Interfaces::from_vec(interfaces),
-        }
     }
 
     fn profile_aliases(&self) -> BTreeMap<String, String> {
@@ -1198,6 +1202,8 @@ pub struct NetworkRoutes {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkRouteRules {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running: Option<Vec<NetworkRouteRule>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<Vec<NetworkRouteRule>>,
 }
@@ -1960,381 +1966,6 @@ pub enum NetworkRouteRuleAction {
     Blackhole,
     Unreachable,
     Prohibit,
-}
-
-fn interface_from_observed(
-    link: &ObservedLink,
-    snapshot: &ObservedSnapshot,
-    wifi_links: &BTreeMap<&str, &WifiLinkView<'_>>,
-) -> Interface {
-    let iface_type = if link.wifi_phy.is_some() {
-        InterfaceType::WifiPhy
-    } else {
-        match link.kind.as_deref() {
-            _ if link.name == "lo" => InterfaceType::Loopback,
-            Some("bond") => InterfaceType::Bond,
-            Some("bridge") => InterfaceType::LinuxBridge,
-            Some("dummy") => InterfaceType::Dummy,
-            Some("ipvlan") => InterfaceType::IpVlan,
-            Some("macsec") => InterfaceType::Macsec,
-            Some("tun") => InterfaceType::Tun,
-            Some("veth") => InterfaceType::Veth,
-            Some("vlan") => InterfaceType::Vlan,
-            Some("vrf") => InterfaceType::Vrf,
-            Some("openvswitch") | Some("ovs") => InterfaceType::OvsBridge,
-            Some("vxlan") => InterfaceType::Vxlan,
-            Some("wireguard") => InterfaceType::Wireguard,
-            _ => InterfaceType::Ethernet,
-        }
-    };
-    let wifi = wifi_links.get(link.name.as_str()).and_then(|wifi_link| {
-        wifi_link.observed.map(|observed| WifiNetworkConfig {
-            ssid: observed.ssid.clone(),
-            state: Some(wifi_state(wifi_link.state)),
-            auth_type: Some(wifi_auth_type(observed.security)),
-            bssid: (!observed.bssid.is_empty())
-                .then(|| observed.bssid.to_ascii_uppercase()),
-            password: None,
-            hidden: false,
-            base_iface: None,
-            generation: None,
-            frequency_mhz: observed.frequency_mhz,
-            rx_bitrate_mb: None,
-            tx_bitrate_mb: None,
-            signal_dbm: observed
-                .signal_dbm
-                .and_then(|value| i16::try_from(value).ok()),
-            signal_percent: observed
-                .signal_dbm
-                .and_then(|value| i16::try_from(value).ok())
-                .map(wifi_signal_percent),
-        })
-    });
-    let base = BaseInterface {
-        name: link.name.clone(),
-        state: if link.admin_up {
-            InterfaceState::Up
-        } else {
-            InterfaceState::Down
-        },
-        auto_connect: None,
-        link_state: Some(link_state(&link.oper_state)),
-        mtu: link.mtu.map(u64::from),
-        mac_address: link.hardware_address.as_deref().map(uppercase_mac),
-        permanent_mac_address: link.permanent_mac.as_deref().map(uppercase_mac),
-        ipv4: Some(ipv4_from_observed(link.id, &snapshot.addresses)),
-        ipv6: Some(ipv6_from_observed(link.id, &snapshot.addresses)),
-        ..BaseInterface::default()
-    };
-    match iface_type {
-        InterfaceType::Loopback => {
-            Interface::Loopback(LoopbackInterface { base })
-        }
-        InterfaceType::WifiPhy => {
-            Interface::WifiPhy(crate::WifiPhyInterface { base, wifi })
-        }
-        InterfaceType::Dummy => {
-            Interface::Dummy(crate::DummyInterface { base })
-        }
-        InterfaceType::Veth => {
-            Interface::Veth(crate::VethInterface { base, veth: None })
-        }
-        InterfaceType::LinuxBridge => {
-            Interface::LinuxBridge(crate::LinuxBridgeInterface {
-                base,
-                bridge: Some(BridgeConfig {
-                    ports: Some(
-                        snapshot
-                            .links
-                            .iter()
-                            .filter(|item| item.controller == Some(link.id))
-                            .map(|item| BridgePort {
-                                name: item.name.clone(),
-                                vlan: None,
-                                link_aggregation: None,
-                                external_ids: None,
-                            })
-                            .collect(),
-                    ),
-                    ..BridgeConfig::default()
-                }),
-            })
-        }
-        InterfaceType::Bond => Interface::Bond(crate::BondInterface {
-            base,
-            bond: Some(BondConfig {
-                mode: None,
-                ports: Some(
-                    snapshot
-                        .links
-                        .iter()
-                        .filter(|item| item.controller == Some(link.id))
-                        .map(|item| crate::BondPort {
-                            name: item.name.clone(),
-                        })
-                        .collect(),
-                ),
-                options: None,
-            }),
-        }),
-        InterfaceType::Vlan => {
-            Interface::Vlan(crate::VlanInterface { base, vlan: None })
-        }
-        InterfaceType::IpVlan => {
-            Interface::IpVlan(crate::IpVlanInterface { base, ipvlan: None })
-        }
-        InterfaceType::Vrf => {
-            Interface::Vrf(crate::VrfInterface { base, vrf: None })
-        }
-        InterfaceType::Vxlan => {
-            Interface::Vxlan(crate::VxlanInterface { base, vxlan: None })
-        }
-        InterfaceType::Wireguard => {
-            Interface::Wireguard(crate::WireguardInterface {
-                base,
-                wireguard: None,
-            })
-        }
-        InterfaceType::Macsec => {
-            Interface::Macsec(crate::MacsecInterface { base, macsec: None })
-        }
-        InterfaceType::OvsBridge => {
-            Interface::OvsBridge(crate::OvsBridgeInterface {
-                base,
-                bridge: Some(BridgeConfig {
-                    ports: Some(
-                        snapshot
-                            .links
-                            .iter()
-                            .filter(|item| item.controller == Some(link.id))
-                            .map(|item| BridgePort {
-                                name: item.name.clone(),
-                                vlan: None,
-                                link_aggregation: None,
-                                external_ids: None,
-                            })
-                            .collect(),
-                    ),
-                    ..BridgeConfig::default()
-                }),
-            })
-        }
-        InterfaceType::Ethernet => {
-            Interface::Ethernet(EthernetInterface { base })
-        }
-        InterfaceType::Tun => Interface::Tun(UnknownInterface { base }),
-        InterfaceType::WifiCfg | InterfaceType::Unknown => {
-            Interface::Unknown(UnknownInterface { base })
-        }
-    }
-}
-
-fn ipv4_from_observed(link: LinkId, addresses: &[ObservedAddress]) -> Ipv4 {
-    let addresses = addresses
-        .iter()
-        .filter(|address| {
-            address.link == link && address.family == IpFamily::Ipv4
-        })
-        .map(ip_addr_from_observed)
-        .collect::<Vec<_>>();
-    if addresses.is_empty() {
-        return Ipv4 {
-            enabled: Some(false),
-            ..Ipv4::default()
-        };
-    }
-    Ipv4 {
-        enabled: Some(true),
-        dhcp: addresses
-            .iter()
-            .any(|address| address.valid_life_time.is_some())
-            .then_some(true),
-        addresses: Some(addresses),
-        ..Ipv4::default()
-    }
-}
-
-fn ipv6_from_observed(link: LinkId, addresses: &[ObservedAddress]) -> Ipv6 {
-    let observed = addresses
-        .iter()
-        .filter(|address| {
-            address.link == link && address.family == IpFamily::Ipv6
-        })
-        .collect::<Vec<_>>();
-    let addresses = observed
-        .iter()
-        .map(|address| ip_addr_from_observed(address))
-        .collect::<Vec<_>>();
-    if addresses.is_empty() {
-        return Ipv6 {
-            enabled: Some(false),
-            ..Ipv6::default()
-        };
-    }
-    let dynamic = observed.iter().filter(|address| {
-        address
-            .valid_lifetime_seconds
-            .is_some_and(|value| value != u32::MAX)
-    });
-    let mut dhcp = false;
-    let mut autoconf = false;
-    for address in dynamic {
-        if address.prefix_len == 128 {
-            dhcp = true;
-        } else {
-            autoconf = true;
-        }
-    }
-    Ipv6 {
-        enabled: Some(true),
-        dhcp: dhcp.then_some(true),
-        autoconf: autoconf.then_some(true),
-        addresses: Some(addresses),
-        ..Ipv6::default()
-    }
-}
-
-fn ip_addr_from_observed(address: &ObservedAddress) -> crate::IpAddrConfig {
-    crate::IpAddrConfig {
-        ip: address.address,
-        prefix_length: address.prefix_len,
-        valid_life_time: address
-            .valid_lifetime_seconds
-            .filter(|value| *value != u32::MAX)
-            .map(|value| format!("{value}sec")),
-        preferred_life_time: address
-            .preferred_lifetime_seconds
-            .filter(|value| *value != u32::MAX)
-            .map(|value| format!("{value}sec")),
-    }
-}
-
-fn route_from_observed(
-    route: &ObservedRoute,
-    links: &BTreeMap<LinkId, &ObservedLink>,
-) -> Option<NetworkRoute> {
-    if route.id.table == 255
-        || !matches!(route.scope.as_str(), "universe" | "link")
-        || !matches!(
-            route.protocol.as_str(),
-            "kernel"
-                | "boot"
-                | "static"
-                | "ra"
-                | "dhcp"
-                | "mrouted"
-                | "keepalived"
-                | "babel"
-        )
-    {
-        return None;
-    }
-    let route_type = match route.kind.as_str() {
-        "unicast" => None,
-        "blackhole" => Some(NetworkRouteType::Blackhole),
-        "unreachable" => Some(NetworkRouteType::Unreachable),
-        "prohibit" => Some(NetworkRouteType::Prohibit),
-        _ => return None,
-    };
-    let next_hop_interface = route
-        .output_link
-        .and_then(|link| links.get(&link).map(|link| link.name.clone()));
-    if route_type.is_none() && next_hop_interface.is_none() {
-        return None;
-    }
-    let empty_next_hop = match route.id.family {
-        IpFamily::Ipv4 => "0.0.0.0",
-        IpFamily::Ipv6 => "::",
-    };
-    Some(NetworkRoute {
-        state: None,
-        destination: Some(route.destination.map_or_else(
-            || match route.id.family {
-                IpFamily::Ipv4 => "0.0.0.0/0".to_owned(),
-                IpFamily::Ipv6 => "::/0".to_owned(),
-            },
-            |destination| destination.to_string(),
-        )),
-        next_hop_interface,
-        next_hop_address: route_type.is_none().then(|| {
-            route.gateway.map_or_else(
-                || empty_next_hop.to_owned(),
-                |gateway| gateway.to_string(),
-            )
-        }),
-        metric: route.id.priority.map(i64::from),
-        table_id: Some(route.id.table),
-        route_type,
-        source: route.source.map(|source| source.to_string()),
-    })
-}
-
-fn rule_from_observed(rule: &ObservedRule) -> NetworkRouteRule {
-    NetworkRouteRule {
-        state: None,
-        family: Some(match rule.id.family {
-            IpFamily::Ipv4 => NetworkAddressFamily::Ipv4,
-            IpFamily::Ipv6 => NetworkAddressFamily::Ipv6,
-        }),
-        source: rule.source.map(|source| source.to_string()),
-        destination: rule
-            .destination
-            .map(|destination| destination.to_string()),
-        priority: rule.id.priority.map(i64::from),
-        table_id: Some(rule.id.table),
-        fwmark: rule.fwmark,
-        fwmask: rule.fwmask,
-        action: match rule.action.as_str() {
-            "blackhole" => Some(NetworkRouteRuleAction::Blackhole),
-            "unreachable" => Some(NetworkRouteRuleAction::Unreachable),
-            "prohibit" => Some(NetworkRouteRuleAction::Prohibit),
-            _ => None,
-        },
-        iif: rule.iifname.clone(),
-        suppress_prefix_length: None,
-    }
-}
-
-fn link_state(oper_state: &str) -> crate::LinkState {
-    match oper_state.trim().to_ascii_lowercase().as_str() {
-        "up" => crate::LinkState::Up,
-        "dormant" => crate::LinkState::Dormant,
-        "down" => crate::LinkState::Down,
-        "lowerlayerdown" | "lower-layer-down" => {
-            crate::LinkState::LowerLayerDown
-        }
-        "testing" => crate::LinkState::Testing,
-        _ => crate::LinkState::Unknown,
-    }
-}
-
-fn uppercase_mac(value: &str) -> String {
-    value.to_ascii_uppercase()
-}
-
-fn wifi_state(state: WifiLinkState) -> WifiState {
-    match state {
-        WifiLinkState::Online
-        | WifiLinkState::Verifying
-        | WifiLinkState::AddressConfiguration => WifiState::Completed,
-        WifiLinkState::Associating | WifiLinkState::Authenticating => {
-            WifiState::Connecting
-        }
-        WifiLinkState::Scanning | WifiLinkState::Reconnecting => {
-            WifiState::Scanning
-        }
-        WifiLinkState::Disabled
-        | WifiLinkState::Degraded
-        | WifiLinkState::Blocked => WifiState::Disconnected,
-    }
-}
-
-fn wifi_auth_type(security: WifiSecurity) -> WifiAuthType {
-    match security {
-        WifiSecurity::Open => WifiAuthType::Open,
-        WifiSecurity::Wpa2Psk => WifiAuthType::Wpa2Psk,
-        WifiSecurity::Wpa3Psk => WifiAuthType::Wpa3Psk,
-    }
 }
 
 /// Returns the shared signal percentage for one dBm value.

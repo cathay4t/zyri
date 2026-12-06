@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::Path,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use futures_util::TryStreamExt;
@@ -13,7 +13,7 @@ use rtnetlink::{
     Handle, RouteMessageBuilder, new_connection,
     packet_route::{
         AddressFamily,
-        address::{AddressAttribute, AddressMessage, AddressScope},
+        address::{AddressAttribute, AddressMessage},
         link::{LinkAttribute, LinkFlags, LinkInfo, LinkMessage, Prop, State},
         route::{
             RouteAddress, RouteAttribute, RouteMessage, RouteScope, RouteType,
@@ -23,184 +23,123 @@ use rtnetlink::{
     },
 };
 use zyri::{
-    AddressId, Error, ErrorCause, ErrorCode, IpFamily, IpPrefix, LinkId,
-    NetworkNamespaceId, ObservationCounts, ObservationFacet, ObservationSource,
-    ObservationWarning, ObservedAddress, ObservedLink, ObservedResource,
-    ObservedRoute, ObservedRule, ObservedSnapshot, RouteId, RuleId,
-    WifiPhyObservation,
+    BaseInterface, BondPort, BridgeConfig, BridgePort, Error, ErrorCause,
+    ErrorCode, EthernetInterface, Interface, InterfaceState, InterfaceType,
+    Interfaces, IpAddrConfig, IpFamily, IpPrefix, IpVlanInterface, Ipv4, Ipv6,
+    LinkState, LinuxBridgeInterface, LoopbackInterface, NetworkAddressFamily,
+    NetworkRoute, NetworkRouteRule, NetworkRouteRules, NetworkRoutes,
+    NetworkState, UnknownInterface, VethInterface, VlanInterface, VrfInterface,
+    VxlanInterface, WifiPhyInterface, WireguardConfig, WireguardInterface,
+    WireguardIpAddress, ifaces::WireguardPeer,
 };
 
-use super::{
-    ALL_FACETS, FACET_ADDRESSES, FACET_LINKS, FACET_ROUTES, FACET_RULES,
-    FACET_WIFI_PHYS, Shared, incarnation::IncarnationTracker, udev,
-};
+use super::{Shared, udev};
 
 const MAX_LINKS: usize = 512;
 const MAX_ADDRESSES: usize = 2048;
 const MAX_ROUTES: usize = 2048;
 const MAX_RULES: usize = 512;
-const MAX_WIFI_PHYS: usize = 128;
 const MAX_WARNINGS: usize = 64;
+const IFA_F_TENTATIVE: u32 = 0x40;
+const IFA_F_DADFAILED: u32 = 0x08;
+
+#[derive(Debug)]
+struct KernelLink {
+    ifindex: u32,
+    name: String,
+    alternative_names: Vec<String>,
+    kind: Option<String>,
+    controller_index: Option<u32>,
+    mtu: Option<u32>,
+    hardware_address: Option<String>,
+    permanent_mac: Option<String>,
+    sysfs_path: Option<String>,
+    admin_up: bool,
+    carrier: bool,
+    oper_state: String,
+    wifi_phy: bool,
+    wireguard: Option<WireguardConfig>,
+}
+
+#[derive(Debug)]
+struct KernelAddress {
+    ifindex: u32,
+    family: IpFamily,
+    address: IpAddr,
+    prefix_len: u8,
+    preferred_lifetime_seconds: Option<u32>,
+    valid_lifetime_seconds: Option<u32>,
+}
+
+#[derive(Debug)]
+struct KernelRoute {
+    family: IpFamily,
+    destination: Option<IpPrefix>,
+    gateway: Option<IpAddr>,
+    source: Option<IpAddr>,
+    output_ifindex: Option<u32>,
+    protocol: String,
+    scope: String,
+    kind: String,
+    table: u32,
+    priority: Option<u32>,
+}
+
+#[derive(Debug)]
+struct KernelRule {
+    family: IpFamily,
+    source: Option<IpPrefix>,
+    destination: Option<IpPrefix>,
+    priority: Option<u32>,
+    table: u32,
+    iifname: Option<String>,
+    fwmark: Option<u32>,
+    fwmask: Option<u32>,
+    action: String,
+}
 
 pub(crate) async fn read_snapshot(
     shared: &Shared,
-    tracker: &mut IncarnationTracker,
     udev_available: bool,
-    facets: u8,
-) -> Result<ObservedSnapshot, Error> {
-    let previous = shared.cached_snapshot();
-    let facets = if previous.is_some() {
-        facets
-    } else {
-        ALL_FACETS
-    };
+    _facets: u8,
+) -> Result<NetworkState, Error> {
     let (connection, handle, _) = new_connection()
         .map_err(|error| netlink_error("open rtnetlink query", error))?;
     let driver = tokio::spawn(connection);
-    let result = read_with_handle(
-        shared,
-        tracker,
-        udev_available,
-        handle,
-        facets,
-        previous,
-    )
-    .await;
+    let result = read_with_handle(shared, udev_available, handle).await;
     driver.abort();
     result
 }
 
 async fn read_with_handle(
-    shared: &Shared,
-    tracker: &mut IncarnationTracker,
+    _shared: &Shared,
     udev_available: bool,
     handle: Handle,
-    facets: u8,
-    previous: Option<ObservedSnapshot>,
-) -> Result<ObservedSnapshot, Error> {
+) -> Result<NetworkState, Error> {
     let mut warnings = Vec::new();
-    let mut links = if facets & FACET_LINKS != 0 {
-        read_links(&handle, shared, tracker, udev_available, &mut warnings)
-            .await?
-            .0
-    } else {
-        previous
-            .as_ref()
-            .map_or_else(Vec::new, |snapshot| snapshot.links.clone())
-    };
-    let link_ids = links
-        .iter()
-        .map(|link| (link.id.ifindex, link.id))
-        .collect::<HashMap<_, _>>();
-    let mut addresses = if facets & FACET_ADDRESSES != 0 {
-        read_addresses(&handle, &link_ids, &mut warnings).await?
-    } else {
-        previous
-            .as_ref()
-            .map_or_else(Vec::new, |snapshot| snapshot.addresses.clone())
-    };
-    let mut routes = if facets & FACET_ROUTES != 0 {
-        read_routes(&handle, &link_ids, shared.network_namespace, &mut warnings)
-            .await?
-    } else {
-        previous
-            .as_ref()
-            .map_or_else(Vec::new, |snapshot| snapshot.routes.clone())
-    };
-    let mut rules = if facets & FACET_RULES != 0 {
-        read_rules(&handle, shared.network_namespace, &mut warnings).await?
-    } else {
-        previous
-            .as_ref()
-            .map_or_else(Vec::new, |snapshot| snapshot.rules.clone())
-    };
+    let (mut links, link_names) =
+        read_links(&handle, udev_available, &mut warnings).await?;
+    read_wireguard_configs(&mut links, &mut warnings).await;
+    let addresses = read_addresses(&handle, &link_names, &mut warnings).await?;
+    let routes = read_routes(&handle, &link_names, &mut warnings).await?;
+    let rules = read_rules(&handle, &mut warnings).await?;
 
-    let mut wifi_phys = if facets & (FACET_LINKS | FACET_WIFI_PHYS) != 0 {
-        build_wifi_phys(&links)
-    } else {
-        previous
-            .as_ref()
-            .map_or_else(Vec::new, |snapshot| snapshot.wifi_phys.clone())
-    };
-
-    let counts = ObservationCounts {
-        links: links.len(),
-        addresses: addresses.len(),
-        routes: routes.len(),
-        rules: rules.len(),
-        wifi_phys: wifi_phys.len(),
-    };
-    let mut truncated = previous.as_ref().map_or_else(Vec::new, |snapshot| {
-        snapshot
-            .truncated
-            .iter()
-            .copied()
-            .filter(|facet| facet_bit(*facet) & facets == 0)
-            .collect()
-    });
-    truncate(
-        &mut links,
-        MAX_LINKS,
-        ObservationFacet::Links,
-        &mut truncated,
-        &mut warnings,
-    );
-    truncate(
-        &mut addresses,
-        MAX_ADDRESSES,
-        ObservationFacet::Addresses,
-        &mut truncated,
-        &mut warnings,
-    );
-    truncate(
-        &mut routes,
-        MAX_ROUTES,
-        ObservationFacet::Routes,
-        &mut truncated,
-        &mut warnings,
-    );
-    truncate(
-        &mut rules,
-        MAX_RULES,
-        ObservationFacet::Rules,
-        &mut truncated,
-        &mut warnings,
-    );
-    truncate(
-        &mut wifi_phys,
-        MAX_WIFI_PHYS,
-        ObservationFacet::WifiPhys,
-        &mut truncated,
-        &mut warnings,
-    );
-
-    Ok(ObservedSnapshot {
-        generation: shared.next_snapshot_generation(),
-        captured_at_unix_ms: unix_time_ms(),
-        network_namespace: shared.network_namespace,
-        links,
-        addresses,
-        routes,
-        rules,
-        wifi_phys,
-        counts,
-        truncated,
-        warnings,
-    })
+    links.truncate(MAX_LINKS);
+    let state = build_network_state(&links, &addresses, &routes, &rules);
+    for warning in warnings {
+        log::warn!("network observation warning: {warning}");
+    }
+    Ok(state)
 }
 
 async fn read_links(
     handle: &Handle,
-    shared: &Shared,
-    tracker: &mut IncarnationTracker,
     udev_available: bool,
-    warnings: &mut Vec<ObservationWarning>,
-) -> Result<(Vec<ObservedLink>, HashMap<u32, LinkId>), Error> {
+    warnings: &mut Vec<String>,
+) -> Result<(Vec<KernelLink>, HashMap<u32, String>), Error> {
     let mut stream = handle.link().get().execute();
     let mut links = Vec::new();
-    let mut controller_indices = Vec::new();
-    let mut ids = HashMap::new();
-    let mut present = Vec::new();
+    let mut link_names = HashMap::new();
     while let Some(message) = stream
         .try_next()
         .await
@@ -210,8 +149,6 @@ async fn read_links(
         let Some(name) = link_name(&message) else {
             push_warning(
                 warnings,
-                ObservationSource::Rtnetlink,
-                Some(ObservedResource::Link(None)),
                 format!("link {index} has no readable interface name"),
             );
             continue;
@@ -227,46 +164,30 @@ async fn read_links(
         if permanent_mac.is_none() {
             permanent_mac = hardware_address.clone();
         }
-        let identity = link_identity(
-            sysfs_path.as_deref(),
-            permanent_mac.as_deref(),
-            &name,
-        );
-        let resolved = tracker.resolve(index, &identity);
-        let id =
-            LinkId::new(shared.network_namespace, index, resolved.incarnation);
-        controller_indices.push(link_controller(&message));
         let udev_probe = udev::probe(&name, udev_available);
         if let Some(message) = udev_probe.warning {
-            push_warning(
-                warnings,
-                ObservationSource::Udev,
-                Some(ObservedResource::Link(Some(id))),
-                message,
-            );
+            push_warning(warnings, message);
         }
-        let wifi_phy = wifi_phy(&name, hardware_address.as_deref(), warnings);
-        links.push(ObservedLink {
-            id,
+        let _ = udev_probe.ready;
+        let kind = link_kind(&name, &message);
+        let wifi_phy = is_wifi_phy(&name);
+        links.push(KernelLink {
+            ifindex: index,
             name: name.clone(),
             alternative_names: link_alternative_names(&message),
-            kind: link_kind(&name, &message),
-            controller: None,
+            kind,
+            controller_index: link_controller(&message),
             mtu: link_mtu(&message),
             hardware_address,
             permanent_mac,
             sysfs_path,
             admin_up: message.header.flags.contains(LinkFlags::Up),
             carrier: link_carrier(&message),
-            running: message.header.flags.contains(LinkFlags::Running),
             oper_state: link_oper_state(&message),
-            udev: udev_probe.state,
-            phy_authorized: wifi_phy.is_none(),
             wifi_phy,
-            address_network_key: None,
+            wireguard: None,
         });
-        ids.insert(index, id);
-        present.push(index);
+        link_names.insert(index, name);
         if message
             .attributes
             .iter()
@@ -274,37 +195,505 @@ async fn read_links(
         {
             push_warning(
                 warnings,
-                ObservationSource::Rtnetlink,
-                Some(ObservedResource::Link(Some(id))),
-                "link contains unsupported attributes",
+                format!("link {index} contains unsupported attributes"),
             );
         }
     }
-    for (link, controller) in links.iter_mut().zip(controller_indices) {
-        link.controller = controller.and_then(|index| ids.get(&index).copied());
-    }
-    tracker.finish_load(&present);
-    Ok((links, ids))
+    Ok((links, link_names))
 }
 
-fn build_wifi_phys(links: &[ObservedLink]) -> Vec<WifiPhyObservation> {
-    let mut wifi_phys = Vec::new();
-    let mut seen_phys = HashSet::new();
+fn build_network_state(
+    links: &[KernelLink],
+    addresses: &[KernelAddress],
+    routes: &[KernelRoute],
+    rules: &[KernelRule],
+) -> NetworkState {
+    let mut interfaces = Vec::with_capacity(links.len());
     for link in links {
-        if let Some(phy) = &link.wifi_phy
-            && seen_phys.insert(phy.name.clone())
-        {
-            wifi_phys.push(phy.clone());
+        interfaces.push(interface_from_link(link, links, addresses));
+    }
+    interfaces.sort_by(|left, right| left.name().cmp(right.name()));
+
+    let mut running_routes = routes
+        .iter()
+        .filter_map(|route| route_from_kernel(route, links))
+        .collect::<Vec<_>>();
+    running_routes.sort_by(|left, right| {
+        left.destination
+            .cmp(&right.destination)
+            .then_with(|| left.table_id.cmp(&right.table_id))
+            .then_with(|| left.metric.cmp(&right.metric))
+    });
+
+    let mut running_rules = rules
+        .iter()
+        .filter_map(rule_from_kernel)
+        .collect::<Vec<_>>();
+    running_rules.sort_by(|left, right| {
+        left.family
+            .cmp(&right.family)
+            .then_with(|| left.priority.cmp(&right.priority))
+            .then_with(|| left.table_id.cmp(&right.table_id))
+    });
+
+    NetworkState {
+        routes: NetworkRoutes {
+            running: (!running_routes.is_empty()).then_some(running_routes),
+            config: None,
+        },
+        route_rules: (!running_rules.is_empty()).then_some(NetworkRouteRules {
+            running: Some(running_rules),
+            config: None,
+        }),
+        interfaces: Interfaces::from_vec(interfaces),
+        ..NetworkState::empty()
+    }
+}
+
+fn interface_from_link(
+    link: &KernelLink,
+    links: &[KernelLink],
+    addresses: &[KernelAddress],
+) -> Interface {
+    let iface_type = if link.wifi_phy {
+        InterfaceType::WifiPhy
+    } else {
+        match link.kind.as_deref() {
+            _ if link.name == "lo" => InterfaceType::Loopback,
+            Some("bond") => InterfaceType::Bond,
+            Some("bridge") => InterfaceType::LinuxBridge,
+            Some("dummy") => InterfaceType::Dummy,
+            Some("ipvlan") => InterfaceType::IpVlan,
+            Some("macsec") => InterfaceType::Macsec,
+            Some("tun") => InterfaceType::Tun,
+            Some("veth") => InterfaceType::Veth,
+            Some("vlan") => InterfaceType::Vlan,
+            Some("vrf") => InterfaceType::Vrf,
+            Some("openvswitch") | Some("ovs") => InterfaceType::OvsBridge,
+            Some("vxlan") => InterfaceType::Vxlan,
+            Some("wireguard") => InterfaceType::Wireguard,
+            _ => InterfaceType::Ethernet,
+        }
+    };
+    let link_addresses = addresses
+        .iter()
+        .filter(|address| address.ifindex == link.ifindex)
+        .collect::<Vec<_>>();
+    let base = BaseInterface {
+        name: link.name.clone(),
+        state: if link.admin_up {
+            InterfaceState::Up
+        } else {
+            InterfaceState::Down
+        },
+        link_state: Some(link_state(&link.oper_state)),
+        mtu: link.mtu.map(u64::from),
+        mac_address: link.hardware_address.as_deref().map(uppercase_mac),
+        permanent_mac_address: link.permanent_mac.as_deref().map(uppercase_mac),
+        ipv4: Some(ipv4_from_kernel(&link_addresses)),
+        ipv6: Some(ipv6_from_kernel(&link_addresses)),
+        ifindex: link.ifindex,
+        alternative_names: link.alternative_names.clone(),
+        sysfs_path: link.sysfs_path.clone(),
+        carrier: link.carrier,
+        controller: link.controller_index.and_then(|ifindex| {
+            links
+                .iter()
+                .find(|candidate| candidate.ifindex == ifindex)
+                .map(|candidate| candidate.name.clone())
+        }),
+        ..BaseInterface::default()
+    };
+    let ports = || {
+        links
+            .iter()
+            .filter(|item| item.controller_index == Some(link.ifindex))
+            .map(|item| item.name.clone())
+            .collect::<Vec<_>>()
+    };
+    match iface_type {
+        InterfaceType::Loopback => {
+            Interface::Loopback(LoopbackInterface { base })
+        }
+        InterfaceType::WifiPhy => {
+            Interface::WifiPhy(WifiPhyInterface { base, wifi: None })
+        }
+        InterfaceType::Dummy => Interface::Dummy(zyri::DummyInterface { base }),
+        InterfaceType::Veth => {
+            Interface::Veth(VethInterface { base, veth: None })
+        }
+        InterfaceType::LinuxBridge => {
+            Interface::LinuxBridge(LinuxBridgeInterface {
+                base,
+                bridge: Some(BridgeConfig {
+                    ports: Some(
+                        ports()
+                            .into_iter()
+                            .map(|name| BridgePort {
+                                name,
+                                vlan: None,
+                                link_aggregation: None,
+                                external_ids: None,
+                            })
+                            .collect(),
+                    ),
+                    ..BridgeConfig::default()
+                }),
+            })
+        }
+        InterfaceType::Bond => Interface::Bond(zyri::BondInterface {
+            base,
+            bond: Some(zyri::BondConfig {
+                mode: None,
+                ports: Some(
+                    ports().into_iter().map(|name| BondPort { name }).collect(),
+                ),
+                options: None,
+            }),
+        }),
+        InterfaceType::Vlan => {
+            Interface::Vlan(VlanInterface { base, vlan: None })
+        }
+        InterfaceType::IpVlan => {
+            Interface::IpVlan(IpVlanInterface { base, ipvlan: None })
+        }
+        InterfaceType::Vrf => Interface::Vrf(VrfInterface { base, vrf: None }),
+        InterfaceType::Vxlan => {
+            Interface::Vxlan(VxlanInterface { base, vxlan: None })
+        }
+        InterfaceType::Wireguard => {
+            let wireguard = link.wireguard.clone().map(|mut config| {
+                config.hide_secrets();
+                config
+            });
+            Interface::Wireguard(WireguardInterface { base, wireguard })
+        }
+        InterfaceType::Macsec => {
+            Interface::Macsec(zyri::MacsecInterface { base, macsec: None })
+        }
+        InterfaceType::OvsBridge => {
+            Interface::OvsBridge(zyri::OvsBridgeInterface {
+                base,
+                bridge: Some(BridgeConfig {
+                    ports: Some(
+                        ports()
+                            .into_iter()
+                            .map(|name| BridgePort {
+                                name,
+                                vlan: None,
+                                link_aggregation: None,
+                                external_ids: None,
+                            })
+                            .collect(),
+                    ),
+                    ..BridgeConfig::default()
+                }),
+            })
+        }
+        InterfaceType::Ethernet => {
+            Interface::Ethernet(EthernetInterface { base })
+        }
+        InterfaceType::Tun => Interface::Tun(UnknownInterface { base }),
+        InterfaceType::WifiCfg | InterfaceType::Unknown => {
+            Interface::Unknown(UnknownInterface { base })
         }
     }
-    wifi_phys
+}
+
+fn ipv4_from_kernel(addresses: &[&KernelAddress]) -> Ipv4 {
+    let addresses = addresses
+        .iter()
+        .filter(|address| address.family == IpFamily::Ipv4)
+        .map(|address| ip_addr_from_kernel(address))
+        .collect::<Vec<_>>();
+    if addresses.is_empty() {
+        return Ipv4 {
+            enabled: Some(false),
+            ..Ipv4::default()
+        };
+    }
+    Ipv4 {
+        enabled: Some(true),
+        dhcp: addresses
+            .iter()
+            .any(|address| address.valid_life_time.is_some())
+            .then_some(true),
+        addresses: Some(addresses),
+        ..Ipv4::default()
+    }
+}
+
+fn ipv6_from_kernel(addresses: &[&KernelAddress]) -> Ipv6 {
+    let mapped_addresses = addresses
+        .iter()
+        .filter(|address| address.family == IpFamily::Ipv6)
+        .map(|address| ip_addr_from_kernel(address))
+        .collect::<Vec<_>>();
+    if mapped_addresses.is_empty() {
+        return Ipv6 {
+            enabled: Some(false),
+            ..Ipv6::default()
+        };
+    }
+    let dynamic = addresses.iter().filter(|address| {
+        address
+            .valid_lifetime_seconds
+            .is_some_and(|value| value != u32::MAX)
+    });
+    let mut dhcp = false;
+    let mut autoconf = false;
+    for address in dynamic {
+        if address.prefix_len == 128 {
+            dhcp = true;
+        } else {
+            autoconf = true;
+        }
+    }
+    Ipv6 {
+        enabled: Some(true),
+        dhcp: dhcp.then_some(true),
+        autoconf: autoconf.then_some(true),
+        addresses: Some(mapped_addresses),
+        ..Ipv6::default()
+    }
+}
+
+fn ip_addr_from_kernel(address: &KernelAddress) -> IpAddrConfig {
+    IpAddrConfig {
+        ip: address.address,
+        prefix_length: address.prefix_len,
+        valid_life_time: address
+            .valid_lifetime_seconds
+            .filter(|value| *value != u32::MAX)
+            .map(|value| format!("{value}sec")),
+        preferred_life_time: address
+            .preferred_lifetime_seconds
+            .filter(|value| *value != u32::MAX)
+            .map(|value| format!("{value}sec")),
+    }
+}
+
+fn route_from_kernel(
+    route: &KernelRoute,
+    links: &[KernelLink],
+) -> Option<NetworkRoute> {
+    if !matches!(route.scope.as_str(), "universe" | "link")
+        || !matches!(
+            route.protocol.as_str(),
+            "kernel"
+                | "boot"
+                | "static"
+                | "ra"
+                | "dhcp"
+                | "mrouted"
+                | "keepalived"
+                | "babel"
+        )
+    {
+        return None;
+    }
+    let route_type = match route.kind.as_str() {
+        "unicast" => None,
+        "blackhole" => Some(zyri::NetworkRouteType::Blackhole),
+        "unreachable" => Some(zyri::NetworkRouteType::Unreachable),
+        "prohibit" => Some(zyri::NetworkRouteType::Prohibit),
+        _ => return None,
+    };
+    let next_hop_interface = route.output_ifindex.and_then(|ifindex| {
+        links
+            .iter()
+            .find(|link| link.ifindex == ifindex)
+            .map(|link| link.name.clone())
+    });
+    if route_type.is_none() && next_hop_interface.is_none() {
+        return None;
+    }
+    let empty_next_hop = match route.family {
+        IpFamily::Ipv4 => "0.0.0.0",
+        IpFamily::Ipv6 => "::",
+    };
+    Some(NetworkRoute {
+        state: None,
+        destination: Some(route.destination.map_or_else(
+            || match route.family {
+                IpFamily::Ipv4 => "0.0.0.0/0".to_owned(),
+                IpFamily::Ipv6 => "::/0".to_owned(),
+            },
+            |destination| destination.to_string(),
+        )),
+        next_hop_interface,
+        next_hop_address: route_type.is_none().then(|| {
+            route.gateway.map_or_else(
+                || empty_next_hop.to_owned(),
+                |gateway| gateway.to_string(),
+            )
+        }),
+        metric: route.priority.map(i64::from),
+        table_id: Some(route.table),
+        route_type,
+        source: route.source.map(|source| source.to_string()),
+    })
+}
+
+fn rule_from_kernel(rule: &KernelRule) -> Option<NetworkRouteRule> {
+    if rule.action != "to_table" {
+        return None;
+    }
+    Some(NetworkRouteRule {
+        state: None,
+        family: Some(match rule.family {
+            IpFamily::Ipv4 => NetworkAddressFamily::Ipv4,
+            IpFamily::Ipv6 => NetworkAddressFamily::Ipv6,
+        }),
+        source: rule.source.map(|source| source.to_string()),
+        destination: rule
+            .destination
+            .map(|destination| destination.to_string()),
+        priority: rule.priority.map(i64::from),
+        table_id: Some(rule.table),
+        fwmark: rule.fwmark,
+        fwmask: rule.fwmask,
+        action: None,
+        iif: rule.iifname.clone(),
+        suppress_prefix_length: None,
+    })
+}
+
+fn link_state(oper_state: &str) -> LinkState {
+    match oper_state.trim().to_ascii_lowercase().as_str() {
+        "up" => LinkState::Up,
+        "dormant" => LinkState::Dormant,
+        "down" => LinkState::Down,
+        "lowerlayerdown" | "lower-layer-down" => LinkState::LowerLayerDown,
+        "testing" => LinkState::Testing,
+        _ => LinkState::Unknown,
+    }
+}
+
+fn uppercase_mac(value: &str) -> String {
+    value.to_ascii_uppercase()
+}
+
+async fn read_wireguard_configs(
+    links: &mut [KernelLink],
+    warnings: &mut Vec<String>,
+) {
+    if !links
+        .iter()
+        .any(|link| link.kind.as_deref() == Some("wireguard"))
+    {
+        return;
+    }
+    let (connection, mut handle, _) = match nl_wireguard::new_connection() {
+        Ok(value) => value,
+        Err(error) => {
+            push_warning(
+                warnings,
+                format!(
+                    "open WireGuard generic netlink socket failed: {error}"
+                ),
+            );
+            return;
+        }
+    };
+    let driver = tokio::spawn(connection);
+    for link in links
+        .iter_mut()
+        .filter(|link| link.kind.as_deref() == Some("wireguard"))
+    {
+        match handle.get_by_name(link.name.as_str()).await {
+            Ok(parsed) => match wireguard_observation_from_parsed(parsed) {
+                Ok(config) => link.wireguard = Some(config),
+                Err(error) => push_warning(
+                    warnings,
+                    format!(
+                        "ignore invalid WireGuard information on {:?}: {error}",
+                        link.name
+                    ),
+                ),
+            },
+            Err(error) => push_warning(
+                warnings,
+                format!(
+                    "query WireGuard information on {:?} failed: {error}",
+                    link.name
+                ),
+            ),
+        }
+    }
+    driver.abort();
+}
+
+fn wireguard_observation_from_parsed(
+    parsed: nl_wireguard::WireguardParsed,
+) -> Result<WireguardConfig, String> {
+    let peers = parsed
+        .peers
+        .map(|peers| {
+            peers
+                .into_iter()
+                .enumerate()
+                .map(|(index, peer)| {
+                    wireguard_peer_observation_from_parsed(peer)
+                        .map_err(|error| format!("peer {index}: {error}"))
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?;
+    let mut config = WireguardConfig {
+        public_key: parsed.public_key,
+        private_key: parsed.private_key,
+        listen_port: parsed.listen_port,
+        fwmark: parsed.fwmark,
+        peers,
+    };
+    // Observations are exposed through non-root status replies.
+    config.hide_secrets();
+    Ok(config)
+}
+
+fn wireguard_peer_observation_from_parsed(
+    peer: nl_wireguard::WireguardPeerParsed,
+) -> Result<WireguardPeer, String> {
+    let public_key = peer
+        .public_key
+        .ok_or_else(|| "missing public key".to_owned())?;
+    Ok(WireguardPeer {
+        public_key,
+        preshared_key: peer.preshared_key,
+        endpoint: peer.endpoint,
+        allowed_ips: peer.allowed_ips.map(|ips| {
+            ips.into_iter()
+                .map(|ip| WireguardIpAddress {
+                    ip: ip.ip_addr,
+                    prefix_length: ip.prefix_length,
+                })
+                .collect()
+        }),
+        persistent_keepalive: peer.persistent_keepalive,
+        last_handshake: peer
+            .last_handshake
+            .and_then(last_handshake_to_human_str),
+        rx_bytes: peer.rx_bytes,
+        tx_bytes: peer.tx_bytes,
+        protocol_version: peer.protocol_version,
+    })
+}
+
+fn last_handshake_to_human_str(last_handshake: Duration) -> Option<String> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    if last_handshake > now {
+        None
+    } else {
+        Some(format!("{} seconds ago", (now - last_handshake).as_secs()))
+    }
 }
 
 async fn read_addresses(
     handle: &Handle,
-    links: &HashMap<u32, LinkId>,
-    warnings: &mut Vec<ObservationWarning>,
-) -> Result<Vec<ObservedAddress>, Error> {
+    links: &HashMap<u32, String>,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<KernelAddress>, Error> {
     let mut stream = handle.address().get().execute();
     let mut addresses = Vec::new();
     while let Some(message) = stream
@@ -312,33 +701,22 @@ async fn read_addresses(
         .await
         .map_err(|error| netlink_error("dump rtnetlink addresses", error))?
     {
-        let Some(link) = links.get(&message.header.index).copied() else {
+        let ifindex = message.header.index;
+        if !links.contains_key(&ifindex) {
             push_warning(
                 warnings,
-                ObservationSource::Rtnetlink,
-                Some(ObservedResource::Link(None)),
-                format!(
-                    "address {} references unknown link {}",
-                    message.header.index, message.header.index
-                ),
+                format!("address references unknown link ifindex {ifindex}"),
             );
             continue;
-        };
+        }
         let Some(address) = address_value(&message) else {
-            push_warning(
-                warnings,
-                ObservationSource::Rtnetlink,
-                Some(ObservedResource::Link(Some(link))),
-                "address has no readable IP value",
-            );
+            push_warning(warnings, "address has no readable IP value");
             continue;
         };
         let prefix_len = message.header.prefix_len;
         if IpPrefix::new(address, prefix_len).is_err() {
             push_warning(
                 warnings,
-                ObservationSource::Rtnetlink,
-                Some(ObservedResource::Link(Some(link))),
                 format!(
                     "address {address} has invalid prefix length {prefix_len}"
                 ),
@@ -353,13 +731,9 @@ async fn read_addresses(
                 _ => None,
             })
             .unwrap_or_else(|| u32::from(message.header.flags.bits()));
-        let label = message.attributes.iter().find_map(|attribute| {
-            if let AddressAttribute::Label(label) = attribute {
-                Some(label.clone())
-            } else {
-                None
-            }
-        });
+        if flags & IFA_F_TENTATIVE != 0 || flags & IFA_F_DADFAILED != 0 {
+            continue;
+        }
         let (preferred_lifetime_seconds, valid_lifetime_seconds) = message
             .attributes
             .iter()
@@ -371,20 +745,11 @@ async fn read_addresses(
                 }
             })
             .unwrap_or((None, None));
-        let id = AddressId {
-            link,
-            address,
-            prefix_len,
-        };
-        addresses.push(ObservedAddress {
-            id: id.clone(),
-            link,
+        addresses.push(KernelAddress {
+            ifindex,
             family: IpFamily::of(address),
             address,
             prefix_len,
-            scope: address_scope_name(message.header.scope),
-            flags,
-            label,
             preferred_lifetime_seconds,
             valid_lifetime_seconds,
         });
@@ -393,23 +758,18 @@ async fn read_addresses(
             .iter()
             .any(|attribute| matches!(attribute, AddressAttribute::Other(_)))
         {
-            push_warning(
-                warnings,
-                ObservationSource::Rtnetlink,
-                Some(ObservedResource::Address(id)),
-                "address contains unsupported attributes",
-            );
+            push_warning(warnings, "address contains unsupported attributes");
         }
     }
+    addresses.truncate(MAX_ADDRESSES);
     Ok(addresses)
 }
 
 async fn read_routes(
     handle: &Handle,
-    links: &HashMap<u32, LinkId>,
-    network_namespace: NetworkNamespaceId,
-    warnings: &mut Vec<ObservationWarning>,
-) -> Result<Vec<ObservedRoute>, Error> {
+    links: &HashMap<u32, String>,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<KernelRoute>, Error> {
     let mut routes = Vec::new();
     for request in [
         RouteMessageBuilder::<Ipv4Addr>::new().build(),
@@ -421,23 +781,21 @@ async fn read_routes(
             .await
             .map_err(|error| netlink_error("dump rtnetlink routes", error))?
         {
-            let Some(route) =
-                normalize_route(&message, links, network_namespace, warnings)
-            else {
+            let Some(route) = normalize_route(&message, links, warnings) else {
                 continue;
             };
             routes.push(route);
         }
     }
+    routes.truncate(MAX_ROUTES);
     Ok(routes)
 }
 
 fn normalize_route(
     message: &RouteMessage,
-    links: &HashMap<u32, LinkId>,
-    network_namespace: NetworkNamespaceId,
-    warnings: &mut Vec<ObservationWarning>,
-) -> Option<ObservedRoute> {
+    links: &HashMap<u32, String>,
+    warnings: &mut Vec<String>,
+) -> Option<KernelRoute> {
     let family = match message.header.address_family {
         AddressFamily::Inet => IpFamily::Ipv4,
         AddressFamily::Inet6 => IpFamily::Ipv6,
@@ -446,10 +804,9 @@ fn normalize_route(
     let mut destination = None;
     let mut gateway = None;
     let mut source = None;
-    let mut output_link = None;
+    let mut output_ifindex = None;
     let mut table = u32::from(message.header.table);
     let mut priority = None;
-    let mut lifetime_seconds = None;
     for attribute in &message.attributes {
         match attribute {
             RouteAttribute::Destination(address) => {
@@ -474,64 +831,45 @@ fn normalize_route(
                 source = route_address_value(address);
             }
             RouteAttribute::Oif(ifindex) => {
-                output_link = links.get(ifindex).copied();
+                if links.contains_key(ifindex) {
+                    output_ifindex = Some(*ifindex);
+                }
             }
             RouteAttribute::Table(value) => table = *value,
             RouteAttribute::Priority(value) => priority = Some(*value),
-            RouteAttribute::CacheInfo(info) if info.expires > 0 => {
-                lifetime_seconds = Some(info.expires);
-            }
             _ => {}
         }
     }
     if message.header.destination_prefix_length > 0 && destination.is_none() {
-        push_warning(
-            warnings,
-            ObservationSource::Rtnetlink,
-            None,
-            "route has an unreadable destination prefix",
-        );
+        push_warning(warnings, "route has an unreadable destination prefix");
         return None;
     }
-    let id = RouteId {
-        network_namespace,
+    let route = KernelRoute {
         family,
-        destination,
-        table,
-        priority,
-    };
-    let route = ObservedRoute {
-        id: id.clone(),
         destination,
         gateway,
         source,
-        output_link,
+        output_ifindex,
         protocol: message.header.protocol.to_string().to_ascii_lowercase(),
         scope: route_scope_name(message.header.scope),
         kind: route_type_name(message.header.kind),
-        flags: message.header.flags.bits(),
-        lifetime_seconds,
+        table,
+        priority,
     };
     if message
         .attributes
         .iter()
         .any(|attribute| matches!(attribute, RouteAttribute::Other(_)))
     {
-        push_warning(
-            warnings,
-            ObservationSource::Rtnetlink,
-            Some(ObservedResource::Route(id)),
-            "route contains unsupported attributes",
-        );
+        push_warning(warnings, "route contains unsupported attributes");
     }
     Some(route)
 }
 
 async fn read_rules(
     handle: &Handle,
-    network_namespace: NetworkNamespaceId,
-    warnings: &mut Vec<ObservationWarning>,
-) -> Result<Vec<ObservedRule>, Error> {
+    warnings: &mut Vec<String>,
+) -> Result<Vec<KernelRule>, Error> {
     let mut rules = Vec::new();
     for family in [AddressFamily::Inet, AddressFamily::Inet6] {
         let mut stream = handle.rule().get().match_family(family).execute();
@@ -556,58 +894,42 @@ async fn read_rules(
             let mut table = u32::from(message.header.table);
             let mut priority = None;
             let mut iifname = None;
-            let mut oifname = None;
             let mut fwmark = None;
             let mut fwmask = None;
             for attribute in &message.attributes {
                 match attribute {
                     RuleAttribute::Table(value) => table = *value,
-                    RuleAttribute::Priority(value) => {
-                        priority = Some(*value);
-                    }
+                    RuleAttribute::Priority(value) => priority = Some(*value),
                     RuleAttribute::Iifname(value) => {
-                        iifname = Some(value.clone());
-                    }
-                    RuleAttribute::Oifname(value) => {
-                        oifname = Some(value.clone());
+                        iifname = Some(value.clone())
                     }
                     RuleAttribute::FwMark(value) => fwmark = Some(*value),
                     RuleAttribute::FwMask(value) => fwmask = Some(*value),
                     _ => {}
                 }
             }
-            let id = RuleId {
-                network_namespace,
+            let rule = KernelRule {
                 family,
-                priority,
-                table,
-            };
-            let rule = ObservedRule {
-                id: id.clone(),
                 source,
                 destination,
+                priority,
+                table,
                 iifname,
-                oifname,
                 fwmark,
                 fwmask,
                 action: rule_action_name(message.header.action),
-                flags: message.header.flags.bits(),
             };
             if message
                 .attributes
                 .iter()
                 .any(|attribute| matches!(attribute, RuleAttribute::Other(_)))
             {
-                push_warning(
-                    warnings,
-                    ObservationSource::Rtnetlink,
-                    Some(ObservedResource::Rule(id)),
-                    "rule contains unsupported attributes",
-                );
+                push_warning(warnings, "rule contains unsupported attributes");
             }
             rules.push(rule);
         }
     }
+    rules.truncate(MAX_RULES);
     Ok(rules)
 }
 
@@ -733,19 +1055,6 @@ fn link_oper_state(message: &LinkMessage) -> String {
         .unwrap_or_else(|| "UNKNOWN".to_owned())
 }
 
-fn link_identity(
-    sysfs_path: Option<&str>,
-    permanent_mac: Option<&str>,
-    name: &str,
-) -> String {
-    if let Some(path) = sysfs_path {
-        format!("sysfs:{path}")
-    } else {
-        let _ = permanent_mac;
-        format!("name:{name}")
-    }
-}
-
 fn sysfs_link_path(name: &str) -> Option<String> {
     let path = Path::new("/sys/class/net").join(name);
     fs::canonicalize(path)
@@ -781,34 +1090,11 @@ fn link_kind(name: &str, message: &LinkMessage) -> Option<String> {
     })
 }
 
-fn wifi_phy(
-    name: &str,
-    mac_address: Option<&str>,
-    warnings: &mut Vec<ObservationWarning>,
-) -> Option<WifiPhyObservation> {
-    let phy_link = Path::new("/sys/class/net").join(name).join("phy80211");
-    let device_path = fs::canonicalize(&phy_link).ok()?;
-    let phy_name = device_path.file_name()?.to_string_lossy().into_owned();
-    let index_path = Path::new("/sys/class/ieee80211")
-        .join(&phy_name)
-        .join("index");
-    let index = read_trimmed(&index_path).and_then(|value| {
-        value.parse().ok().or_else(|| {
-            push_warning(
-                warnings,
-                ObservationSource::Rtnetlink,
-                Some(ObservedResource::WifiPhy(phy_name.clone())),
-                format!("Wi-Fi PHY {phy_name} has an invalid index"),
-            );
-            None
-        })
-    });
-    Some(WifiPhyObservation {
-        name: phy_name,
-        index,
-        device_path: Some(device_path.display().to_string()),
-        mac_address: mac_address.map(ToOwned::to_owned),
-    })
+fn is_wifi_phy(name: &str) -> bool {
+    Path::new("/sys/class/net")
+        .join(name)
+        .join("phy80211")
+        .exists()
 }
 
 fn read_trimmed(path: &Path) -> Option<String> {
@@ -833,10 +1119,6 @@ fn format_mac(bytes: &[u8]) -> Option<String> {
 
 fn state_name(state: State) -> String {
     state.to_string()
-}
-
-fn address_scope_name(scope: AddressScope) -> String {
-    scope.to_string()
 }
 
 fn route_scope_name(scope: RouteScope) -> String {
@@ -876,55 +1158,9 @@ fn rule_action_name(action: RuleAction) -> String {
     .to_owned()
 }
 
-fn unix_time_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| {
-            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
-        })
-}
-
-fn push_warning(
-    warnings: &mut Vec<ObservationWarning>,
-    source: ObservationSource,
-    resource: Option<ObservedResource>,
-    message: impl Into<String>,
-) {
+fn push_warning(warnings: &mut Vec<String>, message: impl Into<String>) {
     if warnings.len() < MAX_WARNINGS {
-        warnings.push(ObservationWarning {
-            source,
-            resource,
-            message: message.into(),
-        });
-    }
-}
-
-fn truncate<T>(
-    values: &mut Vec<T>,
-    maximum: usize,
-    facet: ObservationFacet,
-    truncated: &mut Vec<ObservationFacet>,
-    warnings: &mut Vec<ObservationWarning>,
-) {
-    if values.len() > maximum {
-        values.truncate(maximum);
-        truncated.push(facet);
-        push_warning(
-            warnings,
-            ObservationSource::Rtnetlink,
-            None,
-            format!("{facet:?} observations were truncated at {maximum}"),
-        );
-    }
-}
-
-fn facet_bit(facet: ObservationFacet) -> u8 {
-    match facet {
-        ObservationFacet::Links => FACET_LINKS,
-        ObservationFacet::Addresses => FACET_ADDRESSES,
-        ObservationFacet::Routes => FACET_ROUTES,
-        ObservationFacet::Rules => FACET_RULES,
-        ObservationFacet::WifiPhys => FACET_WIFI_PHYS,
+        warnings.push(message.into());
     }
 }
 

@@ -3,7 +3,6 @@
 use std::{
     fs,
     net::{IpAddr, Ipv6Addr},
-    os::unix::fs::MetadataExt,
     process::{Child, Command, ExitStatus},
     thread,
     time::{Duration, Instant},
@@ -12,9 +11,7 @@ use std::{
 use rstest::rstest;
 use zyri::{
     AutoConnect, BaseInterface, Dhcp4Config, EthernetInterface, Interface,
-    InterfaceState, IpPrefix, Ipv4, Ipv6, LinkId, LinkIncarnation,
-    LinkUdevState, NetworkNamespaceId, ObservedLink, RouterAdvertisementFacts,
-    UdevState,
+    InterfaceState, IpPrefix, Ipv4, Ipv6, LinkState, RouterAdvertisementFacts,
     engine::{plan_ipv6_kernel_state, ra_kernel_state},
 };
 use zyri_integ_tests::support::{NetworkNamespace, netns};
@@ -53,18 +50,19 @@ fn live_router_advertisement_slaac_and_router_lifetime(
             let profile = ipv6_profile();
             let observer = ObserverHandle::start(ObserverConfig::default())
                 .expect("observer");
-            let mut initial_observed = observer
+            let initial_observed = observer
                 .fresh(Duration::from_secs(3))
                 .expect("initial observation");
             let link = initial_observed
-                .links
-                .iter_mut()
-                .find(|link| link.name == CLIENT)
-                .map(|link| {
-                    if link.mtu.is_none() {
-                        link.mtu = Some(1500);
+                .interfaces
+                .iter()
+                .find(|link| link.name() == CLIENT)
+                .cloned()
+                .map(|mut link| {
+                    if link.base().mtu.is_none() {
+                        link.base_mut().mtu = Some(1500);
                     }
-                    link.clone()
+                    link
                 })
                 .unwrap_or_else(observed_link);
             Ipv6Host::new()
@@ -114,13 +112,20 @@ fn live_router_advertisement_slaac_and_router_lifetime(
             let observed = observer
                 .fresh(Duration::from_secs(3))
                 .expect("observation after SLAAC");
-            let slaac = observed
-                .addresses
-                .iter()
-                .find(|address| address.id == state.addresses[0].id)
+            let interface = observed
+                .interface_by_id(state.addresses[0].id.link)
+                .expect("observed link");
+            let slaac = interface
+                .base()
+                .ipv6
+                .as_ref()
+                .and_then(|ipv6| ipv6.addresses.as_deref())
+                .into_iter()
+                .flatten()
+                .find(|address| address.ip == state.addresses[0].id.address)
                 .expect("observed SLAAC address");
-            assert!(slaac.valid_lifetime_seconds.is_some());
-            assert!(slaac.preferred_lifetime_seconds.is_some());
+            assert!(slaac.valid_life_time.is_some());
+            assert!(slaac.preferred_life_time.is_some());
             assert!(
                 command_output("ip", &["-6", "route", "show", "default"])
                     .contains("fe80::")
@@ -380,17 +385,21 @@ fn live_duplicate_address_detection(netns: NetworkNamespace) {
         let snapshot = observer
             .fresh(Duration::from_secs(3))
             .expect("fresh observation");
-        let address = snapshot
-            .addresses
-            .iter()
-            .find(|address| {
-                address.address
-                    == IpAddr::V6(
-                        "2001:db8:9::1".parse::<Ipv6Addr>().expect("DAD"),
-                    )
-            })
-            .expect("duplicate address");
-        assert!(address.is_dad_failed());
+        let interface = snapshot
+            .interface_by_name(CLIENT)
+            .expect("observed client link");
+        let duplicate = "2001:db8:9::1".parse::<Ipv6Addr>().expect("DAD");
+        assert!(
+            interface
+                .base()
+                .ipv6
+                .as_ref()
+                .and_then(|ipv6| ipv6.addresses.as_deref())
+                .into_iter()
+                .flatten()
+                .all(|address| address.ip != IpAddr::V6(duplicate)),
+            "DAD-failed addresses must not be exposed"
+        );
     });
 }
 
@@ -545,34 +554,20 @@ fn wait_link_local(link: &str) -> Ipv6Addr {
     panic!("link {link} has no usable link-local address");
 }
 
-fn observed_link() -> ObservedLink {
-    ObservedLink {
-        id: LinkId::new(
-            current_namespace(),
-            ifindex(CLIENT),
-            LinkIncarnation::new(1),
-        ),
+fn observed_link() -> Interface {
+    let base = BaseInterface {
         name: CLIENT.to_owned(),
-        alternative_names: Vec::new(),
-        kind: Some("ethernet".to_owned()),
-        controller: None,
+        kernel_iface_name: CLIENT.to_owned(),
+        state: InterfaceState::Up,
+        link_state: Some(LinkState::Up),
         mtu: Some(1500),
-        hardware_address: Some("02:00:00:00:09:01".to_owned()),
-        permanent_mac: Some("02:00:00:00:09:01".to_owned()),
-        sysfs_path: None,
-        admin_up: true,
+        mac_address: Some("02:00:00:00:09:01".to_owned()),
+        permanent_mac_address: Some("02:00:00:00:09:01".to_owned()),
+        ifindex: ifindex(CLIENT),
         carrier: true,
-        running: true,
-        oper_state: "UP".to_owned(),
-        udev: LinkUdevState {
-            state: UdevState::Ready,
-            identity: None,
-            initialized_usec: None,
-        },
-        wifi_phy: None,
-        address_network_key: None,
-        phy_authorized: true,
-    }
+        ..BaseInterface::default()
+    };
+    Interface::Ethernet(EthernetInterface { base })
 }
 
 fn ipv6_profile() -> Interface {
@@ -648,12 +643,6 @@ fn ifindex(name: &str) -> u32 {
         .trim()
         .parse()
         .expect("parse ifindex")
-}
-
-fn current_namespace() -> NetworkNamespaceId {
-    let metadata =
-        fs::metadata("/proc/self/ns/net").expect("network namespace");
-    NetworkNamespaceId::new(metadata.dev(), metadata.ino())
 }
 
 fn unix_time_ms() -> u64 {

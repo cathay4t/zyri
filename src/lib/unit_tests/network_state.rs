@@ -3,9 +3,8 @@
 use serde_json::json;
 
 use crate::{
-    HIDE_SECRET_STR, Interface, InterfaceIdentifier, LinkId, LinkIncarnation,
-    NetworkNamespaceId, NetworkState, ObservedLink, ObservedSnapshot,
-    WifiPhyObservation, merge_network_states,
+    BaseInterface, HIDE_SECRET_STR, Interface, InterfaceIdentifier,
+    NetworkState, WifiPhyInterface, merge_network_states,
 };
 
 fn wifi_password(state: &NetworkState) -> Option<&str> {
@@ -112,48 +111,99 @@ fn diff_of_equal_states_is_empty() {
     assert!(state.diff(&state).is_diff_empty());
 }
 
-fn snapshot_with_wifi(interface: &str) -> ObservedSnapshot {
-    let namespace = NetworkNamespaceId::new(1, 2);
-    ObservedSnapshot {
-        generation: 1,
-        captured_at_unix_ms: 1,
-        network_namespace: namespace,
-        links: vec![ObservedLink {
-            id: LinkId::new(namespace, 7, LinkIncarnation::new(3)),
-            name: interface.to_owned(),
-            alternative_names: Vec::new(),
-            kind: Some("wlan".to_owned()),
-            controller: None,
-            mtu: Some(1500),
-            hardware_address: Some("02:00:00:00:00:01".to_owned()),
-            permanent_mac: Some("02:00:00:00:00:01".to_owned()),
-            sysfs_path: None,
-            admin_up: true,
-            carrier: true,
-            running: true,
-            oper_state: "UP".to_owned(),
-            udev: crate::LinkUdevState {
-                state: crate::UdevState::Ready,
-                identity: None,
-                initialized_usec: None,
-            },
-            wifi_phy: Some(WifiPhyObservation {
-                name: "phy0".to_owned(),
-                index: Some(0),
-                device_path: None,
-                mac_address: Some("02:00:00:00:00:01".to_owned()),
+#[test]
+fn running_wireguard_state_reports_configuration_and_redacts_secrets() {
+    let base = BaseInterface {
+        name: "wg0".to_owned(),
+        kernel_iface_name: "wg0".to_owned(),
+        state: crate::InterfaceState::Up,
+        ifindex: 7,
+        ..BaseInterface::default()
+    };
+    let mut state = NetworkState::from_interfaces(vec![Interface::Wireguard(
+        crate::WireguardInterface {
+            base,
+            wireguard: Some(crate::WireguardConfig {
+                public_key: Some("device-public-key".to_owned()),
+                private_key: Some("device-private-key".to_owned()),
+                listen_port: Some(51820),
+                fwmark: Some(7),
+                peers: Some(vec![crate::ifaces::WireguardPeer {
+                    public_key: "peer-public-key".to_owned(),
+                    preshared_key: Some("peer-preshared-key".to_owned()),
+                    endpoint: Some(
+                        "198.51.100.20:51820".parse().expect("endpoint"),
+                    ),
+                    allowed_ips: Some(vec![crate::WireguardIpAddress {
+                        ip: "10.200.0.0".parse().expect("allowed IP"),
+                        prefix_length: 24,
+                    }]),
+                    persistent_keepalive: Some(25),
+                    last_handshake: Some("32 seconds ago".to_owned()),
+                    rx_bytes: Some(1024),
+                    tx_bytes: Some(2048),
+                    protocol_version: Some(1),
+                }]),
             }),
-            address_network_key: None,
-            phy_authorized: true,
-        }],
-        addresses: Vec::new(),
-        routes: Vec::new(),
-        rules: Vec::new(),
-        wifi_phys: Vec::new(),
-        counts: Default::default(),
-        truncated: Vec::new(),
-        warnings: Vec::new(),
-    }
+        },
+    )]);
+    state.hide_secrets();
+
+    let Interface::Wireguard(interface) =
+        state.interfaces.get("wg0").expect("wg0 running state")
+    else {
+        panic!("wg0 is not WireGuard");
+    };
+    let config = interface.wireguard.as_ref().expect("wireguard section");
+    assert_eq!(config.public_key.as_deref(), Some("device-public-key"));
+    assert_eq!(config.private_key.as_deref(), Some(HIDE_SECRET_STR));
+    assert_eq!(config.listen_port, Some(51820));
+    assert_eq!(config.fwmark, Some(7));
+    let peers = config.peers.as_ref().expect("peers");
+    assert_eq!(peers.len(), 1);
+    let peer = &peers[0];
+    assert_eq!(peer.public_key, "peer-public-key");
+    assert_eq!(peer.preshared_key.as_deref(), Some(HIDE_SECRET_STR));
+    assert_eq!(
+        peer.endpoint,
+        Some("198.51.100.20:51820".parse().expect("endpoint"))
+    );
+    assert_eq!(peer.persistent_keepalive, Some(25));
+    assert_eq!(peer.last_handshake.as_deref(), Some("32 seconds ago"));
+    assert_eq!(peer.rx_bytes, Some(1024));
+    assert_eq!(peer.tx_bytes, Some(2048));
+    assert_eq!(peer.protocol_version, Some(1));
+    assert_eq!(
+        peer.allowed_ips.as_ref().expect("allowed IPs")[0],
+        crate::WireguardIpAddress {
+            ip: "10.200.0.0".parse().expect("allowed IP"),
+            prefix_length: 24,
+        }
+    );
+
+    let yaml = crate::network_state_to_yaml(&state).expect("running YAML");
+    assert!(!yaml.contains("device-private-key"), "{yaml}");
+    assert!(!yaml.contains("peer-preshared-key"), "{yaml}");
+    assert!(yaml.contains(HIDE_SECRET_STR), "{yaml}");
+}
+
+fn snapshot_with_wifi(interface: &str) -> NetworkState {
+    let base = BaseInterface {
+        name: interface.to_owned(),
+        kernel_iface_name: interface.to_owned(),
+        state: crate::InterfaceState::Up,
+        link_state: Some(crate::LinkState::Up),
+        mtu: Some(1500),
+        mac_address: Some("02:00:00:00:00:01".to_owned()),
+        permanent_mac_address: Some("02:00:00:00:00:01".to_owned()),
+        ifindex: 7,
+        carrier: true,
+        ..BaseInterface::default()
+    };
+    NetworkState::from_interfaces(vec![Interface::WifiPhy(WifiPhyInterface {
+        base,
+        wifi: None,
+    })])
 }
 
 #[test]
@@ -194,36 +244,51 @@ fn pinned_wifi_cfg_materializes_a_phy_profile_from_observation() {
             .any(|network| network.ssid == "Zyri-Pin")
     );
 }
-fn wifi_link(name: &str, mac: &str, index: u32) -> ObservedLink {
-    let namespace = NetworkNamespaceId::new(1, 2);
-    ObservedLink {
-        id: LinkId::new(namespace, 7 + index, LinkIncarnation::new(3)),
+
+#[test]
+fn absent_wifi_cfg_still_resolves_its_materialized_phy() {
+    let mut state: NetworkState = serde_json::from_value(json!({
+        "version": 1,
+        "interfaces": [
+            {
+                "name": "Fallback",
+                "type": "wifi-cfg",
+                "state": "up",
+                "wifi": {
+                    "ssid": "Fallback",
+                    "base-iface": "wlan0"
+                }
+            },
+            {
+                "name": "Priority",
+                "type": "wifi-cfg",
+                "state": "absent",
+                "wifi": {
+                    "ssid": "Priority",
+                    "password": "12345678",
+                    "base-iface": "wlan0"
+                }
+            }
+        ]
+    }))
+    .expect("state");
+    let observed = snapshot_with_wifi("wlan0");
+    state.materialize_wifi_profiles(Some(&observed));
+    state.validate().expect("materialized state");
+}
+
+fn wifi_link(name: &str, mac: &str, index: u32) -> Interface {
+    let base = BaseInterface {
         name: name.to_owned(),
-        alternative_names: Vec::new(),
-        kind: Some("wlan".to_owned()),
-        controller: None,
+        kernel_iface_name: name.to_owned(),
+        state: crate::InterfaceState::Up,
         mtu: Some(1500),
-        hardware_address: Some(mac.to_owned()),
-        permanent_mac: Some(mac.to_owned()),
-        sysfs_path: None,
-        admin_up: true,
-        carrier: false,
-        running: false,
-        oper_state: "DOWN".to_owned(),
-        udev: crate::LinkUdevState {
-            state: crate::UdevState::Ready,
-            identity: None,
-            initialized_usec: None,
-        },
-        wifi_phy: Some(WifiPhyObservation {
-            name: format!("phy{index}"),
-            index: Some(index),
-            device_path: None,
-            mac_address: Some(mac.to_owned()),
-        }),
-        address_network_key: None,
-        phy_authorized: true,
-    }
+        mac_address: Some(mac.to_owned()),
+        permanent_mac_address: Some(mac.to_owned()),
+        ifindex: 7 + index,
+        ..BaseInterface::default()
+    };
+    Interface::WifiPhy(WifiPhyInterface { base, wifi: None })
 }
 
 #[test]
@@ -250,13 +315,10 @@ fn unbound_wifi_cfg_skips_ignored_phy() {
         ]
     }))
     .expect("state");
-    let observed = ObservedSnapshot {
-        links: vec![
-            wifi_link("wlan0", "02:00:00:00:00:01", 0),
-            wifi_link("wlan1", "02:00:00:00:00:02", 1),
-        ],
-        ..snapshot_with_wifi("wlan0")
-    };
+    let observed = NetworkState::from_interfaces(vec![
+        wifi_link("wlan0", "02:00:00:00:00:01", 0),
+        wifi_link("wlan1", "02:00:00:00:00:02", 1),
+    ]);
     state.materialize_wifi_profiles(Some(&observed));
     state.validate().expect("materialized state");
 

@@ -8,62 +8,70 @@ use super::{
     plan_profile_restore, verify_plan,
 };
 use crate::{
-    Dhcp4Config, Dhcp4Route, DhcpLease4, Interface, InterfaceKind, IpPrefix,
-    LinkId, LinkIncarnation, LinkSelector, LinkUdevState, NetworkNamespaceId,
-    NetworkState, ObservedAddress, ObservedLink, ObservedRoute, ObservedRule,
-    ObservedSnapshot, RouteId, RuleId, StaticRoute, StaticRule, UdevState,
-    WifiDesired, WifiPhyObservation, WifiProfile, WifiSecurity,
-    tests::support::{interface, state},
+    Dhcp4Config, Dhcp4Route, DhcpLease4, Interface, InterfaceKind, IpFamily,
+    IpPrefix, LinkId, LinkSelector, NetworkRoute, NetworkState, StaticRoute,
+    StaticRule, WifiDesired, WifiNetworkConfig, WifiProfile, WifiSecurity,
+    WifiState,
+    tests::support::{interface, live_interface, running_state, state},
 };
 
-fn namespace() -> NetworkNamespaceId {
-    NetworkNamespaceId::new(1, 2)
-}
-
 fn link_id() -> LinkId {
-    LinkId::new(namespace(), 7, LinkIncarnation::new(42))
+    LinkId::new(7)
 }
 
-fn observed_link(carrier: bool) -> ObservedLink {
-    ObservedLink {
-        id: link_id(),
-        name: "eth0".to_owned(),
-        alternative_names: Vec::new(),
-        kind: Some("ethernet".to_owned()),
-        controller: None,
-        mtu: Some(1500),
-        hardware_address: Some("02:00:00:00:00:01".to_owned()),
-        permanent_mac: Some("02:00:00:00:00:01".to_owned()),
-        sysfs_path: None,
-        admin_up: true,
-        carrier,
-        running: carrier,
-        oper_state: if carrier { "UP" } else { "DOWN" }.to_owned(),
-        udev: LinkUdevState {
-            state: UdevState::Ready,
-            identity: None,
-            initialized_usec: None,
-        },
-        wifi_phy: None,
-        address_network_key: None,
-        phy_authorized: true,
-    }
+fn observed_link(carrier: bool) -> Interface {
+    live_interface(7, "eth0", InterfaceKind::Ethernet, carrier)
 }
 
-fn snapshot(carrier: bool) -> ObservedSnapshot {
-    ObservedSnapshot {
-        generation: 1,
-        captured_at_unix_ms: 1,
-        network_namespace: namespace(),
-        links: vec![observed_link(carrier)],
-        addresses: Vec::new(),
-        routes: Vec::new(),
-        rules: Vec::new(),
-        wifi_phys: Vec::new(),
-        counts: Default::default(),
-        truncated: Vec::new(),
-        warnings: Vec::new(),
-    }
+fn snapshot(carrier: bool) -> NetworkState {
+    running_state(vec![observed_link(carrier)])
+}
+
+fn add_test_address(
+    state: &mut NetworkState,
+    name: &str,
+    address: IpAddr,
+    prefix_length: u8,
+) {
+    let interface = state.interfaces.get_mut(name).expect("test interface");
+    let ipv4 = interface
+        .base_mut()
+        .ipv4
+        .get_or_insert_with(|| crate::Ipv4 {
+            enabled: Some(true),
+            ..crate::Ipv4::default()
+        });
+    ipv4.addresses
+        .get_or_insert_with(Vec::new)
+        .push(crate::IpAddrConfig {
+            ip: address,
+            prefix_length,
+            valid_life_time: None,
+            preferred_life_time: None,
+        });
+}
+
+fn add_test_route(
+    state: &mut NetworkState,
+    destination: &str,
+    gateway: &str,
+    table: u32,
+    metric: Option<u32>,
+) {
+    state
+        .routes
+        .running
+        .get_or_insert_with(Vec::new)
+        .push(NetworkRoute {
+            state: None,
+            destination: Some(destination.to_owned()),
+            next_hop_interface: Some("eth0".to_owned()),
+            next_hop_address: Some(gateway.to_owned()),
+            metric: metric.map(i64::from),
+            table_id: Some(table),
+            route_type: None,
+            source: None,
+        });
 }
 
 fn address() -> IpPrefix {
@@ -149,16 +157,21 @@ fn wifi_static_layer3_waits_for_an_authorized_association() {
             }],
         }],
     );
-    let mut unassociated = snapshot(false);
-    unassociated.links[0].name = "wlan0".to_owned();
-    unassociated.links[0].kind = Some("wlan".to_owned());
-    unassociated.links[0].wifi_phy = Some(WifiPhyObservation {
-        name: "phy0".to_owned(),
-        index: Some(0),
-        device_path: None,
-        mac_address: Some("02:00:00:00:00:01".to_owned()),
-    });
-    unassociated.links[0].phy_authorized = false;
+    let mut unassociated = running_state(vec![live_interface(
+        7,
+        "wlan0",
+        InterfaceKind::Wifi,
+        false,
+    )]);
+    if let Interface::WifiPhy(interface) =
+        unassociated.interfaces.get_mut("wlan0").expect("wlan0")
+    {
+        interface.wifi = Some(WifiNetworkConfig {
+            ssid: "Home".to_owned(),
+            state: Some(WifiState::Disconnected),
+            ..WifiNetworkConfig::default()
+        });
+    }
     let plan = plan_apply(&desired, None, &unassociated).expect("plan");
     assert!(plan.resources.iter().all(|resource| {
         !resource.operations.iter().any(|operation| {
@@ -169,12 +182,16 @@ fn wifi_static_layer3_waits_for_an_authorized_association() {
         })
     }));
 
-    unassociated.links[0].carrier = true;
-    unassociated.links[0].running = true;
-    unassociated.links[0].oper_state = "UP".to_owned();
-    unassociated.links[0].phy_authorized = true;
-    unassociated.links[0].address_network_key =
-        Some("ssid:486f6d65".to_owned());
+    let interface = unassociated.interfaces.get_mut("wlan0").expect("wlan0");
+    interface.base_mut().carrier = true;
+    interface.base_mut().link_state = Some(crate::LinkState::Up);
+    if let Interface::WifiPhy(interface) = interface {
+        interface.wifi = Some(WifiNetworkConfig {
+            ssid: "Home".to_owned(),
+            state: Some(WifiState::Completed),
+            ..WifiNetworkConfig::default()
+        });
+    }
     let plan = plan_apply(&desired, None, &unassociated).expect("plan");
     assert!(plan.resources.iter().any(|resource| {
         resource.operations.iter().any(|operation| {
@@ -184,23 +201,15 @@ fn wifi_static_layer3_waits_for_an_authorized_association() {
 }
 
 #[test]
-fn boot_classification_distinguishes_absent_and_udev_states() {
+fn boot_classification_distinguishes_absent_and_ready_links() {
     let desired = desired();
     let profile = desired.profile("lan").expect("lan");
-    let mut observed = snapshot(true);
-    let expected = [
-        (UdevState::KernelSeen, ProfileBootState::KernelSeen),
-        (UdevState::Pending, ProfileBootState::UdevPending),
-        (UdevState::Unavailable, ProfileBootState::UdevUnavailable),
-        (UdevState::Ready, ProfileBootState::Ready),
-    ];
-    for (udev, state) in expected {
-        observed.links[0].udev.state = udev;
-        assert_eq!(classify_profile(profile, &observed).state, state);
-    }
-    observed.links.clear();
     assert_eq!(
-        classify_profile(profile, &observed).state,
+        classify_profile(profile, &snapshot(true)).state,
+        ProfileBootState::Ready
+    );
+    assert_eq!(
+        classify_profile(profile, &NetworkState::empty()).state,
         ProfileBootState::Absent
     );
 }
@@ -208,10 +217,10 @@ fn boot_classification_distinguishes_absent_and_udev_states() {
 #[test]
 fn boot_classification_reports_ambiguous_selector_matches() {
     let desired = desired();
-    let mut observed = snapshot(true);
-    let mut duplicate = observed.links[0].clone();
-    duplicate.id = LinkId::new(namespace(), 8, LinkIncarnation::new(43));
-    observed.links.push(duplicate);
+    let observed = running_state(vec![
+        live_interface(7, "eth0", InterfaceKind::Ethernet, true),
+        live_interface(8, "eth0", InterfaceKind::Ethernet, true),
+    ]);
     assert_eq!(
         classify_profile(desired.profile("lan").expect("lan"), &observed).state,
         ProfileBootState::Ambiguous
@@ -241,42 +250,9 @@ fn ready_profile_restore_does_not_require_missing_profiles() {
 #[test]
 fn unchanged_state_is_a_no_op() {
     let desired = desired();
-    let id = AddressId {
-        link: link_id(),
-        address: address().address,
-        prefix_len: 24,
-    };
     let mut observed = snapshot(true);
-    observed.addresses.push(ObservedAddress {
-        id: id.clone(),
-        link: link_id(),
-        family: IpFamily::Ipv4,
-        address: id.address,
-        prefix_len: 24,
-        scope: "universe".to_owned(),
-        flags: 0,
-        label: None,
-        preferred_lifetime_seconds: None,
-        valid_lifetime_seconds: None,
-    });
-    observed.routes.push(ObservedRoute {
-        id: RouteId {
-            network_namespace: namespace(),
-            family: IpFamily::Ipv4,
-            destination: None,
-            table: 254,
-            priority: None,
-        },
-        destination: None,
-        gateway: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
-        source: None,
-        output_link: Some(link_id()),
-        protocol: "static".to_owned(),
-        scope: "universe".to_owned(),
-        kind: "unicast".to_owned(),
-        flags: 0,
-        lifetime_seconds: None,
-    });
+    add_test_address(&mut observed, "eth0", address().address, 24);
+    add_test_route(&mut observed, "0.0.0.0/0", "192.0.2.1", 254, None);
 
     let plan = plan_apply(&desired, Some(&desired), &observed)
         .expect("plan unchanged state");
@@ -286,7 +262,12 @@ fn unchanged_state_is_a_no_op() {
 #[test]
 fn carrier_down_defers_l3_but_plans_link_up() {
     let mut observed = snapshot(false);
-    observed.links[0].admin_up = false;
+    observed
+        .interfaces
+        .get_mut("eth0")
+        .expect("eth0")
+        .base_mut()
+        .state = crate::InterfaceState::Down;
     let plan = plan_apply(&desired(), None, &observed).expect("plan");
     assert!(plan.resources.iter().any(|resource| {
         resource.operations.iter().any(|operation| {
@@ -311,42 +292,9 @@ fn carrier_down_still_cleans_up_l3_resources_removed_from_network_state() {
     let previous = desired();
     let mut desired = previous.clone();
     clear_l3(&mut desired, "lan");
-    let id = AddressId {
-        link: link_id(),
-        address: address().address,
-        prefix_len: 24,
-    };
     let mut observed = snapshot(false);
-    observed.addresses.push(ObservedAddress {
-        id: id.clone(),
-        link: link_id(),
-        family: IpFamily::Ipv4,
-        address: id.address,
-        prefix_len: 24,
-        scope: "universe".to_owned(),
-        flags: 0,
-        label: None,
-        preferred_lifetime_seconds: None,
-        valid_lifetime_seconds: None,
-    });
-    observed.routes.push(ObservedRoute {
-        id: RouteId {
-            network_namespace: namespace(),
-            family: IpFamily::Ipv4,
-            destination: None,
-            table: 254,
-            priority: None,
-        },
-        destination: None,
-        gateway: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
-        source: None,
-        output_link: Some(link_id()),
-        protocol: "static".to_owned(),
-        scope: "universe".to_owned(),
-        kind: "unicast".to_owned(),
-        flags: 0,
-        lifetime_seconds: None,
-    });
+    add_test_address(&mut observed, "eth0", address().address, 24);
+    add_test_route(&mut observed, "0.0.0.0/0", "192.0.2.1", 254, None);
 
     let plan = plan_apply(&desired, Some(&previous), &observed)
         .expect("deferred cleanup plan");
@@ -456,42 +404,9 @@ fn verification_rejects_missing_expected_resources() {
 #[test]
 fn removed_profile_plans_managed_address_and_route_cleanup() {
     let previous = desired();
-    let id = AddressId {
-        link: link_id(),
-        address: address().address,
-        prefix_len: 24,
-    };
     let mut observed = snapshot(true);
-    observed.addresses.push(ObservedAddress {
-        id: id.clone(),
-        link: link_id(),
-        family: IpFamily::Ipv4,
-        address: id.address,
-        prefix_len: 24,
-        scope: "universe".to_owned(),
-        flags: 0,
-        label: None,
-        preferred_lifetime_seconds: None,
-        valid_lifetime_seconds: None,
-    });
-    observed.routes.push(ObservedRoute {
-        id: RouteId {
-            network_namespace: namespace(),
-            family: IpFamily::Ipv4,
-            destination: None,
-            table: 254,
-            priority: None,
-        },
-        destination: None,
-        gateway: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
-        source: None,
-        output_link: Some(link_id()),
-        protocol: "static".to_owned(),
-        scope: "universe".to_owned(),
-        kind: "unicast".to_owned(),
-        flags: 0,
-        lifetime_seconds: None,
-    });
+    add_test_address(&mut observed, "eth0", address().address, 24);
+    add_test_route(&mut observed, "0.0.0.0/0", "192.0.2.1", 254, None);
 
     let plan = plan_apply(&NetworkState::empty(), Some(&previous), &observed)
         .expect("cleanup plan");
@@ -514,12 +429,6 @@ fn unresolved_pending_and_duplicate_links_fail_before_mutation() {
             .expect_err("missing link");
     assert_eq!(missing.code(), crate::ErrorCode::DependencyUnavailable);
 
-    let mut pending = snapshot(true);
-    pending.links[0].udev.state = UdevState::Pending;
-    let error =
-        plan_apply(&desired(), None, &pending).expect_err("pending link");
-    assert_eq!(error.code(), crate::ErrorCode::DependencyUnavailable);
-
     let mut duplicate = desired();
     duplicate.interfaces.push(interface(
         "duplicate",
@@ -541,42 +450,9 @@ fn unresolved_pending_and_duplicate_links_fail_before_mutation() {
 #[test]
 fn boot_route_satisfies_desired_static_route_and_verifies() {
     let desired = desired();
-    let id = AddressId {
-        link: link_id(),
-        address: address().address,
-        prefix_len: 24,
-    };
     let mut observed = snapshot(true);
-    observed.addresses.push(ObservedAddress {
-        id,
-        link: link_id(),
-        family: IpFamily::Ipv4,
-        address: address().address,
-        prefix_len: 24,
-        scope: "universe".to_owned(),
-        flags: 0,
-        label: None,
-        preferred_lifetime_seconds: None,
-        valid_lifetime_seconds: None,
-    });
-    observed.routes.push(ObservedRoute {
-        id: RouteId {
-            network_namespace: namespace(),
-            family: IpFamily::Ipv4,
-            destination: None,
-            table: 254,
-            priority: None,
-        },
-        destination: None,
-        gateway: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
-        source: None,
-        output_link: Some(link_id()),
-        protocol: "boot".to_owned(),
-        scope: "universe".to_owned(),
-        kind: "unicast".to_owned(),
-        flags: 0,
-        lifetime_seconds: None,
-    });
+    add_test_address(&mut observed, "eth0", address().address, 24);
+    add_test_route(&mut observed, "0.0.0.0/0", "192.0.2.1", 254, None);
 
     let plan = plan_apply(&desired, None, &observed).expect("plan");
     assert!(
@@ -598,24 +474,7 @@ fn boot_route_satisfies_desired_static_route_and_verifies() {
 #[test]
 fn conflicting_preexisting_route_fails_before_replacement() {
     let mut observed = snapshot(true);
-    observed.routes.push(ObservedRoute {
-        id: RouteId {
-            network_namespace: namespace(),
-            family: IpFamily::Ipv4,
-            destination: None,
-            table: 254,
-            priority: None,
-        },
-        destination: None,
-        gateway: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))),
-        source: None,
-        output_link: Some(link_id()),
-        protocol: "static".to_owned(),
-        scope: "universe".to_owned(),
-        kind: "unicast".to_owned(),
-        flags: 0,
-        lifetime_seconds: None,
-    });
+    add_test_route(&mut observed, "0.0.0.0/0", "192.0.2.2", 254, None);
     let error = plan_apply(&desired(), None, &observed)
         .expect_err("conflicting route must fail");
     assert_eq!(error.code(), crate::ErrorCode::Conflict);
@@ -626,46 +485,15 @@ fn selector_change_cleans_the_previous_link_before_using_the_new_one() {
     let previous = desired();
     let mut desired = previous.clone();
     set_selector_name(desired.interfaces.get_mut("lan").expect("lan"), "eth1");
-    let id = AddressId {
-        link: link_id(),
-        address: address().address,
-        prefix_len: 24,
-    };
     let mut observed = snapshot(true);
-    observed.addresses.push(ObservedAddress {
-        id: id.clone(),
-        link: link_id(),
-        family: IpFamily::Ipv4,
-        address: id.address,
-        prefix_len: 24,
-        scope: "universe".to_owned(),
-        flags: 0,
-        label: None,
-        preferred_lifetime_seconds: None,
-        valid_lifetime_seconds: None,
-    });
-    observed.routes.push(ObservedRoute {
-        id: RouteId {
-            network_namespace: namespace(),
-            family: IpFamily::Ipv4,
-            destination: None,
-            table: 254,
-            priority: None,
-        },
-        destination: None,
-        gateway: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
-        source: None,
-        output_link: Some(link_id()),
-        protocol: "static".to_owned(),
-        scope: "universe".to_owned(),
-        kind: "unicast".to_owned(),
-        flags: 0,
-        lifetime_seconds: None,
-    });
-    let mut replacement = observed.links[0].clone();
-    replacement.id = LinkId::new(namespace(), 8, LinkIncarnation::new(43));
-    replacement.name = "eth1".to_owned();
-    observed.links.push(replacement);
+    add_test_address(&mut observed, "eth0", address().address, 24);
+    add_test_route(&mut observed, "0.0.0.0/0", "192.0.2.1", 254, None);
+    observed.interfaces.push(live_interface(
+        8,
+        "eth1",
+        InterfaceKind::Ethernet,
+        true,
+    ));
 
     let plan = plan_apply(&desired, Some(&previous), &observed).expect("plan");
     assert!(plan.resources.iter().any(|resource| {
@@ -733,49 +561,26 @@ fn dhcp_observed(
     lease: &DhcpLease4,
     include_address: bool,
     include_route: bool,
-) -> ObservedSnapshot {
+) -> NetworkState {
     let mut observed = snapshot(true);
     if include_address {
-        observed.addresses.push(ObservedAddress {
-            id: AddressId {
-                link: lease.link,
-                address: lease.address.address,
-                prefix_len: lease.address.prefix_len,
-            },
-            link: lease.link,
-            family: IpFamily::Ipv4,
-            address: lease.address.address,
-            prefix_len: lease.address.prefix_len,
-            scope: "universe".to_owned(),
-            flags: 0,
-            label: None,
-            preferred_lifetime_seconds: None,
-            valid_lifetime_seconds: None,
-        });
+        add_test_address(
+            &mut observed,
+            "eth0",
+            lease.address.address,
+            lease.address.prefix_len,
+        );
     }
     if include_route && let Some(route) = lease.routes.first() {
-        observed.routes.push(ObservedRoute {
-            id: RouteId {
-                network_namespace: namespace(),
-                family: IpFamily::Ipv4,
-                destination: route.destination,
-                table: 254,
-                priority: Some(lease.route_metric),
-            },
-            destination: route.destination,
-            gateway: route.gateway.map(IpAddr::V4),
-            source: None,
-            output_link: Some(lease.link),
-            protocol: "dhcp".to_owned(),
-            scope: if route.destination.is_some() {
-                "link".to_owned()
-            } else {
-                "universe".to_owned()
-            },
-            kind: "unicast".to_owned(),
-            flags: 0,
-            lifetime_seconds: None,
-        });
+        add_test_route(
+            &mut observed,
+            "0.0.0.0/0",
+            &route
+                .gateway
+                .map_or("0.0.0.0".to_owned(), |gw| gw.to_string()),
+            254,
+            Some(lease.route_metric),
+        );
     }
     observed
 }
@@ -825,24 +630,13 @@ fn dhcp_route_does_not_replace_a_static_route_with_the_same_key() {
     let profile = dhcp_profile();
     let lease = dhcp_lease([192, 0, 2, 10], [192, 0, 2, 1]);
     let mut observed = snapshot(true);
-    observed.routes.push(ObservedRoute {
-        id: RouteId {
-            network_namespace: namespace(),
-            family: IpFamily::Ipv4,
-            destination: None,
-            table: 254,
-            priority: Some(lease.route_metric),
-        },
-        destination: None,
-        gateway: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))),
-        source: None,
-        output_link: Some(link_id()),
-        protocol: "static".to_owned(),
-        scope: "universe".to_owned(),
-        kind: "unicast".to_owned(),
-        flags: 0,
-        lifetime_seconds: None,
-    });
+    add_test_route(
+        &mut observed,
+        "0.0.0.0/0",
+        "192.0.2.2",
+        254,
+        Some(lease.route_metric),
+    );
     let error = plan_dhcp4_lease(&profile, None, Some(&lease), &observed)
         .expect_err("static route ownership conflict");
     assert_eq!(error.code(), crate::ErrorCode::Conflict);
@@ -869,7 +663,12 @@ fn dhcp_expiry_withdraws_address_route_and_managed_mtu() {
     let profile = dhcp_profile();
     let lease = dhcp_lease([192, 0, 2, 10], [192, 0, 2, 1]);
     let mut observed = dhcp_observed(&lease, true, true);
-    observed.links[0].mtu = Some(1400);
+    observed
+        .interfaces
+        .get_mut("eth0")
+        .expect("eth0")
+        .base_mut()
+        .mtu = Some(1400);
     let plan = plan_dhcp4_lease(&profile, Some(&lease), None, &observed)
         .expect("expiry plan");
     let operations = &plan.resources[0].operations;
@@ -940,25 +739,4 @@ fn missing_selector(name: &str) -> NetworkState {
     let mut state = desired();
     set_selector_name(state.interfaces.get_mut("lan").expect("lan"), name);
     state
-}
-
-use crate::{AddressId, IpFamily};
-
-fn _rule_for_type_coverage() -> ObservedRule {
-    ObservedRule {
-        id: RuleId {
-            network_namespace: namespace(),
-            family: IpFamily::Ipv4,
-            priority: Some(1000),
-            table: 100,
-        },
-        source: None,
-        destination: None,
-        iifname: None,
-        oifname: None,
-        fwmark: None,
-        fwmask: None,
-        action: "to_table".to_owned(),
-        flags: 0,
-    }
 }

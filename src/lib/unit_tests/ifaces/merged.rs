@@ -1,49 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::{
-    InterfaceKind, IpPrefix, LinkId, LinkIncarnation, LinkSelector,
-    LinkUdevState, MergedNetworkState, NetworkNamespaceId, NetworkState,
-    ObservedLink, ObservedSnapshot, UdevState,
-    tests::support::{interface, state},
+    InterfaceKind, IpPrefix, LinkSelector, MergedNetworkState, NetworkState,
+    tests::support::{interface, live_interface, running_state, state},
 };
 
-fn snapshot() -> ObservedSnapshot {
-    let namespace = NetworkNamespaceId::new(1, 2);
-    ObservedSnapshot {
-        generation: 1,
-        captured_at_unix_ms: 1,
-        network_namespace: namespace,
-        links: vec![ObservedLink {
-            id: LinkId::new(namespace, 7, LinkIncarnation::new(3)),
-            name: "eth0".to_owned(),
-            alternative_names: Vec::new(),
-            kind: Some("ethernet".to_owned()),
-            controller: None,
-            mtu: Some(1500),
-            hardware_address: Some("02:00:00:00:00:01".to_owned()),
-            permanent_mac: Some("02:00:00:00:00:01".to_owned()),
-            sysfs_path: None,
-            admin_up: true,
-            carrier: true,
-            running: true,
-            oper_state: "UP".to_owned(),
-            udev: LinkUdevState {
-                state: UdevState::Ready,
-                identity: None,
-                initialized_usec: None,
-            },
-            wifi_phy: None,
-            address_network_key: None,
-            phy_authorized: true,
-        }],
-        addresses: Vec::new(),
-        routes: Vec::new(),
-        rules: Vec::new(),
-        wifi_phys: Vec::new(),
-        counts: Default::default(),
-        truncated: Vec::new(),
-        warnings: Vec::new(),
-    }
+fn snapshot() -> NetworkState {
+    running_state(vec![live_interface(
+        7,
+        "eth0",
+        InterfaceKind::Ethernet,
+        true,
+    )])
 }
 
 fn desired() -> NetworkState {
@@ -69,13 +37,9 @@ fn desired() -> NetworkState {
 #[test]
 fn unchanged_state_has_no_for_apply_view() {
     let desired = desired();
-    let merged = MergedNetworkState::new(
-        desired.clone(),
-        desired.clone(),
-        None,
-        snapshot(),
-    )
-    .expect("merged state");
+    let merged =
+        MergedNetworkState::new(desired.clone(), desired.clone(), None)
+            .expect("merged state");
 
     let iface = merged.ifaces.get("lan").expect("merged interface");
     assert!(iface.for_apply.is_none());
@@ -127,13 +91,8 @@ fn for_save_merges_previous_saved_properties() {
     let mut saved = NetworkState::from_interfaces(vec![saved_iface]);
     saved.interfaces.get_mut("lan").unwrap().base_mut().mtu = Some(1400);
 
-    let merged = MergedNetworkState::new(
-        desired,
-        NetworkState::from_observed(&snapshot(), &[]),
-        Some(saved),
-        snapshot(),
-    )
-    .expect("merged state");
+    let merged = MergedNetworkState::new(desired, snapshot(), Some(saved))
+        .expect("merged state");
     let saved_iface = merged
         .ifaces
         .get("lan")
@@ -168,13 +127,8 @@ fn save_only_interface_has_no_apply_or_verify_view() {
     let mut desired = desired();
     desired.interfaces.get_mut("lan").unwrap().base_mut().state =
         crate::InterfaceState::Ignore;
-    let merged = MergedNetworkState::new(
-        desired,
-        NetworkState::empty(),
-        None,
-        snapshot(),
-    )
-    .expect("merged state");
+    let merged = MergedNetworkState::new(desired, NetworkState::empty(), None)
+        .expect("merged state");
     let iface = merged.ifaces.get("lan").expect("interface");
     assert!(iface.for_apply.is_none());
     assert!(iface.for_verify.is_none());
@@ -213,13 +167,48 @@ fn hidden_wifi_password_preserves_saved_for_save_value() {
 }
 
 #[test]
+fn changed_wifi_ssid_does_not_inherit_saved_credentials() {
+    let saved = serde_json::from_value(serde_json::json!({
+        "name": "wlan0",
+        "type": "wifi-phy",
+        "state": "up",
+        "wifi": {
+            "ssid": "Home",
+            "bssid": "02:00:00:00:00:01",
+            "password": "correct horse battery staple"
+        }
+    }))
+    .expect("saved Wi-Fi interface");
+    let desired = serde_json::from_value(serde_json::json!({
+        "name": "wlan0",
+        "type": "wifi-phy",
+        "state": "up",
+        "wifi": {
+            "ssid": "Guest"
+        }
+    }))
+    .expect("desired Wi-Fi interface");
+    let merged = crate::MergedInterface::new(Some(desired), None, Some(saved))
+        .expect("merged interface");
+    let wifi = merged
+        .for_save
+        .expect("for_save interface")
+        .wifi()
+        .cloned()
+        .expect("merged Wi-Fi configuration");
+    assert_eq!(wifi.ssid, "Guest");
+    assert_eq!(wifi.password, None);
+    assert_eq!(wifi.bssid, None);
+}
+
+#[test]
 fn changed_mtu_keeps_full_ip_config_in_for_apply() {
     let mut desired = desired();
     let mut current = desired.clone();
     current.interfaces.get_mut("lan").unwrap().base_mut().mtu = Some(1400);
     desired.interfaces.get_mut("lan").unwrap().base_mut().mtu = Some(1500);
-    let merged = MergedNetworkState::new(desired, current, None, snapshot())
-        .expect("merged state");
+    let merged =
+        MergedNetworkState::new(desired, current, None).expect("merged state");
     let for_apply = merged
         .ifaces
         .get("lan")
@@ -239,22 +228,16 @@ fn observed_static_address_is_already_satisfied() {
         ..crate::Ipv6::default()
     });
     let mut observed = snapshot();
-    let link = observed.links[0].id;
-    observed.addresses.push(crate::ObservedAddress {
-        id: crate::AddressId {
-            link,
-            address: "192.0.2.10".parse().unwrap(),
-            prefix_len: 24,
-        },
-        link,
-        family: crate::IpFamily::Ipv4,
-        address: "192.0.2.10".parse().unwrap(),
-        prefix_len: 24,
-        scope: "universe".to_owned(),
-        flags: 0,
-        label: None,
-        preferred_lifetime_seconds: None,
-        valid_lifetime_seconds: None,
+    let interface = observed.interfaces.get_mut("eth0").expect("eth0");
+    interface.base_mut().ipv4 = Some(crate::Ipv4 {
+        enabled: Some(true),
+        addresses: Some(vec![crate::IpAddrConfig {
+            ip: "192.0.2.10".parse().unwrap(),
+            prefix_length: 24,
+            valid_life_time: None,
+            preferred_life_time: None,
+        }]),
+        ..crate::Ipv4::default()
     });
     let merged = MergedNetworkState::from_observed(desired, None, observed)
         .expect("merged state");
@@ -282,23 +265,16 @@ fn userspace_wifi_profiles_are_kept_in_generated_states() {
         }]
     }))
     .expect("wifi state");
-    let mut observed = snapshot();
-    observed.links[0].name = "wlan0".to_owned();
-    observed.links[0].kind = Some("wlan".to_owned());
-    observed.links[0].wifi_phy = Some(crate::WifiPhyObservation {
-        name: "phy0".to_owned(),
-        index: Some(0),
-        device_path: None,
-        mac_address: Some("02:00:00:00:00:01".to_owned()),
-    });
+    let observed = running_state(vec![live_interface(
+        7,
+        "wlan0",
+        InterfaceKind::Wifi,
+        true,
+    )]);
     desired.materialize_wifi_profiles(Some(&observed));
-    let merged = MergedNetworkState::new(
-        desired.clone(),
-        NetworkState::from_observed(&observed, &[]),
-        None,
-        observed.clone(),
-    )
-    .expect("merged wifi state");
+    let merged =
+        MergedNetworkState::new(desired.clone(), observed.clone(), None)
+            .expect("merged wifi state");
 
     assert!(
         merged
@@ -310,13 +286,8 @@ fn userspace_wifi_profiles_are_kept_in_generated_states() {
     let saved = merged.gen_state_for_save();
     assert!(saved.interfaces.wifi_cfg("Home").is_some());
 
-    let repeated = MergedNetworkState::new(
-        desired,
-        NetworkState::from_observed(&observed, &[]),
-        Some(saved),
-        observed,
-    )
-    .expect("repeated wifi state");
+    let repeated = MergedNetworkState::new(desired, observed, Some(saved))
+        .expect("repeated wifi state");
     assert!(
         repeated
             .ifaces

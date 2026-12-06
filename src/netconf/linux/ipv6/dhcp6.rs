@@ -14,8 +14,8 @@ use nix::{
 };
 use socket2::{Domain, Protocol, Socket, Type};
 use zyri::{
-    Dhcp6Address, Dhcp6DelegatedPrefix, DhcpLease6, Error, ErrorCode, IpPrefix,
-    ObservedLink, Retryability,
+    Dhcp6Address, Dhcp6DelegatedPrefix, DhcpLease6, Error, ErrorCode,
+    Interface, IpPrefix, LinkId, Retryability,
 };
 
 const CLIENT_PORT: u16 = 546;
@@ -56,7 +56,7 @@ const STATUS_NO_BINDING: u16 = 3;
 #[derive(Debug, Clone, Copy)]
 pub struct Dhcp6ExchangeRequest<'a> {
     pub profile: &'a str,
-    pub link: &'a ObservedLink,
+    pub link: &'a Interface,
     pub network_key: &'a str,
     pub profile_generation: u64,
     pub iaid: u32,
@@ -131,7 +131,7 @@ impl Dhcp6Client {
     /// Sends DHCPv6 Release for an active lease.
     pub fn release<F>(
         &self,
-        link: &ObservedLink,
+        link: &Interface,
         lease: &DhcpLease6,
         deadline: Instant,
         cancelled: F,
@@ -154,7 +154,7 @@ impl Dhcp6Client {
     /// Declines one DHCPv6 address that failed duplicate-address detection.
     pub fn decline<F>(
         &self,
-        link: &ObservedLink,
+        link: &Interface,
         lease: &DhcpLease6,
         address: Ipv6Addr,
         deadline: Instant,
@@ -490,7 +490,7 @@ fn base_lease(
     .max(renew);
     let lease = DhcpLease6 {
         profile: request.profile.to_owned(),
-        link: request.link.id,
+        link: LinkId::new(request.link.base().ifindex),
         network_key: request.network_key.to_owned(),
         profile_generation: request.profile_generation,
         iaid: message
@@ -944,7 +944,7 @@ struct Dhcp6Socket {
 }
 
 impl Dhcp6Socket {
-    fn new(link: &ObservedLink) -> Result<Self, Error> {
+    fn new(link: &Interface) -> Result<Self, Error> {
         let socket =
             Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))
                 .map_err(|error| io_error("create DHCPv6 socket", &error))?;
@@ -955,10 +955,10 @@ impl Dhcp6Socket {
             .set_reuse_address(true)
             .map_err(|error| io_error("enable DHCPv6 address reuse", &error))?;
         socket
-            .bind_device(Some(link.name.as_bytes()))
+            .bind_device(Some(link.name().as_bytes()))
             .map_err(|error| io_error("bind DHCPv6 socket to link", &error))?;
         socket
-            .set_multicast_if_v6(link.id.ifindex)
+            .set_multicast_if_v6(link.base().ifindex)
             .map_err(|error| {
                 io_error("select DHCPv6 multicast interface", &error)
             })?;
@@ -974,7 +974,7 @@ impl Dhcp6Socket {
                     Ipv6Addr::UNSPECIFIED,
                     CLIENT_PORT,
                     0,
-                    link.id.ifindex,
+                    link.base().ifindex,
                 )
                 .into(),
             )
@@ -982,7 +982,7 @@ impl Dhcp6Socket {
         socket
             .join_multicast_v6(
                 &ALL_DHCP_RELAY_AGENTS_AND_SERVERS,
-                link.id.ifindex,
+                link.base().ifindex,
             )
             .map_err(|error| io_error("join DHCPv6 multicast group", &error))?;
         let udp: UdpSocket = socket.into();
@@ -991,7 +991,7 @@ impl Dhcp6Socket {
         })?;
         Ok(Self {
             udp,
-            ifindex: link.id.ifindex,
+            ifindex: link.base().ifindex,
         })
     }
 
@@ -1036,11 +1036,11 @@ impl Dhcp6Socket {
     }
 }
 
-fn client_duid(link: &ObservedLink) -> Result<Vec<u8>, Error> {
-    let address = link
-        .hardware_address
-        .as_deref()
-        .ok_or_else(|| protocol_error("DHCPv6 link has no hardware address"))?;
+fn client_duid(link: &Interface) -> Result<Vec<u8>, Error> {
+    let address =
+        link.base().mac_address.as_deref().ok_or_else(|| {
+            protocol_error("DHCPv6 link has no hardware address")
+        })?;
     let mac = zyri::parse_mac_address(address)?;
     let mut duid = vec![0, 3, 0, 1];
     duid.extend_from_slice(&mac);

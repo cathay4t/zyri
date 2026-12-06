@@ -15,6 +15,7 @@ path = "lib.rs"
 futures-channel.workspace = true
 futures-util.workspace = true
 libc.workspace = true
+log.workspace = true
 nl-udev.workspace = true
 nl-wireguard.workspace = true
 mozim.workspace = true

@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use zyri::{
-    InterfaceState, InterfaceType, LinkId, LinkIncarnation, LinkUdevState,
-    NetworkNamespaceId, NetworkState, ObservationCounts, ObservedLink,
-    ObservedSnapshot, UdevState, WifiLinkState, WifiPhyObservation, WifiState,
+    BaseInterface, Interface, InterfaceState, InterfaceType, LinkState,
+    NetworkState, WifiLinkState, WifiPhyInterface, WifiState,
 };
 
 use super::configs_from_network_state;
@@ -19,51 +18,23 @@ fn desired() -> NetworkState {
     )
 }
 
-fn snapshot() -> ObservedSnapshot {
-    ObservedSnapshot {
-        generation: 1,
-        captured_at_unix_ms: 1,
-        network_namespace: NetworkNamespaceId::new(1, 2),
-        links: vec![ObservedLink {
-            id: LinkId::new(
-                NetworkNamespaceId::new(1, 2),
-                7,
-                LinkIncarnation::new(3),
-            ),
-            name: "wlan0".to_owned(),
-            alternative_names: Vec::new(),
-            kind: Some("wlan".to_owned()),
-            controller: None,
-            mtu: Some(1500),
-            hardware_address: Some("02:00:00:00:00:01".to_owned()),
-            permanent_mac: Some("02:00:00:00:00:01".to_owned()),
-            sysfs_path: Some("/sys/devices/wlan0".to_owned()),
-            admin_up: true,
-            carrier: false,
-            running: false,
-            oper_state: "DOWN".to_owned(),
-            udev: LinkUdevState {
-                state: UdevState::Ready,
-                identity: None,
-                initialized_usec: None,
-            },
-            wifi_phy: Some(WifiPhyObservation {
-                name: "phy0".to_owned(),
-                index: Some(0),
-                device_path: None,
-                mac_address: Some("02:00:00:00:00:01".to_owned()),
-            }),
-            address_network_key: None,
-            phy_authorized: true,
-        }],
-        addresses: Vec::new(),
-        routes: Vec::new(),
-        rules: Vec::new(),
-        wifi_phys: Vec::new(),
-        counts: ObservationCounts::default(),
-        truncated: Vec::new(),
-        warnings: Vec::new(),
-    }
+fn snapshot() -> NetworkState {
+    let base = BaseInterface {
+        name: "wlan0".to_owned(),
+        kernel_iface_name: "wlan0".to_owned(),
+        state: InterfaceState::Up,
+        link_state: Some(LinkState::Down),
+        mtu: Some(1500),
+        mac_address: Some("02:00:00:00:00:01".to_owned()),
+        permanent_mac_address: Some("02:00:00:00:00:01".to_owned()),
+        sysfs_path: Some("/sys/devices/wlan0".to_owned()),
+        ifindex: 7,
+        ..BaseInterface::default()
+    };
+    NetworkState::from_interfaces(vec![Interface::WifiPhy(WifiPhyInterface {
+        base,
+        wifi: None,
+    })])
 }
 
 #[test]
@@ -72,19 +43,7 @@ fn missing_phy_is_reported_without_secret_material() {
     let wifi = desired.interfaces.get_mut("wlan").expect("wifi profile");
     wifi.base_mut().name = "wlan-missing".to_owned();
     wifi.base_mut().kernel_iface_name = "wlan-missing".to_owned();
-    let snapshot = ObservedSnapshot {
-        generation: 1,
-        captured_at_unix_ms: 1,
-        network_namespace: NetworkNamespaceId::new(1, 2),
-        links: Vec::new(),
-        addresses: Vec::new(),
-        routes: Vec::new(),
-        rules: Vec::new(),
-        wifi_phys: Vec::new(),
-        counts: ObservationCounts::default(),
-        truncated: Vec::new(),
-        warnings: Vec::new(),
-    };
+    let snapshot = NetworkState::empty();
     let status =
         super::WifiManager::default()
             .status(&desired, &snapshot, |_, _| (true, None));

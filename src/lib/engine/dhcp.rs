@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::{
-    Error, ErrorCode, Interface, LinkSelector, ObservedLink, Retryability,
+    Error, ErrorCode, Interface, InterfaceType, LinkId, LinkSelector,
+    Retryability, WifiState,
     engine::session::{
         SessionGenerationTracker, SessionIdentity, SessionSelection,
     },
@@ -36,7 +37,7 @@ pub type Dhcp4GenerationTracker =
 /// Builds the identity used to reject late DHCP worker results.
 pub fn dhcp4_session_identity(
     profile: &Interface,
-    link: &ObservedLink,
+    link: &Interface,
 ) -> Result<Dhcp4SessionIdentity, Error> {
     if profile.dhcp4().is_none() {
         return Err(invalid(format!(
@@ -44,50 +45,65 @@ pub fn dhcp4_session_identity(
             profile.profile_id()
         )));
     }
-    if !link.is_l3_authorized() {
+    if !link_l3_authorized(link) {
         return Err(Error::new(
             ErrorCode::PermissionDenied,
             format!(
                 "PHY owner has not authorized DHCPv4 on link {:?}",
-                link.name
+                link.name()
             ),
             Retryability::AfterExternalChange,
         ));
     }
     Ok(Dhcp4SessionIdentity {
         profile: profile.profile_id().to_owned(),
-        link: link.id,
+        link: LinkId::new(link.base().ifindex),
         network_key: dhcp4_network_key(link)?,
         profile_generation: dhcp4_profile_generation(profile),
     })
 }
 
 /// Derives a durable DHCP network key that excludes volatile BSSID data.
-pub fn dhcp4_network_key(link: &ObservedLink) -> Result<String, Error> {
-    if link.wifi_phy.is_some() {
+pub fn dhcp4_network_key(link: &Interface) -> Result<String, Error> {
+    if link.iface_type() == InterfaceType::WifiPhy {
         return link
-            .address_network_key
-            .as_ref()
-            .filter(|key| !key.is_empty())
-            .map(|key| format!("wifi:{key}"))
+            .wifi()
+            .filter(|wifi| {
+                wifi.state == Some(WifiState::Completed)
+                    && !wifi.ssid.is_empty()
+            })
+            .map(|wifi| crate::wifi_network_key(&wifi.ssid))
             .ok_or_else(|| {
                 Error::new(
                     ErrorCode::DependencyUnavailable,
                     format!(
-                        "Wi-Fi link {:?} has no authorized address-network key",
-                        link.name
+                        "Wi-Fi link {:?} has no authorized association",
+                        link.name()
                     ),
                     Retryability::AfterDelay,
                 )
             });
     }
-    if let Some(mac) = link.permanent_mac.as_deref() {
+    if let Some(mac) = link
+        .base()
+        .permanent_mac_address
+        .as_deref()
+        .or(link.base().mac_address.as_deref())
+    {
         return Ok(format!("wired:mac:{}", normalize_hex(mac)));
     }
-    if let Some(path) = link.sysfs_path.as_deref() {
+    if let Some(path) = link.base().sysfs_path.as_deref() {
         return Ok(format!("wired:sysfs:{path}"));
     }
-    Ok(format!("wired:name:{}", link.name))
+    Ok(format!("wired:name:{}", link.name()))
+}
+
+fn link_l3_authorized(link: &Interface) -> bool {
+    link.iface_type() != InterfaceType::WifiPhy
+        || link
+            .wifi()
+            .and_then(|wifi| wifi.state)
+            .is_some_and(|state| state == WifiState::Completed)
 }
 
 /// Returns a stable fingerprint for DHCP-relevant profile fields.

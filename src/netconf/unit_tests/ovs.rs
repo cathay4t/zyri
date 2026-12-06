@@ -89,7 +89,6 @@ fn port() -> OvsPort {
 
 fn bridge_link() -> ManagedVirtualLink {
     ManagedVirtualLink {
-        network_namespace: zyri::NetworkNamespaceId::new(1, 2),
         profile: "br0".to_owned(),
         name: "br0".to_owned(),
         kind: InterfaceKind::OvsBridge,

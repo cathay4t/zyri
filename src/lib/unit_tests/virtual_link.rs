@@ -4,66 +4,33 @@ use serde_json::json;
 
 use super::{BondMode, BondOptions, InterfaceKind, VirtualLinkConfig};
 use crate::{
-    Interface, LinkId, LinkIncarnation, LinkUdevState, NetworkNamespaceId,
-    NetworkState, ObservationCounts, ObservedLink, ObservedSnapshot, UdevState,
+    Interface, NetworkState,
     engine::{
         NetworkOperation, plan_controller_phase, plan_virtual_link_phase,
         virtual_link_order,
     },
+    tests::support::live_interface,
 };
 
 fn state(value: serde_json::Value) -> NetworkState {
     serde_json::from_value(value).expect("valid state")
 }
 
-fn namespace() -> NetworkNamespaceId {
-    NetworkNamespaceId::new(1, 2)
+fn observed_link(name: &str, ifindex: u32, kind: &str) -> Interface {
+    let kind = match kind {
+        "dummy" => InterfaceKind::Dummy,
+        "bridge" => InterfaceKind::Bridge,
+        "bond" => InterfaceKind::Bond,
+        "veth" => InterfaceKind::Veth,
+        "vlan" => InterfaceKind::Vlan,
+        "wireguard" => InterfaceKind::WireGuard,
+        _ => panic!("unsupported test kind {kind}"),
+    };
+    live_interface(ifindex, name, kind, true)
 }
 
-fn observed_link(name: &str, ifindex: u32, kind: &str) -> ObservedLink {
-    ObservedLink {
-        id: LinkId::new(
-            namespace(),
-            ifindex,
-            LinkIncarnation::new(ifindex as u64),
-        ),
-        name: name.to_owned(),
-        alternative_names: Vec::new(),
-        kind: Some(kind.to_owned()),
-        controller: None,
-        mtu: Some(1500),
-        hardware_address: None,
-        permanent_mac: None,
-        sysfs_path: None,
-        admin_up: false,
-        carrier: true,
-        running: false,
-        oper_state: "DOWN".to_owned(),
-        udev: LinkUdevState {
-            state: UdevState::Ready,
-            identity: None,
-            initialized_usec: None,
-        },
-        wifi_phy: None,
-        address_network_key: None,
-        phy_authorized: true,
-    }
-}
-
-fn snapshot(links: Vec<ObservedLink>) -> ObservedSnapshot {
-    ObservedSnapshot {
-        generation: 1,
-        captured_at_unix_ms: 1,
-        network_namespace: namespace(),
-        links,
-        addresses: Vec::new(),
-        routes: Vec::new(),
-        rules: Vec::new(),
-        wifi_phys: Vec::new(),
-        counts: ObservationCounts::default(),
-        truncated: Vec::new(),
-        warnings: Vec::new(),
-    }
+fn snapshot(links: Vec<Interface>) -> NetworkState {
+    NetworkState::from_interfaces(links)
 }
 
 fn set_bridge_ports(state: &mut NetworkState, profile: &str, ports: Vec<&str>) {
@@ -196,7 +163,12 @@ fn link_phase_creates_missing_links_and_deletes_removed_links() {
         observed_link("port0", 10, "dummy"),
         observed_link("br0", 11, "bridge"),
     ]);
-    observed.links[0].controller = Some(observed.links[1].id);
+    observed
+        .interfaces
+        .get_mut("port0")
+        .expect("port0")
+        .base_mut()
+        .controller = Some("br0".to_owned());
     let plan = plan_virtual_link_phase(&state, Some(&previous), &observed)
         .expect("plan unchanged");
     assert!(plan.is_empty());
@@ -229,11 +201,11 @@ fn controller_phase_attaches_moves_and_detaches_ports() {
         NetworkOperation::SetController {
             port: attached,
             controller: Some(controller),
-        } if *attached == port.id && *controller == bridge.id
+        } if *attached == port.link_id() && *controller == bridge.link_id()
     ));
 
     let mut attached_port = port;
-    attached_port.controller = Some(bridge.id);
+    attached_port.base_mut().controller = Some(bridge.name().to_owned());
     let plan = plan_controller_phase(
         &state,
         &snapshot(vec![attached_port.clone(), bridge]),

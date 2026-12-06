@@ -273,7 +273,6 @@ MergedNetworkState
     routes: MergedRoutes
     route_rules: MergedRouteRules
     dns_resolver: MergedDnsResolver
-    observed: ObservedSnapshot
 ```
 
 Each merged interface keeps the views needed by the transaction:
@@ -319,9 +318,9 @@ Important invariants:
   `for_verify`, or `for_revert`.
 
 The apply context exposes field-level views for interfaces, routes, route
-rules, and DNS. The daemon derives the current `NetworkState` from
-`ObservedSnapshot` before building the merged context and uses the merged
-saved state as the apply and persistence target. Virtual-link, controller, and
+rules, and DNS. The observer produces a running `NetworkState` directly. The
+daemon uses that state as the current input to the merged context and uses the
+merged saved state as the apply and persistence target. Virtual-link, controller, and
 WireGuard auxiliary phases receive only the changed interfaces and their
 dependencies, so an unrelated partial apply cannot recreate or remove saved
 links that it did not mention.
@@ -439,7 +438,7 @@ Recommended names:
 - Apply context: `MergedNetworkState`.
 - Per-resource views: `for_apply`, `for_verify`, `for_save`, `for_revert`.
 - Generated diff: `gen_diff()`.
-- Observed kernel snapshot: `ObservedSnapshot`.
+- Running kernel state: `NetworkState`.
 
 Avoid these names:
 

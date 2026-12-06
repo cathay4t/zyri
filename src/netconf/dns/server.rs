@@ -19,7 +19,7 @@ use std::{
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use zyri::{
     DnsCacheDesired, DnsCacheStatus, DnsGroupStatus, DnsUpstreamStatus, Error,
-    ErrorCode, ErrorContext, IpFamily, ObservedSnapshot, Retryability,
+    ErrorCode, ErrorContext, IpFamily, NetworkState, Retryability,
     RoutePathStatus,
 };
 
@@ -96,7 +96,7 @@ impl DnsServer {
     pub fn start(
         desired: &DnsCacheDesired,
         environment: Arc<dyn DnsEnvironment>,
-        observed: Option<ObservedSnapshot>,
+        observed: Option<NetworkState>,
     ) -> Result<Self, Error> {
         Self::start_with_options(
             desired,
@@ -110,7 +110,7 @@ impl DnsServer {
     pub fn start_with_options(
         desired: &DnsCacheDesired,
         environment: Arc<dyn DnsEnvironment>,
-        observed: Option<ObservedSnapshot>,
+        observed: Option<NetworkState>,
         options: DnsServerOptions,
     ) -> Result<Self, Error> {
         desired.validate()?;
@@ -209,7 +209,7 @@ impl DnsServer {
     }
 
     /// Updates the observed snapshot and group path generations.
-    pub fn reconcile(&self, observed: Option<&ObservedSnapshot>) {
+    pub fn reconcile(&self, observed: Option<&NetworkState>) {
         reconcile_shared(&self.shared, observed);
     }
 
@@ -332,7 +332,7 @@ struct Shared {
     groups: GroupTable,
     environment: Arc<dyn DnsEnvironment>,
     state: Mutex<State>,
-    observed: RwLock<Option<Arc<ObservedSnapshot>>>,
+    observed: RwLock<Option<Arc<NetworkState>>>,
     stop: AtomicBool,
     udp: UdpSocket,
     udp_address: SocketAddr,
@@ -342,7 +342,7 @@ struct Shared {
 }
 
 impl Shared {
-    fn observed_snapshot(&self) -> Option<Arc<ObservedSnapshot>> {
+    fn observed_snapshot(&self) -> Option<Arc<NetworkState>> {
         self.observed
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -699,7 +699,7 @@ fn exchange_group(
     group_index: usize,
     query: &Query,
     packet: &[u8],
-    observed: Option<&ObservedSnapshot>,
+    observed: Option<&NetworkState>,
 ) -> Result<Vec<u8>, Error> {
     let group = shared.groups.groups()[group_index].clone();
     let deadline = Instant::now() + shared.options.query_timeout;
@@ -829,7 +829,7 @@ fn record_success(
     upstream.error = None;
 }
 
-fn reconcile_shared(shared: &Arc<Shared>, observed: Option<&ObservedSnapshot>) {
+fn reconcile_shared(shared: &Arc<Shared>, observed: Option<&NetworkState>) {
     {
         let mut observed_lock = shared
             .observed

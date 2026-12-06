@@ -17,10 +17,9 @@ use zyri::{
     AutoConnect, BaseInterface, ChangeNotify, Dhcp6Mode, DhcpLease4,
     DhcpLease6, DnsCacheDesired, DnsCacheStatus, Error, ErrorCause, ErrorCode,
     ErrorContext, EthernetInterface, Interface, InterfaceIdentifier,
-    InterfaceState, InterfaceType, IpFamily, Ipv4, LinkId, LinkSelector,
-    LinkUdevState, MAIN_ROUTE_TABLE, NetworkState, ObservedLink,
-    ObservedSnapshot, ResolverFacts, ResolverStatus, Retryability,
-    RouterAdvertisementFacts, UdevState, WifiAuthType, WifiCfgInterface,
+    InterfaceState, InterfaceType, Ipv4, LinkId, LinkSelector,
+    MAIN_ROUTE_TABLE, NetworkState, ResolverFacts, ResolverStatus,
+    Retryability, RouterAdvertisementFacts, WifiAuthType, WifiCfgInterface,
     WifiNetworkConfig,
     engine::{
         ActivationTracker, Ipv6KernelState, MergedNetworkState,
@@ -174,7 +173,7 @@ impl zyri_netconf::dns::DnsEnvironment for CacheEnvironment {
     fn resolve_interface(
         &self,
         profile: &str,
-        observed: Option<&ObservedSnapshot>,
+        observed: Option<&NetworkState>,
     ) -> Option<String> {
         let selector = self
             .profiles
@@ -184,14 +183,10 @@ impl zyri_netconf::dns::DnsEnvironment for CacheEnvironment {
             .cloned()?;
         let observed = observed?;
         observed
-            .links
+            .interfaces
             .iter()
-            .find(|link| {
-                selector.matches(link)
-                    && link.is_ready()
-                    && link.is_l3_authorized()
-            })
-            .map(|link| link.name.clone())
+            .find(|interface| selector.matches(interface))
+            .map(|interface| interface.name().to_owned())
     }
 
     fn route_path(
@@ -199,16 +194,17 @@ impl zyri_netconf::dns::DnsEnvironment for CacheEnvironment {
         address: std::net::IpAddr,
         interface: Option<&str>,
         mark: Option<u32>,
-        observed: Option<&ObservedSnapshot>,
+        observed: Option<&NetworkState>,
     ) -> Result<zyri_netconf::dns::RoutePath, Error> {
         {
             let mut links = HashMap::new();
             let mut ifindex = None;
             if let Some(observed) = observed {
-                for link in &observed.links {
-                    links.insert(link.id.ifindex, link.id);
-                    if interface == Some(link.name.as_str()) {
-                        ifindex = Some(link.id.ifindex);
+                for item in &observed.interfaces {
+                    let id = LinkId::new(item.base().ifindex);
+                    links.insert(item.base().ifindex, id);
+                    if interface == Some(item.name()) {
+                        ifindex = Some(item.base().ifindex);
                     }
                 }
             }
@@ -506,7 +502,7 @@ impl ConfigurationService {
         parse_running_dns_resolver(&content)
     }
 
-    fn cached_observation(&self) -> Option<ObservedSnapshot> {
+    fn cached_observation(&self) -> Option<NetworkState> {
         self.observation.cached().map(|(snapshot, _)| snapshot)
     }
 
@@ -517,7 +513,7 @@ impl ConfigurationService {
     /// snapshot. The raw kernel observation has no Wi-Fi
     /// address-network key, so using it directly would reject every
     /// result produced on a Wi-Fi link as stale intent.
-    fn cached_observation_with_wifi(&self) -> Option<ObservedSnapshot> {
+    fn cached_observation_with_wifi(&self) -> Option<NetworkState> {
         self.cached_observation().map(|mut snapshot| {
             self.overlay_wifi(&mut snapshot);
             snapshot
@@ -527,7 +523,7 @@ impl ConfigurationService {
     fn prepare_dns(
         &self,
         desired: Option<&NetworkState>,
-        observed: Option<&ObservedSnapshot>,
+        observed: Option<&NetworkState>,
     ) -> Result<DnsRollback, Error> {
         let new_config =
             desired.and_then(|desired| desired.cache().ok().flatten());
@@ -633,7 +629,7 @@ impl ConfigurationService {
     }
 
     /// Reconciles DNS group paths against a new observed snapshot.
-    pub(crate) fn reconcile_dns(&self, snapshot: &ObservedSnapshot) {
+    pub(crate) fn reconcile_dns(&self, snapshot: &NetworkState) {
         let dns = self
             .dns
             .lock()
@@ -792,7 +788,6 @@ impl ConfigurationService {
         thread::Builder::new()
             .name("zyrid-config-reconciler".to_owned())
             .spawn(move || {
-                let mut dns_generation = 0;
                 while !stop.load(Ordering::Acquire) {
                     match events.recv_timeout(service.next_reconcile_timeout())
                     {
@@ -854,10 +849,7 @@ impl ConfigurationService {
                                 "IPv6 reconciliation failed: {error}"
                             );
                         }
-                        if snapshot.generation > dns_generation {
-                            service.reconcile_dns(snapshot);
-                            dns_generation = snapshot.generation;
-                        }
+                        service.reconcile_dns(snapshot);
                     }
                     if let Err(error) = service.reconcile_resolver() {
                         log::warn!(
@@ -1364,7 +1356,7 @@ impl ConfigurationService {
         &self,
         context: &JobContext,
         desired: &NetworkState,
-    ) -> Result<ObservedSnapshot, Error> {
+    ) -> Result<NetworkState, Error> {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             context.check_active("verify")?;
@@ -1382,9 +1374,8 @@ impl ConfigurationService {
                         .and_then(|selector| selector_name(&selector))
                 });
                 expected.is_some_and(|name| {
-                    snapshot.links.iter().any(|item| {
-                        item.name == name
-                            && item.kind.as_deref() == Some("macsec")
+                    snapshot.interface_by_name(&name).is_some_and(|item| {
+                        item.iface_type() == InterfaceType::Macsec
                     })
                 })
             });
@@ -1409,7 +1400,7 @@ impl ConfigurationService {
     fn reobserve_after_link_change(
         &self,
         context: &JobContext,
-    ) -> Result<ObservedSnapshot, Error> {
+    ) -> Result<NetworkState, Error> {
         context.check_active("verify")?;
         let mut snapshot = self.fresh(context.deadline())?;
         self.overlay_wifi(&mut snapshot);
@@ -1554,7 +1545,7 @@ impl ConfigurationService {
         Ok(())
     }
 
-    fn fresh(&self, deadline: Instant) -> Result<ObservedSnapshot, Error> {
+    fn fresh(&self, deadline: Instant) -> Result<NetworkState, Error> {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(Error::new(
@@ -1571,7 +1562,7 @@ impl ConfigurationService {
     /// Reconciles MACsec workers with the committed desired state.
     pub(crate) fn reconcile_macsec(
         &self,
-        snapshot: &ObservedSnapshot,
+        snapshot: &NetworkState,
     ) -> Result<(), Error> {
         let _apply_gate = self
             .apply_gate
@@ -1592,7 +1583,7 @@ impl ConfigurationService {
     fn sync_macsec(
         &self,
         desired: &NetworkState,
-        snapshot: &ObservedSnapshot,
+        snapshot: &NetworkState,
     ) -> Result<(), Error> {
         let configs = macsec_configs(desired, snapshot)?;
         self.macsec
@@ -1630,7 +1621,7 @@ impl ConfigurationService {
 
     pub(crate) fn reconcile_wifi(
         &self,
-        snapshot: &ObservedSnapshot,
+        snapshot: &NetworkState,
     ) -> Result<(), Error> {
         let (_, desired) = self.show();
         let Some(desired) = desired else {
@@ -1647,7 +1638,7 @@ impl ConfigurationService {
             .reconcile(&desired, snapshot)
     }
 
-    pub(crate) fn overlay_wifi(&self, snapshot: &mut ObservedSnapshot) {
+    pub(crate) fn overlay_wifi(&self, snapshot: &mut NetworkState) {
         self.wifi
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1656,7 +1647,7 @@ impl ConfigurationService {
 
     pub(crate) fn wifi_status(
         &self,
-        snapshot: Option<&ObservedSnapshot>,
+        snapshot: Option<&NetworkState>,
     ) -> zyri_ipc::WifiStatus {
         let Some(snapshot) = snapshot else {
             return zyri_ipc::WifiStatus::default();
@@ -1677,7 +1668,7 @@ impl ConfigurationService {
     pub(crate) fn wifi_control(
         &self,
         enabled: bool,
-        snapshot: &ObservedSnapshot,
+        snapshot: &NetworkState,
     ) -> Result<(), Error> {
         let (_, desired) = self.show();
         let desired = desired.unwrap_or_default();
@@ -1704,7 +1695,7 @@ impl ConfigurationService {
         password: Option<String>,
         hidden: bool,
         job_deadline_ms: u64,
-        snapshot: &ObservedSnapshot,
+        snapshot: &NetworkState,
     ) -> Result<JobDetails, Error> {
         let (_, previous) = self.show();
         let mut desired = previous.clone().unwrap_or_default();
@@ -1792,7 +1783,7 @@ impl ConfigurationService {
     fn reconcile_wifi_desired(
         &self,
         desired: &NetworkState,
-        snapshot: &ObservedSnapshot,
+        snapshot: &NetworkState,
     ) -> Result<(), Error> {
         self.wifi
             .lock()
@@ -1803,15 +1794,16 @@ impl ConfigurationService {
     fn wifi_l3_status(
         &self,
         profile: &Interface,
-        link: &ObservedLink,
-        snapshot: &ObservedSnapshot,
+        link: &Interface,
+        snapshot: &NetworkState,
     ) -> (bool, Option<Error>) {
+        let link_id = LinkId::new(link.base().ifindex);
         let static_ready = profile.addresses().iter().all(|expected| {
-            snapshot.addresses.iter().any(|observed| {
-                observed.link == link.id
-                    && observed.address == expected.address
-                    && observed.prefix_len == expected.prefix_len
-            })
+            snapshot.interface_has_address(
+                link_id,
+                expected.address,
+                expected.prefix_len,
+            )
         });
         if !static_ready {
             return (false, None);
@@ -1837,11 +1829,11 @@ impl ConfigurationService {
         let Some(lease) = session.lease.as_ref() else {
             return (false, None);
         };
-        let address_present = snapshot.addresses.iter().any(|observed| {
-            observed.link == link.id
-                && observed.address == lease.address.address
-                && observed.prefix_len == lease.address.prefix_len
-        });
+        let address_present = snapshot.interface_has_address(
+            link_id,
+            lease.address.address,
+            lease.address.prefix_len,
+        );
         (address_present, None)
     }
 
@@ -1938,7 +1930,7 @@ impl ConfigurationService {
     pub(crate) fn reconcile_boot_activation(
         self: &Arc<Self>,
         manager: &Arc<JobManager>,
-        snapshot: &ObservedSnapshot,
+        snapshot: &NetworkState,
     ) -> Result<(), Error> {
         let (revision, desired) = self.show();
         let Some(desired) = desired else {
@@ -1955,13 +1947,10 @@ impl ConfigurationService {
         for profile in desired.profiles() {
             let readiness = classify_profile(profile, snapshot);
             if readiness.state == zyri::engine::ProfileBootState::Ready {
-                let carrier = readiness.link.is_some_and(|link| {
-                    snapshot
-                        .links
-                        .iter()
-                        .find(|observed| observed.id == link)
-                        .is_some_and(|observed| observed.carrier)
-                });
+                let carrier = readiness
+                    .link
+                    .and_then(|link| snapshot.interface_carrier(link))
+                    .unwrap_or(false);
                 let auto_active = profile.auto_connect() && carrier;
                 if auto_active {
                     active_rule_profiles
@@ -2079,7 +2068,7 @@ impl ConfigurationService {
                 }
             }
             boot.attempted.insert((
-                ResourceLeaseKey::NamespaceRules(snapshot.network_namespace),
+                ResourceLeaseKey::GlobalRules,
                 revision,
                 rules_generation,
             ));
@@ -2096,13 +2085,10 @@ impl ConfigurationService {
                 && desired
                     .profile(&status.profile)
                     .is_some_and(|profile| profile.auto_connect())
-                && !status.link.is_some_and(|link| {
-                    snapshot
-                        .links
-                        .iter()
-                        .find(|observed| observed.id == link)
-                        .is_some_and(|observed| observed.carrier)
-                })
+                && !status
+                    .link
+                    .and_then(|link| snapshot.interface_carrier(link))
+                    .unwrap_or(false)
             {
                 status.state = BootActivationState::WaitingCarrier;
             } else if key.is_some_and(|key| boot.jobs.contains_key(&key)) {
@@ -2273,7 +2259,7 @@ impl ConfigurationService {
     fn reconcile_auto_connect(
         self: &Arc<Self>,
         manager: &Arc<JobManager>,
-        snapshot: &ObservedSnapshot,
+        snapshot: &NetworkState,
     ) -> Result<(), Error> {
         let (revision, desired) = self.show();
         let Some(desired) = desired else {
@@ -2555,7 +2541,7 @@ impl ConfigurationService {
     fn reconcile_dhcp(
         self: &Arc<Self>,
         manager: &Arc<JobManager>,
-        snapshot: &ObservedSnapshot,
+        snapshot: &NetworkState,
     ) -> Result<(), Error> {
         self.load_dhcp4_leases()?;
         let (_, desired) = self.show();
@@ -2609,62 +2595,74 @@ impl ConfigurationService {
                         continue;
                     }
                 };
-                let identity = match dhcp4_session_identity(profile, link) {
-                    Ok(identity) => identity,
-                    Err(error) => {
-                        let session =
-                            runtime.sessions.get(profile.profile_id()).cloned();
-                        if let Some(session) =
-                            runtime.sessions.get_mut(profile.profile_id())
-                        {
-                            session.error = Some(error);
-                            if session.lease.is_none() {
-                                session.state = Dhcp4SessionState::RetryWait;
-                            }
-                        }
-                        if let Some(session) = session {
-                            let lease = session
-                                .lease
-                                .clone()
-                                .or_else(|| session.obsolete_lease.clone());
-                            if session.state != Dhcp4SessionState::Releasing {
-                                runtime
-                                    .invalidate_profile(profile.profile_id());
-                            }
-                            if let Some(lease) = lease {
-                                if runtime
-                                    .active_for_profile(profile.profile_id())
-                                    .is_none()
-                                {
-                                    let session = runtime
-                                        .sessions
-                                        .get(profile.profile_id())
-                                        .expect("DHCP cleanup session exists")
-                                        .clone();
-                                    let token =
-                                        runtime.begin_job(profile.profile_id());
-                                    actions.push(Dhcp4Action {
-                                        token,
-                                        request: Dhcp4JobRequest {
-                                            identity: session.identity,
-                                            generation: session.generation,
-                                            kind: Dhcp4JobKind::Cleanup,
-                                            link: link.clone(),
-                                            previous: None,
-                                            cleanup: Some(lease),
-                                            restore: None,
-                                        },
-                                    });
-                                }
-                            } else if let Some(session) =
+                let identity =
+                    match dhcp4_session_identity(profile, link.interface) {
+                        Ok(identity) => identity,
+                        Err(error) => {
+                            let session = runtime
+                                .sessions
+                                .get(profile.profile_id())
+                                .cloned();
+                            if let Some(session) =
                                 runtime.sessions.get_mut(profile.profile_id())
                             {
-                                session.state = Dhcp4SessionState::RetryWait;
+                                session.error = Some(error);
+                                if session.lease.is_none() {
+                                    session.state =
+                                        Dhcp4SessionState::RetryWait;
+                                }
                             }
+                            if let Some(session) = session {
+                                let lease = session
+                                    .lease
+                                    .clone()
+                                    .or_else(|| session.obsolete_lease.clone());
+                                if session.state != Dhcp4SessionState::Releasing
+                                {
+                                    runtime.invalidate_profile(
+                                        profile.profile_id(),
+                                    );
+                                }
+                                if let Some(lease) = lease {
+                                    if runtime
+                                        .active_for_profile(
+                                            profile.profile_id(),
+                                        )
+                                        .is_none()
+                                    {
+                                        let session = runtime
+                                            .sessions
+                                            .get(profile.profile_id())
+                                            .expect(
+                                                "DHCP cleanup session exists",
+                                            )
+                                            .clone();
+                                        let token = runtime
+                                            .begin_job(profile.profile_id());
+                                        actions.push(Dhcp4Action {
+                                            token,
+                                            request: Dhcp4JobRequest {
+                                                identity: session.identity,
+                                                generation: session.generation,
+                                                kind: Dhcp4JobKind::Cleanup,
+                                                link: link.interface.clone(),
+                                                previous: None,
+                                                cleanup: Some(lease),
+                                                restore: None,
+                                            },
+                                        });
+                                    }
+                                } else if let Some(session) = runtime
+                                    .sessions
+                                    .get_mut(profile.profile_id())
+                                {
+                                    session.state =
+                                        Dhcp4SessionState::RetryWait;
+                                }
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                };
+                    };
                 if !link.carrier {
                     if let Some(session) =
                         runtime.sessions.get_mut(profile.profile_id())
@@ -2833,7 +2831,7 @@ impl ConfigurationService {
                             identity: identity.clone(),
                             generation: selection.generation,
                             kind,
-                            link: link.clone(),
+                            link: link.interface.clone(),
                             previous,
                             cleanup,
                             restore,
@@ -2863,9 +2861,7 @@ impl ConfigurationService {
                 {
                     let identity = session.identity.clone();
                     let link = snapshot
-                        .links
-                        .iter()
-                        .find(|link| link.id == session.identity.link)
+                        .interface_by_id(session.identity.link)
                         .cloned()
                         .unwrap_or_else(|| session_link_placeholder(&session));
                     let release = dhcp4_network_key(&link)
@@ -2907,7 +2903,7 @@ impl ConfigurationService {
                 else {
                     continue;
                 };
-                let current_link = snapshot.links.iter().find(|link| {
+                let current_link = snapshot.interfaces.iter().find(|link| {
                     dhcp4_network_key(link)
                         .is_ok_and(|key| key == lease.network_key)
                 });
@@ -2916,7 +2912,7 @@ impl ConfigurationService {
                     .unwrap_or_else(|| link_placeholder(&lease));
                 let identity = zyri::engine::Dhcp4SessionIdentity {
                     profile: profile.clone(),
-                    link: link.id,
+                    link: link.link_id(),
                     network_key: lease.network_key.clone(),
                     profile_generation: lease.profile_generation,
                 };
@@ -2983,14 +2979,7 @@ impl ConfigurationService {
         let observed = self.fresh(deadline).ok()?;
         addresses.iter().find_map(|id| {
             observed
-                .addresses
-                .iter()
-                .any(|address| {
-                    address.id.link == link
-                        && address.address == id.address
-                        && address.prefix_len == id.prefix_len
-                        && address.is_dad_failed()
-                })
+                .interface_has_address(link, id.address, id.prefix_len)
                 .then(|| id.clone())
         })
     }
@@ -2998,7 +2987,7 @@ impl ConfigurationService {
     fn reconcile_ipv6(
         self: &Arc<Self>,
         manager: &Arc<JobManager>,
-        snapshot: &ObservedSnapshot,
+        snapshot: &NetworkState,
     ) -> Result<(), Error> {
         self.load_dhcp6_leases()?;
         let (_, desired) = self.show();
@@ -3069,7 +3058,7 @@ impl ConfigurationService {
                     reconcile_ra_session(
                         &mut runtime,
                         profile,
-                        link,
+                        link.interface,
                         now,
                         &mut actions,
                     );
@@ -3078,7 +3067,7 @@ impl ConfigurationService {
                     reconcile_dhcp6_session(
                         &mut runtime,
                         profile,
-                        link,
+                        link.interface,
                         now,
                         &mut actions,
                     );
@@ -3108,9 +3097,7 @@ impl ConfigurationService {
                     continue;
                 };
                 let link = snapshot
-                    .links
-                    .iter()
-                    .find(|link| link.id == previous.link)
+                    .interface_by_id(previous.link)
                     .cloned()
                     .unwrap_or_else(|| {
                         link_placeholder_for(
@@ -3162,9 +3149,7 @@ impl ConfigurationService {
                     continue;
                 }
                 let link = snapshot
-                    .links
-                    .iter()
-                    .find(|link| link.id == session.identity.link)
+                    .interface_by_id(session.identity.link)
                     .cloned()
                     .unwrap_or_else(|| session_link_placeholder6(&session));
                 let release = dhcp4_network_key(&link)
@@ -3202,7 +3187,7 @@ impl ConfigurationService {
                 else {
                     continue;
                 };
-                let current_link = snapshot.links.iter().find(|link| {
+                let current_link = snapshot.interfaces.iter().find(|link| {
                     dhcp4_network_key(link)
                         .is_ok_and(|key| key == lease.network_key)
                 });
@@ -3211,7 +3196,7 @@ impl ConfigurationService {
                     .unwrap_or_else(|| link_placeholder6(&lease));
                 let identity = zyri::engine::Ipv6SessionIdentity {
                     profile: profile.clone(),
-                    link: link.id,
+                    link: link.link_id(),
                     network_key: lease.network_key.clone(),
                     profile_generation: lease.profile_generation,
                 };
@@ -3369,9 +3354,7 @@ impl ConfigurationService {
                 )
             })?;
         let live_link = observed
-            .links
-            .iter()
-            .find(|link| link.id == request.identity.link)
+            .interface_by_id(request.identity.link)
             .cloned()
             .or_else(|| {
                 (request.kind == Ipv6JobKind::RaCleanup)
@@ -3417,7 +3400,7 @@ impl ConfigurationService {
             zyri_netconf::linux::Ipv6Host::new()
                 .disable_kernel_autoconf(&live_link)
                 .map_err(|error| with_job(error, context.id()))?;
-            let source = link_local_address(&observed, live_link.id)
+            let source = link_local_address(&observed, live_link.link_id())
                 .ok_or_else(|| {
                     Error::new(
                         ErrorCode::DependencyUnavailable,
@@ -3512,7 +3495,7 @@ impl ConfigurationService {
             .iter()
             .map(|address| address.id.clone())
             .collect::<Vec<_>>();
-        self.wait_dad(context, live_link.id, &addresses)?;
+        self.wait_dad(context, live_link.link_id(), &addresses)?;
         Ok(())
     }
 
@@ -3544,11 +3527,8 @@ impl ConfigurationService {
             .and_then(|desired| desired.profile(&request.identity.profile))
             .cloned()
             .unwrap_or_else(|| cleanup_profile(&request.identity.profile));
-        let live_link = observed
-            .links
-            .iter()
-            .find(|link| link.id == request.identity.link)
-            .cloned();
+        let live_link =
+            observed.interface_by_id(request.identity.link).cloned();
         if request.restore_lease.is_none()
             && matches!(
                 request.kind,
@@ -3706,8 +3686,7 @@ impl ConfigurationService {
             .map(|lease| lease.link)
             .or_else(|| request.cleanup_lease.as_ref().map(|lease| lease.link))
             .unwrap_or(request.identity.link);
-        let operation_live =
-            observed.links.iter().any(|link| link.id == operation_link);
+        let operation_live = observed.interface_by_id(operation_link).is_some();
         if !operation_live && next_lease.is_none() {
             context.stage("persist")?;
             return self.commit_dhcp6_state(request, None, None);
@@ -3804,7 +3783,7 @@ impl ConfigurationService {
     fn ipv6_request_matches_current(
         &self,
         request: &Ipv6JobRequest,
-        observed: &ObservedSnapshot,
+        observed: &NetworkState,
     ) -> bool {
         if matches!(
             request.kind,
@@ -3822,11 +3801,7 @@ impl ConfigurationService {
         else {
             return false;
         };
-        let Some(link) = observed
-            .links
-            .iter()
-            .find(|link| link.id == request.identity.link)
-        else {
+        let Some(link) = observed.interface_by_id(request.identity.link) else {
             return false;
         };
         if request.kind.is_ra() {
@@ -4122,47 +4097,33 @@ impl ConfigurationService {
             let observed = self
                 .fresh(deadline)
                 .map_err(|error| with_job(error, context.id()))?;
-            let mut tentative = false;
+            let mut pending = false;
             for id in addresses {
-                match observed.addresses.iter().find(|address| {
-                    address.id.link == link
-                        && address.address == id.address
-                        && address.prefix_len == id.prefix_len
-                }) {
-                    Some(address) if address.is_dad_failed() => {
-                        return Err(Error::new(
-                            ErrorCode::Conflict,
-                            format!(
-                                "duplicate IPv6 address {} detected on link {}",
-                                id.address, link
-                            ),
-                            Retryability::AfterExternalChange,
-                        )
-                        .with_cause(
-                            zyri::ErrorCause::new(
-                                "duplicate address detection failed",
-                            )
-                            .with_code("ipv6.dad_failed"),
-                        ));
-                    }
-                    Some(address) if address.is_tentative() => tentative = true,
-                    Some(_) => {}
-                    None if started.elapsed() > Duration::from_millis(500) => {
-                        return Err(Error::new(
-                            ErrorCode::DependencyUnavailable,
-                            format!(
-                                "IPv6 address {} disappeared during duplicate \
-                                 address detection",
-                                id.address
-                            ),
-                            Retryability::AfterDelay,
-                        ));
-                    }
-                    None => tentative = true,
+                if !observed.interface_has_address(
+                    link,
+                    id.address,
+                    id.prefix_len,
+                ) {
+                    pending = true;
                 }
             }
-            if !tentative {
+            if !pending {
                 return Ok(());
+            }
+            if started.elapsed() > Duration::from_millis(5_000) {
+                return Err(Error::new(
+                    ErrorCode::DependencyUnavailable,
+                    format!(
+                        "IPv6 addresses on link {link} did not become usable"
+                    ),
+                    Retryability::AfterDelay,
+                )
+                .with_cause(
+                    zyri::ErrorCause::new(
+                        "duplicate address detection timed out",
+                    )
+                    .with_code("ipv6.dad_timeout"),
+                ));
             }
             thread::sleep(Duration::from_millis(100));
         }
@@ -4224,11 +4185,8 @@ impl ConfigurationService {
             .and_then(|desired| desired.profile(&request.identity.profile))
             .cloned()
             .unwrap_or_else(|| cleanup_profile(&request.identity.profile));
-        let live_link = observed
-            .links
-            .iter()
-            .find(|link| link.id == request.identity.link)
-            .cloned();
+        let live_link =
+            observed.interface_by_id(request.identity.link).cloned();
         if request.restore.is_none()
             && matches!(
                 request.kind,
@@ -4360,8 +4318,7 @@ impl ConfigurationService {
             .map(|lease| lease.link)
             .or_else(|| request.cleanup.as_ref().map(|lease| lease.link))
             .unwrap_or(request.identity.link);
-        let operation_live =
-            observed.links.iter().any(|link| link.id == operation_link);
+        let operation_live = observed.interface_by_id(operation_link).is_some();
         if !operation_live && next.is_none() {
             context.stage("persist")?;
             return self.commit_dhcp4_state(request, None);
@@ -4462,7 +4419,7 @@ impl ConfigurationService {
     fn dhcp_request_matches_current(
         &self,
         request: &Dhcp4JobRequest,
-        observed: &ObservedSnapshot,
+        observed: &NetworkState,
     ) -> bool {
         if matches!(
             request.kind,
@@ -4479,11 +4436,7 @@ impl ConfigurationService {
         else {
             return false;
         };
-        let Some(link) = observed
-            .links
-            .iter()
-            .find(|link| link.id == request.identity.link)
-        else {
+        let Some(link) = observed.interface_by_id(request.identity.link) else {
             return false;
         };
         dhcp4_session_identity(profile, link)
@@ -4717,8 +4670,7 @@ impl ConfigurationService {
                         continue;
                     }
                 };
-            let current_link =
-                observed.links.iter().find(|link| link.id == lease.link);
+            let current_link = observed.interface_by_id(lease.link);
             if let Some(link) = current_link
                 && dhcp4_network_key(link)
                     .is_ok_and(|key| key == lease.network_key)
@@ -4847,8 +4799,7 @@ impl ConfigurationService {
                         continue;
                     }
                 };
-            let current_link =
-                observed.links.iter().find(|link| link.id == lease.link);
+            let current_link = observed.interface_by_id(lease.link);
             if let Some(link) = current_link
                 && dhcp4_network_key(link)
                     .is_ok_and(|key| key == lease.network_key)
@@ -4870,7 +4821,7 @@ impl ConfigurationService {
                         continue;
                     }
                 };
-            if observed.links.iter().all(|link| link.id != kernel.link) {
+            if observed.interface_by_id(kernel.link).is_none() {
                 continue;
             }
             let (_, desired) = self.show();
@@ -4981,7 +4932,7 @@ fn boot_rules_generation(profiles: &BTreeSet<String>) -> u64 {
 fn reconcile_ra_session(
     runtime: &mut Ipv6Runtime,
     profile: &Interface,
-    link: &ObservedLink,
+    link: &Interface,
     now_unix_ms: u64,
     actions: &mut Vec<Ipv6JobRequest>,
 ) {
@@ -5010,7 +4961,7 @@ fn reconcile_ra_session(
     let obsolete = session.obsolete_kernel.clone();
     let previous_kernel = session.kernel.clone();
     if let Some(obsolete) = obsolete {
-        let cleanup_link = if link.id == obsolete.link {
+        let cleanup_link = if link.link_id() == obsolete.link {
             link.clone()
         } else {
             link_placeholder_for(obsolete.link, &identity.network_key)
@@ -5057,7 +5008,7 @@ fn reconcile_ra_session(
         });
         return;
     }
-    if !link.carrier {
+    if !link.base().carrier {
         if let Some(current) = runtime.ra_sessions.get_mut(profile.profile_id())
             && current.facts.is_none()
         {
@@ -5092,7 +5043,7 @@ fn reconcile_ra_session(
 fn reconcile_dhcp6_session(
     runtime: &mut Ipv6Runtime,
     profile: &Interface,
-    link: &ObservedLink,
+    link: &Interface,
     now_unix_ms: u64,
     actions: &mut Vec<Ipv6JobRequest>,
 ) {
@@ -5126,10 +5077,18 @@ fn reconcile_dhcp6_session(
     else {
         return;
     };
-    let saved =
-        restored_saved_dhcp6_lease(runtime, &identity, link.id, now_unix_ms);
-    let expired_saved =
-        expired_saved_dhcp6_lease(runtime, &identity, link.id, now_unix_ms);
+    let saved = restored_saved_dhcp6_lease(
+        runtime,
+        &identity,
+        link.link_id(),
+        now_unix_ms,
+    );
+    let expired_saved = expired_saved_dhcp6_lease(
+        runtime,
+        &identity,
+        link.link_id(),
+        now_unix_ms,
+    );
     let cleanup_kernel = session
         .obsolete_kernel
         .clone()
@@ -5158,7 +5117,7 @@ fn reconcile_dhcp6_session(
         });
         return;
     }
-    if !link.carrier {
+    if !link.base().carrier {
         if let Some(current) =
             runtime.dhcp6_sessions.get_mut(profile.profile_id())
             && current.lease.is_none()
@@ -5300,37 +5259,31 @@ fn expired_saved_dhcp6_lease(
         .map(|lease| lease.with_link(link))
 }
 
-fn session_link_placeholder6(session: &ManagedDhcp6Session) -> ObservedLink {
+fn session_link_placeholder6(session: &ManagedDhcp6Session) -> Interface {
     link_placeholder_for(session.identity.link, &session.identity.network_key)
 }
 
-fn link_placeholder6(lease: &DhcpLease6) -> ObservedLink {
+fn link_placeholder6(lease: &DhcpLease6) -> Interface {
     link_placeholder_for(lease.link, &lease.network_key)
 }
 
 fn link_local_address(
-    observed: &ObservedSnapshot,
+    observed: &NetworkState,
     link: LinkId,
 ) -> Option<Ipv6Addr> {
-    let mut addresses = observed
-        .addresses
-        .iter()
-        .filter(|address| {
-            address.id.link == link
-                && !address.is_tentative()
-                && !address.is_dad_failed()
-                && address.family == zyri::IpFamily::Ipv6
-                && match address.address {
-                    std::net::IpAddr::V6(address) => {
-                        address.segments()[0] & 0xffc0 == 0xfe80
-                    }
-                    std::net::IpAddr::V4(_) => false,
-                }
-                && address.valid_lifetime_seconds != Some(0)
-        })
-        .filter_map(|address| match address.address {
-            std::net::IpAddr::V6(address) => Some(address),
-            std::net::IpAddr::V4(_) => None,
+    let interface = observed.interface_by_id(link)?;
+    let mut addresses = interface
+        .base()
+        .ipv6
+        .as_ref()
+        .and_then(|ipv6| ipv6.addresses.as_deref())
+        .into_iter()
+        .flatten()
+        .filter_map(|address| match address.ip {
+            IpAddr::V6(address) if address.segments()[0] & 0xffc0 == 0xfe80 => {
+                Some(address)
+            }
+            _ => None,
         })
         .collect::<Vec<_>>();
     addresses.sort();
@@ -5374,39 +5327,48 @@ fn ra_next_solicit(facts: &RouterAdvertisementFacts, now_unix_ms: u64) -> u64 {
 fn dhcp4_lease_needs_replan(
     profile: &Interface,
     lease: &DhcpLease4,
-    observed: &ObservedSnapshot,
+    observed: &NetworkState,
 ) -> bool {
-    let Some(link) = observed.links.iter().find(|link| link.id == lease.link)
-    else {
+    let Some(link) = observed.interface_by_id(lease.link) else {
         return true;
     };
-    let address_present = observed.addresses.iter().any(|address| {
-        address.id.link == lease.link
-            && address.address == lease.address.address
-            && address.prefix_len == lease.address.prefix_len
-            && address.valid_lifetime_seconds != Some(0)
-    });
+    let address_present = observed.interface_has_address(
+        lease.link,
+        lease.address.address,
+        lease.address.prefix_len,
+    );
     if !address_present {
         return true;
     }
     if profile.mtu().ok().flatten().is_none()
         && let Some(mtu) = lease.mtu
-        && link.mtu != Some(mtu)
+        && link.mtu().ok().flatten() != Some(mtu)
     {
         return true;
     }
+    let link_name = link.name();
     lease.routes.iter().any(|route| {
-        !observed.routes.iter().any(|observed| {
-            observed.id.network_namespace == lease.link.network_namespace
-                && observed.id.family == IpFamily::Ipv4
-                && observed.output_link == Some(lease.link)
-                && observed.destination == route.destination
-                && observed.gateway == route.gateway.map(IpAddr::V4)
-                && observed.id.table == MAIN_ROUTE_TABLE
-                && observed.id.priority == Some(lease.route_metric)
-                && observed.kind == "unicast"
-                && observed.protocol == "dhcp"
-        })
+        !observed
+            .routes
+            .running
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|observed| {
+                observed.next_hop_interface.as_deref() == Some(link_name)
+                    && observed.destination.as_deref()
+                        == Some(
+                            route
+                                .destination
+                                .map_or_else(
+                                    || "0.0.0.0/0".to_owned(),
+                                    |value| value.to_string(),
+                                )
+                                .as_str(),
+                        )
+                    && observed.table_id == Some(MAIN_ROUTE_TABLE)
+                    && observed.metric == Some(i64::from(lease.route_metric))
+            })
     })
 }
 
@@ -5468,38 +5430,22 @@ fn cleanup_profile(profile: &str) -> Interface {
 
 fn session_link_placeholder(
     session: &crate::dhcp::ManagedDhcp4Session,
-) -> ObservedLink {
+) -> Interface {
     link_placeholder_for(session.identity.link, &session.identity.network_key)
 }
 
-fn link_placeholder(lease: &DhcpLease4) -> ObservedLink {
+fn link_placeholder(lease: &DhcpLease4) -> Interface {
     link_placeholder_for(lease.link, &lease.network_key)
 }
 
-fn link_placeholder_for(link: LinkId, network_key: &str) -> ObservedLink {
-    ObservedLink {
-        id: link,
+fn link_placeholder_for(link: LinkId, _network_key: &str) -> Interface {
+    let base = BaseInterface {
         name: format!("if{}", link.ifindex),
-        alternative_names: Vec::new(),
-        kind: None,
-        controller: None,
-        mtu: None,
-        hardware_address: None,
-        permanent_mac: None,
-        sysfs_path: None,
-        admin_up: false,
+        ifindex: link.ifindex,
         carrier: false,
-        running: false,
-        oper_state: "UNKNOWN".to_owned(),
-        udev: LinkUdevState {
-            state: UdevState::Unavailable,
-            identity: None,
-            initialized_usec: None,
-        },
-        wifi_phy: None,
-        address_network_key: Some(network_key.to_owned()),
-        phy_authorized: true,
-    }
+        ..BaseInterface::default()
+    };
+    Interface::Ethernet(EthernetInterface { base })
 }
 
 fn unix_time_ms() -> u64 {
@@ -5538,15 +5484,6 @@ fn boot_status(
 ) -> BootActivationStatus {
     let state = match state {
         zyri::engine::ProfileBootState::Absent => BootActivationState::Absent,
-        zyri::engine::ProfileBootState::KernelSeen => {
-            BootActivationState::KernelSeen
-        }
-        zyri::engine::ProfileBootState::UdevPending => {
-            BootActivationState::UdevPending
-        }
-        zyri::engine::ProfileBootState::UdevUnavailable => {
-            BootActivationState::UdevUnavailable
-        }
         zyri::engine::ProfileBootState::Ambiguous => {
             BootActivationState::Ambiguous
         }
@@ -5583,7 +5520,7 @@ impl TransactionAdapter for HostAdapter<'_> {
                 ));
             }
             let snapshot = self.observation.fresh(remaining)?.0;
-            if !snapshot.links.iter().any(|link| link.id == expected) {
+            if snapshot.interface_by_id(expected).is_none() {
                 return Err(Error::new(
                     ErrorCode::Conflict,
                     format!(
@@ -5602,7 +5539,7 @@ impl TransactionAdapter for HostAdapter<'_> {
         self.executor.execute(operation, deadline)
     }
 
-    fn observe(&self, deadline: Instant) -> Result<ObservedSnapshot, Error> {
+    fn observe(&self, deadline: Instant) -> Result<NetworkState, Error> {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(Error::new(
@@ -5662,7 +5599,7 @@ impl TransactionHooks for JobHooks<'_> {
 
 fn macsec_configs(
     desired: &NetworkState,
-    snapshot: &ObservedSnapshot,
+    snapshot: &NetworkState,
 ) -> Result<Vec<MacsecInterfaceConfig>, Error> {
     let mut configs = Vec::new();
     for link in &desired.virtual_links() {
@@ -5714,7 +5651,7 @@ fn macsec_configs(
                 Retryability::Never,
             ));
         };
-        if !snapshot.links.iter().any(|item| item.name == parent_name) {
+        if snapshot.interface_by_name(&parent_name).is_none() {
             continue;
         }
         configs.push(MacsecInterfaceConfig {
@@ -5806,32 +5743,47 @@ fn wifi_connect_probe(
     ssid: &str,
 ) -> NetworkState {
     let mut probe = desired.clone();
-    probe.interfaces.retain(|interface| {
-        let Interface::WifiCfg(cfg) = interface else {
-            return true;
-        };
-        let Some(wifi) = cfg.wifi.as_ref() else {
-            return true;
-        };
-        if wifi.ssid == ssid {
-            return true;
-        }
-        let targets_profile = wifi.base_iface.as_deref().is_none_or(|base| {
-            base == target_profile
-                || desired.profile(base).is_some_and(|profile| {
-                    profile.profile_id() == target_profile
-                })
-        });
-        !targets_profile
-    });
+    let target_wifi = desired
+        .interfaces
+        .wifi_profiles()
+        .filter_map(Interface::wifi)
+        .find(|wifi| wifi.ssid == ssid)
+        .cloned();
     for interface in probe.interfaces.iter_mut() {
-        let Interface::WifiPhy(phy) = interface else {
-            continue;
-        };
-        if phy.base.profile_id() == target_profile
-            && phy.wifi.as_ref().is_some_and(|wifi| wifi.ssid != ssid)
-        {
-            phy.wifi = None;
+        match interface {
+            Interface::WifiCfg(cfg) => {
+                let Some(wifi) = cfg.wifi.as_ref() else {
+                    continue;
+                };
+                if wifi.ssid == ssid {
+                    continue;
+                }
+                let targets_profile =
+                    wifi.base_iface.as_deref().is_none_or(|base| {
+                        base == target_profile
+                            || desired.profile(base).is_some_and(|profile| {
+                                profile.profile_id() == target_profile
+                            })
+                    });
+                if targets_profile {
+                    // Partial apply preserves omitted profiles. Mark the
+                    // competing profiles absent so the merged probe state does
+                    // not reintroduce saved networks and hide a requested
+                    // network's authentication failure behind a fallback.
+                    cfg.base.state = InterfaceState::Absent;
+                }
+            }
+            Interface::WifiPhy(phy) => {
+                if phy.base.profile_id() == target_profile
+                    && phy.wifi.as_ref().is_some_and(|wifi| wifi.ssid != ssid)
+                {
+                    // An omitted `wifi` section inherits the saved one during
+                    // partial merge, so clear the old SSID by replacing it with
+                    // the requested network rather than dropping the section.
+                    phy.wifi.clone_from(&target_wifi);
+                }
+            }
+            _ => {}
         }
     }
     probe
@@ -5839,26 +5791,15 @@ fn wifi_connect_probe(
 
 fn prepare_wifi_connect(
     desired: &mut NetworkState,
-    snapshot: &ObservedSnapshot,
+    snapshot: &NetworkState,
     ssid: &str,
     password: Option<String>,
     hidden: bool,
 ) -> Result<String, Error> {
-    let existing_profile = desired
-        .profiles()
-        .find(|profile| {
-            profile.iface_type() == InterfaceType::WifiPhy
-                && profile.selector().is_ok_and(|selector| {
-                    snapshot.links.iter().any(|link| {
-                        link.wifi_phy.is_some() && selector.matches(link)
-                    })
-                })
-        })
-        .map(|profile| profile.profile_id().to_owned());
     let target_link = snapshot
-        .links
+        .interfaces
         .iter()
-        .find(|link| link.wifi_phy.is_some())
+        .find(|interface| interface.iface_type() == InterfaceType::WifiPhy)
         .ok_or_else(|| {
             Error::new(
                 ErrorCode::NotFound,
@@ -5866,6 +5807,27 @@ fn prepare_wifi_connect(
                 Retryability::AfterExternalChange,
             )
         })?;
+    let existing_profile = desired
+        .profiles()
+        .find(|profile| {
+            profile.iface_type() == InterfaceType::WifiPhy
+                && profile.selector().is_ok_and(|selector| {
+                    snapshot.interfaces.iter().any(|interface| {
+                        interface.iface_type() == InterfaceType::WifiPhy
+                            && selector.matches(interface)
+                    })
+                })
+        })
+        .or_else(|| {
+            desired.profiles().find(|profile| {
+                profile.iface_type() == InterfaceType::WifiPhy
+                    && (profile.profile_id() == ssid
+                        || profile.name() == target_link.name()
+                        || profile.base().kernel_iface_name
+                            == target_link.name())
+            })
+        })
+        .map(|profile| profile.profile_id().to_owned());
 
     let profile_id = if let Some(profile_id) = existing_profile {
         let profile = desired
@@ -5890,13 +5852,14 @@ fn prepare_wifi_connect(
             suffix = suffix.saturating_add(1);
         }
         let mac = target_link
-            .permanent_mac
+            .base()
+            .permanent_mac_address
             .as_deref()
-            .or(target_link.hardware_address.as_deref())
+            .or(target_link.base().mac_address.as_deref())
             .filter(|value| !value.is_empty());
         let base = BaseInterface {
-            name: target_link.name.clone(),
-            kernel_iface_name: target_link.name.clone(),
+            name: target_link.name().to_owned(),
+            kernel_iface_name: target_link.name().to_owned(),
             profile_name: Some(profile_id.clone()),
             identifier: mac.map(|_| InterfaceIdentifier::MacAddress),
             state: InterfaceState::Up,
@@ -5953,6 +5916,17 @@ fn prepare_wifi_connect(
                 signal_percent: None,
             }),
         }));
+    let mut seen_profiles = std::collections::HashSet::new();
+    let mut deduplicated = Vec::with_capacity(desired.interfaces.len());
+    for interface in desired.interfaces.iter().cloned() {
+        if interface.iface_type() == InterfaceType::WifiPhy
+            && !seen_profiles.insert(interface.profile_id().to_owned())
+        {
+            continue;
+        }
+        deduplicated.push(interface);
+    }
+    desired.interfaces = zyri::Interfaces::from_vec(deduplicated);
     Ok(profile_id)
 }
 
@@ -6002,3 +5976,11 @@ fn warn_on_error<T>(operation: &str, result: Result<T, Error>) {
 #[cfg(test)]
 #[path = "unit_tests/configuration.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(crate) fn tests_merged_wifi(
+    desired: NetworkState,
+    current: NetworkState,
+) -> Result<MergedNetworkState, Error> {
+    MergedNetworkState::from_observed(desired, None, current)
+}

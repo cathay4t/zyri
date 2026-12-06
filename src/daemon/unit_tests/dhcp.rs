@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use zyri::{
-    LinkId, LinkIncarnation, NetworkNamespaceId, engine::Dhcp4SessionIdentity,
-};
+use zyri::{LinkId, engine::Dhcp4SessionIdentity};
 use zyri_ipc::{Dhcp4SessionState, JobId};
 
 use super::{Dhcp4Runtime, retry_delay_ms};
@@ -10,11 +8,7 @@ use super::{Dhcp4Runtime, retry_delay_ms};
 fn identity(network_key: &str) -> Dhcp4SessionIdentity {
     Dhcp4SessionIdentity {
         profile: "lan".to_owned(),
-        link: LinkId::new(
-            NetworkNamespaceId::new(1, 2),
-            7,
-            LinkIncarnation::new(9),
-        ),
+        link: LinkId::new(7),
         network_key: network_key.to_owned(),
         profile_generation: 11,
     }

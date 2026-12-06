@@ -326,6 +326,7 @@ impl MergedRouteRules {
             })
             .filter(|rules| !rules.is_empty());
         let for_save = (!effective.is_empty()).then_some(NetworkRouteRules {
+            running: None,
             config: Some(effective),
         });
         Self {
@@ -367,6 +368,7 @@ impl MergedRouteRules {
         }
         sort_rules(&mut config);
         (!config.is_empty()).then_some(NetworkRouteRules {
+            running: None,
             config: Some(config),
         })
     }
@@ -375,6 +377,7 @@ impl MergedRouteRules {
     #[must_use]
     pub fn gen_state_for_apply(&self) -> Option<NetworkRouteRules> {
         self.for_apply.clone().map(|config| NetworkRouteRules {
+            running: None,
             config: Some(config),
         })
     }
@@ -383,6 +386,7 @@ impl MergedRouteRules {
     #[must_use]
     pub fn gen_state_for_verify(&self) -> Option<NetworkRouteRules> {
         self.for_verify.clone().map(|config| NetworkRouteRules {
+            running: None,
             config: Some(config),
         })
     }

@@ -148,9 +148,9 @@ fn lookup(observer: &ObserverHandle) -> RoutePath {
         .fresh(Duration::from_secs(3))
         .expect("fresh observation");
     let links = snapshot
-        .links
+        .interfaces
         .iter()
-        .map(|link| (link.id.ifindex, link.id))
+        .map(|interface| (interface.base().ifindex, interface.link_id()))
         .collect::<HashMap<_, _>>();
     lookup_route_path(
         DESTINATION.parse().expect("destination"),
