@@ -193,19 +193,12 @@ impl Daemon {
                 }
             }),
         )?);
-        let wifi_change = zyri::ChangeNotify::new({
-            let event_tx = event_tx.clone();
-            move |generation| {
-                event_tx.notify(ReconcileEvent::WifiNetworkChanged(generation));
-            }
-        });
-        let configuration = Arc::new(ConfigurationService::new_with_change(
+        let configuration = Arc::new(ConfigurationService::new(
             Arc::clone(&observation),
             persistence,
             loaded,
             config.resolver_path.clone(),
             &config.state_directory,
-            wifi_change,
         ));
         configuration.validate_capabilities()?;
         configuration.recover_pending_transactions()?;
@@ -335,7 +328,9 @@ impl Daemon {
             ],
         );
         if let Some((mut snapshot, _)) = self.observation.cached() {
-            if let Err(error) = self.configuration.reconcile_wifi(&snapshot) {
+            if let Err(error) =
+                self.configuration.reconcile_wifi(&snapshot, false)
+            {
                 log::warn!(
                     target: "zyrid",
                     "initial Wi-Fi reconciliation failed: {error}"

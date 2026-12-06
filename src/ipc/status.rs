@@ -224,16 +224,12 @@ pub struct WifiLinkStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<LinkId>,
     pub state: WifiLinkState,
-    pub association_generation: u64,
-    pub scan_generation: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed: Option<WifiObserved>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_key: Option<String>,
     pub rfkill: WifiRfkillState,
-    pub attempts: u32,
     pub scan_in_flight: bool,
-    pub scan_queued: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<Error>,
 }

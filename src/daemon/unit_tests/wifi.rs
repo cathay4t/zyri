@@ -111,3 +111,80 @@ fn unrelated_profiles_do_not_change_wifi_configs() {
     );
     assert_eq!(configs, configs_from_network_state(&unrelated, &snapshot()));
 }
+
+fn facts(
+    state: WifiLinkState,
+    rfkill: zyri::WifiRfkillState,
+    error: Option<zyri::Error>,
+) -> zyri_netconf::wifi::WifiLinkFacts {
+    zyri_netconf::wifi::WifiLinkFacts {
+        interface: "wlan0".to_owned(),
+        enabled: true,
+        state,
+        observed: None,
+        network_key: None,
+        rfkill,
+        error,
+        scan_in_flight: false,
+        state_revision: 1,
+    }
+}
+
+#[test]
+fn recovery_retries_unblocked_disconnected_links() {
+    let facts = facts(
+        WifiLinkState::Reconnecting,
+        zyri::WifiRfkillState::Unblocked,
+        None,
+    );
+    assert!(super::should_retry(&facts));
+}
+
+#[test]
+fn recovery_never_retries_rfkill_blocked_links() {
+    let facts = facts(
+        WifiLinkState::Blocked,
+        zyri::WifiRfkillState::SoftBlocked,
+        None,
+    );
+    assert!(!super::should_retry(&facts));
+}
+
+#[test]
+fn recovery_does_not_disturb_connected_or_transitioning_links() {
+    for state in [
+        WifiLinkState::AddressConfiguration,
+        WifiLinkState::Online,
+        WifiLinkState::Scanning,
+        WifiLinkState::Associating,
+        WifiLinkState::Authenticating,
+    ] {
+        let facts = facts(state, zyri::WifiRfkillState::Unblocked, None);
+        assert!(!super::should_retry(&facts), "{state:?}");
+    }
+}
+
+#[test]
+fn recovery_retries_missing_interfaces_but_not_auth_failures() {
+    let missing = facts(
+        WifiLinkState::Degraded,
+        zyri::WifiRfkillState::Unknown,
+        Some(zyri::Error::new(
+            zyri::ErrorCode::NotFound,
+            "missing",
+            zyri::Retryability::AfterDelay,
+        )),
+    );
+    assert!(super::should_retry(&missing));
+
+    let auth = facts(
+        WifiLinkState::Degraded,
+        zyri::WifiRfkillState::Unblocked,
+        Some(zyri::Error::new(
+            zyri::ErrorCode::AuthenticationFailed,
+            "wrong password",
+            zyri::Retryability::AfterExternalChange,
+        )),
+    );
+    assert!(!super::should_retry(&auth));
+}

@@ -20,7 +20,7 @@ use rstest::rstest;
 use shuli_ap::{ApConfig, ApDaemon, BssConfig, RadioConfig, SecurityConfig};
 use zyri::{ErrorCode, WifiProfile, WifiSecurity};
 use zyri_integ_tests::support::{Root, root};
-use zyri_netconf::wifi::{WifiInterfaceConfig, WifiRuntimeLink, WifiService};
+use zyri_netconf::wifi::{WifiInterfaceConfig, WifiLinkFacts, WifiService};
 
 const PROFILE: &str = "wlan";
 const CLIENT_WAIT: Duration = Duration::from_secs(60);
@@ -268,7 +268,6 @@ fn live_open_wpa2_wpa3_hidden_wrong_password_and_reconnect(root: Root) {
                 first.observed.expect("WPA2 observation").security,
                 WifiSecurity::Wpa2Psk
             );
-            let first_generation = first.association_generation;
             let first_key = first.network_key.expect("network key");
 
             env.stop_ap();
@@ -276,7 +275,6 @@ fn live_open_wpa2_wpa3_hidden_wrong_password_and_reconnect(root: Root) {
 
             env.start_ap(&wpa2, false);
             let reconnected = wait_for_association(&service, "Zyri-WPA2");
-            assert!(reconnected.association_generation > first_generation);
             assert_eq!(
                 reconnected.network_key.as_deref(),
                 Some(first_key.as_str())
@@ -331,11 +329,11 @@ fn network(
     }
 }
 
-fn wait_for_association(service: &WifiService, ssid: &str) -> WifiRuntimeLink {
+fn wait_for_association(service: &WifiService, ssid: &str) -> WifiLinkFacts {
     let deadline = Instant::now() + CLIENT_WAIT;
     loop {
-        let runtime = service.runtime();
-        if let Some(link) = runtime.links.values().find(|link| {
+        let status = service.status();
+        if let Some(link) = status.links.values().find(|link| {
             link.observed
                 .as_ref()
                 .is_some_and(|observed| observed.ssid == ssid)
@@ -344,7 +342,7 @@ fn wait_for_association(service: &WifiService, ssid: &str) -> WifiRuntimeLink {
         }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for SSID {ssid}: {runtime:?}"
+            "timed out waiting for SSID {ssid}: {status:?}"
         );
         thread::sleep(Duration::from_millis(100));
     }
@@ -353,8 +351,8 @@ fn wait_for_association(service: &WifiService, ssid: &str) -> WifiRuntimeLink {
 fn wait_for_auth_failure(service: &WifiService) {
     let deadline = Instant::now() + CLIENT_WAIT;
     loop {
-        let runtime = service.runtime();
-        if runtime.links.values().any(|link| {
+        let status = service.status();
+        if status.links.values().any(|link| {
             link.error.as_ref().is_some_and(|error| {
                 error.code() == ErrorCode::AuthenticationFailed
             })
@@ -363,7 +361,7 @@ fn wait_for_auth_failure(service: &WifiService) {
         }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for authentication failure: {runtime:?}"
+            "timed out waiting for authentication failure: {status:?}"
         );
         thread::sleep(Duration::from_millis(100));
     }
@@ -372,13 +370,13 @@ fn wait_for_auth_failure(service: &WifiService) {
 fn wait_for_offline(service: &WifiService) {
     let deadline = Instant::now() + CLIENT_WAIT;
     loop {
-        let runtime = service.runtime();
-        if runtime.links.values().all(|link| link.observed.is_none()) {
+        let status = service.status();
+        if status.links.values().all(|link| link.observed.is_none()) {
             return;
         }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for AP loss: {runtime:?}"
+            "timed out waiting for AP loss: {status:?}"
         );
         thread::sleep(Duration::from_millis(100));
     }

@@ -73,7 +73,7 @@ fn live_service_connects_when_phy_appears_later(root: Root) {
             common::WAIT,
             || {
                 service
-                    .runtime()
+                    .status()
                     .links
                     .get(LATE_INTERFACE)
                     .and_then(|link| link.error.as_ref())
@@ -82,17 +82,22 @@ fn live_service_connects_when_phy_appears_later(root: Root) {
         );
 
         rename_interface(&client, LATE_INTERFACE);
+        service
+            .retry(LATE_INTERFACE)
+            .expect("retry Wi-Fi interface after hot plug");
         wait_for(
             &format!("{LATE_INTERFACE} to associate after hot plug"),
             common::WAIT,
             || {
-                service.runtime().links.get(LATE_INTERFACE).is_some_and(
-                    |link| {
+                service
+                    .status()
+                    .links
+                    .get(LATE_INTERFACE)
+                    .is_some_and(|link| {
                         link.observed
                             .as_ref()
                             .is_some_and(|observed| observed.ssid == SSID)
-                    },
-                )
+                    })
             },
         );
         assert_eq!(connected_ssid(LATE_INTERFACE).as_deref(), Some(SSID));

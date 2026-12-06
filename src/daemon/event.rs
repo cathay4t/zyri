@@ -20,8 +20,6 @@ pub(crate) enum ReconcileEvent {
     Observation(u64),
     /// A detached worker changed or completed its runtime state.
     JobActivity(u64),
-    /// Wi-Fi association or network key changed.
-    WifiNetworkChanged(u64),
     /// The daemon is shutting down.
     Shutdown,
 }

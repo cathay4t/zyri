@@ -14,8 +14,8 @@ use std::{
 };
 
 use zyri::{
-    AutoConnect, BaseInterface, ChangeNotify, Dhcp6Mode, DhcpLease4,
-    DhcpLease6, DnsCacheDesired, DnsCacheStatus, Error, ErrorCause, ErrorCode,
+    AutoConnect, BaseInterface, Dhcp6Mode, DhcpLease4, DhcpLease6,
+    DnsCacheDesired, DnsCacheStatus, Error, ErrorCause, ErrorCode,
     ErrorContext, EthernetInterface, Interface, InterfaceIdentifier,
     InterfaceState, InterfaceType, Ipv4, LinkId, LinkSelector,
     MAIN_ROUTE_TABLE, NetworkState, ResolverFacts, ResolverStatus,
@@ -251,31 +251,12 @@ pub(crate) struct ConfigurationService {
 
 impl ConfigurationService {
     /// Creates the coordinator around the daemon observation service.
-    #[cfg(test)]
     pub(crate) fn new(
         observation: Arc<ObservationService>,
         persistence: Arc<PersistenceStore>,
         loaded: Option<LoadedConfiguration>,
         resolver_path: PathBuf,
         state_directory: &Path,
-    ) -> Self {
-        Self::new_with_change(
-            observation,
-            persistence,
-            loaded,
-            resolver_path,
-            state_directory,
-            ChangeNotify::default(),
-        )
-    }
-
-    pub(crate) fn new_with_change(
-        observation: Arc<ObservationService>,
-        persistence: Arc<PersistenceStore>,
-        loaded: Option<LoadedConfiguration>,
-        resolver_path: PathBuf,
-        state_directory: &Path,
-        wifi_change: ChangeNotify,
     ) -> Self {
         let initial_desired =
             loaded.as_ref().map(|loaded| loaded.desired.clone());
@@ -299,7 +280,7 @@ impl ConfigurationService {
             boot: Mutex::new(BootRuntime::default()),
             dhcp: Mutex::new(Dhcp4Runtime::default()),
             ipv6: Mutex::new(Ipv6Runtime::default()),
-            wifi: Mutex::new(WifiManager::new(wifi_change)),
+            wifi: Mutex::new(WifiManager::new()),
             macsec: Mutex::new(
                 MacsecService::start(Vec::new())
                     .expect("empty MACsec service starts without workers"),
@@ -785,9 +766,15 @@ impl ConfigurationService {
         thread::Builder::new()
             .name("zyrid-config-reconciler".to_owned())
             .spawn(move || {
+                let mut next_wifi_recovery =
+                    Instant::now() + RECOVERY_AUDIT_INTERVAL;
                 while !stop.load(Ordering::Acquire) {
-                    match events.recv_timeout(service.next_reconcile_timeout())
-                    {
+                    let timeout = service.next_reconcile_timeout().min(
+                        next_wifi_recovery
+                            .saturating_duration_since(Instant::now())
+                            .max(MIN_RECONCILE_DELAY),
+                    );
+                    match events.recv_timeout(timeout) {
                         Ok(ReconcileEvent::Shutdown) => break,
                         Ok(_) => {
                             let _ = events.drain();
@@ -795,12 +782,19 @@ impl ConfigurationService {
                         Err(RecvTimeoutError::Timeout) => {}
                         Err(RecvTimeoutError::Disconnected) => break,
                     }
+                    let wifi_recovery = Instant::now() >= next_wifi_recovery;
+                    if wifi_recovery {
+                        next_wifi_recovery =
+                            Instant::now() + RECOVERY_AUDIT_INTERVAL;
+                    }
                     let mut snapshot = service
                         .observation
                         .cached()
                         .map(|(snapshot, _)| snapshot);
                     if let Some(snapshot) = snapshot.as_mut() {
-                        if let Err(error) = service.reconcile_wifi(snapshot) {
+                        if let Err(error) =
+                            service.reconcile_wifi(snapshot, wifi_recovery)
+                        {
                             log::warn!(
                                 target: "zyrid",
                                 "Wi-Fi reconciliation failed: {error}"
@@ -1619,6 +1613,7 @@ impl ConfigurationService {
     pub(crate) fn reconcile_wifi(
         &self,
         snapshot: &NetworkState,
+        recovery_audit: bool,
     ) -> Result<(), Error> {
         let (_, desired) = self.show();
         let Some(desired) = desired else {
@@ -1632,7 +1627,7 @@ impl ConfigurationService {
         self.wifi
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .reconcile(&desired, snapshot)
+            .reconcile(&desired, snapshot, recovery_audit)
     }
 
     pub(crate) fn overlay_wifi(&self, snapshot: &mut NetworkState) {
@@ -1785,7 +1780,7 @@ impl ConfigurationService {
         self.wifi
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .reconcile(desired, snapshot)
+            .reconcile(desired, snapshot, false)
     }
 
     fn wifi_l3_status(

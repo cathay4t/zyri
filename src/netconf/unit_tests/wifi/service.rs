@@ -3,7 +3,7 @@
 use shuli_wifi::{ErrorKind, WifiError};
 use zyri::ErrorCode;
 
-use super::{map_shuli_error, parse_signal_dbm, resume_detected};
+use super::map_shuli_error;
 
 #[test]
 fn credential_failures_are_typed_and_do_not_repeat_secret_material() {
@@ -26,23 +26,4 @@ fn credential_failures_are_typed_and_do_not_repeat_secret_material() {
         WifiError::new(ErrorKind::NoSupport, "enterprise-only BSS"),
     );
     assert_eq!(unsupported.code(), ErrorCode::UnsupportedCapability);
-}
-
-#[test]
-fn proc_wireless_signal_parser_ignores_other_interfaces() {
-    let values = "\
-Inter-| sta-|   Quality        |   Discarded packets
- face | tus | link level noise |  nwid  crypt   frag  retry
- wlan0: 0000   67.  -43.  -256        0      0      0      0
-";
-    assert_eq!(parse_signal_dbm(values, "wlan0"), Some(-43));
-    assert_eq!(parse_signal_dbm(values, "wlan1"), None);
-}
-
-#[test]
-fn resume_detection_requires_a_monotonic_clock_gap() {
-    assert!(!resume_detected(250, 250));
-    assert!(!resume_detected(250, 1_000));
-    assert!(resume_detected(250, 10_000));
-    assert!(resume_detected(0, 5_000));
 }

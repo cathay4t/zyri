@@ -3,54 +3,46 @@
 use std::collections::BTreeMap;
 
 use zyri::{
-    ChangeNotify, Error, ErrorCode, ErrorContext, Interface, InterfaceKind,
-    LinkSelector, NetworkState, Retryability, WifiLinkState,
-    engine::classify_profile,
+    Error, ErrorCode, ErrorContext, Interface, InterfaceKind, LinkSelector,
+    NetworkState, Retryability, WifiLinkState, engine::classify_profile,
 };
 use zyri_ipc::{WifiLinkStatus, WifiStatus};
-use zyri_netconf::wifi::{
-    WifiInterfaceConfig, WifiRuntimeLink, WifiService, unix_time_ms,
-};
+use zyri_netconf::wifi::{WifiInterfaceConfig, WifiLinkFacts, WifiService};
 
-/// Owns the optional shuli worker and the last applied interface policy.
+/// Owns the optional shuli client and the last applied interface policy.
 pub(crate) struct WifiManager {
     service: Option<WifiService>,
     configs: Vec<WifiInterfaceConfig>,
     enabled: bool,
-    change: ChangeNotify,
 }
 
 impl Default for WifiManager {
     fn default() -> Self {
-        Self::new(ChangeNotify::default())
+        Self::new()
     }
 }
 
 impl WifiManager {
-    pub(crate) fn new(change: ChangeNotify) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             service: None,
             configs: Vec::new(),
             enabled: true,
-            change,
         }
     }
 
-    /// Reconciles the desired Wi-Fi interfaces without disturbing unchanged
-    /// PHYs. Only a changed interface list or network policy is forwarded.
+    /// Reconciles the desired Wi-Fi interfaces without caching runtime state.
     pub(crate) fn reconcile(
         &mut self,
         desired: &NetworkState,
         snapshot: &NetworkState,
+        recovery_audit: bool,
     ) -> Result<(), Error> {
         if !self.enabled {
             self.shutdown();
             return Ok(());
         }
         let configs = configs_from_network_state(desired, snapshot);
-        if configs == self.configs {
-            return Ok(());
-        }
         if configs.is_empty() || configs.iter().all(|config| !config.active()) {
             if let Some(mut service) = self.service.take() {
                 service.shutdown();
@@ -58,24 +50,29 @@ impl WifiManager {
             self.configs = configs;
             return Ok(());
         }
-        let result = if let Some(service) = self.service.as_ref() {
-            service.configure(configs.clone())
-        } else {
-            WifiService::start_with_change(configs.clone(), self.change.clone())
-                .map(|service| {
-                    self.service = Some(service);
-                })
-        };
-        if result.is_ok() {
+
+        if let Some(service) = self.service.as_ref() {
+            if configs == self.configs {
+                if recovery_audit {
+                    recover_interfaces(service, &configs)?;
+                }
+                return Ok(());
+            }
+            service.configure(configs.clone())?;
             self.configs = configs;
+            return Ok(());
         }
-        result
+
+        let service = WifiService::start(configs.clone())?;
+        self.service = Some(service);
+        self.configs = configs;
+        Ok(())
     }
 
-    /// Applies the Wi-Fi association overlay to one observed snapshot.
+    /// Applies the current Wi-Fi association overlay to an observed snapshot.
     pub(crate) fn overlay(&self, snapshot: &mut NetworkState) {
         if let Some(service) = self.service.as_ref() {
-            service.runtime().overlay(snapshot);
+            service.overlay(snapshot);
         }
     }
 
@@ -88,7 +85,7 @@ impl WifiManager {
     ) -> Result<(), Error> {
         self.enabled = enabled;
         if enabled {
-            self.reconcile(desired, snapshot)
+            self.reconcile(desired, snapshot, false)
         } else {
             self.shutdown();
             Ok(())
@@ -102,26 +99,31 @@ impl WifiManager {
 
     /// Returns whether the requested profile is associated with `ssid`.
     pub(crate) fn associated_ssid(&self, profile: &str, ssid: &str) -> bool {
+        let Some(config) =
+            self.configs.iter().find(|config| config.profile == profile)
+        else {
+            return false;
+        };
         self.service.as_ref().is_some_and(|service| {
-            service.runtime().links.values().any(|link| {
-                link.profile == profile
-                    && link
-                        .observed
-                        .as_ref()
-                        .is_some_and(|observed| observed.ssid == ssid)
+            service.link(&config.interface).is_some_and(|facts| {
+                facts
+                    .observed
+                    .as_ref()
+                    .is_some_and(|observed| observed.ssid == ssid)
             })
         })
     }
 
     /// Returns a fatal connection error for the requested profile.
     pub(crate) fn connection_error(&self, profile: &str) -> Option<Error> {
-        let runtime = self.service.as_ref()?.runtime();
-        runtime
-            .links
-            .values()
-            .find(|link| link.profile == profile)
-            .filter(|link| link.state == WifiLinkState::Degraded)
-            .and_then(|link| link.error.clone())
+        let config = self
+            .configs
+            .iter()
+            .find(|config| config.profile == profile)?;
+        let facts = self.service.as_ref()?.link(&config.interface)?;
+        (facts.state == WifiLinkState::Degraded)
+            .then_some(facts.error)
+            .flatten()
     }
 
     /// Returns non-secret Wi-Fi status merged with current layer-3 facts.
@@ -134,11 +136,10 @@ impl WifiManager {
     where
         F: FnMut(&zyri::Interface, &Interface) -> (bool, Option<Error>),
     {
-        let now = unix_time_ms();
         let runtime = self
             .service
             .as_ref()
-            .map(WifiService::runtime)
+            .map(WifiService::status)
             .unwrap_or_default();
         let config = configs_from_network_state(desired, snapshot)
             .into_iter()
@@ -157,13 +158,15 @@ impl WifiManager {
                 link.name() == interface
                     && link.iface_type() == zyri::InterfaceType::WifiPhy
             });
-            let mut runtime_link = runtime
+            let mut facts = runtime
                 .links
                 .get(&interface)
                 .cloned()
-                .or_else(|| config.get(&interface).map(WifiRuntimeLink::new))
+                .or_else(|| {
+                    config.get(&interface).map(WifiLinkFacts::for_config)
+                })
                 .unwrap_or_else(|| {
-                    WifiRuntimeLink::new(&WifiInterfaceConfig {
+                    WifiLinkFacts::for_config(&WifiInterfaceConfig {
                         profile: profile.profile_id().to_owned(),
                         interface: interface.clone(),
                         enabled: profile.up() && wifi.enabled,
@@ -171,13 +174,16 @@ impl WifiManager {
                     })
                 });
             if !self.enabled || !profile.up() || !wifi.enabled {
-                runtime_link.disabled();
+                facts.state = WifiLinkState::Disabled;
+                facts.observed = None;
+                facts.network_key = None;
+                facts.error = None;
             } else if observed_link.is_none()
-                && runtime_link.state == WifiLinkState::Reconnecting
-                && runtime_link.error.is_none()
+                && facts.state == WifiLinkState::Reconnecting
+                && facts.error.is_none()
             {
-                runtime_link.state = WifiLinkState::Degraded;
-                runtime_link.error = Some(
+                facts.state = WifiLinkState::Degraded;
+                facts.error = Some(
                     Error::new(
                         ErrorCode::NotFound,
                         format!("Wi-Fi interface {interface:?} is not present"),
@@ -193,8 +199,15 @@ impl WifiManager {
             }
             let (l3_ready, l3_error) = observed_link
                 .map_or((false, None), |link| l3_status(profile, link));
-            let mut state = runtime_link.display_state(l3_ready, now);
-            let mut error = runtime_link.error.clone();
+            let mut state = facts.state;
+            let mut error = facts.error.clone();
+            if state == WifiLinkState::AddressConfiguration {
+                state = if l3_ready {
+                    WifiLinkState::Online
+                } else {
+                    WifiLinkState::AddressConfiguration
+                };
+            }
             if l3_error.is_some()
                 && state == WifiLinkState::AddressConfiguration
             {
@@ -206,14 +219,10 @@ impl WifiManager {
                 interface,
                 link: observed_link.map(zyri::Interface::link_id),
                 state,
-                association_generation: runtime_link.association_generation,
-                scan_generation: runtime_link.scan_generation,
-                observed: runtime_link.observed.clone(),
-                network_key: runtime_link.network_key.clone(),
-                rfkill: runtime_link.rfkill,
-                attempts: runtime_link.attempts,
-                scan_in_flight: runtime_link.scan_in_flight,
-                scan_queued: runtime_link.scan_queued,
+                observed: facts.observed,
+                network_key: facts.network_key,
+                rfkill: facts.rfkill,
+                scan_in_flight: facts.scan_in_flight,
                 error,
             });
         }
@@ -221,12 +230,52 @@ impl WifiManager {
         WifiStatus { links }
     }
 
-    /// Stops the shuli worker and disconnects every managed interface.
+    /// Stops the shuli client and disconnects every managed interface.
     pub(crate) fn shutdown(&mut self) {
         if let Some(mut service) = self.service.take() {
             service.shutdown();
         }
         self.configs.clear();
+    }
+}
+
+fn recover_interfaces(
+    service: &WifiService,
+    configs: &[WifiInterfaceConfig],
+) -> Result<(), Error> {
+    let status = service.status();
+    for config in configs.iter().filter(|config| config.active()) {
+        let Some(facts) = status.links.get(&config.interface) else {
+            service.retry(&config.interface)?;
+            continue;
+        };
+        if should_retry(facts) {
+            service.retry(&config.interface)?;
+        }
+    }
+    Ok(())
+}
+
+fn should_retry(facts: &WifiLinkFacts) -> bool {
+    if matches!(
+        facts.rfkill,
+        zyri::WifiRfkillState::SoftBlocked | zyri::WifiRfkillState::HardBlocked
+    ) {
+        return false;
+    }
+    match facts.state {
+        WifiLinkState::Reconnecting
+        | WifiLinkState::Disabled
+        | WifiLinkState::Blocked => true,
+        WifiLinkState::Degraded => facts.error.as_ref().is_some_and(|error| {
+            matches!(
+                error.code(),
+                ErrorCode::NotFound
+                    | ErrorCode::DependencyUnavailable
+                    | ErrorCode::Io
+            )
+        }),
+        _ => false,
     }
 }
 

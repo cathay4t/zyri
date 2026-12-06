@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeMap;
+
 use zyri::{
-    BaseInterface, Error, ErrorCode, Interface, InterfaceState, LinkState,
-    NetworkState, Retryability, WifiLinkState, WifiObserved, WifiPhyInterface,
-    WifiProfile, WifiRfkillState, WifiSecurity, WifiState,
+    BaseInterface, Interface, InterfaceState, LinkState, NetworkState,
+    WifiLinkState, WifiObserved, WifiPhyInterface, WifiProfile,
+    WifiRfkillState, WifiSecurity, WifiState,
 };
 
-use super::{
-    WIFI_VERIFY_DELAY_MS, WifiInterfaceConfig, WifiRuntimeLink,
-    apply_wifi_overlay,
-};
+use super::{WifiInterfaceConfig, WifiLinkFacts, apply_wifi_overlay};
 
 fn config() -> WifiInterfaceConfig {
     WifiInterfaceConfig {
@@ -42,7 +41,7 @@ fn associated(ssid: &str, bssid: &str) -> WifiObserved {
     }
 }
 
-fn link() -> Interface {
+fn snapshot() -> NetworkState {
     let base = BaseInterface {
         name: "wlan0".to_owned(),
         kernel_iface_name: "wlan0".to_owned(),
@@ -56,114 +55,63 @@ fn link() -> Interface {
         carrier: false,
         ..BaseInterface::default()
     };
-    Interface::WifiPhy(WifiPhyInterface { base, wifi: None })
+    NetworkState::from_interfaces(vec![Interface::WifiPhy(WifiPhyInterface {
+        base,
+        wifi: None,
+    })])
 }
 
-fn snapshot() -> NetworkState {
-    NetworkState::from_interfaces(vec![link()])
-}
-
-#[test]
-fn same_ssid_roam_keeps_the_dhcp_key_but_advances_association_generation() {
-    let mut runtime = WifiRuntimeLink::new(&config());
-    runtime.associated(associated("Home", "02:00:00:00:00:01"), 1_000);
-    let first_generation = runtime.association_generation;
-    let first_key = runtime.network_key.clone();
-
-    runtime.associated(associated("Home", "02:00:00:00:00:02"), 2_000);
-    assert_ne!(runtime.association_generation, first_generation);
-    assert_eq!(runtime.network_key, first_key);
-
-    runtime.associated(associated("Office", "02:00:00:00:00:03"), 3_000);
-    assert_ne!(runtime.network_key, first_key);
-}
-
-#[test]
-fn established_loss_starts_one_scan_and_a_second_offline_queues_one_more() {
-    let mut runtime = WifiRuntimeLink::new(&config());
-    runtime.associated(associated("Home", "02:00:00:00:00:01"), 1_000);
-    runtime.offline();
-    assert_eq!(runtime.state, WifiLinkState::Scanning);
-    assert!(runtime.scan_in_flight);
-    assert!(!runtime.scan_queued);
-    let scan_generation = runtime.scan_generation;
-
-    runtime.offline();
-    assert_eq!(runtime.scan_generation, scan_generation);
-    assert!(runtime.scan_queued);
-    runtime.offline();
-    assert!(runtime.scan_queued);
+fn facts(observed: Option<WifiObserved>) -> WifiLinkFacts {
+    let network_key = observed
+        .as_ref()
+        .map(|observed| zyri::wifi_network_key(&observed.ssid));
+    WifiLinkFacts {
+        interface: "wlan0".to_owned(),
+        enabled: true,
+        state: if observed.is_some() {
+            WifiLinkState::AddressConfiguration
+        } else {
+            WifiLinkState::Reconnecting
+        },
+        observed,
+        network_key,
+        rfkill: WifiRfkillState::Unblocked,
+        error: None,
+        scan_in_flight: false,
+        state_revision: 1,
+    }
 }
 
 #[test]
-fn duplicate_scan_state_never_starts_a_concurrent_scan() {
-    let mut runtime = WifiRuntimeLink::new(&config());
-    runtime.scanning();
-    let generation = runtime.scan_generation;
-    runtime.scanning();
-    assert_eq!(runtime.scan_generation, generation);
-    assert!(runtime.scan_in_flight);
-}
-
-#[test]
-fn verify_and_online_states_follow_layer3_readiness() {
-    let mut runtime = WifiRuntimeLink::new(&config());
-    runtime.associated(associated("Home", "02:00:00:00:00:01"), 1_000);
-    assert_eq!(
-        runtime.display_state(false, 1_100),
-        WifiLinkState::AddressConfiguration
-    );
-    assert_eq!(
-        runtime.display_state(true, 1_000 + WIFI_VERIFY_DELAY_MS - 1),
-        WifiLinkState::Verifying
-    );
-    assert_eq!(
-        runtime.display_state(true, 1_000 + WIFI_VERIFY_DELAY_MS),
-        WifiLinkState::Online
-    );
-}
-
-#[test]
-fn failures_and_rfkill_clear_authorization_and_redact_details() {
-    let mut runtime = WifiRuntimeLink::new(&config());
-    runtime.associated(associated("Home", "02:00:00:00:00:01"), 1_000);
-    runtime.failed(
-        Error::new(
-            ErrorCode::AuthenticationFailed,
-            "wrong password",
-            Retryability::AfterExternalChange,
-        ),
-        true,
-    );
-    assert_eq!(runtime.state, WifiLinkState::Degraded);
-    assert!(runtime.observed.is_none());
-    assert!(runtime.network_key.is_none());
-    assert_eq!(runtime.attempts, 1);
-    assert!(!format!("{runtime:?}").contains("correct horse"));
-
-    runtime.rfkill_changed(WifiRfkillState::HardBlocked);
-    assert_eq!(runtime.state, WifiLinkState::Blocked);
-    runtime.rfkill_changed(WifiRfkillState::Unblocked);
-    assert_eq!(runtime.state, WifiLinkState::Reconnecting);
+fn facts_for_inactive_config_are_disabled() {
+    let mut config = config();
+    config.enabled = false;
+    let facts = WifiLinkFacts::for_config(&config);
+    assert_eq!(facts.state, WifiLinkState::Disabled);
+    assert!(facts.observed.is_none());
+    assert!(facts.network_key.is_none());
 }
 
 #[test]
 fn overlay_authorizes_only_associated_wifi_links() {
-    let mut runtime = std::collections::BTreeMap::new();
-    let mut wifi = WifiRuntimeLink::new(&config());
-    runtime.insert("wlan0".to_owned(), wifi.clone());
+    let mut links = BTreeMap::new();
+    links.insert("wlan0".to_owned(), facts(None));
     let mut observed = snapshot();
-    apply_wifi_overlay(&mut observed, &runtime);
+    apply_wifi_overlay(&mut observed, &links);
     let interface = observed.interface_by_name("wlan0").expect("wlan0");
     assert!(!interface.base().carrier);
+    assert!(interface.wifi().is_none());
 
-    wifi.associated(associated("Home", "02:00:00:00:00:01"), 1_000);
-    runtime.insert("wlan0".to_owned(), wifi);
-    apply_wifi_overlay(&mut observed, &runtime);
+    links.insert(
+        "wlan0".to_owned(),
+        facts(Some(associated("Home", "02:00:00:00:00:01"))),
+    );
+    apply_wifi_overlay(&mut observed, &links);
     let interface = observed.interface_by_name("wlan0").expect("wlan0");
     assert!(interface.base().carrier);
-    assert_eq!(
-        interface.wifi().and_then(|wifi| wifi.state),
-        Some(WifiState::Completed)
-    );
+    assert_eq!(interface.base().link_state, Some(LinkState::Up));
+    let wifi = interface.wifi().expect("wifi");
+    assert_eq!(wifi.state, Some(WifiState::Completed));
+    assert_eq!(wifi.signal_dbm, Some(-45));
+    assert_eq!(wifi.frequency_mhz, Some(5180));
 }
