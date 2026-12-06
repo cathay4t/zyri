@@ -29,7 +29,7 @@ mozim = { version = "0.3.4", default-features = false }
 mudz = { version = "0.1.0", path = "../mudz/src/lib", default-features = false }
 nix = { version = "0.32", features = ["net", "poll", "socket", "uio", "user"] }
 quote = "1.0"
-rmsd_yaml = "0.2"
+rmsd_yaml = "0.3"
 rtnetlink = { version = "0.24.0", git = "https://github.com/rust-netlink/rtnetlink.git" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
