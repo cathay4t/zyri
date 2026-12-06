@@ -5,10 +5,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command as ProcessCommand, Output},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::atomic::Ordering,
     thread,
 };
 
@@ -22,7 +19,7 @@ use zyri_schema::NetworkState;
 use zyrid::{Daemon, DaemonConfig};
 
 struct RunningDaemon {
-    stop: Arc<AtomicBool>,
+    stop: zyrid::StopHandle,
     thread: Option<thread::JoinHandle<()>>,
 }
 

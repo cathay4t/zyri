@@ -4,20 +4,27 @@
 
 use std::{
     fs,
-    io::ErrorKind,
-    os::unix::{
-        fs::{FileTypeExt, MetadataExt, PermissionsExt},
-        net::{UnixListener, UnixStream},
+    io::{ErrorKind, Read, Write},
+    os::{
+        fd::AsFd,
+        unix::{
+            fs::{FileTypeExt, MetadataExt, PermissionsExt},
+            net::{UnixListener, UnixStream},
+        },
     },
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
+use nix::{
+    errno::Errno,
+    poll::{PollFd, PollFlags, PollTimeout, poll},
+};
 use zyri::{Error, ErrorCode, ErrorContext, NetworkState, Retryability};
 use zyri_ipc::{
     ClientHello, Command, ConnectionFailure, DEFAULT_SOCKET_PATH,
@@ -36,11 +43,40 @@ use crate::{
     persistence::PersistenceStore,
 };
 
-const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 const FRAME_READ_POLL_INTERVAL: Duration =
     Duration::from_millis(FRAME_READ_POLL_INTERVAL_MS);
 const MAX_CLIENTS: usize = 64;
+
+/// Lifecycle handle that wakes the daemon's blocking accept wait.
+#[derive(Clone)]
+pub struct StopHandle {
+    stop: Arc<AtomicBool>,
+    wakeup: Arc<Mutex<UnixStream>>,
+}
+
+impl StopHandle {
+    /// Requests daemon shutdown and wakes the foreground accept loop.
+    ///
+    /// This mirrors `AtomicBool::store` so existing lifecycle callers can use
+    /// the same call shape while the daemon blocks in `poll(2)`.
+    pub fn store(&self, value: bool, ordering: Ordering) {
+        let was_stopped = self.stop.swap(value, ordering);
+        if value && !was_stopped {
+            let mut wakeup = self
+                .wakeup
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = wakeup.write_all(&[1]);
+        }
+    }
+
+    /// Loads the shutdown flag.
+    #[must_use]
+    pub fn load(&self, ordering: Ordering) -> bool {
+        self.stop.load(ordering)
+    }
+}
 
 /// Default directory for nipart-compatible applied configuration files.
 pub const DEFAULT_CONFIG_DIRECTORY: &str = "/etc/zyri";
@@ -109,6 +145,8 @@ pub struct Daemon {
     features: Vec<String>,
     privileged: bool,
     stop: Arc<AtomicBool>,
+    stop_wakeup: Arc<Mutex<UnixStream>>,
+    wakeup_reader: UnixStream,
     epoch: Instant,
     socket_identity: SocketIdentity,
 }
@@ -227,6 +265,17 @@ impl Daemon {
                 &error,
             ));
         }
+        let (wakeup_reader, wakeup_writer) = match UnixStream::pair() {
+            Ok(pair) => pair,
+            Err(error) => {
+                cleanup_owned_socket(&config.socket_path, socket_identity);
+                drop(listener);
+                return Err(Error::from_io(
+                    "create daemon wakeup socket",
+                    &error,
+                ));
+            }
+        };
         if let Err(error) = configuration.initialize_dns_cache() {
             cleanup_owned_socket(&config.socket_path, socket_identity);
             drop(listener);
@@ -243,6 +292,8 @@ impl Daemon {
             features,
             privileged: effective_uid() == 0,
             stop: Arc::new(AtomicBool::new(false)),
+            stop_wakeup: Arc::new(Mutex::new(wakeup_writer)),
+            wakeup_reader,
             epoch: Instant::now(),
             socket_identity,
         })
@@ -256,8 +307,11 @@ impl Daemon {
 
     /// Returns a stop handle for tests or embedded lifecycle control.
     #[must_use]
-    pub fn stop_handle(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.stop)
+    pub fn stop_handle(&self) -> StopHandle {
+        StopHandle {
+            stop: Arc::clone(&self.stop),
+            wakeup: Arc::clone(&self.stop_wakeup),
+        }
     }
 
     /// Returns the daemon job manager for lifecycle integration tests.
@@ -314,6 +368,9 @@ impl Daemon {
                 self.stop.store(true, Ordering::Release);
                 break;
             }
+            if !wait_for_activity(&self.listener, &self.wakeup_reader)? {
+                continue;
+            }
             match self.listener.accept() {
                 Ok((stream, _address)) => {
                     if !try_acquire_client(
@@ -366,9 +423,7 @@ impl Daemon {
                         })?;
                     clients.push(client);
                 }
-                Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                    thread::sleep(ACCEPT_POLL_INTERVAL);
-                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {}
                 Err(error) if error.kind() == ErrorKind::Interrupted => {}
                 Err(error) => {
                     return Err(Error::from_io(
@@ -401,6 +456,49 @@ impl Daemon {
         self.configuration.shutdown_resolver()?;
         crate::logging::info("daemon_stop", &[("features", &features)]);
         Ok(())
+    }
+}
+
+fn wait_for_activity(
+    listener: &UnixListener,
+    wakeup: &UnixStream,
+) -> Result<bool, Error> {
+    let mut descriptors = [
+        PollFd::new(listener.as_fd(), PollFlags::POLLIN),
+        PollFd::new(wakeup.as_fd(), PollFlags::POLLIN),
+    ];
+    loop {
+        match poll(&mut descriptors, PollTimeout::NONE) {
+            Ok(_) => {
+                if descriptors[1]
+                    .revents()
+                    .is_some_and(|events| !events.is_empty())
+                {
+                    let mut byte = [0_u8; 1];
+                    let mut reader = wakeup;
+                    let _ = reader.read(&mut byte);
+                    return Ok(false);
+                }
+                if descriptors[0]
+                    .revents()
+                    .is_some_and(|events| !events.is_empty())
+                {
+                    return Ok(true);
+                }
+            }
+            Err(Errno::EINTR) => return Ok(false),
+            Err(error) => {
+                let error = std::io::Error::from_raw_os_error(error as i32);
+                return Err(Error::from_io(
+                    "wait for control socket activity",
+                    &error,
+                )
+                .with_context(
+                    ErrorContext::default()
+                        .with_operation("wait_for_control_connection"),
+                ));
+            }
+        }
     }
 }
 

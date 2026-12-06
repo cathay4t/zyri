@@ -7,7 +7,7 @@ use std::{
     process::{Command as ProcessCommand, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::Ordering,
     },
     thread,
     time::{Duration, Instant},
@@ -26,7 +26,7 @@ use zyrid::{Daemon, DaemonConfig};
 struct RunningDaemon {
     _directory: TestDirectory,
     socket: PathBuf,
-    stop: Arc<AtomicBool>,
+    stop: zyrid::StopHandle,
     thread: Option<thread::JoinHandle<()>>,
     daemon: Arc<zyrid::JobManager>,
 }

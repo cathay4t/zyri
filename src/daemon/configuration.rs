@@ -5773,15 +5773,17 @@ fn wifi_connect_probe(
                     cfg.base.state = InterfaceState::Absent;
                 }
             }
-            Interface::WifiPhy(phy) => {
+            Interface::WifiPhy(phy)
                 if phy.base.profile_id() == target_profile
-                    && phy.wifi.as_ref().is_some_and(|wifi| wifi.ssid != ssid)
-                {
-                    // An omitted `wifi` section inherits the saved one during
-                    // partial merge, so clear the old SSID by replacing it with
-                    // the requested network rather than dropping the section.
-                    phy.wifi.clone_from(&target_wifi);
-                }
+                    && phy
+                        .wifi
+                        .as_ref()
+                        .is_some_and(|wifi| wifi.ssid != ssid) =>
+            {
+                // An omitted `wifi` section inherits the saved one during
+                // partial merge, so clear the old SSID by replacing it with
+                // the requested network rather than dropping the section.
+                phy.wifi.clone_from(&target_wifi);
             }
             _ => {}
         }

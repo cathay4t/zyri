@@ -823,7 +823,7 @@ fn start_daemon(
     socket: &Path,
     state_directory: &Path,
 ) -> (
-    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    zyrid::StopHandle,
     thread::JoinHandle<()>,
 ) {
     let daemon = Daemon::bind(

@@ -3,17 +3,67 @@
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread,
 };
 
 use zyri::ErrorCode;
 
 use super::{
-    Daemon, DaemonConfig, SocketIdentity, UnixListener, cleanup_owned_socket,
-    validate_control_directory, visible_configuration,
+    Daemon, DaemonConfig, SocketIdentity, StopHandle, UnixListener, UnixStream,
+    cleanup_owned_socket, validate_control_directory, visible_configuration,
+    wait_for_activity,
 };
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn test_socket_path(label: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let sequence = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let directory = std::env::temp_dir()
+        .join(format!("zyri-{label}-{}-{sequence}", std::process::id()));
+    let _ = fs::remove_dir_all(&directory);
+    fs::create_dir(&directory).expect("create test directory");
+    let path = directory.join("control.sock");
+    (directory, path)
+}
+
+#[test]
+fn accept_wait_reports_listener_activity() {
+    let (directory, path) = test_socket_path("accept-ready");
+    let listener = UnixListener::bind(&path).expect("bind listener");
+    let (wakeup_reader, _wakeup_writer) =
+        UnixStream::pair().expect("create wakeup socket");
+    let waiter = thread::spawn(move || {
+        wait_for_activity(&listener, &wakeup_reader).expect("wait for accept")
+    });
+
+    let _client = UnixStream::connect(&path).expect("connect client");
+    assert!(waiter.join().expect("join waiter"));
+    fs::remove_dir_all(directory).expect("remove test directory");
+}
+
+#[test]
+fn stop_handle_wakes_the_accept_wait() {
+    let (directory, path) = test_socket_path("accept-stop");
+    let listener = UnixListener::bind(&path).expect("bind listener");
+    let (wakeup_reader, wakeup_writer) =
+        UnixStream::pair().expect("create wakeup socket");
+    let stop = StopHandle {
+        stop: Arc::new(AtomicBool::new(false)),
+        wakeup: Arc::new(Mutex::new(wakeup_writer)),
+    };
+    let waiter = thread::spawn(move || {
+        wait_for_activity(&listener, &wakeup_reader).expect("wait for accept")
+    });
+
+    stop.store(true, Ordering::Release);
+    assert!(!waiter.join().expect("join waiter"));
+    assert!(stop.load(Ordering::Acquire));
+    fs::remove_dir_all(directory).expect("remove test directory");
+}
 
 #[test]
 fn non_root_show_config_redacts_wifi_passphrases() {

@@ -6,10 +6,7 @@
 use std::{
     path::Path,
     process::{Child, Command as ProcessCommand, Stdio},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::atomic::Ordering,
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -638,7 +635,10 @@ fn live_priority_selection_switches_ssid(
         // to the remaining saved network.
         session.apply(&wifi_cfg_networks(
             &client,
-            &[(FALLBACK_SSID, None, false), (PRIORITY_SSID, Some(PSK), true)],
+            &[
+                (FALLBACK_SSID, None, false),
+                (PRIORITY_SSID, Some(PSK), true),
+            ],
         ));
         wait_for_wifi(&session, FALLBACK_SSID);
 
@@ -646,7 +646,10 @@ fn live_priority_selection_switches_ssid(
         // nipart's client-reuse case.
         session.apply(&wifi_cfg_networks(
             &client,
-            &[(FALLBACK_SSID, None, true), (PRIORITY_SSID, Some(PSK), false)],
+            &[
+                (FALLBACK_SSID, None, true),
+                (PRIORITY_SSID, Some(PSK), false),
+            ],
         ));
         wait_for_wifi(&session, PRIORITY_SSID);
 
@@ -1203,7 +1206,7 @@ interfaces:
 }
 
 struct DaemonHandle {
-    stop: Arc<AtomicBool>,
+    stop: zyrid::StopHandle,
     thread: Option<JoinHandle<()>>,
 }
 
