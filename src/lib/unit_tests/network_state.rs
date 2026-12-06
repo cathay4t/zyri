@@ -59,6 +59,40 @@ fn hidden_wifi_password_preserves_the_saved_secret_when_merged() {
 }
 
 #[test]
+fn dns_cache_fallback_and_split_groups_are_preserved() {
+    let state: NetworkState = serde_json::from_value(json!({
+        "version": 1,
+        "dns-resolver": {
+            "cache": {
+                "enabled": true,
+                "bind": "127.0.0.1:53",
+                "fallback": {
+                    "nameservers": ["192.0.2.53"]
+                },
+                "groups": [{
+                    "name": "corp",
+                    "domains": ["corp.example"],
+                    "nameservers": ["192.0.2.54"]
+                }]
+            }
+        }
+    }))
+    .expect("DNS cache state");
+    let cache = state.cache().expect("cache").expect("enabled cache");
+    assert_eq!(cache.default_group, "default");
+    let default = cache
+        .groups
+        .iter()
+        .find(|group| group.id == "default")
+        .expect("fallback group");
+    assert_eq!(
+        default.upstreams[0].address,
+        "192.0.2.53".parse::<std::net::IpAddr>().expect("address")
+    );
+    assert!(cache.groups.iter().any(|group| group.id == "corp"));
+}
+
+#[test]
 fn diff_contains_only_changed_resources() {
     let previous: NetworkState = serde_json::from_value(json!({
         "version": 1,

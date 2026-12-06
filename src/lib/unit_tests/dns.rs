@@ -60,6 +60,15 @@ fn duplicate_domains_groups_and_unknown_defaults_are_rejected() {
 }
 
 #[test]
+fn empty_upstreams_create_a_blocking_group() {
+    let mut cache = cache();
+    cache.groups[1].upstreams.clear();
+    cache
+        .validate()
+        .expect("a group without upstreams blocks its domains");
+}
+
+#[test]
 fn upstream_interface_references_are_validated() {
     let mut cache = cache();
     cache.groups[1].upstreams[0].interface = Some("wan".to_owned());
@@ -112,7 +121,7 @@ fn cache_wire_shape_defaults_optional_fields() {
     }))
     .expect("deserialize cache");
     assert_eq!(decoded.udp_bind, DNS_DEFAULT_BIND);
-    assert_eq!(decoded.max_bytes, super::DNS_DEFAULT_CACHE_BYTES);
+    assert!(!decoded.load_etc_hosts);
     assert!(decoded.bind_resolver);
     assert_eq!(decoded.groups[0].upstreams[0].port, 53);
 }

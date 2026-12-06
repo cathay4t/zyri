@@ -19,6 +19,7 @@ log.workspace = true
 nl-udev.workspace = true
 nl-wireguard.workspace = true
 mozim.workspace = true
+mudz.workspace = true
 nix.workspace = true
 rmsd_yaml.workspace = true
 rtnetlink.workspace = true

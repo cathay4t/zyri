@@ -28,14 +28,14 @@ pub use dhcp::{
     dhcp4_route_table,
 };
 pub use dns::{
-    DNS_DEFAULT_BIND, DNS_DEFAULT_CACHE_BYTES, DNS_DEFAULT_CACHE_ENTRIES,
-    DNS_DEFAULT_PORT, DNS_MAX_CACHE_BYTES, DNS_MAX_CACHE_ENTRIES,
-    DNS_MAX_DOMAINS_PER_GROUP, DNS_MAX_GROUPS, DNS_MAX_UPSTREAMS_PER_GROUP,
-    DnsCacheDesired, DnsCacheStatus, DnsGroupDesired, DnsGroupStatus,
-    DnsUpstreamDesired, DnsUpstreamStatus, RESOLVER_MAX_OPTIONS,
-    RESOLVER_MAX_SEARCH_BYTES, RESOLVER_MAX_SEARCH_DOMAINS,
-    RESOLVER_MAX_SERVERS, RESOLVER_MAX_STATIC_DOMAINS, ResolverDesired,
-    RoutePathStatus, canonical_dns_name,
+    DNS_DEFAULT_BIND, DNS_DEFAULT_CACHE_ENTRIES, DNS_DEFAULT_PORT,
+    DNS_MAX_CACHE_ENTRIES, DNS_MAX_DOMAINS_PER_GROUP, DNS_MAX_GROUPS,
+    DNS_MAX_UPSTREAMS_PER_GROUP, DnsCacheDesired, DnsCacheStatus,
+    DnsGroupDesired, DnsGroupStatus, DnsUpstreamDesired, DnsUpstreamStatus,
+    RESOLVER_MAX_OPTIONS, RESOLVER_MAX_SEARCH_BYTES,
+    RESOLVER_MAX_SEARCH_DOMAINS, RESOLVER_MAX_SERVERS,
+    RESOLVER_MAX_STATIC_DOMAINS, ResolverDesired, RoutePathStatus,
+    canonical_dns_name,
 };
 pub use error::{Error, ErrorCause, ErrorCode, ErrorContext, Retryability};
 pub use event::{

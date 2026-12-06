@@ -19,10 +19,6 @@ pub const DNS_MAX_UPSTREAMS_PER_GROUP: usize = 8;
 pub const DNS_MAX_CACHE_ENTRIES: usize = 1_000_000;
 /// Default DNS cache entry budget.
 pub const DNS_DEFAULT_CACHE_ENTRIES: usize = 4096;
-/// Default DNS cache byte budget.
-pub const DNS_DEFAULT_CACHE_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum DNS cache byte budget.
-pub const DNS_MAX_CACHE_BYTES: usize = 1024 * 1024 * 1024;
 /// Default local DNS cache listener.
 pub const DNS_DEFAULT_BIND: SocketAddr =
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53);
@@ -127,7 +123,7 @@ impl ResolverDesired {
     }
 }
 
-/// Embedded UDP/TCP DNS cache policy.
+/// Embedded UDP/TCP DNS cache policy consumed by the `mudz` server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DnsCacheDesired {
@@ -141,9 +137,9 @@ pub struct DnsCacheDesired {
     /// forwarding active.
     #[serde(default = "default_cache_entries")]
     pub max_entries: usize,
-    /// Maximum bytes retained by cached responses.
-    #[serde(default = "default_cache_bytes")]
-    pub max_bytes: usize,
+    /// Answer matching names from `/etc/hosts` before forwarding.
+    #[serde(default)]
+    pub load_etc_hosts: bool,
     /// Write the cache listener into the managed resolver file.
     #[serde(default = "default_true")]
     pub bind_resolver: bool,
@@ -166,18 +162,6 @@ impl DnsCacheDesired {
                 "DNS cache entry limit {} exceeds {DNS_MAX_CACHE_ENTRIES}",
                 self.max_entries
             )));
-        }
-        if self.max_bytes > DNS_MAX_CACHE_BYTES {
-            return Err(invalid(format!(
-                "DNS cache byte limit {} exceeds {DNS_MAX_CACHE_BYTES}",
-                self.max_bytes
-            )));
-        }
-        if self.max_entries > 0 && self.max_bytes == 0 {
-            return Err(invalid(
-                "DNS cache byte limit must be greater than zero when caching \
-                 is enabled",
-            ));
         }
         if self.groups.is_empty() {
             return Err(invalid("DNS cache requires at least one group"));
@@ -250,7 +234,7 @@ impl Default for DnsCacheDesired {
             udp_bind: DNS_DEFAULT_BIND,
             tcp_bind: None,
             max_entries: DNS_DEFAULT_CACHE_ENTRIES,
-            max_bytes: DNS_DEFAULT_CACHE_BYTES,
+            load_etc_hosts: false,
             bind_resolver: true,
             default_group: "default".to_owned(),
             groups: Vec::new(),
@@ -267,7 +251,8 @@ pub struct DnsGroupDesired {
     /// Domain suffixes routed to this group.
     #[serde(default)]
     pub domains: Vec<String>,
-    /// Upstream nameservers for this group.
+    /// Upstream nameservers for this group. An empty list makes the group
+    /// answer matching queries with `NXDOMAIN`.
     #[serde(default)]
     pub upstreams: Vec<DnsUpstreamDesired>,
 }
@@ -300,12 +285,6 @@ impl DnsGroupDesired {
                     self.id
                 )));
             }
-        }
-        if self.upstreams.is_empty() {
-            return Err(invalid(format!(
-                "DNS group {:?} requires at least one upstream",
-                self.id
-            )));
         }
         if self.upstreams.len() > DNS_MAX_UPSTREAMS_PER_GROUP {
             return Err(invalid(format!(
@@ -456,10 +435,6 @@ const fn default_cache_entries() -> usize {
     DNS_DEFAULT_CACHE_ENTRIES
 }
 
-const fn default_cache_bytes() -> usize {
-    DNS_DEFAULT_CACHE_BYTES
-}
-
 const fn default_true() -> bool {
     true
 }
@@ -481,24 +456,6 @@ pub struct DnsCacheStatus {
     pub tcp_bind: Option<SocketAddr>,
     /// Configured maximum number of cache entries.
     pub max_entries: usize,
-    /// Configured maximum bytes retained by cached responses.
-    pub max_bytes: usize,
-    /// Current number of cache entries.
-    pub entries: usize,
-    /// Current bytes retained by cached responses.
-    pub bytes: usize,
-    /// Cache lookup hits.
-    pub hits: u64,
-    /// Cache lookup misses.
-    pub misses: u64,
-    /// Entries removed by deterministic eviction.
-    pub evictions: u64,
-    /// Responses inserted into the cache.
-    pub insertions: u64,
-    /// Upstream transport failures.
-    pub upstream_failures: u64,
-    /// Requests dropped because the bounded worker queue was full.
-    pub dropped_requests: u64,
     /// Per-group path and failure state.
     pub groups: Vec<DnsGroupStatus>,
     /// Latest lifecycle or configuration error.
@@ -515,8 +472,6 @@ pub struct DnsGroupStatus {
     pub path_generation: u64,
     /// Whether a route-path probe is in progress.
     pub dirty: bool,
-    /// Entries currently tagged with this group.
-    pub entries: usize,
     /// Upstream nameservers and their observed paths.
     pub upstreams: Vec<DnsUpstreamStatus>,
 }
@@ -532,11 +487,6 @@ pub struct DnsUpstreamStatus {
     pub mark: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<RoutePathStatus>,
-    /// Consecutive transport failures.
-    pub failure_count: u32,
-    /// Absolute time before which the upstream is skipped.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retry_after_unix_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<Error>,
 }

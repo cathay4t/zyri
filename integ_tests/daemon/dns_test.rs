@@ -126,8 +126,6 @@ fn resolver_and_cache_lifecycle(
             &query_packet("example.test", 2),
         );
         assert_eq!(upstream.queries(), 1, "second query must hit the cache");
-        let status = status_of(&mut client);
-        assert!(status.dns_cache.hits >= 1);
 
         // Disabling the cache restores the configured resolver servers while
         // resolver ownership remains enabled.

@@ -1,93 +1,70 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    io::{ErrorKind, Read, Write},
-    net::{
-        IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream,
-        UdpSocket,
-    },
-    panic::{AssertUnwindSafe, catch_unwind},
-    sync::{
-        Arc, Mutex, RwLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc::{self, SyncSender, TrySendError},
-    },
-    thread::{self, JoinHandle},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    collections::HashMap,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::{Arc, Mutex},
 };
 
-use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+use mudz::{
+    MudzConfig, MudzError, MudzFallbackConfig, MudzGroupConfig, MudzMainConfig,
+    MudzNotifier, MudzServer,
+};
 use zyri::{
     DnsCacheDesired, DnsCacheStatus, DnsGroupStatus, DnsUpstreamStatus, Error,
     ErrorCode, ErrorContext, IpFamily, NetworkState, Retryability,
-    RoutePathStatus,
+    RoutePathStatus, canonical_dns_name,
 };
 
-use crate::dns::{
-    cache::{CacheInsert, CacheKey, CacheStore},
-    codec::{
-        DNS_RCODE_SERVFAIL, Query, append_edns_ack, error_response,
-        parse_query, parse_response, response_matches_query, rewrite_cached,
-        truncated_response,
-    },
-    group::{GroupTable, Upstream},
-    route::{DnsEnvironment, RoutePath},
-    upstream,
-};
+use crate::dns::route::{DnsEnvironment, RoutePath};
 
-const UDP_WORKER_COUNT: usize = 4;
-const UDP_QUEUE_CAPACITY: usize = 256;
-const MAX_TCP_CONNECTIONS: usize = 32;
-const DEFAULT_UPSTREAM_TIMEOUT: Duration = Duration::from_millis(800);
-const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(4);
-const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(20);
-const RECEIVE_POLL_INTERVAL: Duration = Duration::from_millis(10);
-const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_CACHE_TTL_SECONDS: u32 = 86_400;
-const MAX_UPSTREAM_BACKOFF: Duration = Duration::from_secs(30);
-const TCP_ACCEPT_BACKLOG: i32 = 128;
-const MAX_UDP_QUERY_BYTES: usize = 4096;
+/// Worker threads owned by the embedded DNS cache runtime.
+const DNS_RUNTIME_WORKERS: usize = 2;
+/// Placeholder interface used when a configured profile cannot be resolved.
+///
+/// Passing the profile ID through unchanged would let the query escape via
+/// the default route when an interface with that name exists. The embedded
+/// server validates the interface lazily, so an unresolvable profile is
+/// reported as unreachable until a later observation resolves it and the
+/// server is restarted with the real device name.
+const UNAVAILABLE_INTERFACE: &str = "zyri-dns-unavailable";
 
-/// Runtime timing and capacity overrides for the DNS cache server.
-#[derive(Debug, Clone)]
+/// Runtime listener overrides for the DNS cache server, mainly for tests.
+#[derive(Debug, Clone, Default)]
 pub struct DnsServerOptions {
-    /// Overrides the configured UDP bind address, mainly for tests.
+    /// Overrides the configured UDP bind address.
     pub udp_bind: Option<SocketAddr>,
-    /// Overrides the configured TCP bind address, mainly for tests.
+    /// Overrides the configured TCP bind address.
     pub tcp_bind: Option<SocketAddr>,
-    pub upstream_timeout: Duration,
-    pub query_timeout: Duration,
-    pub udp_workers: usize,
-    pub max_tcp_connections: usize,
 }
 
-impl Default for DnsServerOptions {
-    fn default() -> Self {
-        Self {
-            udp_bind: None,
-            tcp_bind: None,
-            upstream_timeout: DEFAULT_UPSTREAM_TIMEOUT,
-            query_timeout: DEFAULT_QUERY_TIMEOUT,
-            udp_workers: UDP_WORKER_COUNT,
-            max_tcp_connections: MAX_TCP_CONNECTIONS,
-        }
-    }
-}
-
-/// Embedded UDP/TCP caching DNS server.
+/// Embedded UDP/TCP caching DNS server backed by the `mudz` crate.
 pub struct DnsServer {
-    shared: Arc<Shared>,
-    threads: Mutex<Vec<JoinHandle<()>>>,
-    connections: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    desired: DnsCacheDesired,
+    environment: Arc<dyn DnsEnvironment>,
+    observed: Option<NetworkState>,
+    options: DnsServerOptions,
+    running: Option<RunningServer>,
+    bindings: Vec<Vec<UpstreamBinding>>,
+    groups: Vec<GroupRuntime>,
+    last_error: Option<Error>,
+    run_error: Arc<Mutex<Option<Error>>>,
 }
 
 impl std::fmt::Debug for DnsServer {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("DnsServer")
-            .field("udp", &self.shared.udp_address)
-            .field("tcp", &self.shared.tcp_address)
-            .finish()
+        let mut debug = formatter.debug_struct("DnsServer");
+        match &self.running {
+            Some(running) => {
+                debug.field("udp", &running.udp_bind);
+                debug.field("tcp", &running.tcp_bind);
+            }
+            None => {
+                debug.field("udp", &None::<SocketAddr>);
+                debug.field("tcp", &None::<SocketAddr>);
+            }
+        }
+        debug.finish()
     }
 }
 
@@ -106,7 +83,7 @@ impl DnsServer {
         )
     }
 
-    /// Starts the cache server with explicit runtime overrides.
+    /// Starts the cache server with explicit listener overrides.
     pub fn start_with_options(
         desired: &DnsCacheDesired,
         environment: Arc<dyn DnsEnvironment>,
@@ -114,821 +91,438 @@ impl DnsServer {
         options: DnsServerOptions,
     ) -> Result<Self, Error> {
         desired.validate()?;
-        if options.udp_workers == 0 || options.max_tcp_connections == 0 {
-            return Err(invalid(
-                "DNS server worker and connection limits must be positive",
-            ));
-        }
-        if options.upstream_timeout.is_zero() || options.query_timeout.is_zero()
-        {
-            return Err(invalid(
-                "DNS server upstream and query timeouts must be positive",
-            ));
-        }
+        let bindings =
+            build_bindings(desired, environment.as_ref(), observed.as_ref())?;
         let udp_bind = options.udp_bind.unwrap_or(desired.udp_bind);
         let tcp_bind = options.tcp_bind.unwrap_or(desired.effective_tcp_bind());
-        let udp = bind_udp(udp_bind)?;
-        let tcp = bind_tcp(tcp_bind)?;
-        let udp_address = udp.local_addr().map_err(|error| {
-            Error::from_io("read DNS UDP listener address", &error)
-        })?;
-        let tcp_address = tcp.local_addr().map_err(|error| {
-            Error::from_io("read DNS TCP listener address", &error)
-        })?;
-        let groups = GroupTable::new(desired);
-        let group_states = (0..groups.groups().len())
-            .map(|index| GroupRuntime {
-                path_generation: 1,
-                dirty: true,
-                upstreams: groups.groups()[index]
-                    .upstreams
-                    .iter()
-                    .map(|_| UpstreamRuntime::default())
-                    .collect(),
-            })
-            .collect();
-        let shared = Arc::new(Shared {
-            groups,
+        let run_error = Arc::new(Mutex::new(None));
+        let running = RunningServer::start(
+            desired,
+            &bindings,
+            udp_bind,
+            tcp_bind,
+            Arc::clone(&run_error),
+        )?;
+        let mut server = Self {
+            desired: desired.clone(),
             environment,
-            state: Mutex::new(State {
-                cache: CacheStore::new(desired.max_entries, desired.max_bytes),
-                groups: group_states,
-                hits: 0,
-                misses: 0,
-                upstream_failures: 0,
-                dropped_requests: 0,
-            }),
-            observed: RwLock::new(observed.map(Arc::new)),
-            stop: AtomicBool::new(false),
-            udp,
-            udp_address,
-            tcp_address,
+            observed,
             options,
-            last_error: Mutex::new(None),
-        });
-        reconcile_shared(&shared, shared.observed_snapshot().as_deref());
-        let mut threads = Vec::new();
-        let connections = Arc::new(Mutex::new(Vec::new()));
-
-        let (sender, receiver) = mpsc::sync_channel(UDP_QUEUE_CAPACITY);
-        let receiver = Arc::new(Mutex::new(receiver));
-        push_thread(
-            &mut threads,
-            &shared,
-            spawn_named("zyri-dns-udp", {
-                let shared = Arc::clone(&shared);
-                move || udp_listener(&shared, sender)
-            }),
-        )?;
-        for index in 0..shared.options.udp_workers {
-            push_thread(
-                &mut threads,
-                &shared,
-                spawn_named(format!("zyri-dns-udp-{index}"), {
-                    let shared = Arc::clone(&shared);
-                    let receiver = Arc::clone(&receiver);
-                    move || udp_worker(&shared, &receiver)
-                }),
-            )?;
-        }
-        push_thread(
-            &mut threads,
-            &shared,
-            spawn_named("zyri-dns-tcp", {
-                let shared = Arc::clone(&shared);
-                let connections = Arc::clone(&connections);
-                move || tcp_listener(&shared, tcp, &connections)
-            }),
-        )?;
-
-        Ok(Self {
-            shared,
-            threads: Mutex::new(threads),
-            connections,
-        })
+            running: Some(running),
+            bindings,
+            groups: (0..desired.groups.len())
+                .map(|_| GroupRuntime::new())
+                .collect(),
+            last_error: None,
+            run_error,
+        };
+        server.reconcile_paths();
+        Ok(server)
     }
 
-    /// Updates the observed snapshot and group path generations.
-    pub fn reconcile(&self, observed: Option<&NetworkState>) {
-        reconcile_shared(&self.shared, observed);
+    /// Updates the observed snapshot and retries upstreams after path changes.
+    pub fn reconcile(&mut self, observed: Option<&NetworkState>) {
+        self.observed = observed.cloned();
+        let bindings = match build_bindings(
+            &self.desired,
+            self.environment.as_ref(),
+            self.observed.as_ref(),
+        ) {
+            Ok(bindings) => bindings,
+            Err(error) => {
+                self.last_error = Some(error);
+                return;
+            }
+        };
+        let mut restarted = false;
+        let task_stopped = self
+            .running
+            .as_ref()
+            .is_some_and(|running| running.handle.is_finished());
+        if bindings != self.bindings || task_stopped {
+            let udp_bind =
+                self.options.udp_bind.unwrap_or(self.desired.udp_bind);
+            let tcp_bind = self
+                .options
+                .tcp_bind
+                .unwrap_or(self.desired.effective_tcp_bind());
+            if let Some(running) = self.running.take() {
+                running.stop();
+            }
+            self.groups = (0..self.desired.groups.len())
+                .map(|_| GroupRuntime::new())
+                .collect();
+            match RunningServer::start(
+                &self.desired,
+                &bindings,
+                udp_bind,
+                tcp_bind,
+                Arc::clone(&self.run_error),
+            ) {
+                Ok(running) => {
+                    self.running = Some(running);
+                    self.bindings = bindings;
+                    self.last_error = None;
+                    *self
+                        .run_error
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        None;
+                    restarted = true;
+                }
+                Err(error) => {
+                    self.last_error = Some(error);
+                    return;
+                }
+            }
+        }
+        if self.running.is_none() {
+            return;
+        }
+        if self.reconcile_paths() && !restarted {
+            let running = self.running.as_ref().expect("running DNS server");
+            if let Err(error) = running.notifier.notify_network_change() {
+                log::warn!(
+                    "Failed to notify the DNS cache about a network path \
+                     change: {error}"
+                );
+            }
+        }
     }
 
     /// Returns the bound UDP and TCP listener addresses.
     #[must_use]
     pub fn bound_addresses(&self) -> (SocketAddr, SocketAddr) {
-        (self.shared.udp_address, self.shared.tcp_address)
+        let running = self.running.as_ref().expect("started DNS server");
+        (running.udp_bind, running.tcp_bind)
     }
 
     /// Returns cache listener addresses suitable for `resolv.conf`.
     #[must_use]
     pub fn resolver_bind_addresses(&self) -> Vec<IpAddr> {
-        resolver_bind_addresses(self.shared.udp_address)
+        self.running
+            .as_ref()
+            .map(|running| resolver_bind_addresses(running.udp_bind))
+            .unwrap_or_default()
     }
 
     /// Returns non-secret cache status.
     #[must_use]
     pub fn status(&self) -> DnsCacheStatus {
-        let state = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = Instant::now();
-        let unix_now = unix_time_ms();
-        let group_counts = state.cache.group_counts();
+        let active = self
+            .running
+            .as_ref()
+            .is_some_and(|running| !running.handle.is_finished());
+        let running = self.running.as_ref();
         let groups = self
-            .shared
+            .desired
             .groups
-            .groups()
             .iter()
-            .zip(state.groups.iter())
+            .zip(self.groups.iter())
             .map(|(group, runtime)| DnsGroupStatus {
                 id: group.id.clone(),
                 domains: group
                     .domains
                     .iter()
-                    .map(crate::dns::codec::Name::as_key)
+                    .filter_map(|domain| canonical_dns_name(domain).ok())
                     .collect(),
                 path_generation: runtime.path_generation,
                 dirty: runtime.dirty,
-                entries: group_counts.get(&group.id).copied().unwrap_or(0),
                 upstreams: group
                     .upstreams
                     .iter()
-                    .zip(runtime.upstreams.iter())
-                    .map(|(upstream, runtime)| DnsUpstreamStatus {
+                    .enumerate()
+                    .map(|(index, upstream)| DnsUpstreamStatus {
                         address: upstream.address,
                         port: upstream.port,
                         interface: upstream.interface.clone(),
                         mark: upstream.mark,
-                        path: runtime.path.as_ref().map(route_path_status),
-                        failure_count: runtime.failure_count,
-                        retry_after_unix_ms: runtime.retry_after.map(|retry| {
-                            unix_now.saturating_add(
-                                retry.saturating_duration_since(now).as_millis()
-                                    as u64,
-                            )
-                        }),
-                        error: runtime.error.clone(),
+                        path: runtime
+                            .paths
+                            .get(index)
+                            .and_then(Option::as_ref)
+                            .map(route_path_status),
+                        error: runtime.errors.get(index).cloned().flatten(),
                     })
                     .collect(),
             })
             .collect();
         DnsCacheStatus {
-            enabled: true,
-            udp_bind: Some(self.shared.udp_address),
-            tcp_bind: Some(self.shared.tcp_address),
-            max_entries: state.cache.max_entries(),
-            max_bytes: state.cache.max_bytes(),
-            entries: state.cache.len(),
-            bytes: state.cache.bytes(),
-            hits: state.hits,
-            misses: state.misses,
-            evictions: state.cache.evictions(),
-            insertions: state.cache.insertions(),
-            upstream_failures: state.upstream_failures,
-            dropped_requests: state.dropped_requests,
+            enabled: active,
+            udp_bind: active
+                .then(|| running.expect("running DNS server").udp_bind),
+            tcp_bind: active
+                .then(|| running.expect("running DNS server").tcp_bind),
+            max_entries: self.desired.max_entries,
             groups,
-            error: self
-                .shared
-                .last_error
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone(),
+            error: self.last_error.clone().or_else(|| {
+                self.run_error
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+            }),
         }
     }
 
     /// Stops all listeners and worker threads.
-    pub fn shutdown(self) {
-        self.shared.stop.store(true, Ordering::Release);
-        {
-            let mut threads = self
-                .threads
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for thread in threads.drain(..) {
-                let _ = thread.join();
+    pub fn shutdown(mut self) {
+        if let Some(running) = self.running.take() {
+            running.stop();
+        }
+    }
+
+    fn reconcile_paths(&mut self) -> bool {
+        let mut any_changed = false;
+        for (group_index, group) in self.desired.groups.iter().enumerate() {
+            let runtime = &mut self.groups[group_index];
+            let mut paths = Vec::with_capacity(group.upstreams.len());
+            let mut errors = Vec::with_capacity(group.upstreams.len());
+            for (upstream_index, upstream) in group.upstreams.iter().enumerate()
+            {
+                let binding = &self.bindings[group_index][upstream_index];
+                if let Some(profile) = &binding.unresolved_profile {
+                    paths.push(Some(RoutePath::Unreachable {
+                        family: IpFamily::of(upstream.address),
+                        reason: format!(
+                            "interface profile {profile:?} is unavailable"
+                        ),
+                    }));
+                    errors.push(Some(interface_error(upstream, profile)));
+                    continue;
+                }
+                match self.environment.route_path(
+                    upstream.address,
+                    binding.interface.as_deref(),
+                    upstream.mark,
+                    self.observed.as_ref(),
+                ) {
+                    Ok(path) => {
+                        paths.push(Some(path));
+                        errors.push(None);
+                    }
+                    Err(error) => {
+                        paths.push(None);
+                        errors.push(Some(error));
+                    }
+                }
             }
+            if paths != runtime.paths {
+                runtime.path_generation =
+                    runtime.path_generation.wrapping_add(1).max(1);
+                any_changed = true;
+            }
+            runtime.paths = paths;
+            runtime.errors = errors;
+            runtime.dirty = false;
         }
-        let mut connections = self
-            .connections
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .drain(..)
-            .collect::<Vec<_>>();
-        for thread in connections.drain(..) {
-            let _ = thread.join();
-        }
+        any_changed
     }
 }
 
 impl Drop for DnsServer {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Release);
+        // Dropping the runtime aborts the serving tasks; send the graceful
+        // shutdown signal first so a task that is still scheduled can leave
+        // `run_with_shutdown` normally.
+        if let Some(mut running) = self.running.take()
+            && let Some(shutdown) = running.shutdown.take()
+        {
+            let _ = shutdown.send(());
+        }
     }
 }
 
-struct Shared {
-    groups: GroupTable,
-    environment: Arc<dyn DnsEnvironment>,
-    state: Mutex<State>,
-    observed: RwLock<Option<Arc<NetworkState>>>,
-    stop: AtomicBool,
-    udp: UdpSocket,
-    udp_address: SocketAddr,
-    tcp_address: SocketAddr,
-    options: DnsServerOptions,
-    last_error: Mutex<Option<Error>>,
+struct RunningServer {
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    notifier: MudzNotifier,
+    handle: tokio::task::JoinHandle<()>,
+    runtime: tokio::runtime::Runtime,
+    udp_bind: SocketAddr,
+    tcp_bind: SocketAddr,
 }
 
-impl Shared {
-    fn observed_snapshot(&self) -> Option<Arc<NetworkState>> {
-        self.observed
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+impl RunningServer {
+    fn start(
+        desired: &DnsCacheDesired,
+        bindings: &[Vec<UpstreamBinding>],
+        udp_bind: SocketAddr,
+        tcp_bind: SocketAddr,
+        run_error: Arc<Mutex<Option<Error>>>,
+    ) -> Result<Self, Error> {
+        let config = mudz_config(desired, bindings, udp_bind, tcp_bind);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(DNS_RUNTIME_WORKERS)
+            .thread_name("zyri-dns")
+            .enable_io()
+            .enable_time()
+            .build()
+            .map_err(|error| {
+                Error::from_io("create DNS cache runtime", &error)
+            })?;
+        let server = runtime
+            .block_on(MudzServer::new(config))
+            .map_err(|error| start_error(error, udp_bind))?;
+        let notifier = server.notifier();
+        let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+        let handle = runtime.spawn(async move {
+            if let Err(error) = server
+                .run_with_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+            {
+                *run_error
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(mudz_error(error));
+            }
+        });
+        Ok(Self {
+            shutdown: Some(shutdown),
+            notifier,
+            handle,
+            runtime,
+            udp_bind,
+            tcp_bind,
+        })
     }
-}
 
-struct State {
-    cache: CacheStore,
-    groups: Vec<GroupRuntime>,
-    hits: u64,
-    misses: u64,
-    upstream_failures: u64,
-    dropped_requests: u64,
+    fn stop(self) {
+        let Self {
+            shutdown,
+            notifier: _,
+            handle,
+            runtime,
+            ..
+        } = self;
+        if let Some(shutdown) = shutdown {
+            let _ = shutdown.send(());
+        }
+        let _ = runtime.block_on(handle);
+    }
 }
 
 struct GroupRuntime {
     path_generation: u64,
     dirty: bool,
-    upstreams: Vec<UpstreamRuntime>,
+    paths: Vec<Option<RoutePath>>,
+    errors: Vec<Option<Error>>,
 }
 
-#[derive(Default)]
-struct UpstreamRuntime {
-    path: Option<RoutePath>,
-    failure_count: u32,
-    retry_after: Option<Instant>,
-    error: Option<Error>,
-}
-
-struct UdpJob {
-    packet: Vec<u8>,
-    peer: SocketAddr,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Transport {
-    Udp,
-    Tcp,
-}
-
-fn spawn_named(
-    name: impl Into<String>,
-    task: impl FnOnce() + Send + 'static,
-) -> Result<JoinHandle<()>, Error> {
-    thread::Builder::new()
-        .name(name.into())
-        .spawn(task)
-        .map_err(|error| Error::from_io("spawn DNS cache thread", &error))
-}
-
-fn push_thread(
-    threads: &mut Vec<JoinHandle<()>>,
-    shared: &Arc<Shared>,
-    result: Result<JoinHandle<()>, Error>,
-) -> Result<(), Error> {
-    match result {
-        Ok(thread) => {
-            threads.push(thread);
-            Ok(())
-        }
-        Err(error) => {
-            shared.stop.store(true, Ordering::Release);
-            for thread in threads.drain(..) {
-                let _ = thread.join();
-            }
-            Err(error)
+impl GroupRuntime {
+    fn new() -> Self {
+        Self {
+            path_generation: 1,
+            dirty: true,
+            paths: Vec::new(),
+            errors: Vec::new(),
         }
     }
 }
 
-fn udp_listener(shared: &Arc<Shared>, sender: SyncSender<UdpJob>) {
-    let mut buffer = vec![0_u8; 65_535];
-    while !shared.stop.load(Ordering::Acquire) {
-        match shared.udp.recv_from(&mut buffer) {
-            Ok((length, peer)) => {
-                if length > MAX_UDP_QUERY_BYTES {
-                    let mut state = shared
-                        .state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    state.dropped_requests =
-                        state.dropped_requests.saturating_add(1);
-                    continue;
-                }
-                let packet = buffer[..length].to_vec();
-                match sender.try_send(UdpJob { packet, peer }) {
-                    Ok(()) => {}
-                    Err(TrySendError::Full(_)) => {
-                        let mut state = shared
-                            .state
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        state.dropped_requests =
-                            state.dropped_requests.saturating_add(1);
-                    }
-                    Err(TrySendError::Disconnected(_)) => break,
-                }
-            }
-            Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                thread::sleep(RECEIVE_POLL_INTERVAL);
-            }
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(error) => {
-                record_fatal(shared, "receive DNS UDP datagram", &error);
-                thread::sleep(RECEIVE_POLL_INTERVAL);
-            }
-        }
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UpstreamBinding {
+    /// Kernel device name passed to the embedded server, when resolved.
+    interface: Option<String>,
+    /// Configured profile which could not be resolved yet.
+    unresolved_profile: Option<String>,
+    /// Nameserver string understood by `mudz`.
+    nameserver: String,
 }
 
-fn udp_worker(
-    shared: &Arc<Shared>,
-    receiver: &Arc<Mutex<mpsc::Receiver<UdpJob>>>,
-) {
-    loop {
-        let job = {
-            let receiver = receiver
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            receiver.recv()
-        };
-        let Ok(job) = job else {
-            return;
-        };
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            if let Some(response) =
-                process_query(shared, &job.packet, Transport::Udp)
-            {
-                let _ = shared.udp.send_to(&response, job.peer);
-            }
-        }));
-    }
-}
-
-fn tcp_listener(
-    shared: &Arc<Shared>,
-    listener: TcpListener,
-    connections: &Arc<Mutex<Vec<JoinHandle<()>>>>,
-) {
-    let active = Arc::new(AtomicUsize::new(0));
-    while !shared.stop.load(Ordering::Acquire) {
-        match listener.accept() {
-            Ok((stream, _peer)) => {
-                if !try_acquire(&active, shared.options.max_tcp_connections) {
-                    drop(stream);
-                    continue;
-                }
-                let guard = ConnectionGuard {
-                    active: Arc::clone(&active),
-                };
-                let worker_shared = Arc::clone(shared);
-                let handle = thread::Builder::new()
-                    .name("zyri-dns-tcp-conn".to_owned())
-                    .spawn(move || {
-                        let _guard = guard;
-                        let _ = catch_unwind(AssertUnwindSafe(|| {
-                            handle_connection(&worker_shared, stream);
-                        }));
-                    });
-                match handle {
-                    Ok(handle) => {
-                        let mut connections = connections
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        connections.retain(|thread| !thread.is_finished());
-                        connections.push(handle);
-                    }
-                    Err(error) => {
-                        record_fatal(
-                            shared,
-                            "spawn DNS TCP connection",
-                            &error,
-                        );
-                    }
-                }
-            }
-            Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                thread::sleep(ACCEPT_POLL_INTERVAL);
-            }
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(error) => {
-                record_fatal(shared, "accept DNS TCP connection", &error);
-                thread::sleep(ACCEPT_POLL_INTERVAL);
-            }
-        }
-    }
-}
-
-struct ConnectionGuard {
-    active: Arc<AtomicUsize>,
-}
-
-impl Drop for ConnectionGuard {
-    fn drop(&mut self) {
-        self.active.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-// The non-deprecated `try_update` spelling is newer than the project MSRV.
-#[allow(deprecated)]
-fn try_acquire(active: &AtomicUsize, maximum: usize) -> bool {
-    active
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-            (current < maximum).then_some(current + 1)
-        })
-        .is_ok()
-}
-
-fn handle_connection(shared: &Arc<Shared>, mut stream: TcpStream) {
-    let _ = stream.set_read_timeout(Some(TCP_IDLE_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(TCP_IDLE_TIMEOUT));
-    loop {
-        if shared.stop.load(Ordering::Acquire) {
-            return;
-        }
-        let mut length = [0_u8; 2];
-        match stream.read_exact(&mut length) {
-            Ok(()) => {}
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::UnexpectedEof
-                        | ErrorKind::ConnectionReset
-                        | ErrorKind::ConnectionAborted
-                        | ErrorKind::BrokenPipe
-                        | ErrorKind::TimedOut
-                        | ErrorKind::WouldBlock
-                ) =>
-            {
-                return;
-            }
-            Err(_) => return,
-        }
-        let length = usize::from(u16::from_be_bytes(length));
-        if length == 0 {
-            return;
-        }
-        let mut packet = vec![0_u8; length];
-        if stream.read_exact(&mut packet).is_err() {
-            return;
-        }
-        let Some(response) = process_query(shared, &packet, Transport::Tcp)
-        else {
-            return;
-        };
-        let Ok(length) = u16::try_from(response.len()) else {
-            return;
-        };
-        if stream.write_all(&length.to_be_bytes()).is_err()
-            || stream.write_all(&response).is_err()
-        {
-            return;
-        }
-    }
-}
-
-fn process_query(
-    shared: &Arc<Shared>,
-    packet: &[u8],
-    transport: Transport,
-) -> Option<Vec<u8>> {
-    let query = parse_query(packet).ok()?;
-    let group_index = shared.groups.select_index(&query.name);
-    let key = CacheKey::from_query(&query);
-    let now = Instant::now();
-    let (group_id, generation) = {
-        let mut state = shared
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let runtime = &state.groups[group_index];
-        let group_id = shared.groups.groups()[group_index].id.clone();
-        let generation = runtime.path_generation;
-        if query.cacheable
-            && !runtime.dirty
-            && let Some(hit) = state.cache.get(&key, &group_id, generation, now)
-        {
-            state.hits = state.hits.saturating_add(1);
-            let mut response = rewrite_cached(
-                &hit.stored,
-                &hit.ttl_offsets,
-                &query,
-                hit.elapsed_seconds,
-            );
-            append_edns_ack(&mut response, &query);
-            return Some(limit_for_transport(
-                response, &query, packet, transport,
-            ));
-        }
-        state.misses = state.misses.saturating_add(1);
-        if state.misses % 1024 == 1 {
-            state.cache.gc(now);
-        }
-        (group_id, generation)
-    };
-
-    let observed = shared.observed_snapshot();
-    let response = match exchange_group(
-        shared,
-        group_index,
-        &query,
-        packet,
-        observed.as_deref(),
-    ) {
-        Ok(response) => response,
-        Err(_) => error_response(&query, DNS_RCODE_SERVFAIL),
-    };
-    if query.cacheable
-        && let Ok(parsed) = parse_response(&response)
-        && !parsed.truncated
-        && response_matches_query(&parsed, &query)
-        && let Some(ttl) = parsed.cache_ttl()
-        && ttl > 0
-    {
-        let stored = parsed.without_opt(&response);
-        if let Ok(stored_response) = parse_response(&stored) {
-            let mut state = shared
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let runtime = &state.groups[group_index];
-            if !runtime.dirty && runtime.path_generation == generation {
-                state.cache.insert(CacheInsert {
-                    key,
-                    group: &group_id,
-                    generation,
-                    stored,
-                    ttl_offsets: stored_response.ttl_offsets(),
-                    ttl: ttl.min(MAX_CACHE_TTL_SECONDS),
-                    now: Instant::now(),
-                });
-            }
-        }
-    }
-    Some(limit_for_transport(response, &query, packet, transport))
-}
-
-fn limit_for_transport(
-    mut response: Vec<u8>,
-    query: &Query,
-    original: &[u8],
-    transport: Transport,
-) -> Vec<u8> {
-    if transport == Transport::Udp && response.len() > query.udp_payload_size()
-    {
-        response = truncated_response(query, original);
-    }
-    response
-}
-
-fn exchange_group(
-    shared: &Arc<Shared>,
-    group_index: usize,
-    query: &Query,
-    packet: &[u8],
+fn build_bindings(
+    desired: &DnsCacheDesired,
+    environment: &dyn DnsEnvironment,
     observed: Option<&NetworkState>,
-) -> Result<Vec<u8>, Error> {
-    let group = shared.groups.groups()[group_index].clone();
-    let deadline = Instant::now() + shared.options.query_timeout;
-    let mut last_error = None;
-    let mut last_response = None;
-    for (index, upstream) in group.upstreams.iter().enumerate() {
-        let now = Instant::now();
-        let remaining = deadline.saturating_duration_since(now);
-        if remaining.is_zero() {
-            last_error = Some(timeout_error(&group.id));
-            break;
-        }
-        if upstream_in_backoff(shared, group_index, index, now) {
-            last_error = Some(backoff_error(&group.id));
-            continue;
-        }
-        let interface = upstream.interface.as_ref().and_then(|profile| {
-            shared.environment.resolve_interface(profile, observed)
-        });
-        if upstream.interface.is_some() && interface.is_none() {
-            let error = interface_error(upstream);
-            record_failure(shared, group_index, index, now, &error);
-            last_error = Some(error);
-            continue;
-        }
-        let attempt_deadline =
-            now + shared.options.upstream_timeout.min(remaining);
-        match upstream::exchange(
-            packet,
-            upstream.address,
-            upstream.port,
-            interface.as_deref(),
-            upstream.mark,
-            attempt_deadline,
-        ) {
-            Ok(response) => {
-                let parsed = match parse_response(&response) {
-                    Ok(parsed)
-                        if parsed.id == query.id
-                            && response_matches_query(&parsed, query) =>
-                    {
-                        parsed
-                    }
-                    _ => {
-                        let error = protocol_error(&group.id);
-                        record_failure(shared, group_index, index, now, &error);
-                        last_error = Some(error);
-                        continue;
-                    }
-                };
-                if matches!(parsed.rcode, 1 | 2 | 4 | 5) {
-                    let error = upstream_rcode_error(&group.id, parsed.rcode);
-                    record_failure(shared, group_index, index, now, &error);
-                    last_error = Some(error);
-                    last_response = Some(response);
-                    continue;
-                }
-                record_success(shared, group_index, index);
-                return Ok(response);
-            }
-            Err(error) => {
-                record_failure(shared, group_index, index, now, &error);
-                last_error = Some(error);
-            }
-        }
-    }
-    if let Some(response) = last_response {
-        return Ok(response);
-    }
-    Err(last_error.unwrap_or_else(|| {
-        Error::new(
-            ErrorCode::DependencyUnavailable,
-            format!("DNS group {:?} has no usable upstream", group.id),
-            Retryability::AfterDelay,
-        )
-    }))
-}
-
-fn upstream_in_backoff(
-    shared: &Arc<Shared>,
-    group_index: usize,
-    upstream_index: usize,
-    now: Instant,
-) -> bool {
-    let state = shared
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    state.groups[group_index].upstreams[upstream_index]
-        .retry_after
-        .is_some_and(|retry_after| retry_after > now)
-}
-
-fn record_failure(
-    shared: &Arc<Shared>,
-    group_index: usize,
-    upstream_index: usize,
-    now: Instant,
-    error: &Error,
-) {
-    let mut state = shared
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    state.upstream_failures = state.upstream_failures.saturating_add(1);
-    let upstream = &mut state.groups[group_index].upstreams[upstream_index];
-    upstream.failure_count = upstream.failure_count.saturating_add(1);
-    let exponent = upstream.failure_count.saturating_sub(1).min(5);
-    let backoff =
-        Duration::from_secs(1_u64 << exponent).min(MAX_UPSTREAM_BACKOFF);
-    upstream.retry_after = Some(now + backoff);
-    upstream.error = Some(error.clone());
-}
-
-fn record_success(
-    shared: &Arc<Shared>,
-    group_index: usize,
-    upstream_index: usize,
-) {
-    let mut state = shared
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let upstream = &mut state.groups[group_index].upstreams[upstream_index];
-    upstream.failure_count = 0;
-    upstream.retry_after = None;
-    upstream.error = None;
-}
-
-fn reconcile_shared(shared: &Arc<Shared>, observed: Option<&NetworkState>) {
-    {
-        let mut observed_lock = shared
-            .observed
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *observed_lock = observed.cloned().map(Arc::new);
-    }
-    let groups = shared.groups.groups().to_vec();
-    {
-        let mut state = shared
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for runtime in &mut state.groups {
-            runtime.dirty = true;
-        }
-    }
-    let mut results = Vec::with_capacity(groups.len());
-    for group in &groups {
-        let mut paths = Vec::with_capacity(group.upstreams.len());
-        let mut errors = Vec::with_capacity(group.upstreams.len());
+) -> Result<Vec<Vec<UpstreamBinding>>, Error> {
+    let mut groups = Vec::with_capacity(desired.groups.len());
+    for group in &desired.groups {
+        let mut upstreams = Vec::with_capacity(group.upstreams.len());
         for upstream in &group.upstreams {
-            let interface = upstream.interface.as_ref().and_then(|profile| {
-                shared.environment.resolve_interface(profile, observed)
-            });
-            let result = if upstream.interface.is_some() && interface.is_none()
-            {
-                Ok(RoutePath::Unreachable {
-                    family: IpFamily::of(upstream.address),
-                    reason: format!(
-                        "interface profile {:?} is unavailable",
-                        upstream.interface
+            if let Some(mark) = upstream.mark {
+                return Err(Error::new(
+                    ErrorCode::UnsupportedCapability,
+                    format!(
+                        "DNS upstream {}:{} requires firewall mark {mark}, \
+                         which the embedded mudz server does not support",
+                        upstream.address, upstream.port
                     ),
-                })
-            } else {
-                shared.environment.route_path(
-                    upstream.address,
-                    interface.as_deref(),
-                    upstream.mark,
-                    observed,
-                )
+                    Retryability::Never,
+                ));
+            }
+            let (interface, unresolved_profile) = match &upstream.interface {
+                None => (None, None),
+                Some(profile) => {
+                    match environment.resolve_interface(profile, observed) {
+                        Some(name) => (Some(name), None),
+                        None => (
+                            Some(UNAVAILABLE_INTERFACE.to_owned()),
+                            Some(profile.clone()),
+                        ),
+                    }
+                }
             };
-            match result {
-                Ok(path) => {
-                    paths.push(Some(path));
-                    errors.push(None);
-                }
-                Err(error) => {
-                    paths.push(None);
-                    errors.push(Some(error));
-                }
-            }
-        }
-        results.push((paths, errors));
-    }
-    let mut state = shared
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let State {
-        cache,
-        groups: runtimes,
-        ..
-    } = &mut *state;
-    for (index, (paths, errors)) in results.into_iter().enumerate() {
-        let runtime = &mut runtimes[index];
-        let mut next_paths = runtime
-            .upstreams
-            .iter()
-            .map(|upstream| upstream.path.clone())
-            .collect::<Vec<_>>();
-        let mut changed = false;
-        for (upstream_index, path) in paths.into_iter().enumerate() {
-            if path.is_some() && next_paths[upstream_index] != path {
-                next_paths[upstream_index] = path;
-                changed = true;
-            }
-            if let Some(error) = &errors[upstream_index] {
-                runtime.upstreams[upstream_index].error = Some(error.clone());
+            let address = SocketAddr::new(upstream.address, upstream.port);
+            let nameserver = if interface.is_some() {
+                format!(
+                    "{address}%{}",
+                    interface.as_deref().expect("interface")
+                )
             } else {
-                runtime.upstreams[upstream_index].error = None;
-            }
+                address.to_string()
+            };
+            upstreams.push(UpstreamBinding {
+                interface,
+                unresolved_profile,
+                nameserver,
+            });
         }
-        if changed {
-            runtime.path_generation =
-                runtime.path_generation.wrapping_add(1).max(1);
-            let group_id = &groups[index].id;
-            cache.flush_group(group_id);
-            for upstream in &mut runtime.upstreams {
-                upstream.failure_count = 0;
-                upstream.retry_after = None;
-                upstream.error = None;
-            }
-        }
-        for (upstream, path) in runtime.upstreams.iter_mut().zip(next_paths) {
-            upstream.path = path;
-        }
-        runtime.dirty = false;
+        groups.push(upstreams);
     }
+    Ok(groups)
+}
+
+fn mudz_config(
+    desired: &DnsCacheDesired,
+    bindings: &[Vec<UpstreamBinding>],
+    udp_bind: SocketAddr,
+    tcp_bind: SocketAddr,
+) -> MudzConfig {
+    let default_index = desired
+        .groups
+        .iter()
+        .position(|group| group.id == desired.default_group)
+        .expect("validated DNS default group");
+    let fallback = MudzFallbackConfig::new(
+        bindings[default_index]
+            .iter()
+            .map(|binding| binding.nameserver.clone())
+            .collect(),
+        false,
+    );
+    let mut groups = HashMap::new();
+    for (index, group) in desired.groups.iter().enumerate() {
+        if index == default_index && group.domains.is_empty() {
+            continue;
+        }
+        groups.insert(
+            group.id.clone(),
+            MudzGroupConfig::new(
+                bindings[index]
+                    .iter()
+                    .map(|binding| binding.nameserver.clone())
+                    .collect(),
+                group.domains.clone(),
+                false,
+            ),
+        );
+    }
+    let mut main = MudzMainConfig::default();
+    main.udp_bind = udp_bind.to_string();
+    main.tcp_bind = Some(tcp_bind.to_string());
+    main.max_cache_size = desired.max_entries;
+    main.load_etc_hosts = desired.load_etc_hosts;
+    MudzConfig::new(main, fallback, None, groups)
 }
 
 fn route_path_status(path: &RoutePath) -> RoutePathStatus {
@@ -974,137 +568,68 @@ fn resolver_bind_addresses(address: SocketAddr) -> Vec<IpAddr> {
     }
 }
 
-fn bind_udp(address: SocketAddr) -> Result<UdpSocket, Error> {
-    let socket = Socket::new(
-        Domain::for_address(address),
-        Type::DGRAM,
-        Some(Protocol::UDP),
-    )
-    .map_err(|error| bind_error("UDP", address, &error))?;
-    socket
-        .bind(&SockAddr::from(address))
-        .map_err(|error| bind_error("UDP", address, &error))?;
-    let socket: UdpSocket = socket.into();
-    socket
-        .set_read_timeout(Some(Duration::from_millis(100)))
-        .map_err(|error| {
-            Error::from_io("set DNS UDP listener timeout", &error)
-        })?;
-    Ok(socket)
-}
-
-fn bind_tcp(address: SocketAddr) -> Result<TcpListener, Error> {
-    let socket = Socket::new(
-        Domain::for_address(address),
-        Type::STREAM,
-        Some(Protocol::TCP),
-    )
-    .map_err(|error| bind_error("TCP", address, &error))?;
-    socket
-        .set_reuse_address(true)
-        .map_err(|error| Error::from_io("set DNS TCP reuse address", &error))?;
-    socket
-        .bind(&SockAddr::from(address))
-        .map_err(|error| bind_error("TCP", address, &error))?;
-    socket
-        .listen(TCP_ACCEPT_BACKLOG)
-        .map_err(|error| Error::from_io("listen on DNS TCP socket", &error))?;
-    let listener: TcpListener = socket.into();
-    listener.set_nonblocking(true).map_err(|error| {
-        Error::from_io("set DNS TCP listener nonblocking", &error)
-    })?;
-    Ok(listener)
-}
-
-fn bind_error(
-    protocol: &str,
-    address: SocketAddr,
-    error: &std::io::Error,
+fn interface_error(
+    upstream: &zyri::DnsUpstreamDesired,
+    profile: &str,
 ) -> Error {
-    if error.kind() == ErrorKind::AddrInUse {
-        Error::new(
+    Error::new(
+        ErrorCode::DependencyUnavailable,
+        format!(
+            "DNS upstream {}:{} interface profile {profile:?} is not available",
+            upstream.address, upstream.port
+        ),
+        Retryability::AfterExternalChange,
+    )
+}
+
+fn mudz_error(error: MudzError) -> Error {
+    let (code, retryability) = match error.kind {
+        mudz::ErrorKind::Bug => (ErrorCode::Internal, Retryability::Never),
+        mudz::ErrorKind::InvalidPacket
+        | mudz::ErrorKind::InvalidArgument
+        | mudz::ErrorKind::InvalidConfig => {
+            (ErrorCode::InvalidRequest, Retryability::Never)
+        }
+        mudz::ErrorKind::Rejected => {
+            (ErrorCode::DependencyUnavailable, Retryability::AfterDelay)
+        }
+        mudz::ErrorKind::Timeout => {
+            (ErrorCode::Timeout, Retryability::AfterDelay)
+        }
+        // `mudz::ErrorKind` is `#[non_exhaustive]`.
+        _ => (ErrorCode::Internal, Retryability::Never),
+    };
+    Error::new(
+        code,
+        format!("DNS cache server: {}", error.message),
+        retryability,
+    )
+}
+
+fn start_error(error: MudzError, address: SocketAddr) -> Error {
+    if error.message.contains("already in use") {
+        return Error::new(
             ErrorCode::AlreadyExists,
-            format!("DNS {protocol} listener {address} is already in use"),
+            format!("DNS UDP listener {address} is already in use"),
             Retryability::AfterExternalChange,
         )
         .with_context(
             ErrorContext::default()
                 .with_operation("bind_dns_listener")
                 .with_resource_id(address.to_string()),
-        )
-    } else if error.kind() == ErrorKind::PermissionDenied {
-        Error::new(
+        );
+    }
+    if error.message.contains("Permission denied") {
+        return Error::new(
             ErrorCode::PermissionDenied,
             format!(
-                "permission denied binding DNS {protocol} listener {address}: \
-                 {error}"
+                "permission denied binding DNS UDP listener {address}: {}",
+                error.message
             ),
             Retryability::Never,
-        )
-    } else {
-        Error::from_io(format!("bind DNS {protocol} listener {address}"), error)
+        );
     }
-}
-
-fn record_fatal(shared: &Arc<Shared>, operation: &str, error: &std::io::Error) {
-    let error = Error::from_io(operation, error);
-    *shared
-        .last_error
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
-}
-
-fn interface_error(upstream: &Upstream) -> Error {
-    Error::new(
-        ErrorCode::DependencyUnavailable,
-        format!(
-            "DNS upstream {}:{} interface profile {:?} is not available",
-            upstream.address, upstream.port, upstream.interface
-        ),
-        Retryability::AfterExternalChange,
-    )
-}
-
-fn protocol_error(group: &str) -> Error {
-    Error::new(
-        ErrorCode::Protocol,
-        format!("DNS group {group:?} received a malformed upstream response"),
-        Retryability::AfterDelay,
-    )
-}
-
-fn upstream_rcode_error(group: &str, rcode: u8) -> Error {
-    Error::new(
-        ErrorCode::DependencyUnavailable,
-        format!("DNS group {group:?} upstream returned rcode {rcode}"),
-        Retryability::AfterDelay,
-    )
-}
-
-fn timeout_error(group: &str) -> Error {
-    Error::new(
-        ErrorCode::Timeout,
-        format!("DNS group {group:?} exceeded its query deadline"),
-        Retryability::AfterDelay,
-    )
-}
-
-fn backoff_error(group: &str) -> Error {
-    Error::new(
-        ErrorCode::DependencyUnavailable,
-        format!("DNS group {group:?} upstreams are in failure backoff"),
-        Retryability::AfterDelay,
-    )
-}
-
-fn invalid(message: impl Into<String>) -> Error {
-    Error::new(ErrorCode::InvalidRequest, message, Retryability::Never)
-}
-
-fn unix_time_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_millis() as u64)
+    mudz_error(error)
 }
 
 #[cfg(test)]

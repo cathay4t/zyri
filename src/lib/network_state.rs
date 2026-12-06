@@ -1333,6 +1333,12 @@ fn desired_dns_cache(
     let udp_bind = cache.bind.parse().map_err(|_| {
         invalid(format!("invalid DNS cache bind address {:?}", cache.bind))
     })?;
+    let fallback_upstreams = cache
+        .fallback
+        .nameservers
+        .iter()
+        .map(|server| parse_dns_upstream(server))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut groups = cache
         .groups
         .iter()
@@ -1349,25 +1355,29 @@ fn desired_dns_cache(
             })
         })
         .collect::<Result<Vec<_>, Error>>()?;
-    if groups.is_empty() && !cache.fallback.nameservers.is_empty() {
-        groups.push(DnsGroupDesired {
-            id: "default".to_owned(),
-            domains: Vec::new(),
-            upstreams: cache
-                .fallback
-                .nameservers
-                .iter()
-                .map(|server| parse_dns_upstream(server))
-                .collect::<Result<Vec<_>, _>>()?,
-        });
-    }
-    let Some(default_group) = groups.first().map(|group| group.id.clone())
-    else {
+    if groups.is_empty() && fallback_upstreams.is_empty() {
         return Err(invalid(
             "DNS cache requires at least one group or fallback nameserver",
         ));
-    };
-    let defaults = DnsCacheDesired::default();
+    }
+    if let Some(default) = groups.iter_mut().find(|group| group.id == "default")
+    {
+        for upstream in fallback_upstreams {
+            if !default.upstreams.contains(&upstream) {
+                default.upstreams.push(upstream);
+            }
+        }
+    } else {
+        groups.insert(
+            0,
+            DnsGroupDesired {
+                id: "default".to_owned(),
+                domains: Vec::new(),
+                upstreams: fallback_upstreams,
+            },
+        );
+    }
+    let default_group = "default".to_owned();
     Ok(DnsCacheDesired {
         udp_bind,
         tcp_bind: None,
@@ -1375,7 +1385,7 @@ fn desired_dns_cache(
             .max_cache_size
             .and_then(|value| usize::try_from(value).ok())
             .unwrap_or(crate::DNS_DEFAULT_CACHE_ENTRIES),
-        max_bytes: defaults.max_bytes,
+        load_etc_hosts: cache.load_etc_hosts,
         bind_resolver: true,
         default_group,
         groups,

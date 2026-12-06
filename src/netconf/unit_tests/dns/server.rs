@@ -12,19 +12,14 @@ use std::{
     time::Duration,
 };
 
+use mudz::{DnsClass, DnsPacket, DnsResourceRecord, DnsResponseCode, DnsType};
 use zyri::{
-    DnsCacheDesired, DnsGroupDesired, DnsUpstreamDesired, Error, IpFamily,
-    NetworkState, RoutePathStatus,
+    DnsCacheDesired, DnsGroupDesired, DnsUpstreamDesired, Error, ErrorCode,
+    IpFamily, NetworkState, RoutePathStatus,
 };
 
-use super::{
-    DEFAULT_QUERY_TIMEOUT, DNS_RCODE_SERVFAIL, DnsServer, DnsServerOptions,
-    RoutePath,
-};
-use crate::dns::{
-    codec::{FLAG_QR, FLAG_RA, FLAG_RD, FLAG_TC, parse_query, parse_response},
-    route::DnsEnvironment,
-};
+use super::{DnsServer, DnsServerOptions};
+use crate::dns::route::{DnsEnvironment, RoutePath};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Wire {
@@ -36,7 +31,8 @@ type Handler = Arc<dyn Fn(&[u8], Wire) -> Vec<u8> + Send + Sync>;
 
 struct TestUpstream {
     address: SocketAddr,
-    queries: Arc<AtomicUsize>,
+    udp_queries: Arc<AtomicUsize>,
+    tcp_queries: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     handles: Vec<JoinHandle<()>>,
 }
@@ -66,10 +62,11 @@ impl TestUpstream {
             .expect("set upstream UDP timeout");
         let address = udp.local_addr().expect("upstream address");
         tcp.set_nonblocking(true).expect("nonblocking upstream TCP");
-        let queries = Arc::new(AtomicUsize::new(0));
+        let udp_queries = Arc::new(AtomicUsize::new(0));
+        let tcp_queries = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
 
-        let udp_queries = Arc::clone(&queries);
+        let udp_queries_task = Arc::clone(&udp_queries);
         let udp_stop = Arc::clone(&stop);
         let udp_handler = Arc::clone(&handler);
         let udp_handle = thread::spawn(move || {
@@ -77,7 +74,7 @@ impl TestUpstream {
             while !udp_stop.load(Ordering::Acquire) {
                 match udp.recv_from(&mut buffer) {
                     Ok((length, peer)) => {
-                        udp_queries.fetch_add(1, Ordering::AcqRel);
+                        udp_queries_task.fetch_add(1, Ordering::AcqRel);
                         let response =
                             udp_handler(&buffer[..length], Wire::Udp);
                         if !response.is_empty() {
@@ -95,7 +92,7 @@ impl TestUpstream {
             }
         });
 
-        let tcp_queries = Arc::clone(&queries);
+        let tcp_queries_task = Arc::clone(&tcp_queries);
         let tcp_stop = Arc::clone(&stop);
         let tcp_handler = Arc::clone(&handler);
         let tcp_handle = thread::spawn(move || {
@@ -122,7 +119,7 @@ impl TestUpstream {
                 {
                     continue;
                 }
-                tcp_queries.fetch_add(1, Ordering::AcqRel);
+                tcp_queries_task.fetch_add(1, Ordering::AcqRel);
                 let response = tcp_handler(&packet, Wire::Tcp);
                 if let Ok(length) = u16::try_from(response.len())
                     && stream.write_all(&length.to_be_bytes()).is_ok()
@@ -134,14 +131,16 @@ impl TestUpstream {
 
         Self {
             address,
-            queries,
+            udp_queries,
+            tcp_queries,
             stop,
             handles: vec![udp_handle, tcp_handle],
         }
     }
 
     fn queries(&self) -> usize {
-        self.queries.load(Ordering::Acquire)
+        self.udp_queries.load(Ordering::Acquire)
+            + self.tcp_queries.load(Ordering::Acquire)
     }
 }
 
@@ -238,117 +237,103 @@ fn desired(
     }
 }
 
+fn free_udp_port() -> u16 {
+    UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .expect("bind temporary UDP socket")
+        .local_addr()
+        .expect("temporary UDP address")
+        .port()
+}
+
+fn free_tcp_port() -> u16 {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .expect("bind temporary TCP socket")
+        .local_addr()
+        .expect("temporary TCP address")
+        .port()
+}
+
 fn start_server(
     desired: &DnsCacheDesired,
     environment: Arc<FakeEnvironment>,
-    options: DnsServerOptions,
 ) -> DnsServer {
-    DnsServer::start_with_options(
-        desired,
-        environment,
-        None,
-        DnsServerOptions {
-            udp_bind: Some((Ipv4Addr::LOCALHOST, 0).into()),
-            tcp_bind: Some((Ipv4Addr::LOCALHOST, 0).into()),
-            upstream_timeout: Duration::from_millis(200),
-            query_timeout: DEFAULT_QUERY_TIMEOUT,
-            ..options
-        },
-    )
-    .expect("start DNS server")
+    for _ in 0..16 {
+        let options = DnsServerOptions {
+            udp_bind: Some((Ipv4Addr::LOCALHOST, free_udp_port()).into()),
+            tcp_bind: Some((Ipv4Addr::LOCALHOST, free_tcp_port()).into()),
+        };
+        match DnsServer::start_with_options(
+            desired,
+            Arc::clone(&environment) as Arc<dyn DnsEnvironment>,
+            None,
+            options,
+        ) {
+            Ok(server) => return server,
+            Err(error) if error.code() == ErrorCode::AlreadyExists => continue,
+            Err(error) => panic!("start DNS server: {error}"),
+        }
+    }
+    panic!("could not allocate DNS listener ports");
 }
 
-fn encode_name(name: &str) -> Vec<u8> {
-    let mut encoded = Vec::new();
-    for label in name.split('.').filter(|label| !label.is_empty()) {
-        encoded.push(u8::try_from(label.len()).expect("label"));
-        encoded.extend_from_slice(label.as_bytes());
-    }
-    encoded.push(0);
-    encoded
-}
-
-fn query(name: &str, id: u16, edns: bool) -> Vec<u8> {
-    let mut packet = Vec::new();
-    packet.extend_from_slice(&id.to_be_bytes());
-    packet.extend_from_slice(&FLAG_RD.to_be_bytes());
-    packet.extend_from_slice(&1_u16.to_be_bytes());
-    packet.extend_from_slice(&0_u16.to_be_bytes());
-    packet.extend_from_slice(&0_u16.to_be_bytes());
-    packet.extend_from_slice(&u16::from(edns).to_be_bytes());
-    packet.extend_from_slice(&encode_name(name));
-    packet.extend_from_slice(&1_u16.to_be_bytes());
-    packet.extend_from_slice(&1_u16.to_be_bytes());
-    if edns {
-        packet.push(0);
-        packet.extend_from_slice(&41_u16.to_be_bytes());
-        packet.extend_from_slice(&512_u16.to_be_bytes());
-        packet.extend_from_slice(&0_u32.to_be_bytes());
-        packet.extend_from_slice(&0_u16.to_be_bytes());
-    }
-    packet
+fn query(name: &str, id: u16) -> Vec<u8> {
+    let mut packet =
+        DnsPacket::new_query(name, DnsType::A).expect("build DNS query");
+    packet.header.id = id;
+    packet.to_bytes()
 }
 
 fn answer_response(query: &[u8], ttl: u32, answers: u16) -> Vec<u8> {
-    let parsed = parse_query(query).expect("query");
-    let mut response = Vec::new();
-    response.extend_from_slice(&parsed.id.to_be_bytes());
-    response.extend_from_slice(&(FLAG_QR | FLAG_RD | FLAG_RA).to_be_bytes());
-    response.extend_from_slice(&1_u16.to_be_bytes());
-    response.extend_from_slice(&answers.to_be_bytes());
-    response.extend_from_slice(&0_u16.to_be_bytes());
-    response.extend_from_slice(&0_u16.to_be_bytes());
-    response.extend_from_slice(&query[12..parsed.question_end]);
+    let query = DnsPacket::parse(query).expect("parse query");
+    let question = query.first_question().expect("question").clone();
+    let mut response = DnsPacket::new_reply(
+        query.header.id,
+        DnsResponseCode::NoError,
+        question.domain.clone(),
+        question.kind,
+        question.class,
+        query.header.rd,
+    );
+    response.header.ancount = answers;
     for index in 0..answers {
-        response.extend_from_slice(&[0xc0, 0x0c]);
-        response.extend_from_slice(&1_u16.to_be_bytes());
-        response.extend_from_slice(&1_u16.to_be_bytes());
-        response.extend_from_slice(&ttl.to_be_bytes());
-        response.extend_from_slice(&4_u16.to_be_bytes());
-        response.extend_from_slice(&[
-            192,
-            0,
-            2,
-            u8::try_from(index % 250).expect("octet"),
-        ]);
+        response.answers.push(DnsResourceRecord::new(
+            question.domain.clone(),
+            DnsType::A,
+            DnsClass::IN,
+            ttl,
+            vec![192, 0, 2, u8::try_from(index % 250).expect("octet")],
+        ));
     }
-    response
+    response.to_bytes()
 }
 
-fn negative_response(query: &[u8], soa_minimum: u32) -> Vec<u8> {
-    let parsed = parse_query(query).expect("query");
-    let mut response = Vec::new();
-    response.extend_from_slice(&parsed.id.to_be_bytes());
-    response
-        .extend_from_slice(&(FLAG_QR | FLAG_RD | FLAG_RA | 3).to_be_bytes());
-    response.extend_from_slice(&1_u16.to_be_bytes());
-    response.extend_from_slice(&0_u16.to_be_bytes());
-    response.extend_from_slice(&1_u16.to_be_bytes());
-    response.extend_from_slice(&0_u16.to_be_bytes());
-    response.extend_from_slice(&query[12..parsed.question_end]);
-    // SOA owner, type, class, TTL, RDLENGTH
-    response.extend_from_slice(&[0xc0, 0x0c]);
-    response.extend_from_slice(&6_u16.to_be_bytes());
-    response.extend_from_slice(&1_u16.to_be_bytes());
-    response.extend_from_slice(&300_u32.to_be_bytes());
-    response.extend_from_slice(&22_u16.to_be_bytes());
-    response.push(0);
-    response.push(0);
-    response.extend_from_slice(&1_u32.to_be_bytes());
-    response.extend_from_slice(&3600_u32.to_be_bytes());
-    response.extend_from_slice(&600_u32.to_be_bytes());
-    response.extend_from_slice(&86_400_u32.to_be_bytes());
-    response.extend_from_slice(&soa_minimum.to_be_bytes());
-    response
+fn negative_response(query: &[u8]) -> Vec<u8> {
+    let query = DnsPacket::parse(query).expect("parse query");
+    let question = query.first_question().expect("question").clone();
+    DnsPacket::new_reply(
+        query.header.id,
+        DnsResponseCode::NxDomain,
+        question.domain.clone(),
+        question.kind,
+        question.class,
+        query.header.rd,
+    )
+    .to_bytes()
 }
 
 fn truncated_response(query: &[u8]) -> Vec<u8> {
-    let parsed = parse_query(query).expect("query");
-    let mut response = query[..parsed.question_end].to_vec();
-    response[2..4].copy_from_slice(
-        &(FLAG_QR | FLAG_RD | FLAG_RA | FLAG_TC).to_be_bytes(),
+    let query = DnsPacket::parse(query).expect("parse query");
+    let question = query.first_question().expect("question").clone();
+    let mut response = DnsPacket::new_reply(
+        query.header.id,
+        DnsResponseCode::NoError,
+        question.domain.clone(),
+        question.kind,
+        question.class,
+        query.header.rd,
     );
-    response
+    response.header.tc = true;
+    response.to_bytes()
 }
 
 fn udp_query(address: SocketAddr, packet: &[u8]) -> Vec<u8> {
@@ -384,19 +369,26 @@ fn tcp_query(address: SocketAddr, packet: &[u8]) -> Vec<u8> {
     response
 }
 
+fn rcode(response: &[u8]) -> DnsResponseCode {
+    DnsPacket::parse(response)
+        .expect("parse response")
+        .header
+        .rcode
+}
+
 fn answer_handler(ttl: u32) -> Handler {
     Arc::new(move |query: &[u8], _wire: Wire| answer_response(query, ttl, 1))
 }
 
 #[test]
-fn cache_hits_group_matching_and_only_changed_group_flushes() {
+fn cache_hits_group_matching_and_network_change_keep_cached_replies() {
     let default = TestUpstream::start(answer_handler(300));
     let corp = TestUpstream::start_on(
         Ipv4Addr::new(127, 0, 0, 2),
         answer_handler(300),
     );
     let environment = Arc::new(FakeEnvironment::new());
-    let server = start_server(
+    let mut server = start_server(
         &desired(
             "default",
             vec![
@@ -406,40 +398,37 @@ fn cache_hits_group_matching_and_only_changed_group_flushes() {
             64,
         ),
         Arc::clone(&environment),
-        DnsServerOptions {
-            udp_workers: 2,
-            max_tcp_connections: 8,
-            ..DnsServerOptions::default()
-        },
     );
     let (udp, _tcp) = server.bound_addresses();
 
-    let first = udp_query(udp, &query("host.example.test", 1, false));
-    assert_eq!(parse_response(&first).expect("response").rcode, 0);
+    let first = udp_query(udp, &query("host.example.test", 1));
+    assert_eq!(rcode(&first), DnsResponseCode::NoError);
     assert_eq!(corp.queries(), 1);
     assert_eq!(default.queries(), 0);
 
-    let _ = udp_query(udp, &query("host.example.test", 2, false));
+    let _ = udp_query(udp, &query("host.example.test", 2));
     assert_eq!(corp.queries(), 1, "cache hit must not reach upstream");
-    let _ = udp_query(udp, &query("other.test", 3, false));
+    let _ = udp_query(udp, &query("other.test", 3));
     assert_eq!(default.queries(), 1);
-    let _ = udp_query(udp, &query("host.example.test.evil", 4, false));
+    let _ = udp_query(udp, &query("host.example.test.evil", 4));
     assert_eq!(default.queries(), 2, "suffix must be label-aligned");
 
-    // Unchanged paths do not flush.
     server.reconcile(None);
-    let _ = udp_query(udp, &query("host.example.test", 5, false));
-    assert_eq!(corp.queries(), 1);
+    let _ = udp_query(udp, &query("host.example.test", 5));
+    assert_eq!(corp.queries(), 1, "unchanged paths keep the cache");
 
-    // A changed corp path flushes only corp.
     environment.set_path(
         corp.address.ip(),
         unicast_path(Some(Ipv4Addr::new(192, 0, 2, 1))),
     );
     server.reconcile(None);
-    let _ = udp_query(udp, &query("host.example.test", 6, false));
-    assert_eq!(corp.queries(), 2);
-    let _ = udp_query(udp, &query("other.test", 7, false));
+    let _ = udp_query(udp, &query("host.example.test", 6));
+    assert_eq!(
+        corp.queries(),
+        1,
+        "a network change must keep cached replies"
+    );
+    let _ = udp_query(udp, &query("other.test", 7));
     assert_eq!(default.queries(), 2, "default cache must survive");
 
     let status = server.status();
@@ -447,37 +436,38 @@ fn cache_hits_group_matching_and_only_changed_group_flushes() {
     assert_eq!(status.groups.len(), 2);
     assert!(status.groups[1].path_generation >= 3);
     assert!(!status.groups[1].dirty);
-    assert!(status.hits >= 2);
+    assert!(status.groups[1].upstreams[0].path.is_some());
 }
 
 #[test]
-fn negative_and_ttl_zero_caching() {
+fn negative_and_zero_ttl_responses_are_cached_by_mudz() {
     let negative =
         TestUpstream::start(Arc::new(|query: &[u8], _wire: Wire| {
-            negative_response(query, 60)
+            negative_response(query)
         }));
-    let environment = Arc::new(FakeEnvironment::new());
     let server = start_server(
         &desired("default", vec![group("default", &[], negative.address)], 64),
-        environment,
-        DnsServerOptions::default(),
+        Arc::new(FakeEnvironment::new()),
     );
     let (udp, _tcp) = server.bound_addresses();
-    let first = udp_query(udp, &query("missing.test", 1, false));
-    assert_eq!(parse_response(&first).expect("response").rcode, 3);
-    let _ = udp_query(udp, &query("missing.test", 2, false));
+    let first = udp_query(udp, &query("missing.test", 1));
+    assert_eq!(rcode(&first), DnsResponseCode::NxDomain);
+    let _ = udp_query(udp, &query("missing.test", 2));
     assert_eq!(negative.queries(), 1, "negative response was not cached");
 
     let zero = TestUpstream::start(answer_handler(0));
     let server = start_server(
         &desired("default", vec![group("default", &[], zero.address)], 64),
         Arc::new(FakeEnvironment::new()),
-        DnsServerOptions::default(),
     );
     let (udp, _tcp) = server.bound_addresses();
-    let _ = udp_query(udp, &query("zero.test", 1, false));
-    let _ = udp_query(udp, &query("zero.test", 2, false));
-    assert_eq!(zero.queries(), 2, "TTL zero must not be cached");
+    let _ = udp_query(udp, &query("zero.test", 1));
+    let _ = udp_query(udp, &query("zero.test", 2));
+    assert_eq!(
+        zero.queries(),
+        1,
+        "mudz clamps zero TTLs to its minimum cache lifetime"
+    );
 }
 
 #[test]
@@ -492,19 +482,17 @@ fn truncated_udp_uses_tcp_and_respects_client_payload_size() {
     let server = start_server(
         &desired("default", vec![group("default", &[], upstream.address)], 64),
         Arc::new(FakeEnvironment::new()),
-        DnsServerOptions::default(),
     );
     let (udp, tcp) = server.bound_addresses();
 
-    let response = tcp_query(tcp, &query("large.test", 1, true));
-    let parsed = parse_response(&response).expect("TCP response");
-    assert!(!parsed.truncated);
-    assert_eq!(parsed.records.len(), 40);
+    let response = tcp_query(tcp, &query("large.test", 1));
+    let parsed = DnsPacket::parse(&response).expect("TCP response");
+    assert!(!parsed.header.tc);
+    assert_eq!(parsed.answers.len(), 40);
 
-    let response = udp_query(udp, &query("large.test", 2, true));
-    let parsed = parse_response(&response).expect("UDP response");
-    assert!(parsed.truncated);
-    assert!(parsed.flags & FLAG_TC != 0);
+    let response = udp_query(udp, &query("large.test", 2));
+    let parsed = DnsPacket::parse(&response).expect("UDP response");
+    assert!(parsed.header.tc, "UDP reply must be truncated");
 }
 
 #[test]
@@ -513,7 +501,6 @@ fn malformed_packets_do_not_terminate_the_server() {
     let server = start_server(
         &desired("default", vec![group("default", &[], upstream.address)], 64),
         Arc::new(FakeEnvironment::new()),
-        DnsServerOptions::default(),
     );
     let (udp, _tcp) = server.bound_addresses();
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("client");
@@ -521,8 +508,8 @@ fn malformed_packets_do_not_terminate_the_server() {
     socket
         .send_to(&[0xc0, 0x0c, 0, 0], udp)
         .expect("second malformed send");
-    let response = udp_query(udp, &query("example.test", 1, false));
-    assert_eq!(parse_response(&response).expect("response").rcode, 0);
+    let response = udp_query(udp, &query("example.test", 1));
+    assert_eq!(rcode(&response), DnsResponseCode::NoError);
 }
 
 #[test]
@@ -531,11 +518,10 @@ fn disabled_cache_forwards_every_query() {
     let server = start_server(
         &desired("default", vec![group("default", &[], upstream.address)], 0),
         Arc::new(FakeEnvironment::new()),
-        DnsServerOptions::default(),
     );
     let (udp, _tcp) = server.bound_addresses();
-    let _ = udp_query(udp, &query("example.test", 1, false));
-    let _ = udp_query(udp, &query("example.test", 2, false));
+    let _ = udp_query(udp, &query("example.test", 1));
+    let _ = udp_query(udp, &query("example.test", 2));
     assert_eq!(upstream.queries(), 2);
     assert_eq!(server.status().max_entries, 0);
 }
@@ -546,105 +532,20 @@ fn bind_conflict_returns_actionable_error() {
     let server = start_server(
         &desired("default", vec![group("default", &[], upstream.address)], 64),
         Arc::new(FakeEnvironment::new()),
-        DnsServerOptions::default(),
     );
-    let (udp, _tcp) = server.bound_addresses();
+    let (udp, tcp) = server.bound_addresses();
     let error = DnsServer::start_with_options(
         &desired("default", vec![group("default", &[], upstream.address)], 64),
-        Arc::new(FakeEnvironment::new()),
+        Arc::new(FakeEnvironment::new()) as Arc<dyn DnsEnvironment>,
         None,
         DnsServerOptions {
             udp_bind: Some(udp),
-            tcp_bind: Some((Ipv4Addr::LOCALHOST, 0).into()),
-            ..DnsServerOptions::default()
+            tcp_bind: Some(tcp),
         },
     )
     .expect_err("bind conflict");
-    assert_eq!(error.code(), zyri::ErrorCode::AlreadyExists);
+    assert_eq!(error.code(), ErrorCode::AlreadyExists);
     assert!(error.message().contains(&udp.to_string()));
-}
-
-#[test]
-fn upstream_failure_backoff_recovers_after_expiry() {
-    let respond = Arc::new(AtomicBool::new(false));
-    let handler_respond = Arc::clone(&respond);
-    let upstream = TestUpstream::start(Arc::new(move |query, _wire| {
-        if handler_respond.load(Ordering::Acquire) {
-            answer_response(query, 300, 1)
-        } else {
-            Vec::new()
-        }
-    }));
-    let server = start_server(
-        &desired("default", vec![group("default", &[], upstream.address)], 64),
-        Arc::new(FakeEnvironment::new()),
-        DnsServerOptions {
-            upstream_timeout: Duration::from_millis(50),
-            ..DnsServerOptions::default()
-        },
-    );
-    let (udp, _tcp) = server.bound_addresses();
-    let response = udp_query(udp, &query("example.test", 1, false));
-    assert_eq!(
-        parse_response(&response).expect("response").rcode,
-        DNS_RCODE_SERVFAIL
-    );
-    let status = server.status();
-    assert_eq!(status.upstream_failures, 1);
-    assert_eq!(status.groups[0].upstreams[0].failure_count, 1);
-
-    respond.store(true, Ordering::Release);
-    thread::sleep(Duration::from_millis(1_100));
-    let response = udp_query(udp, &query("example.test", 2, false));
-    assert_eq!(parse_response(&response).expect("response").rcode, 0);
-    assert_eq!(server.status().groups[0].upstreams[0].failure_count, 0);
-}
-
-#[test]
-fn in_flight_response_spanning_generation_change_is_not_cached() {
-    let arrived = Arc::new(std::sync::Barrier::new(2));
-    let release = Arc::new(std::sync::Barrier::new(2));
-    let arrived_handler = Arc::clone(&arrived);
-    let release_handler = Arc::clone(&release);
-    let calls = Arc::new(AtomicUsize::new(0));
-    let calls_handler = Arc::clone(&calls);
-    let upstream = TestUpstream::start(Arc::new(move |query, _wire| {
-        if calls_handler.fetch_add(1, Ordering::AcqRel) == 0 {
-            arrived_handler.wait();
-            release_handler.wait();
-        }
-        answer_response(query, 300, 1)
-    }));
-    let environment = Arc::new(FakeEnvironment::new());
-    let server = Arc::new(start_server(
-        &desired("default", vec![group("default", &[], upstream.address)], 64),
-        Arc::clone(&environment),
-        DnsServerOptions {
-            upstream_timeout: Duration::from_secs(2),
-            ..DnsServerOptions::default()
-        },
-    ));
-    let (udp, _tcp) = server.bound_addresses();
-    let packet = query("race.test", 1, false);
-    let handle = thread::spawn(move || udp_query(udp, &packet));
-    arrived.wait();
-    environment.set_path(
-        upstream.address.ip(),
-        unicast_path(Some(Ipv4Addr::new(192, 0, 2, 1))),
-    );
-    server.reconcile(None);
-    release.wait();
-    let response = handle.join().expect("query thread");
-    assert_eq!(parse_response(&response).expect("response").rcode, 0);
-    assert_eq!(upstream.queries(), 1);
-
-    let response = udp_query(udp, &query("race.test", 2, false));
-    assert_eq!(parse_response(&response).expect("response").rcode, 0);
-    assert_eq!(
-        upstream.queries(),
-        2,
-        "in-flight old-generation response must not be cached"
-    );
 }
 
 #[test]
@@ -654,10 +555,9 @@ fn status_exposes_route_paths_and_interface_failures() {
     *environment.interface.lock().expect("interface") = None;
     let mut group = group("default", &[], upstream.address);
     group.upstreams[0].interface = Some("wan".to_owned());
-    let server = start_server(
+    let mut server = start_server(
         &desired("default", vec![group], 64),
         Arc::clone(&environment),
-        DnsServerOptions::default(),
     );
     let status = server.status();
     let path = status.groups[0].upstreams[0]
@@ -665,6 +565,7 @@ fn status_exposes_route_paths_and_interface_failures() {
         .as_ref()
         .expect("path status");
     assert!(matches!(path, RoutePathStatus::Unreachable { .. }));
+    assert!(status.groups[0].upstreams[0].error.is_some());
     assert!(!status.groups[0].dirty);
 
     *environment.interface.lock().expect("interface") = Some("eth0".to_owned());
@@ -674,4 +575,37 @@ fn status_exposes_route_paths_and_interface_failures() {
         status.groups[0].upstreams[0].path,
         Some(RoutePathStatus::Unicast { .. })
     ));
+    assert!(status.groups[0].upstreams[0].error.is_none());
+}
+
+#[test]
+fn shutdown_releases_listeners() {
+    let upstream = TestUpstream::start(answer_handler(300));
+    let server = start_server(
+        &desired("default", vec![group("default", &[], upstream.address)], 64),
+        Arc::new(FakeEnvironment::new()),
+    );
+    let (udp, tcp) = server.bound_addresses();
+    let _ = udp_query(udp, &query("example.test", 1));
+    server.shutdown();
+
+    let udp_free = UdpSocket::bind(udp).is_ok();
+    let tcp_free = TcpListener::bind(tcp).is_ok();
+    assert!(udp_free, "UDP listener {udp} still bound after shutdown");
+    assert!(tcp_free, "TCP listener {tcp} still bound after shutdown");
+}
+
+#[test]
+fn upstream_mark_is_rejected() {
+    let upstream = TestUpstream::start(answer_handler(300));
+    let mut group = group("default", &[], upstream.address);
+    group.upstreams[0].mark = Some(42);
+    let error = DnsServer::start_with_options(
+        &desired("default", vec![group], 64),
+        Arc::new(FakeEnvironment::new()) as Arc<dyn DnsEnvironment>,
+        None,
+        DnsServerOptions::default(),
+    )
+    .expect_err("unsupported mark");
+    assert_eq!(error.code(), ErrorCode::UnsupportedCapability);
 }

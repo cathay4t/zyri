@@ -1,19 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #![forbid(unsafe_code)]
-//! DNS cache and resolver-file ownership.
+//! DNS resolver-file ownership and the embedded `mudz` cache server.
 //!
-//! Resolver-file replacement and the embedded UDP/TCP cache are independent
-//! capabilities. Neither adds TLS, HTTP, or certificate dependencies.
+//! Resolver-file replacement and the UDP/TCP cache are independent
+//! capabilities. The cache server itself is provided by the `mudz` crate;
+//! this module converts the desired-state policy into `mudz::MudzConfig`
+//! and reports route-path status.
 
-mod cache;
-mod codec;
 mod contract;
-mod group;
 mod resolver;
 mod route;
 mod server;
-mod upstream;
 
 pub use contract::MODEL_CONTRACT_VERSION;
 pub use resolver::{RESOLVER_MARKER, ResolverFile, ResolverSnapshot};

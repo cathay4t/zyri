@@ -476,8 +476,6 @@ impl ConfigurationService {
             .and_then(|desired| desired.cache().ok().flatten());
         let configured_max =
             configured.as_ref().map_or(0, |cache| cache.max_entries);
-        let configured_bytes =
-            configured.as_ref().map_or(0, |cache| cache.max_bytes);
         let dns = self
             .dns
             .lock()
@@ -487,7 +485,6 @@ impl ConfigurationService {
         } else {
             DnsCacheStatus {
                 max_entries: configured_max,
-                max_bytes: configured_bytes,
                 error: dns.error.clone(),
                 ..DnsCacheStatus::default()
             }
@@ -630,11 +627,11 @@ impl ConfigurationService {
 
     /// Reconciles DNS group paths against a new observed snapshot.
     pub(crate) fn reconcile_dns(&self, snapshot: &NetworkState) {
-        let dns = self
+        let mut dns = self
             .dns
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(server) = &dns.server {
+        if let Some(server) = dns.server.as_mut() {
             server.reconcile(Some(snapshot));
         }
     }
