@@ -18,7 +18,7 @@ use crate::{
     LinkSelector, NetworkRoute, NetworkState, Retryability, StaticRoute,
     engine::{
         leases::ResourceLeaseManager,
-        planner::{NetworkOperation, plan_apply},
+        planner::{NetworkOperation, plan_apply, verify_plan_details},
     },
     tests::support::{interface, live_interface, running_state, state},
 };
@@ -83,6 +83,7 @@ struct FakeAdapter {
     operations: Mutex<Vec<NetworkOperation>>,
     count: AtomicUsize,
     ignore_operations: AtomicBool,
+    apply_after_attempt: Mutex<Option<usize>>,
     on_execute: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
@@ -96,6 +97,7 @@ impl FakeAdapter {
             operations: Mutex::new(Vec::new()),
             count: AtomicUsize::new(0),
             ignore_operations: AtomicBool::new(false),
+            apply_after_attempt: Mutex::new(None),
             on_execute: Mutex::new(None),
         }
     }
@@ -146,7 +148,13 @@ impl TransactionAdapter for FakeAdapter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(operation.clone());
-        if !self.ignore_operations.load(Ordering::Acquire) {
+        let apply_after = *self
+            .apply_after_attempt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.ignore_operations.load(Ordering::Acquire)
+            && apply_after.is_none_or(|after| index > after)
+        {
             apply_operation(
                 &mut self
                     .snapshot
@@ -561,4 +569,50 @@ fn rollback_failure_is_not_reported_as_success() {
     let error = execute_plan(&plan, &adapter, &leases, &hooks(), || Ok(()))
         .expect_err("rollback failure must remain a failure");
     assert_eq!(error.code(), ErrorCode::StateCorrupt);
+}
+
+#[test]
+fn verification_reports_every_failed_expectation() {
+    let initial = initial_snapshot();
+    let adapter = FakeAdapter::new(initial.clone());
+    adapter.ignore_operations.store(true, Ordering::Release);
+    let plan = plan_apply(&desired(&[1]), None, &initial).expect("plan");
+    let failures = verify_plan_details(&plan, &initial);
+    assert!(failures.len() > 1, "test plan must have several failures");
+    let leases = ResourceLeaseManager::new();
+
+    let error = execute_plan(&plan, &adapter, &leases, &hooks(), || Ok(()))
+        .expect_err("verification must fail");
+    assert_eq!(error.code(), ErrorCode::Conflict);
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("{} expectation(s)", failures.len())),
+        "verification error must include every failed expectation: {error}"
+    );
+}
+
+#[test]
+fn unsatisfied_operations_are_repaired_once_at_five_seconds() {
+    let initial = initial_snapshot();
+    let adapter = FakeAdapter::new(initial.clone());
+    let plan = plan_apply(&desired(&[1]), None, &initial).expect("plan");
+    let original_operations = plan.resources[0].operations.len();
+    *adapter
+        .apply_after_attempt
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some(original_operations);
+    let leases = ResourceLeaseManager::new();
+    let hooks = SimpleHooks::new(Instant::now() + Duration::from_secs(7));
+    let started = Instant::now();
+
+    execute_plan(&plan, &adapter, &leases, &hooks, || Ok(()))
+        .expect("verification repair must converge");
+    assert!(
+        started.elapsed() >= Duration::from_secs(5),
+        "delta repair must wait for the five-second checkpoint"
+    );
+    assert!(adapter.operations().len() > original_operations);
+    assert!(!leases.is_leased(plan.resources[0].lease));
 }

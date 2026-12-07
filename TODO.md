@@ -22,8 +22,6 @@
 - [ ] Add monitor supervision and finite per-interface activation checks at
   1, 2, 4, 8, 16, 32, and 64 seconds.
 - [ ] Add one-shot apply reply routing and remove public job/cancel APIs.
-- [ ] Add explicit verification expectations, delta repair, and rollback on
-  every failure.
 - [ ] Move DHCPv6/RA, Wi-Fi, MACsec, and IPsec work to supervised workers
   with generation-fenced result events.
 - [ ] Add deterministic event-injection tests for ordering, backpressure,

@@ -1630,32 +1630,72 @@ fn invalid(message: impl Into<String>) -> Error {
     Error::new(ErrorCode::InvalidRequest, message, Retryability::Never)
 }
 
+/// One post-apply expectation that did not match the observed state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerificationFailure {
+    pub lease: ResourceLeaseKey,
+    pub profile: Option<String>,
+    pub expectation: NetworkExpectation,
+}
+
+/// Returns every post-apply expectation that does not match `observed`.
+#[must_use]
+pub fn verify_plan_details(
+    plan: &Plan,
+    observed: &NetworkState,
+) -> Vec<VerificationFailure> {
+    plan.resources
+        .iter()
+        .flat_map(|resource| {
+            resource
+                .expectations
+                .iter()
+                .filter(|expectation| {
+                    !expectation_matches(expectation, observed)
+                })
+                .map(|expectation| VerificationFailure {
+                    lease: resource.lease,
+                    profile: resource.profile.clone(),
+                    expectation: expectation.clone(),
+                })
+        })
+        .collect()
+}
+
+/// Builds one typed error containing every failed verification expectation.
+pub(crate) fn verification_error(failures: &[VerificationFailure]) -> Error {
+    let first = failures
+        .first()
+        .expect("verification failures are non-empty");
+    let summary = failures
+        .iter()
+        .map(|failure| format!("{}: {:?}", failure.lease, failure.expectation))
+        .collect::<Vec<_>>()
+        .join("; ");
+    Error::new(
+        ErrorCode::Conflict,
+        format!(
+            "post-apply verification failed for {} expectation(s): {summary}",
+            failures.len()
+        ),
+        Retryability::AfterExternalChange,
+    )
+    .with_context(
+        ErrorContext::default()
+            .with_operation("verify")
+            .with_profile(first.profile.as_deref().unwrap_or("namespace"))
+            .with_resource_id(first.lease.to_string()),
+    )
+}
+
 /// Verifies every expectation against one post-apply observed snapshot.
 pub fn verify_plan(plan: &Plan, observed: &NetworkState) -> Result<(), Error> {
-    for resource in &plan.resources {
-        for expectation in &resource.expectations {
-            if !expectation_matches(expectation, observed) {
-                return Err(Error::new(
-                    ErrorCode::Conflict,
-                    format!(
-                        "post-apply verification failed for {}: \
-                         {expectation:?}",
-                        resource.lease,
-                    ),
-                    Retryability::AfterExternalChange,
-                )
-                .with_context(
-                    ErrorContext::default()
-                        .with_operation("verify")
-                        .with_profile(
-                            resource.profile.as_deref().unwrap_or("namespace"),
-                        )
-                        .with_resource_id(resource.lease.to_string()),
-                ));
-            }
-        }
+    let failures = verify_plan_details(plan, observed);
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(verification_error(&failures))
     }
-    Ok(())
 }
 
 fn expectation_matches(

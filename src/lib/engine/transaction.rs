@@ -10,12 +10,16 @@ use crate::{
     engine::{
         leases::ResourceLeaseManager,
         planner::{
-            NetworkOperation, Plan, operation_is_satisfied, verify_plan,
+            NetworkOperation, Plan, operation_is_satisfied, verification_error,
+            verify_plan_details,
         },
     },
 };
 
 const ROLLBACK_TIMEOUT: Duration = Duration::from_secs(5);
+const VERIFICATION_INTERVAL: Duration = Duration::from_secs(1);
+const VERIFICATION_REPAIR_DELAY: Duration = Duration::from_secs(5);
+const VERIFICATION_SLEEP_SLICE: Duration = Duration::from_millis(100);
 static NEXT_TRANSACTION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Kernel adapter used by the transaction executor.
@@ -247,21 +251,9 @@ where
         if let Err(error) = hooks.stage("verify") {
             return rollback_after_error(adapter, hooks, &mut applied, error);
         }
-        if let Err(error) = check_active(hooks, "verify") {
-            return rollback_after_error(adapter, hooks, &mut applied, error);
-        }
-        let observed = match adapter.observe(hooks.deadline()) {
-            Ok(observed) => observed,
-            Err(error) => {
-                return rollback_after_error(
-                    adapter,
-                    hooks,
-                    &mut applied,
-                    error,
-                );
-            }
-        };
-        if let Err(error) = verify_plan(plan, &observed) {
+        if let Err(error) =
+            verify_until_satisfied(plan, adapter, hooks, &mut applied)
+        {
             return rollback_after_error(adapter, hooks, &mut applied, error);
         }
     }
@@ -281,6 +273,91 @@ where
         operation_count,
         resource_count: plan.resources.len(),
     })
+}
+
+fn verify_until_satisfied<A, H>(
+    plan: &Plan,
+    adapter: &A,
+    hooks: &H,
+    applied: &mut Vec<NetworkOperation>,
+) -> Result<(), Error>
+where
+    A: TransactionAdapter + ?Sized,
+    H: TransactionHooks + ?Sized,
+{
+    let started = Instant::now();
+    let mut next_repair = Some(started + VERIFICATION_REPAIR_DELAY);
+    let mut next_check = started;
+    let mut last_failure = None;
+
+    loop {
+        if hooks.is_cancelled() {
+            return Err(Error::new(
+                ErrorCode::Cancelled,
+                "transaction verification was cancelled",
+                Retryability::Never,
+            )
+            .with_context(ErrorContext::default().with_operation("verify")));
+        }
+        let now = Instant::now();
+        if now >= hooks.deadline() {
+            return Err(last_failure.unwrap_or_else(|| {
+                Error::new(
+                    ErrorCode::Timeout,
+                    "transaction verification deadline elapsed",
+                    Retryability::AfterDelay,
+                )
+                .with_context(ErrorContext::default().with_operation("verify"))
+            }));
+        }
+
+        if now >= next_check {
+            let observed = adapter.observe(hooks.deadline())?;
+            let failures = verify_plan_details(plan, &observed);
+            if failures.is_empty() {
+                return Ok(());
+            }
+            last_failure = Some(verification_error(&failures));
+
+            if next_repair.is_some_and(|deadline| now >= deadline) {
+                for resource in &plan.resources {
+                    for planned in &resource.operations {
+                        if operation_is_satisfied(&planned.operation, &observed)
+                        {
+                            continue;
+                        }
+                        adapter
+                            .execute(&planned.operation, hooks.deadline())?;
+                        if !applied
+                            .iter()
+                            .any(|inverse| inverse == &planned.inverse)
+                        {
+                            applied.push(planned.inverse.clone());
+                        }
+                    }
+                }
+                next_repair = None;
+                next_check = Instant::now();
+                continue;
+            }
+            next_check = now + VERIFICATION_INTERVAL;
+        }
+
+        let now = Instant::now();
+        let until_check = next_check.saturating_duration_since(now);
+        let until_repair = next_repair.map_or(Duration::MAX, |deadline| {
+            deadline.saturating_duration_since(now)
+        });
+        let until_deadline = hooks.deadline().saturating_duration_since(now);
+        let wait = until_check
+            .min(until_repair)
+            .min(until_deadline)
+            .min(VERIFICATION_SLEEP_SLICE);
+        if wait.is_zero() {
+            continue;
+        }
+        std::thread::sleep(wait);
+    }
 }
 
 fn check_active<H: TransactionHooks + ?Sized>(
