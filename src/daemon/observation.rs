@@ -14,21 +14,28 @@ pub(crate) struct ObservationService {
 
 impl ObservationService {
     #[cfg(test)]
-    pub(crate) fn start() -> Result<Self, Error> {
-        Self::start_with_change(ChangeNotify::default())
+    pub(crate) async fn start() -> Result<Self, Error> {
+        Self::start_with_change(ChangeNotify::default()).await
     }
 
-    pub(crate) fn start_with_change(
+    pub(crate) async fn start_with_change(
         change: ChangeNotify,
     ) -> Result<Self, Error> {
         Ok(Self {
-            inner: Arc::new(zyri_netconf::linux::ObserverHandle::start(
-                zyri_netconf::linux::ObserverConfig {
-                    change,
-                    ..zyri_netconf::linux::ObserverConfig::default()
-                },
-            )?),
+            inner: Arc::new(
+                zyri_netconf::linux::ObserverHandle::start(
+                    zyri_netconf::linux::ObserverConfig {
+                        change,
+                        ..zyri_netconf::linux::ObserverConfig::default()
+                    },
+                )
+                .await?,
+            ),
         })
+    }
+
+    pub(crate) async fn shutdown(&self, timeout: Duration) {
+        self.inner.shutdown(timeout).await;
     }
 
     /// Updates the link selectors used by the reconciliation snapshot.

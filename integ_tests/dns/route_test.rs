@@ -5,7 +5,7 @@ use std::{
 };
 
 use rstest::rstest;
-use zyri_integ_tests::support::{NetworkNamespace, netns};
+use zyri_integ_tests::support::{NetworkNamespace, TestRuntime, netns};
 use zyri_netconf::{
     dns::RoutePath,
     linux::{ObserverConfig, ObserverHandle, lookup_route_path},
@@ -44,8 +44,10 @@ fn live_dns_route_fingerprint_changes(netns: NetworkNamespace) {
         ]);
         ip(&["rule", "add", "priority", "2000", "table", "100"]);
 
-        let observer =
-            ObserverHandle::start(ObserverConfig::default()).expect("observer");
+        let runtime = TestRuntime::new();
+        let observer = runtime
+            .run(ObserverHandle::start(ObserverConfig::default()))
+            .expect("observer");
         let first = lookup(&observer);
         assert_eq!(first, lookup(&observer), "unchanged path must be stable");
         assert!(matches!(

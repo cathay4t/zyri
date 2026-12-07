@@ -21,11 +21,7 @@ pub(crate) fn open_monitor() -> Result<UdevMonitor, UdevError> {
     Ok(monitor)
 }
 
-pub(crate) fn spawn_watcher(shared: Arc<Shared>, monitor: UdevMonitor) {
-    drop(tokio::spawn(watch(shared, monitor)));
-}
-
-async fn watch(shared: Arc<Shared>, mut monitor: UdevMonitor) {
+pub(super) async fn watch(shared: Arc<Shared>, mut monitor: UdevMonitor) {
     loop {
         if shared.stop_requested() {
             return;

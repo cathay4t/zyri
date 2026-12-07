@@ -10,12 +10,14 @@ use std::{
 
 use rstest::rstest;
 use zyri::{IpPrefix, NetworkState};
-use zyri_integ_tests::support::{NetworkNamespace, netns};
+use zyri_integ_tests::support::{NetworkNamespace, TestRuntime, netns};
 use zyri_netconf::linux::{ObserverConfig, ObserverHandle};
 
 #[rstest]
 fn cached_state_contains_current_namespace_state() {
-    let observer = ObserverHandle::start(ObserverConfig::default())
+    let runtime = TestRuntime::new();
+    let observer = runtime
+        .run(ObserverHandle::start(ObserverConfig::default()))
         .expect("start observed-state service");
     let state = observer.snapshot().expect("cached state");
     assert!(has_link(&state, "lo"));
@@ -31,7 +33,9 @@ fn network_observer_tracks_cached_and_fresh_state(netns: NetworkNamespace) {
         run_ip(&["link", "add", "dummy0", "type", "dummy"]);
         run_ip(&["link", "set", "dummy0", "up"]);
 
-        let observer = ObserverHandle::start(ObserverConfig::default())
+        let runtime = TestRuntime::new();
+        let observer = runtime
+            .run(ObserverHandle::start(ObserverConfig::default()))
             .expect("start observed-state service");
         let initial = observer.snapshot().expect("initial state");
         assert!(has_link(&initial, "lo"));

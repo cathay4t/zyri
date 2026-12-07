@@ -14,7 +14,7 @@ use zyri::{
     InterfaceState, IpPrefix, Ipv4, Ipv6, LinkState, RouterAdvertisementFacts,
     engine::{plan_ipv6_kernel_state, ra_kernel_state},
 };
-use zyri_integ_tests::support::{NetworkNamespace, netns};
+use zyri_integ_tests::support::{NetworkNamespace, TestRuntime, netns};
 use zyri_netconf::linux::{
     Dhcp4Client, Dhcp4ExchangeRequest, Dhcp6Client, Dhcp6ExchangeRequest,
     Ipv6Host, NetworkExecutor, ObserverConfig, ObserverHandle, RaClient,
@@ -48,7 +48,9 @@ fn live_router_advertisement_slaac_and_router_lifetime(
             );
             let source = wait_link_local(CLIENT);
             let profile = ipv6_profile();
-            let observer = ObserverHandle::start(ObserverConfig::default())
+            let runtime = TestRuntime::new();
+            let observer = runtime
+                .run(ObserverHandle::start(ObserverConfig::default()))
                 .expect("observer");
             let initial_observed = observer
                 .fresh(Duration::from_secs(3))
@@ -380,8 +382,10 @@ fn live_duplicate_address_detection(netns: NetworkNamespace) {
         run_ip(&["-6", "addr", "add", duplicate, "dev", CLIENT]);
         thread::sleep(Duration::from_secs(2));
 
-        let observer =
-            ObserverHandle::start(ObserverConfig::default()).expect("observer");
+        let runtime = TestRuntime::new();
+        let observer = runtime
+            .run(ObserverHandle::start(ObserverConfig::default()))
+            .expect("observer");
         let snapshot = observer
             .fresh(Duration::from_secs(3))
             .expect("fresh observation");

@@ -2,6 +2,7 @@
 
 use std::{
     env, fs,
+    future::Future,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
@@ -128,6 +129,66 @@ impl NetworkNamespace {
             status.success(),
             "network-namespace integration child failed with {status}"
         );
+    }
+}
+
+/// A background Tokio runtime for integration tests that need spawned tasks
+/// while the test body remains synchronous.
+pub struct TestRuntime {
+    handle: tokio::runtime::Handle,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl TestRuntime {
+    #[must_use]
+    pub fn new() -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("create integration Tokio runtime");
+        let handle = runtime.handle().clone();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let thread = thread::spawn(move || {
+            runtime.block_on(async move {
+                let _ = stopped.await;
+            });
+        });
+        Self {
+            handle,
+            stop: Some(stop),
+            thread: Some(thread),
+        }
+    }
+
+    pub fn run<F, T>(&self, future: F) -> T
+    where
+        F: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let (reply, received) = std::sync::mpsc::sync_channel(1);
+        self.handle.spawn(async move {
+            let _ = reply.send(future.await);
+        });
+        received.recv().expect("integration runtime task")
+    }
+}
+
+impl Default for TestRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for TestRuntime {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 

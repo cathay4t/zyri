@@ -120,7 +120,6 @@ async fn run() -> Result<(), zyri::Error> {
         socket_path.display()
     );
     let stop = daemon.stop_handle();
-    zyrid::notify_ready()?;
     let shutdown = tokio::spawn(async move {
         tokio::select! {
             _ = sigterm.recv() => {

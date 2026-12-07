@@ -107,9 +107,10 @@ fn configuration(
     ))
 }
 
-#[test]
-fn show_config_is_empty_before_first_commit() {
-    let observation = Arc::new(ObservationService::start().expect("observer"));
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn show_config_is_empty_before_first_commit() {
+    let observation =
+        Arc::new(ObservationService::start().await.expect("observer"));
     let (persistence, path) = persistence();
     let service = configuration(observation, persistence);
     assert_eq!(service.show(), (0, None));
@@ -117,9 +118,10 @@ fn show_config_is_empty_before_first_commit() {
     fs::remove_dir_all(path).expect("remove state directory");
 }
 
-#[test]
-fn invalid_configuration_is_rejected_before_job_creation() {
-    let observation = Arc::new(ObservationService::start().expect("observer"));
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invalid_configuration_is_rejected_before_job_creation() {
+    let observation =
+        Arc::new(ObservationService::start().await.expect("observer"));
     let (persistence, path) = persistence();
     let service = configuration(observation, persistence);
     let manager = Arc::new(JobManager::new(JobManagerConfig::default()));
@@ -138,9 +140,10 @@ fn invalid_configuration_is_rejected_before_job_creation() {
     fs::remove_dir_all(path).expect("remove state directory");
 }
 
-#[test]
-fn carrier_activation_commit_does_not_rewrite_saved_configuration() {
-    let observation = Arc::new(ObservationService::start().expect("observer"));
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn carrier_activation_commit_does_not_rewrite_saved_configuration() {
+    let observation =
+        Arc::new(ObservationService::start().await.expect("observer"));
     let (persistence, path) = persistence();
     let service = configuration(observation, persistence);
     let desired = NetworkState::empty();
@@ -176,7 +179,8 @@ async fn absent_and_udev_pending_profiles_are_visible_without_jobs() {
     let (persistence, loaded) =
         PersistenceStore::open(path.clone(), zyri_ipc::RestorePolicy::Degraded)
             .expect("reload persistence");
-    let observation = Arc::new(ObservationService::start().expect("observer"));
+    let observation =
+        Arc::new(ObservationService::start().await.expect("observer"));
     let service = Arc::new(ConfigurationService::new(
         observation,
         persistence,
@@ -211,8 +215,8 @@ async fn absent_and_udev_pending_profiles_are_visible_without_jobs() {
     fs::remove_dir_all(path).expect("remove state directory");
 }
 
-#[test]
-fn shutdown_releases_persistence_for_an_active_saved_lease() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_releases_persistence_for_an_active_saved_lease() {
     use std::net::{IpAddr, Ipv4Addr};
 
     use zyri::engine::Dhcp4SessionIdentity;
@@ -221,7 +225,8 @@ fn shutdown_releases_persistence_for_an_active_saved_lease() {
     use crate::dhcp::ManagedDhcp4Session;
 
     let (persistence, path) = persistence();
-    let observation = Arc::new(ObservationService::start().expect("observer"));
+    let observation =
+        Arc::new(ObservationService::start().await.expect("observer"));
     let service = configuration(observation, Arc::clone(&persistence));
     let desired = crate::test_support::state(serde_json::json!({
         "version": 1,

@@ -14,6 +14,7 @@ path = "src/lib.rs"
 libc = "0.2"
 nix = { version = "0.32", features = ["user"] }
 rstest = "0.27"
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
 nl-macsec = { path = "../../netlink/nl-macsec" }
@@ -21,7 +22,6 @@ nl-wireguard = { path = "../../netlink/nl-wireguard" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 shuli-ap = { path = "../../shuli/src/ap" }
-tokio = { version = "1", features = ["macros", "rt", "time"] }
 zyri = { path = "../src/lib" }
 zyri-daemon = { path = "../src/daemon" }
 zyri-ipc = { path = "../src/ipc" }
@@ -124,3 +124,6 @@ nl-macsec = { path = "../../netlink/nl-macsec" }
 
 [patch."https://github.com/rust-netlink/netlink-packet-macsec"]
 netlink-packet-macsec = { path = "../../netlink/netlink-packet-macsec" }
+
+[patch.crates-io.wl-nl80211]
+git = "https://github.com/rust-netlink/wl-nl80211.git"

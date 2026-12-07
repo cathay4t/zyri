@@ -43,6 +43,7 @@ use crate::{
 const IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CLIENTS: usize = 64;
 const JOB_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const OBSERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Lifecycle handle that wakes the asynchronous accept loop.
 #[derive(Clone)]
@@ -129,8 +130,8 @@ pub struct Daemon {
     manager: Arc<JobManager>,
     events: Option<EventReceiver>,
     event_tx: EventSender,
-    observation: Arc<ObservationService>,
-    configuration: Arc<ConfigurationService>,
+    observation: Option<Arc<ObservationService>>,
+    configuration: Option<Arc<ConfigurationService>>,
     features: Arc<Vec<String>>,
     privileged: bool,
     stop: Arc<AtomicBool>,
@@ -171,30 +172,6 @@ impl Daemon {
                 }
             }
         });
-        let (persistence, loaded) =
-            PersistenceStore::open_with_config_directory(
-                config.state_directory.clone(),
-                config.config_directory.clone(),
-                config.restore_policy,
-            )?;
-        let observation = Arc::new(ObservationService::start_with_change(
-            zyri::ChangeNotify::new({
-                let event_tx = event_tx.clone();
-                move |generation| {
-                    event_tx.notify_observation(generation);
-                }
-            }),
-        )?);
-        let configuration = Arc::new(ConfigurationService::new(
-            Arc::clone(&observation),
-            persistence,
-            loaded,
-            config.resolver_path.clone(),
-            &config.state_directory,
-        ));
-        configuration.validate_capabilities()?;
-        configuration.recover_pending_transactions()?;
-        configuration.load_dhcp4_leases()?;
         prepare_parent(&config.socket_path)?;
         remove_stale_socket(&config.socket_path)?;
 
@@ -250,19 +227,14 @@ impl Daemon {
                 &error,
             ));
         }
-        if let Err(error) = configuration.initialize_dns_cache() {
-            cleanup_owned_socket(&config.socket_path, socket_identity);
-            drop(listener);
-            return Err(error);
-        }
         Ok(Self {
             config,
             listener: Some(listener),
             manager,
             events: Some(event_rx),
             event_tx,
-            observation,
-            configuration,
+            observation: None,
+            configuration: None,
             features: Arc::new(features),
             privileged: effective_uid() == 0,
             stop: Arc::new(AtomicBool::new(false)),
@@ -319,19 +291,44 @@ impl Daemon {
                 ),
             ],
         );
-        if let Some((mut snapshot, _)) = self.observation.cached_for_reconcile()
-        {
-            if let Err(error) =
-                self.configuration.reconcile_wifi(&snapshot, false)
-            {
+        let observation = Arc::new(
+            ObservationService::start_with_change(zyri::ChangeNotify::new({
+                let event_tx = self.event_tx.clone();
+                move |generation| {
+                    event_tx.notify_observation(generation);
+                }
+            }))
+            .await?,
+        );
+        self.observation = Some(Arc::clone(&observation));
+        let (persistence, loaded) =
+            PersistenceStore::open_with_config_directory(
+                self.config.state_directory.clone(),
+                self.config.config_directory.clone(),
+                self.config.restore_policy,
+            )?;
+        let configuration = Arc::new(ConfigurationService::new(
+            Arc::clone(&observation),
+            persistence,
+            loaded,
+            self.config.resolver_path.clone(),
+            &self.config.state_directory,
+        ));
+        self.configuration = Some(Arc::clone(&configuration));
+        configuration.validate_capabilities()?;
+        configuration.recover_pending_transactions()?;
+        configuration.load_dhcp4_leases()?;
+        configuration.initialize_dns_cache()?;
+        crate::notify_ready()?;
+        if let Some((mut snapshot, _)) = observation.cached_for_reconcile() {
+            if let Err(error) = configuration.reconcile_wifi(&snapshot, false) {
                 log::warn!(
                     target: "zyrid",
                     "initial Wi-Fi reconciliation failed: {error}"
                 );
             }
-            self.configuration.overlay_wifi(&mut snapshot);
-            if let Err(error) = self
-                .configuration
+            configuration.overlay_wifi(&mut snapshot);
+            if let Err(error) = configuration
                 .reconcile_boot_activation(&self.manager, &snapshot)
             {
                 log::warn!(
@@ -344,7 +341,7 @@ impl Daemon {
             .events
             .take()
             .expect("event ingress is owned by the daemon");
-        let reconciler = self.configuration.start_reconciler(
+        let reconciler = configuration.start_reconciler(
             Arc::clone(&self.manager),
             events,
             Arc::clone(&self.stop),
@@ -360,8 +357,8 @@ impl Daemon {
         let semaphore = Arc::new(Semaphore::new(self.config.max_clients));
         let handler = RequestHandler {
             manager: Arc::clone(&self.manager),
-            observation: Arc::clone(&self.observation),
-            configuration: Arc::clone(&self.configuration),
+            observation: Arc::clone(&observation),
+            configuration: Arc::clone(&configuration),
             event_tx: self.event_tx.clone(),
             policy: DaemonPolicy {
                 features: Arc::clone(&self.features),
@@ -426,13 +423,14 @@ impl Daemon {
                 "the configuration reconciler panicked"
             );
         }
-        self.configuration.shutdown_dhcp4(&self.manager)?;
-        self.configuration.shutdown_ipv6(&self.manager)?;
+        configuration.shutdown_dhcp4(&self.manager)?;
+        configuration.shutdown_ipv6(&self.manager)?;
         self.manager.shutdown(JOB_SHUTDOWN_TIMEOUT).await;
-        self.configuration.shutdown_wifi();
-        self.configuration.shutdown_macsec();
-        self.configuration.shutdown_dns();
-        self.configuration.shutdown_resolver()?;
+        observation.shutdown(OBSERVER_SHUTDOWN_TIMEOUT).await;
+        configuration.shutdown_wifi();
+        configuration.shutdown_macsec();
+        configuration.shutdown_dns();
+        configuration.shutdown_resolver()?;
         crate::logging::info("daemon_stop", &[("features", &features)]);
         Ok(())
     }
@@ -440,13 +438,16 @@ impl Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        self.configuration.shutdown_macsec();
-        self.configuration.shutdown_dns();
-        if let Err(error) = self.configuration.shutdown_resolver() {
-            log::warn!(
-                target: "zyrid",
-                "failed to restore the resolver file during shutdown: {error}"
-            );
+        if let Some(configuration) = &self.configuration {
+            configuration.shutdown_macsec();
+            configuration.shutdown_dns();
+            if let Err(error) = configuration.shutdown_resolver() {
+                log::warn!(
+                    target: "zyrid",
+                    "failed to restore the resolver file during shutdown: \
+                     {error}"
+                );
+            }
         }
         cleanup_owned_socket(&self.config.socket_path, self.socket_identity);
     }

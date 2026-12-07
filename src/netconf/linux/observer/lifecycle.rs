@@ -7,11 +7,14 @@ use std::{
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
         mpsc::{self, SyncSender},
     },
-    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
-use tokio::sync::{Notify, mpsc as tokio_mpsc};
+use tokio::{
+    runtime::Handle,
+    sync::{Notify, mpsc as tokio_mpsc, oneshot},
+    task::{JoinHandle, JoinSet},
+};
 use zyri::{
     ChangeNotify, Error, ErrorCode, LinkSelector, LinkTransition, NetworkState,
     ObservationFacet, ObservationHealth, ObservationSource, Retryability,
@@ -24,6 +27,7 @@ const DEFAULT_REFRESH_INTERVAL: Duration = Duration::from_secs(64);
 const DEFAULT_NETLINK_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_RECONNECT_DELAY: Duration = Duration::from_millis(100);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(2);
+const CHILD_TASK_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const FRESH_QUEUE_CAPACITY: usize = 8;
 const MAX_LINK_TRANSITIONS: usize = 256;
 pub(crate) const FACET_LINKS: u8 = 1 << 0;
@@ -85,7 +89,7 @@ impl ObserverConfig {
 pub struct ObserverHandle {
     shared: Arc<Shared>,
     fresh_tx: tokio_mpsc::Sender<FreshRequest>,
-    thread: Mutex<Option<JoinHandle<()>>>,
+    task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl ObserverHandle {
@@ -115,71 +119,77 @@ impl ObserverHandle {
 
     /// Starts udev and rtnetlink observation before installing the initial
     /// snapshot.
-    pub fn start(config: ObserverConfig) -> Result<Self, Error> {
+    pub async fn start(config: ObserverConfig) -> Result<Self, Error> {
         config.validate()?;
+        let runtime = Handle::try_current().map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "observer requires an active Tokio runtime",
+                Retryability::Never,
+            )
+        })?;
         let shared = Arc::new(Shared::new(config.clone()));
         let (fresh_tx, fresh_rx) = tokio_mpsc::channel(FRESH_QUEUE_CAPACITY);
-        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let (ready_tx, ready_rx) = oneshot::channel();
         let worker_shared = Arc::clone(&shared);
-        let thread = thread::Builder::new()
-            .name("zyri-observer".to_owned())
-            .spawn(move || {
-                let runtime =
-                    match tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                    {
-                        Ok(runtime) => runtime,
-                        Err(error) => {
-                            let error = Error::from_io(
-                                "create observer runtime",
-                                &error,
-                            );
-                            let _ = ready_tx.send(Err(error));
-                            return;
-                        }
-                    };
-                let result = runtime.block_on(run_coordinator(
-                    Arc::clone(&worker_shared),
-                    config,
-                    fresh_rx,
-                    ready_tx,
-                ));
-                if let Err(error) = result {
-                    worker_shared.fail(error);
-                }
-            })
-            .map_err(|error| Error::from_io("spawn observer thread", &error))?;
+        let task = runtime.spawn(async move {
+            let result = run_coordinator(
+                Arc::clone(&worker_shared),
+                config,
+                fresh_rx,
+                ready_tx,
+            )
+            .await;
+            if let Err(error) = result {
+                worker_shared.fail(error);
+            }
+        });
 
-        match ready_rx.recv_timeout(shared.config.startup_timeout) {
-            Ok(Ok(())) => Ok(Self {
+        match tokio::time::timeout(shared.config.startup_timeout, ready_rx)
+            .await
+        {
+            Ok(Ok(Ok(()))) => Ok(Self {
                 shared,
                 fresh_tx,
-                thread: Mutex::new(Some(thread)),
+                task: Mutex::new(Some(task)),
             }),
-            Ok(Err(error)) => {
-                shared.stop();
-                let _ = thread.join();
+            Ok(Ok(Err(error))) => {
+                stop_observer_task(&shared, task, CHILD_TASK_SHUTDOWN_TIMEOUT)
+                    .await;
                 Err(error)
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                shared.stop();
-                let _ = thread.join();
+            Ok(Err(_)) => {
+                stop_observer_task(&shared, task, CHILD_TASK_SHUTDOWN_TIMEOUT)
+                    .await;
+                Err(Error::new(
+                    ErrorCode::DependencyUnavailable,
+                    "observed-state task stopped during startup",
+                    Retryability::AfterDelay,
+                ))
+            }
+            Err(_) => {
+                stop_observer_task(&shared, task, CHILD_TASK_SHUTDOWN_TIMEOUT)
+                    .await;
                 Err(Error::new(
                     ErrorCode::Timeout,
                     "timed out waiting for the initial observed snapshot",
                     Retryability::AfterDelay,
                 ))
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                shared.stop();
-                let _ = thread.join();
-                Err(Error::new(
-                    ErrorCode::DependencyUnavailable,
-                    "observed-state worker stopped during startup",
-                    Retryability::AfterDelay,
-                ))
-            }
+        }
+    }
+
+    /// Stops the observer and waits for its tasks with a bounded timeout.
+    pub async fn shutdown(&self, timeout: Duration) {
+        let task = self
+            .task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(task) = task {
+            stop_observer_task(&self.shared, task, timeout).await;
+        } else {
+            self.shared.stop();
         }
     }
 
@@ -293,13 +303,29 @@ impl ObserverHandle {
 impl Drop for ObserverHandle {
     fn drop(&mut self) {
         self.shared.stop();
-        let thread = self
-            .thread
+        let task = self
+            .task
             .get_mut()
             .map_or_else(|poisoned| poisoned.into_inner().take(), Option::take);
-        if let Some(thread) = thread {
-            let _ = thread.join();
+        if let Some(task) = task {
+            task.abort();
         }
+    }
+}
+
+async fn stop_observer_task(
+    shared: &Shared,
+    mut task: JoinHandle<()>,
+    timeout: Duration,
+) {
+    shared.stop();
+    if tokio::time::timeout(timeout, &mut task).await.is_err() {
+        log::warn!(
+            target: "zyri-netconf",
+            "observer task did not stop within {timeout:?}; aborting"
+        );
+        task.abort();
+        let _ = task.await;
     }
 }
 
@@ -711,15 +737,37 @@ struct FreshRequest {
 async fn run_coordinator(
     shared: Arc<Shared>,
     config: ObserverConfig,
+    fresh_rx: tokio_mpsc::Receiver<FreshRequest>,
+    ready: oneshot::Sender<Result<(), Error>>,
+) -> Result<(), Error> {
+    let mut children = JoinSet::new();
+    let result = run_coordinator_inner(
+        Arc::clone(&shared),
+        config,
+        fresh_rx,
+        ready,
+        &mut children,
+    )
+    .await;
+    shutdown_children(&shared, &mut children).await;
+    result
+}
+
+async fn run_coordinator_inner(
+    shared: Arc<Shared>,
+    config: ObserverConfig,
     mut fresh_rx: tokio_mpsc::Receiver<FreshRequest>,
-    ready: SyncSender<Result<(), Error>>,
+    ready: oneshot::Sender<Result<(), Error>>,
+    children: &mut JoinSet<()>,
 ) -> Result<(), Error> {
     let startup_deadline = Instant::now() + config.startup_timeout;
     let udev_monitor = udev::open_monitor();
     let udev_available = udev_monitor.is_ok();
     shared.set_udev_available(udev_available);
     match udev_monitor {
-        Ok(monitor) => udev::spawn_watcher(Arc::clone(&shared), monitor),
+        Ok(monitor) => {
+            children.spawn(udev::watch(Arc::clone(&shared), monitor));
+        }
         Err(error) => shared.fail(Error::new(
             ErrorCode::DependencyUnavailable,
             format!("open udev monitor failed: {error}"),
@@ -728,7 +776,7 @@ async fn run_coordinator(
     }
 
     let session = monitor::connect_until(&shared, startup_deadline).await?;
-    tokio::spawn(monitor::supervise(
+    children.spawn(monitor::supervise(
         Arc::clone(&shared),
         config.clone(),
         session,
@@ -766,6 +814,42 @@ async fn run_coordinator(
         refresh_coalesced(&shared, &config, udev_available, cause).await;
     }
     Ok(())
+}
+
+async fn shutdown_children(shared: &Shared, children: &mut JoinSet<()>) {
+    shared.stop();
+    let deadline = Instant::now() + CHILD_TASK_SHUTDOWN_TIMEOUT;
+    while !children.is_empty() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            log::warn!(
+                target: "zyri-netconf",
+                "observer child tasks did not stop within \
+                 {CHILD_TASK_SHUTDOWN_TIMEOUT:?}; aborting"
+            );
+            children.abort_all();
+            while children.join_next().await.is_some() {}
+            return;
+        }
+        match tokio::time::timeout(remaining, children.join_next()).await {
+            Ok(Some(Ok(()))) => {}
+            Ok(Some(Err(error))) => log::warn!(
+                target: "zyri-netconf",
+                "observer child task failed during shutdown: {error}"
+            ),
+            Ok(None) => return,
+            Err(_) => {
+                log::warn!(
+                    target: "zyri-netconf",
+                    "observer child tasks did not stop within \
+                     {CHILD_TASK_SHUTDOWN_TIMEOUT:?}; aborting"
+                );
+                children.abort_all();
+                while children.join_next().await.is_some() {}
+                return;
+            }
+        }
+    }
 }
 
 enum RefreshCause {
