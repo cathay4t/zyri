@@ -15,8 +15,7 @@
 
 ## Event Rewrite Checklist
 
-- [ ] Move observer, job and protocol workers from owned OS threads to Tokio
-  tasks.
+- [ ] Move observer and protocol workers from owned OS threads to Tokio tasks.
 - [ ] Replace the remaining per-domain mutexes with the single global state
   owner lock.
 - [ ] Add one-shot apply reply routing and remove public job/cancel APIs.

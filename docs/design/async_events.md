@@ -680,7 +680,10 @@ and terminal job results and shutdown wait for capacity. Ingress counters are
 exposed through `zyri status`. The control socket uses Tokio listeners and
 streams, one spawned task per connection, async frame I/O, and the bounded
 Tokio mpsc ingress. The reconciliation owner is a Tokio task. The remaining
-state-owner and worker-task migration is tracked below.
+state-owner and worker-task migration is tracked below. Detached jobs now run
+as a bounded set of Tokio worker tasks; their synchronous operation bodies are
+dispatched through the runtime's blocking pool rather than an owned OS-thread
+pool. At most `worker_count` job bodies execute concurrently.
 
 Observed link transitions are coalesced by link identity, carry a daemon-assigned
 incarnation so reused ifindices do not alias, and open one five-second

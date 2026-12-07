@@ -156,8 +156,8 @@ fn carrier_activation_commit_does_not_rewrite_saved_configuration() {
     fs::remove_dir_all(path).expect("remove state directory");
 }
 
-#[test]
-fn absent_and_udev_pending_profiles_are_visible_without_jobs() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn absent_and_udev_pending_profiles_are_visible_without_jobs() {
     let sequence = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(
         "zyri-boot-status-{}-{sequence}",
@@ -185,6 +185,7 @@ fn absent_and_udev_pending_profiles_are_visible_without_jobs() {
         &std::env::temp_dir(),
     ));
     let manager = Arc::new(JobManager::new(JobManagerConfig::default()));
+    manager.start_workers().expect("start job workers");
     let empty = NetworkState::empty();
     service
         .reconcile_boot_activation(&manager, &empty)

@@ -42,6 +42,7 @@ use crate::{
 
 const IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CLIENTS: usize = 64;
+const JOB_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Lifecycle handle that wakes the asynchronous accept loop.
 #[derive(Clone)]
@@ -305,6 +306,7 @@ impl Daemon {
 
     /// Runs the asynchronous foreground lifecycle until shutdown.
     pub async fn run_async(mut self) -> Result<(), Error> {
+        self.manager.start_workers()?;
         let features = self.features.join(",");
         crate::logging::info(
             "daemon_start",
@@ -426,6 +428,7 @@ impl Daemon {
         }
         self.configuration.shutdown_dhcp4(&self.manager)?;
         self.configuration.shutdown_ipv6(&self.manager)?;
+        self.manager.shutdown(JOB_SHUTDOWN_TIMEOUT).await;
         self.configuration.shutdown_wifi();
         self.configuration.shutdown_macsec();
         self.configuration.shutdown_dns();

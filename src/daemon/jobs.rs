@@ -8,12 +8,23 @@ use std::{
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
+        mpsc::{self, Receiver, SyncSender, TryRecvError},
     },
-    thread::{self, JoinHandle},
+    thread,
     time::{Duration, Instant},
 };
 
+use tokio::{
+    runtime::Handle,
+    sync::{
+        Mutex as AsyncMutex,
+        mpsc::{
+            self as tokio_mpsc, Receiver as TokioReceiver,
+            Sender as TokioSender, error::TrySendError as TokioTrySendError,
+        },
+    },
+    task::JoinSet,
+};
 use zyri::{Error, ErrorCode, ErrorContext, Retryability};
 use zyri_ipc::{
     EVENT_QUEUE_CAPACITY, JOB_QUEUE_CAPACITY, JobDetails, JobId, JobState,
@@ -143,6 +154,23 @@ struct Shared {
     epoch: Instant,
 }
 
+struct WorkerPool {
+    sender: Option<TokioSender<Assignment>>,
+    receiver: Option<TokioReceiver<Assignment>>,
+    tasks: JoinSet<()>,
+}
+
+impl WorkerPool {
+    fn take(&mut self) -> Option<Self> {
+        let sender = self.sender.take()?;
+        Some(Self {
+            sender: Some(sender),
+            receiver: self.receiver.take(),
+            tasks: std::mem::take(&mut self.tasks),
+        })
+    }
+}
+
 impl Shared {
     fn lock_state(&self) -> MutexGuard<'_, State> {
         self.state
@@ -175,8 +203,7 @@ impl Shared {
 /// Bounded detached job manager.
 pub struct JobManager {
     shared: Arc<Shared>,
-    sender: Option<SyncSender<Assignment>>,
-    workers: Vec<JoinHandle<()>>,
+    workers: Mutex<WorkerPool>,
     config: JobManagerConfig,
 }
 
@@ -204,8 +231,7 @@ impl JobManager {
                 "job event capacity must be greater than zero",
             ));
         }
-        let (job_sender, job_receiver) =
-            mpsc::sync_channel(config.queue_capacity);
+        let (sender, receiver) = tokio_mpsc::channel(config.queue_capacity);
         let (event_sender, event_receiver) =
             mpsc::sync_channel(config.event_capacity);
         let shared = Arc::new(Shared {
@@ -219,35 +245,91 @@ impl JobManager {
             shutting_down: AtomicBool::new(false),
             epoch: Instant::now(),
         });
-        let receiver = Arc::new(Mutex::new(job_receiver));
-        let mut workers = Vec::with_capacity(config.worker_count);
-        for index in 0..config.worker_count {
-            let worker_shared = Arc::clone(&shared);
-            let receiver = Arc::clone(&receiver);
-            let worker = thread::Builder::new()
-                .name(format!("zyrid-job-{index}"))
-                .spawn(move || worker_loop(&worker_shared, &receiver));
-            match worker {
-                Ok(worker) => workers.push(worker),
-                Err(error) => {
-                    shared.shutting_down.store(true, Ordering::Release);
-                    drop(job_sender);
-                    for worker in workers {
-                        let _ = worker.join();
-                    }
-                    return Err(Error::from_io(
-                        "spawn bounded job worker",
-                        &error,
-                    ));
-                }
-            }
-        }
         Ok(Self {
             shared,
-            sender: Some(job_sender),
-            workers,
+            workers: Mutex::new(WorkerPool {
+                sender: Some(sender),
+                receiver: Some(receiver),
+                tasks: JoinSet::new(),
+            }),
             config,
         })
+    }
+
+    /// Starts the bounded worker tasks on the current Tokio runtime.
+    ///
+    /// The daemon calls this before accepting requests. The method is
+    /// idempotent and must be called while a Tokio runtime is active.
+    pub(crate) fn start_workers(&self) -> Result<(), Error> {
+        let handle = Handle::try_current().map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "job workers require an active Tokio runtime",
+                Retryability::Never,
+            )
+        })?;
+        self.start_workers_on(&handle)
+    }
+
+    fn start_workers_on(&self, handle: &Handle) -> Result<(), Error> {
+        if self.shared.shutting_down.load(Ordering::Acquire) {
+            return Err(job_manager_stopped());
+        }
+        let mut workers = self
+            .workers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(receiver) = workers.receiver.take() else {
+            return Ok(());
+        };
+        let receiver = Arc::new(AsyncMutex::new(receiver));
+        for _ in 0..self.config.worker_count {
+            let shared = Arc::clone(&self.shared);
+            let receiver = Arc::clone(&receiver);
+            workers.tasks.spawn_on(
+                async move {
+                    worker_loop(shared, receiver).await;
+                },
+                handle,
+            );
+        }
+        Ok(())
+    }
+
+    /// Stops accepting work and waits for bounded worker shutdown.
+    pub(crate) async fn shutdown(&self, timeout: Duration) {
+        self.shared.shutting_down.store(true, Ordering::Release);
+        self.shared.changed.notify_all();
+        let workers = {
+            let mut workers = self
+                .workers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            workers.take()
+        };
+        let Some(mut workers) = workers else {
+            return;
+        };
+        workers.sender.take();
+        let tasks = &mut workers.tasks;
+        let wait = async {
+            while let Some(result) = tasks.join_next().await {
+                if let Err(error) = result {
+                    log::warn!(
+                        target: "zyrid",
+                        "job worker task failed during shutdown: {error}"
+                    );
+                }
+            }
+        };
+        if tokio::time::timeout(timeout, wait).await.is_err() {
+            log::warn!(
+                target: "zyrid",
+                "job workers did not stop within {timeout:?}; aborting tasks"
+            );
+            workers.tasks.abort_all();
+            while workers.tasks.join_next().await.is_some() {}
+        }
     }
 
     /// Returns configured queue and event capacities.
@@ -333,6 +415,23 @@ impl JobManager {
             return Err(invalid_request("job stage names must be unique"));
         }
 
+        if self.shared.shutting_down.load(Ordering::Acquire) {
+            return Err(job_manager_stopped());
+        }
+        let sender = self
+            .workers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sender
+            .clone()
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::DependencyUnavailable,
+                    "job manager workers are not running",
+                    Retryability::AfterExternalChange,
+                )
+            })?;
+
         let now = Instant::now();
         let deadline = Duration::from_millis(job_deadline_ms);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -385,13 +484,9 @@ impl JobManager {
             )
         };
 
-        let sender = self
-            .sender
-            .as_ref()
-            .expect("job manager sender remains available");
         match sender.try_send(assignment) {
             Ok(()) => Ok(details),
-            Err(TrySendError::Full(_)) => {
+            Err(TokioTrySendError::Full(_)) => {
                 self.shared.lock_state().jobs.remove(&id);
                 Err(Error::new(
                     ErrorCode::DependencyUnavailable,
@@ -402,13 +497,9 @@ impl JobManager {
                     ErrorContext::default().with_operation("start_job"),
                 ))
             }
-            Err(TrySendError::Disconnected(_)) => {
+            Err(TokioTrySendError::Closed(_)) => {
                 self.shared.lock_state().jobs.remove(&id);
-                Err(Error::new(
-                    ErrorCode::DependencyUnavailable,
-                    "job manager is unavailable",
-                    Retryability::AfterDelay,
-                ))
+                Err(job_manager_stopped())
             }
         }
     }
@@ -703,28 +794,39 @@ impl Drop for JobManager {
     fn drop(&mut self) {
         self.shared.shutting_down.store(true, Ordering::Release);
         self.shared.changed.notify_all();
-        self.sender.take();
-        for worker in self.workers.drain(..) {
-            let _ = worker.join();
-        }
+        let mut workers = self
+            .workers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        workers.sender.take();
+        workers.receiver.take();
+        workers.tasks.abort_all();
     }
 }
 
-fn worker_loop(shared: &Arc<Shared>, receiver: &Mutex<Receiver<Assignment>>) {
+async fn worker_loop(
+    shared: Arc<Shared>,
+    receiver: Arc<AsyncMutex<TokioReceiver<Assignment>>>,
+) {
     loop {
         let assignment = {
-            let receiver = receiver
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            receiver.recv()
+            let mut receiver = receiver.lock().await;
+            receiver.recv().await
         };
-        let Ok(assignment) = assignment else {
+        let Some(assignment) = assignment else {
             return;
         };
         if shared.shutting_down.load(Ordering::Acquire) {
             return;
         }
-        run_job(shared, assignment);
+        let worker_shared = Arc::clone(&shared);
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            run_job(&worker_shared, assignment);
+        })
+        .await
+        {
+            log::warn!(target: "zyrid", "job worker panicked: {error}");
+        }
     }
 }
 
@@ -957,6 +1059,14 @@ fn job_not_found(id: JobId) -> Error {
 
 fn invalid_request(message: impl Into<String>) -> Error {
     Error::new(ErrorCode::InvalidRequest, message, Retryability::Never)
+}
+
+fn job_manager_stopped() -> Error {
+    Error::new(
+        ErrorCode::DependencyUnavailable,
+        "job manager is shutting down",
+        Retryability::AfterExternalChange,
+    )
 }
 
 fn elapsed_ms(epoch: Instant, instant: Instant) -> u64 {

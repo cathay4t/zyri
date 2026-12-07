@@ -12,11 +12,13 @@ use zyri_ipc::JobState;
 use super::{APPLY_JOB_STAGES, JobManager, JobManagerConfig, RuntimeEvent};
 
 fn manager(workers: usize, queue: usize) -> JobManager {
-    JobManager::new(JobManagerConfig {
+    let manager = JobManager::new(JobManagerConfig {
         worker_count: workers,
         queue_capacity: queue,
         event_capacity: 8,
-    })
+    });
+    manager.start_workers().expect("start job workers");
+    manager
 }
 
 fn wait_for_state(
@@ -34,8 +36,8 @@ fn wait_for_state(
     }
 }
 
-#[test]
-fn job_reports_stages_and_completion() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn job_reports_stages_and_completion() {
     let manager = manager(1, 4);
     let job = manager.start_control_job(1, 2_000).expect("start job");
     let completed = manager
@@ -54,8 +56,8 @@ fn job_reports_stages_and_completion() {
     assert!(completed.error.is_none());
 }
 
-#[test]
-fn custom_apply_job_reports_declared_stages_and_error() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn custom_apply_job_reports_declared_stages_and_error() {
     let manager = manager(1, 4);
     let job = manager
         .start_job(2_000, APPLY_JOB_STAGES, |context| {
@@ -107,8 +109,8 @@ fn zero_capacities_are_rejected_without_panicking() {
     }
 }
 
-#[test]
-fn duplicate_or_undeclared_stages_are_rejected() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn duplicate_or_undeclared_stages_are_rejected() {
     let manager = manager(1, 4);
     let error = manager
         .start_job(2_000, &["queued", "queued"], |_| Ok(()))
@@ -130,8 +132,8 @@ fn duplicate_or_undeclared_stages_are_rejected() {
     );
 }
 
-#[test]
-fn job_deadline_terminates_staged_work() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn job_deadline_terminates_staged_work() {
     let manager = manager(1, 4);
     let job = manager
         .start_control_job(50, 20)
@@ -147,8 +149,8 @@ fn job_deadline_terminates_staged_work() {
     );
 }
 
-#[test]
-fn queued_job_deadline_is_materialized_on_status() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_job_deadline_is_materialized_on_status() {
     let manager = manager(1, 4);
     let blocker = manager
         .start_control_job(100, 2_000)
@@ -167,8 +169,8 @@ fn queued_job_deadline_is_materialized_on_status() {
     );
 }
 
-#[test]
-fn wait_wakes_at_job_deadline_not_only_caller_deadline() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wait_wakes_at_job_deadline_not_only_caller_deadline() {
     let manager = manager(1, 4);
     let blocker = manager
         .start_control_job(200, 2_000)
@@ -186,8 +188,8 @@ fn wait_wakes_at_job_deadline_not_only_caller_deadline() {
     assert!(started.elapsed() < Duration::from_millis(500));
 }
 
-#[test]
-fn cancel_stops_queued_or_running_work() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_stops_queued_or_running_work() {
     let manager = manager(1, 4);
     let job = manager
         .start_control_job(200, 2_000)
@@ -210,8 +212,8 @@ fn cancel_stops_queued_or_running_work() {
     );
 }
 
-#[test]
-fn cancelled_job_never_emits_a_later_running_event() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_job_never_emits_a_later_running_event() {
     let manager = manager(1, 4);
     let job = manager
         .start_control_job(200, 2_000)
@@ -231,8 +233,8 @@ fn cancelled_job_never_emits_a_later_running_event() {
     );
 }
 
-#[test]
-fn rollback_failure_upgrades_a_cancelled_job_to_failed() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rollback_failure_upgrades_a_cancelled_job_to_failed() {
     let manager = manager(1, 4);
     let (started_tx, started_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
@@ -270,8 +272,8 @@ fn rollback_failure_upgrades_a_cancelled_job_to_failed() {
     }
 }
 
-#[test]
-fn bounded_job_queue_rejects_saturation() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bounded_job_queue_rejects_saturation() {
     let manager = manager(1, 1);
     let running = manager.start_control_job(300, 2_000).expect("running job");
     wait_for_state(&manager, running.id, JobState::Running);
@@ -284,8 +286,8 @@ fn bounded_job_queue_rejects_saturation() {
     assert!(error.message().contains("saturated"));
 }
 
-#[test]
-fn bounded_event_queue_counts_drops() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bounded_event_queue_counts_drops() {
     let manager = manager(4, 8);
     for _ in 0..32 {
         let job = manager
@@ -303,8 +305,8 @@ fn bounded_event_queue_counts_drops() {
     );
 }
 
-#[test]
-fn production_event_sink_receives_stage_and_terminal_results() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn production_event_sink_receives_stage_and_terminal_results() {
     let manager = manager(1, 8);
     let events = Arc::new(Mutex::new(Vec::<RuntimeEvent>::new()));
     let sink_events = Arc::clone(&events);
@@ -331,4 +333,47 @@ fn production_event_sink_receives_stage_and_terminal_results() {
             .any(|event| event.state == JobState::Succeeded)
     );
     assert_eq!(manager.counters().2, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_stops_active_workers_and_rejects_new_jobs() {
+    let manager = manager(1, 4);
+    let job = manager
+        .start_control_job(5_000, 30_000)
+        .expect("start long job");
+    wait_for_state(&manager, job.id, JobState::Running);
+
+    let started = Instant::now();
+    manager.shutdown(Duration::from_secs(2)).await;
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(
+        manager.status(job.id).expect("cancelled job").state,
+        JobState::Cancelled
+    );
+
+    let error = manager
+        .start_control_job(0, 1_000)
+        .expect_err("shutdown must reject new work");
+    assert_eq!(error.code(), ErrorCode::DependencyUnavailable);
+    assert!(error.message().contains("shutting down"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jobs_queued_before_workers_start_run_after_runtime_starts() {
+    let manager = JobManager::new(JobManagerConfig {
+        worker_count: 1,
+        queue_capacity: 1,
+        event_capacity: 1,
+    });
+    let job = manager
+        .start_control_job(0, 1_000)
+        .expect("queue job before runtime starts");
+    manager.start_workers().expect("start job workers");
+    assert_eq!(
+        manager
+            .wait(job.id, Duration::from_secs(2))
+            .expect("job completes")
+            .state,
+        JobState::Succeeded
+    );
 }
