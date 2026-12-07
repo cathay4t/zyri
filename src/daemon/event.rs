@@ -6,12 +6,12 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError},
     },
     thread,
     time::Duration,
 };
 
+use tokio::sync::mpsc::{self, Receiver, Sender, error::TrySendError};
 #[cfg(test)]
 use zyri::EventClass;
 use zyri::{
@@ -152,11 +152,18 @@ enum PublishError {
 /// Cloneable producer end of the bounded reconciliation ingress.
 #[derive(Clone)]
 pub(crate) struct EventSender {
-    sender: SyncSender<ReconcileEvent>,
+    sender: Sender<ReconcileEvent>,
     counters: Arc<EventCounters>,
 }
 
-/// Consumer end owned by the reconciliation thread.
+/// Failure to receive another event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EventRecvError {
+    Timeout,
+    Disconnected,
+}
+
+/// Consumer end owned by the reconciliation task.
 pub(crate) struct EventReceiver {
     receiver: Receiver<ReconcileEvent>,
     counters: Arc<EventCounters>,
@@ -171,7 +178,7 @@ pub(crate) fn channel_with_capacity(
     capacity: usize,
 ) -> (EventSender, EventReceiver) {
     assert!(capacity > 0, "event ingress capacity must be non-zero");
-    let (sender, receiver) = mpsc::sync_channel(capacity);
+    let (sender, receiver) = mpsc::channel(capacity);
     let counters = Arc::new(EventCounters::new(capacity));
     (
         EventSender {
@@ -187,7 +194,7 @@ impl EventSender {
         match self.sender.try_send(event) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(event)) => Err(PublishError::Full(event)),
-            Err(TrySendError::Disconnected(_)) => {
+            Err(TrySendError::Closed(_)) => {
                 self.counters.disconnected.fetch_add(1, Ordering::Relaxed);
                 Err(PublishError::Disconnected)
             }
@@ -245,8 +252,8 @@ impl EventSender {
     }
 
     /// Publishes shutdown, waiting until the reconciliation owner accepts it.
-    pub(crate) fn shutdown(&self) {
-        self.send_reliable(ReconcileEvent::shutdown());
+    pub(crate) async fn shutdown(&self) {
+        let _ = self.sender.send(ReconcileEvent::shutdown()).await;
     }
 
     fn send_reliable(&self, mut event: ReconcileEvent) {
@@ -286,18 +293,21 @@ impl EventSender {
 
 impl EventReceiver {
     /// Waits for the next event or the supplied deadline.
-    pub(crate) fn recv_timeout(
-        &self,
+    pub(crate) async fn recv_until(
+        &mut self,
         timeout: Duration,
-    ) -> Result<ReconcileEvent, RecvTimeoutError> {
-        let event = self.receiver.recv_timeout(timeout)?;
+    ) -> Result<ReconcileEvent, EventRecvError> {
+        let event = tokio::time::timeout(timeout, self.receiver.recv())
+            .await
+            .map_err(|_| EventRecvError::Timeout)?
+            .ok_or(EventRecvError::Disconnected)?;
         self.counters.received.fetch_add(1, Ordering::Relaxed);
         Ok(event)
     }
 
     /// Drains all immediately available events so one reconcile covers the
     /// whole batch.
-    pub(crate) fn drain(&self) -> Vec<ReconcileEvent> {
+    pub(crate) fn drain(&mut self) -> Vec<ReconcileEvent> {
         let mut drained = Vec::new();
         loop {
             match self.receiver.try_recv() {
@@ -306,8 +316,8 @@ impl EventReceiver {
                     self.counters.received.fetch_add(1, Ordering::Relaxed);
                 }
                 Err(
-                    mpsc::TryRecvError::Empty
-                    | mpsc::TryRecvError::Disconnected,
+                    mpsc::error::TryRecvError::Empty
+                    | mpsc::error::TryRecvError::Disconnected,
                 ) => return drained,
             }
         }

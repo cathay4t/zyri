@@ -7,9 +7,8 @@ use std::{
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
-        mpsc::RecvTimeoutError,
     },
-    thread::{self, JoinHandle},
+    thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -47,7 +46,7 @@ use zyri_netconf::{
 use crate::{
     activation::{ActivationMonitorKey, ActivationMonitorRegistry},
     dhcp::{Dhcp4JobKind, Dhcp4JobRequest, Dhcp4Runtime, retry_delay_ms},
-    event::{EventReceiver, ReconcileKind},
+    event::{EventReceiver, EventRecvError, ReconcileKind},
     ipv6::{
         Ipv6JobKind, Ipv6JobRequest, Ipv6Runtime, ManagedDhcp6Session,
         ipv6_retry_delay_ms,
@@ -813,172 +812,161 @@ impl ConfigurationService {
         })
     }
 
-    /// Starts the daemon reconciliation thread.
+    /// Starts the asynchronous daemon reconciliation task.
     pub(crate) fn start_reconciler(
         self: &Arc<Self>,
         manager: Arc<JobManager>,
-        events: EventReceiver,
+        mut events: EventReceiver,
         stop: Arc<AtomicBool>,
-    ) -> Result<JoinHandle<()>, Error> {
+    ) -> tokio::task::JoinHandle<()> {
         let service = Arc::clone(self);
-        thread::Builder::new()
-            .name("zyrid-config-reconciler".to_owned())
-            .spawn(move || {
-                let mut next_wifi_recovery =
-                    Instant::now() + RECOVERY_AUDIT_INTERVAL;
-                let mut pending_links =
-                    BTreeMap::<LinkId, PendingLinkTransition>::new();
-                while !stop.load(Ordering::Acquire) {
-                    let now = Instant::now();
-                    let service_timeout = service.next_reconcile_timeout();
-                    let service_deadline = now + service_timeout;
-                    let wifi_deadline = next_wifi_recovery;
-                    let stabilization_timeout =
-                        next_link_stabilization_deadline(&pending_links)
-                            .map_or(service_timeout, |deadline| {
-                                deadline
-                                    .saturating_duration_since(now)
-                                    .min(service_timeout)
-                            });
-                    let timeout = service_timeout
-                        .min(
-                            wifi_deadline
-                                .saturating_duration_since(now)
-                                .max(MIN_RECONCILE_DELAY),
-                        )
-                        .min(stabilization_timeout.max(MIN_RECONCILE_DELAY));
-                    let first = match events.recv_timeout(timeout) {
-                        Ok(event) => Some(event),
-                        Err(RecvTimeoutError::Timeout) => None,
-                        Err(RecvTimeoutError::Disconnected) => break,
-                    };
-                    let mut observation_only =
-                        first.as_ref().is_none_or(|event| {
-                            event.kind() == ReconcileKind::Observation
-                        });
-                    if first.as_ref().is_some_and(|event| {
-                        event.kind() == ReconcileKind::Control
-                    }) {
-                        break;
-                    }
-                    let drained = events.drain();
-                    if drained
-                        .iter()
-                        .any(|event| event.kind() == ReconcileKind::Control)
-                    {
-                        break;
-                    }
-                    if drained
-                        .iter()
-                        .any(|event| event.kind() != ReconcileKind::Observation)
-                    {
-                        observation_only = false;
-                    }
-                    let now = Instant::now();
-                    let wifi_recovery = now >= wifi_deadline;
-                    if wifi_recovery {
-                        next_wifi_recovery = now + RECOVERY_AUDIT_INTERVAL;
-                    }
-                    let (transitions, transition_overflow) =
-                        service.observation.take_link_transitions();
-                    for transition in transitions {
-                        record_link_transition(
-                            &mut pending_links,
-                            transition,
-                            now,
-                        );
-                    }
-                    let due_transitions =
-                        take_due_link_transitions(&mut pending_links, now);
-                    let due_activation =
-                        service.take_due_activation_monitors(now);
-                    if !due_activation.is_empty()
-                        && let Err(error) =
-                            service.observation.fresh(Duration::from_secs(2))
-                    {
-                        log::warn!(
-                            target: "zyrid",
-                            "activation monitor query failed: {error}"
-                        );
-                    }
-                    let service_due = now >= service_deadline;
-                    let should_reconcile = !observation_only
-                        || service_due
-                        || wifi_recovery
-                        || transition_overflow
-                        || !due_transitions.is_empty()
-                        || !due_activation.is_empty()
-                        || pending_links.is_empty();
-                    if !should_reconcile {
-                        continue;
-                    }
-                    let mut snapshot = service
-                        .observation
-                        .cached_for_reconcile()
-                        .map(|(snapshot, _)| snapshot);
-                    let _coalesced_observation = events.take_dirty();
-                    if let Some(snapshot) = snapshot.as_mut() {
-                        if let Err(error) =
-                            service.reconcile_wifi(snapshot, wifi_recovery)
-                        {
-                            log::warn!(
-                                target: "zyrid",
-                                "Wi-Fi reconciliation failed: {error}"
-                            );
-                        }
-                        if let Err(error) = service.reconcile_macsec(snapshot) {
-                            log::warn!(
-                                target: "zyrid",
-                                "MACsec reconciliation failed: {error}"
-                            );
-                        }
-                        service.overlay_wifi(snapshot);
-                        if let Err(error) = service
-                            .reconcile_boot_activation(&manager, snapshot)
-                        {
-                            log::warn!(
-                                target: "zyrid",
-                                "boot activation reconciliation failed: \
-                                 {error}"
-                            );
-                        }
-                        if let Err(error) =
-                            service.reconcile_auto_connect(&manager, snapshot)
-                        {
-                            log::warn!(
-                                target: "zyrid",
-                                "auto-connect reconciliation failed: {error}"
-                            );
-                        }
-                        if let Err(error) =
-                            service.reconcile_dhcp(&manager, snapshot)
-                        {
-                            log::warn!(
-                                target: "zyrid",
-                                "DHCP reconciliation failed: {error}"
-                            );
-                        }
-                        if let Err(error) =
-                            service.reconcile_ipv6(&manager, snapshot)
-                        {
-                            log::warn!(
-                                target: "zyrid",
-                                "IPv6 reconciliation failed: {error}"
-                            );
-                        }
-                        service.reconcile_dns(snapshot);
-                    }
-                    if let Err(error) = service.reconcile_resolver() {
-                        log::warn!(
-                            target: "zyrid",
-                            "resolver reconciliation failed: {error}"
-                        );
-                    }
+        tokio::spawn(async move {
+            let mut next_wifi_recovery =
+                Instant::now() + RECOVERY_AUDIT_INTERVAL;
+            let mut pending_links =
+                BTreeMap::<LinkId, PendingLinkTransition>::new();
+            while !stop.load(Ordering::Acquire) {
+                let now = Instant::now();
+                let service_timeout = service.next_reconcile_timeout();
+                let service_deadline = now + service_timeout;
+                let wifi_deadline = next_wifi_recovery;
+                let stabilization_timeout = next_link_stabilization_deadline(
+                    &pending_links,
+                )
+                .map_or(service_timeout, |deadline| {
+                    deadline.saturating_duration_since(now).min(service_timeout)
+                });
+                let timeout = service_timeout
+                    .min(
+                        wifi_deadline
+                            .saturating_duration_since(now)
+                            .max(MIN_RECONCILE_DELAY),
+                    )
+                    .min(stabilization_timeout.max(MIN_RECONCILE_DELAY));
+                let first = match events.recv_until(timeout).await {
+                    Ok(event) => Some(event),
+                    Err(EventRecvError::Timeout) => None,
+                    Err(EventRecvError::Disconnected) => break,
+                };
+                let mut observation_only = first.as_ref().is_none_or(|event| {
+                    event.kind() == ReconcileKind::Observation
+                });
+                if first
+                    .as_ref()
+                    .is_some_and(|event| event.kind() == ReconcileKind::Control)
+                {
+                    break;
                 }
-            })
-            .map_err(|error| {
-                Error::from_io("spawn configuration reconciler", &error)
-            })
+                let drained = events.drain();
+                if drained
+                    .iter()
+                    .any(|event| event.kind() == ReconcileKind::Control)
+                {
+                    break;
+                }
+                if drained
+                    .iter()
+                    .any(|event| event.kind() != ReconcileKind::Observation)
+                {
+                    observation_only = false;
+                }
+                let now = Instant::now();
+                let wifi_recovery = now >= wifi_deadline;
+                if wifi_recovery {
+                    next_wifi_recovery = now + RECOVERY_AUDIT_INTERVAL;
+                }
+                let (transitions, transition_overflow) =
+                    service.observation.take_link_transitions();
+                for transition in transitions {
+                    record_link_transition(&mut pending_links, transition, now);
+                }
+                let due_transitions =
+                    take_due_link_transitions(&mut pending_links, now);
+                let due_activation = service.take_due_activation_monitors(now);
+                if !due_activation.is_empty()
+                    && let Err(error) =
+                        service.observation.fresh(Duration::from_secs(2))
+                {
+                    log::warn!(
+                        target: "zyrid",
+                        "activation monitor query failed: {error}"
+                    );
+                }
+                let service_due = now >= service_deadline;
+                let should_reconcile = !observation_only
+                    || service_due
+                    || wifi_recovery
+                    || transition_overflow
+                    || !due_transitions.is_empty()
+                    || !due_activation.is_empty()
+                    || pending_links.is_empty();
+                if !should_reconcile {
+                    continue;
+                }
+                let mut snapshot = service
+                    .observation
+                    .cached_for_reconcile()
+                    .map(|(snapshot, _)| snapshot);
+                let _coalesced_observation = events.take_dirty();
+                if let Some(snapshot) = snapshot.as_mut() {
+                    if let Err(error) =
+                        service.reconcile_wifi(snapshot, wifi_recovery)
+                    {
+                        log::warn!(
+                            target: "zyrid",
+                            "Wi-Fi reconciliation failed: {error}"
+                        );
+                    }
+                    if let Err(error) = service.reconcile_macsec(snapshot) {
+                        log::warn!(
+                            target: "zyrid",
+                            "MACsec reconciliation failed: {error}"
+                        );
+                    }
+                    service.overlay_wifi(snapshot);
+                    if let Err(error) =
+                        service.reconcile_boot_activation(&manager, snapshot)
+                    {
+                        log::warn!(
+                            target: "zyrid",
+                            "boot activation reconciliation failed: \
+                             {error}"
+                        );
+                    }
+                    if let Err(error) =
+                        service.reconcile_auto_connect(&manager, snapshot)
+                    {
+                        log::warn!(
+                            target: "zyrid",
+                            "auto-connect reconciliation failed: {error}"
+                        );
+                    }
+                    if let Err(error) =
+                        service.reconcile_dhcp(&manager, snapshot)
+                    {
+                        log::warn!(
+                            target: "zyrid",
+                            "DHCP reconciliation failed: {error}"
+                        );
+                    }
+                    if let Err(error) =
+                        service.reconcile_ipv6(&manager, snapshot)
+                    {
+                        log::warn!(
+                            target: "zyrid",
+                            "IPv6 reconciliation failed: {error}"
+                        );
+                    }
+                    service.reconcile_dns(snapshot);
+                }
+                if let Err(error) = service.reconcile_resolver() {
+                    log::warn!(
+                        target: "zyrid",
+                        "resolver reconciliation failed: {error}"
+                    );
+                }
+            }
+        })
     }
 
     fn next_reconcile_timeout(&self) -> Duration {

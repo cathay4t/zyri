@@ -4,33 +4,30 @@
 
 use std::{
     fs,
-    io::{ErrorKind, Read, Write},
-    os::{
-        fd::AsFd,
-        unix::{
-            fs::{FileTypeExt, MetadataExt, PermissionsExt},
-            net::{UnixListener, UnixStream},
-        },
+    io::ErrorKind,
+    os::unix::{
+        fs::{FileTypeExt, MetadataExt, PermissionsExt},
+        net::{UnixListener, UnixStream as StdUnixStream},
     },
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+        atomic::{AtomicBool, Ordering},
     },
-    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
-use nix::{
-    errno::Errno,
-    poll::{PollFd, PollFlags, PollTimeout, poll},
+use tokio::{
+    net::{UnixListener as TokioUnixListener, UnixStream},
+    sync::{Notify, Semaphore},
+    task::JoinSet,
 };
 use zyri::{Error, ErrorCode, ErrorContext, NetworkState, Retryability};
 use zyri_ipc::{
     ClientHello, Command, ConnectionFailure, DEFAULT_SOCKET_PATH,
     FRAME_READ_POLL_INTERVAL_MS, HANDSHAKE_TIMEOUT_MS, MAX_REQUEST_DEADLINE_MS,
     Reply, ReplyPayload, Request, RestorePolicy, ServerHello, Status,
-    read_frame_with_deadline_and_cancel, write_frame_with_deadline_and_cancel,
+    read_frame_async_with_deadline, write_frame_async_with_deadline,
 };
 use zyri_schema::{NetworkDnsResolver, from_yaml, network_state_to_yaml};
 
@@ -44,30 +41,21 @@ use crate::{
 };
 
 const IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
-const FRAME_READ_POLL_INTERVAL: Duration =
-    Duration::from_millis(FRAME_READ_POLL_INTERVAL_MS);
 const MAX_CLIENTS: usize = 64;
 
-/// Lifecycle handle that wakes the daemon's blocking accept wait.
+/// Lifecycle handle that wakes the asynchronous accept loop.
 #[derive(Clone)]
 pub struct StopHandle {
     stop: Arc<AtomicBool>,
-    wakeup: Arc<Mutex<UnixStream>>,
+    notify: Arc<Notify>,
 }
 
 impl StopHandle {
-    /// Requests daemon shutdown and wakes the foreground accept loop.
-    ///
-    /// This mirrors `AtomicBool::store` so existing lifecycle callers can use
-    /// the same call shape while the daemon blocks in `poll(2)`.
+    /// Requests daemon shutdown and wakes the accept loop.
     pub fn store(&self, value: bool, ordering: Ordering) {
         let was_stopped = self.stop.swap(value, ordering);
         if value && !was_stopped {
-            let mut wakeup = self
-                .wakeup
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _ = wakeup.write_all(&[1]);
+            self.notify.notify_one();
         }
     }
 
@@ -136,17 +124,16 @@ impl Default for DaemonConfig {
 /// A bound daemon ready to enter its foreground accept loop.
 pub struct Daemon {
     config: DaemonConfig,
-    listener: UnixListener,
+    listener: Option<UnixListener>,
     manager: Arc<JobManager>,
     events: Option<EventReceiver>,
     event_tx: EventSender,
     observation: Arc<ObservationService>,
     configuration: Arc<ConfigurationService>,
-    features: Vec<String>,
+    features: Arc<Vec<String>>,
     privileged: bool,
     stop: Arc<AtomicBool>,
-    stop_wakeup: Arc<Mutex<UnixStream>>,
-    wakeup_reader: UnixStream,
+    stop_notify: Arc<Notify>,
     epoch: Instant,
     socket_identity: SocketIdentity,
 }
@@ -262,17 +249,6 @@ impl Daemon {
                 &error,
             ));
         }
-        let (wakeup_reader, wakeup_writer) = match UnixStream::pair() {
-            Ok(pair) => pair,
-            Err(error) => {
-                cleanup_owned_socket(&config.socket_path, socket_identity);
-                drop(listener);
-                return Err(Error::from_io(
-                    "create daemon wakeup socket",
-                    &error,
-                ));
-            }
-        };
         if let Err(error) = configuration.initialize_dns_cache() {
             cleanup_owned_socket(&config.socket_path, socket_identity);
             drop(listener);
@@ -280,17 +256,16 @@ impl Daemon {
         }
         Ok(Self {
             config,
-            listener,
+            listener: Some(listener),
             manager,
             events: Some(event_rx),
             event_tx,
             observation,
             configuration,
-            features,
+            features: Arc::new(features),
             privileged: effective_uid() == 0,
             stop: Arc::new(AtomicBool::new(false)),
-            stop_wakeup: Arc::new(Mutex::new(wakeup_writer)),
-            wakeup_reader,
+            stop_notify: Arc::new(Notify::new()),
             epoch: Instant::now(),
             socket_identity,
         })
@@ -307,7 +282,7 @@ impl Daemon {
     pub fn stop_handle(&self) -> StopHandle {
         StopHandle {
             stop: Arc::clone(&self.stop),
-            wakeup: Arc::clone(&self.stop_wakeup),
+            notify: Arc::clone(&self.stop_notify),
         }
     }
 
@@ -317,8 +292,19 @@ impl Daemon {
         &self.manager
     }
 
-    /// Runs the blocking foreground lifecycle until the stop flag is set.
-    pub fn run(mut self) -> Result<(), Error> {
+    /// Runs the foreground lifecycle on a new Tokio runtime.
+    pub fn run(self) -> Result<(), Error> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| {
+                Error::from_io("create daemon Tokio runtime", &error)
+            })?;
+        runtime.block_on(self.run_async())
+    }
+
+    /// Runs the asynchronous foreground lifecycle until shutdown.
+    pub async fn run_async(mut self) -> Result<(), Error> {
         let features = self.features.join(",");
         crate::logging::info(
             "daemon_start",
@@ -360,89 +346,79 @@ impl Daemon {
             Arc::clone(&self.manager),
             events,
             Arc::clone(&self.stop),
-        )?;
-        let active_clients = Arc::new(AtomicUsize::new(0));
-        let mut clients: Vec<JoinHandle<()>> = Vec::new();
-        while !self.stop.load(Ordering::Acquire) {
-            if !wait_for_activity(&self.listener, &self.wakeup_reader)? {
-                continue;
-            }
-            match self.listener.accept() {
-                Ok((stream, _address)) => {
-                    if !try_acquire_client(
-                        &active_clients,
-                        self.config.max_clients,
-                    ) {
-                        reject_overloaded(stream, &self.stop);
-                        continue;
+        );
+        let listener = TokioUnixListener::from_std(
+            self.listener
+                .take()
+                .expect("bound listener is owned by daemon"),
+        )
+        .map_err(|error| {
+            Error::from_io("convert control listener to Tokio", &error)
+        })?;
+        let semaphore = Arc::new(Semaphore::new(self.config.max_clients));
+        let handler = RequestHandler {
+            manager: Arc::clone(&self.manager),
+            observation: Arc::clone(&self.observation),
+            configuration: Arc::clone(&self.configuration),
+            event_tx: self.event_tx.clone(),
+            policy: DaemonPolicy {
+                features: Arc::clone(&self.features),
+                privileged: self.privileged,
+            },
+            epoch: self.epoch,
+            stop: Arc::clone(&self.stop),
+        };
+        let mut clients = JoinSet::new();
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.stop_notify.notified() => break,
+                accepted = listener.accept() => {
+                    let (stream, _address) = match accepted {
+                        Ok(accepted) => accepted,
+                        Err(error) => {
+                            return Err(Error::from_io(
+                                "accept control connection",
+                                &error,
+                            ));
+                        }
+                    };
+                    let permit = match Arc::clone(&semaphore).try_acquire_owned() {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            reject_overloaded(stream).await;
+                            continue;
+                        }
+                    };
+                    let handler = handler.clone();
+                    clients.spawn(async move {
+                        let _permit = permit;
+                        if let Err(error) = handle_connection(stream, handler).await {
+                            log::warn!(
+                                target: "zyri.ipc",
+                                "control connection ended with an error: \
+                                 {error}"
+                            );
+                        }
+                    });
+                }
+                Some(result) = clients.join_next(), if !clients.is_empty() => {
+                    if let Err(error) = result {
+                        log::warn!(
+                            target: "zyri.ipc",
+                            "control connection task failed: {error}"
+                        );
                     }
-                    clients.retain(|thread| !thread.is_finished());
-                    let manager = Arc::clone(&self.manager);
-                    let observation = Arc::clone(&self.observation);
-                    let configuration = Arc::clone(&self.configuration);
-                    let features = self.features.clone();
-                    let privileged = self.privileged;
-                    let epoch = self.epoch;
-                    let stop = Arc::clone(&self.stop);
-                    let event_tx = self.event_tx.clone();
-                    let active_clients = Arc::clone(&active_clients);
-                    let worker_active_clients = Arc::clone(&active_clients);
-                    let client = thread::Builder::new()
-                        .name("zyrid-client".to_owned())
-                        .spawn(move || {
-                            let _guard = ClientGuard {
-                                active: &worker_active_clients,
-                            };
-                            if !stop.load(Ordering::Acquire)
-                                && let Err(error) = handle_connection(
-                                    stream,
-                                    &ConnectionContext {
-                                        manager: &manager,
-                                        observation: &observation,
-                                        configuration: &configuration,
-                                        event_tx: &event_tx,
-                                        policy: DaemonPolicy {
-                                            features: &features,
-                                            privileged,
-                                        },
-                                        epoch,
-                                        stop: &stop,
-                                    },
-                                )
-                            {
-                                log::warn!(
-                                    target: "zyri.ipc",
-                                    "control connection ended with an error: \
-                                     {error}"
-                                );
-                            }
-                        })
-                        .map_err(|error| {
-                            active_clients.fetch_sub(1, Ordering::AcqRel);
-                            Error::from_io("spawn client thread", &error)
-                        })?;
-                    clients.push(client);
-                }
-                Err(error) if error.kind() == ErrorKind::WouldBlock => {}
-                Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                Err(error) => {
-                    return Err(Error::from_io(
-                        "accept control connection",
-                        &error,
-                    ));
                 }
             }
-        }
-        for client in clients {
-            if client.join().is_err() {
-                log::warn!(
-                    target: "zyri.ipc",
-                    "a control-plane client worker panicked"
-                );
+            if self.stop.load(Ordering::Acquire) {
+                break;
             }
         }
-        self.event_tx.shutdown();
-        if reconciler.join().is_err() {
+        clients.abort_all();
+        while clients.join_next().await.is_some() {}
+        self.event_tx.shutdown().await;
+        if reconciler.await.is_err() {
             log::warn!(
                 target: "zyrid",
                 "the configuration reconciler panicked"
@@ -456,49 +432,6 @@ impl Daemon {
         self.configuration.shutdown_resolver()?;
         crate::logging::info("daemon_stop", &[("features", &features)]);
         Ok(())
-    }
-}
-
-fn wait_for_activity(
-    listener: &UnixListener,
-    wakeup: &UnixStream,
-) -> Result<bool, Error> {
-    let mut descriptors = [
-        PollFd::new(listener.as_fd(), PollFlags::POLLIN),
-        PollFd::new(wakeup.as_fd(), PollFlags::POLLIN),
-    ];
-    loop {
-        match poll(&mut descriptors, PollTimeout::NONE) {
-            Ok(_) => {
-                if descriptors[1]
-                    .revents()
-                    .is_some_and(|events| !events.is_empty())
-                {
-                    let mut byte = [0_u8; 1];
-                    let mut reader = wakeup;
-                    let _ = reader.read(&mut byte);
-                    return Ok(false);
-                }
-                if descriptors[0]
-                    .revents()
-                    .is_some_and(|events| !events.is_empty())
-                {
-                    return Ok(true);
-                }
-            }
-            Err(Errno::EINTR) => return Ok(false),
-            Err(error) => {
-                let error = std::io::Error::from_raw_os_error(error as i32);
-                return Err(Error::from_io(
-                    "wait for control socket activity",
-                    &error,
-                )
-                .with_context(
-                    ErrorContext::default()
-                        .with_operation("wait_for_control_connection"),
-                ));
-            }
-        }
     }
 }
 
@@ -516,42 +449,50 @@ impl Drop for Daemon {
     }
 }
 
-struct ConnectionContext<'a> {
-    manager: &'a Arc<JobManager>,
-    observation: &'a ObservationService,
-    configuration: &'a Arc<ConfigurationService>,
-    event_tx: &'a EventSender,
-    policy: DaemonPolicy<'a>,
+#[derive(Clone)]
+struct DaemonPolicy {
+    features: Arc<Vec<String>>,
+    privileged: bool,
+}
+
+#[derive(Clone)]
+struct RequestHandler {
+    manager: Arc<JobManager>,
+    observation: Arc<ObservationService>,
+    configuration: Arc<ConfigurationService>,
+    event_tx: EventSender,
+    policy: DaemonPolicy,
     epoch: Instant,
-    stop: &'a AtomicBool,
+    stop: Arc<AtomicBool>,
 }
 
-fn handle_connection(
+impl RequestHandler {
+    fn request_context(
+        &self,
+        peer: PeerIdentity,
+        received_at: Instant,
+    ) -> RequestContext {
+        RequestContext {
+            peer,
+            manager: Arc::clone(&self.manager),
+            observation: Arc::clone(&self.observation),
+            configuration: Arc::clone(&self.configuration),
+            event_tx: self.event_tx.clone(),
+            policy: self.policy.clone(),
+            epoch: self.epoch,
+            received_at,
+            stop: Arc::clone(&self.stop),
+        }
+    }
+}
+
+async fn handle_connection(
     mut stream: UnixStream,
-    context: &ConnectionContext<'_>,
+    handler: RequestHandler,
 ) -> Result<(), Error> {
-    handle_connection_inner(&mut stream, context)
-}
-
-fn handle_connection_inner(
-    stream: &mut UnixStream,
-    context: &ConnectionContext<'_>,
-) -> Result<(), Error> {
-    let stop = context.stop;
-    stream
-        .set_read_timeout(Some(FRAME_READ_POLL_INTERVAL))
-        .map_err(|error| {
-            Error::from_io("set handshake read timeout", &error)
-        })?;
-    stream
-        .set_write_timeout(Some(FRAME_READ_POLL_INTERVAL))
-        .map_err(|error| {
-            Error::from_io("set handshake write timeout", &error)
-        })?;
-
     let handshake_deadline =
         Instant::now() + Duration::from_millis(HANDSHAKE_TIMEOUT_MS);
-    let peer = peer_identity(stream)
+    let peer = peer_identity(&stream)
         .map_err(|error| Error::from_io("read SO_PEERCRED", &error))?;
     let access = peer.access_info();
     log::debug!(
@@ -561,24 +502,23 @@ fn handle_connection_inner(
         access.uid,
         access.gid
     );
-    let hello: ClientHello = match read_frame_with_deadline_and_cancel(
-        stream,
-        handshake_deadline,
-        || stop.load(Ordering::Acquire),
-    ) {
-        Ok(hello) => hello,
-        Err(error) => {
-            let error = error.into_error("decode client handshake");
-            log::warn!(
-                target: "zyri.ipc",
-                "rejected control connection from uid {}: {}",
-                access.uid,
-                error
-            );
-            send_connection_failure(stream, error, stop);
-            return Ok(());
-        }
-    };
+    let hello: ClientHello =
+        match read_frame_async_with_deadline(&mut stream, handshake_deadline)
+            .await
+        {
+            Ok(hello) => hello,
+            Err(error) => {
+                let error = error.into_error("decode client handshake");
+                log::warn!(
+                    target: "zyri.ipc",
+                    "rejected control connection from uid {}: {}",
+                    access.uid,
+                    error
+                );
+                send_connection_failure(&mut stream, error).await;
+                return Ok(());
+            }
+        };
 
     if hello.protocol_version != zyri_ipc::PROTOCOL_VERSION
         || hello.model_version != zyri_ipc::model_contract_version()
@@ -598,20 +538,20 @@ fn handle_connection_inner(
             zyri_ipc::PROTOCOL_VERSION,
             zyri_ipc::model_contract_version()
         ));
-        let _ = write_frame_with_deadline_and_cancel(
-            stream,
+        let _ = write_frame_async_with_deadline(
+            &mut stream,
             &response,
             handshake_deadline,
-            || stop.load(Ordering::Acquire),
-        );
+        )
+        .await;
         return Ok(());
     }
-    write_frame_with_deadline_and_cancel(
-        stream,
+    write_frame_async_with_deadline(
+        &mut stream,
         &ServerHello::accepted(),
         handshake_deadline,
-        || stop.load(Ordering::Acquire),
     )
+    .await
     .map_err(|error| error.into_error("write server handshake"))?;
     log::debug!(
         target: "zyri.ipc",
@@ -619,44 +559,38 @@ fn handle_connection_inner(
         access.uid
     );
 
-    stream
-        .set_read_timeout(Some(FRAME_READ_POLL_INTERVAL))
-        .map_err(|error| {
-            Error::from_io("set connection read timeout", &error)
-        })?;
     loop {
         let frame_deadline = Instant::now() + IDLE_CONNECTION_TIMEOUT;
-        let request: Request = match read_frame_with_deadline_and_cancel(
-            stream,
-            frame_deadline,
-            || stop.load(Ordering::Acquire),
-        ) {
-            Ok(request) => request,
-            Err(zyri_ipc::FrameError::Io(error))
-                if matches!(
-                    error.kind(),
-                    ErrorKind::UnexpectedEof
-                        | ErrorKind::ConnectionAborted
-                        | ErrorKind::ConnectionReset
-                        | ErrorKind::BrokenPipe
-                        | ErrorKind::TimedOut
-                        | ErrorKind::WouldBlock
-                ) =>
+        let request: Request =
+            match read_frame_async_with_deadline(&mut stream, frame_deadline)
+                .await
             {
-                return Ok(());
-            }
-            Err(error) => {
-                let error = error.into_error("decode request frame");
-                log::warn!(
-                    target: "zyri.ipc",
-                    "rejected malformed request from uid {}: {}",
-                    access.uid,
-                    error
-                );
-                send_connection_failure(stream, error, stop);
-                return Ok(());
-            }
-        };
+                Ok(request) => request,
+                Err(zyri_ipc::FrameError::Io(error))
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::UnexpectedEof
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::ConnectionReset
+                            | ErrorKind::BrokenPipe
+                            | ErrorKind::TimedOut
+                            | ErrorKind::WouldBlock
+                    ) =>
+                {
+                    return Ok(());
+                }
+                Err(error) => {
+                    let error = error.into_error("decode request frame");
+                    log::warn!(
+                        target: "zyri.ipc",
+                        "rejected malformed request from uid {}: {}",
+                        access.uid,
+                        error
+                    );
+                    send_connection_failure(&mut stream, error).await;
+                    return Ok(());
+                }
+            };
         let operation = request.command.operation_name();
         let request_id = request.request_id;
         zyri_ipc::trace_request(&request);
@@ -670,20 +604,21 @@ fn handle_connection_inner(
         let requested_deadline = Duration::from_millis(
             request.deadline_ms.min(MAX_REQUEST_DEADLINE_MS),
         );
-        let reply = process_request(
-            RequestContext {
-                peer: &peer,
-                manager: context.manager,
-                observation: context.observation,
-                configuration: context.configuration,
-                event_tx: context.event_tx,
-                policy: context.policy,
-                epoch: context.epoch,
-                received_at,
-                stop,
-            },
-            request,
-        );
+        let context = handler.request_context(peer, received_at);
+        let reply = match tokio::task::spawn_blocking(move || {
+            process_request(context, request)
+        })
+        .await
+        {
+            Ok(reply) => reply,
+            Err(error) => {
+                log::warn!(
+                    target: "zyri.ipc",
+                    "control request worker failed: {error}"
+                );
+                return Ok(());
+            }
+        };
         zyri_ipc::trace_reply(&reply);
         let outcome = match &reply.result {
             zyri_ipc::ReplyResult::Success { .. } => "success",
@@ -695,27 +630,12 @@ fn handle_connection_inner(
             request_id.get(),
             access.uid
         );
-        if stream
-            .set_write_timeout(Some(FRAME_READ_POLL_INTERVAL))
-            .is_err()
-        {
-            log::warn!(
-                target: "zyri.ipc",
-                "could not configure reply write timeout for uid {}",
-                access.uid
-            );
-            return Ok(());
-        }
         let reply_deadline = (received_at + requested_deadline)
             .max(Instant::now())
-            + FRAME_READ_POLL_INTERVAL;
-        if write_frame_with_deadline_and_cancel(
-            stream,
-            &reply,
-            reply_deadline,
-            || stop.load(Ordering::Acquire),
-        )
-        .is_err()
+            + Duration::from_millis(FRAME_READ_POLL_INTERVAL_MS);
+        if write_frame_async_with_deadline(&mut stream, &reply, reply_deadline)
+            .await
+            .is_err()
         {
             log::warn!(
                 target: "zyri.ipc",
@@ -725,31 +645,25 @@ fn handle_connection_inner(
             );
             return Ok(());
         }
-        if stop.load(Ordering::Acquire) {
+        if handler.stop.load(Ordering::Acquire) {
             return Ok(());
         }
     }
 }
 
-struct RequestContext<'a> {
-    peer: &'a PeerIdentity,
-    manager: &'a Arc<JobManager>,
-    observation: &'a ObservationService,
-    configuration: &'a Arc<ConfigurationService>,
-    event_tx: &'a EventSender,
-    policy: DaemonPolicy<'a>,
+struct RequestContext {
+    peer: PeerIdentity,
+    manager: Arc<JobManager>,
+    observation: Arc<ObservationService>,
+    configuration: Arc<ConfigurationService>,
+    event_tx: EventSender,
+    policy: DaemonPolicy,
     epoch: Instant,
     received_at: Instant,
-    stop: &'a AtomicBool,
+    stop: Arc<AtomicBool>,
 }
 
-#[derive(Clone, Copy)]
-struct DaemonPolicy<'a> {
-    features: &'a [String],
-    privileged: bool,
-}
-
-fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
+fn process_request(context: RequestContext, request: Request) -> Reply {
     let RequestContext {
         peer,
         manager,
@@ -778,7 +692,7 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
             )),
         );
     }
-    if let Err(error) = authorize(*peer, &request.command) {
+    if let Err(error) = authorize(peer, &request.command) {
         log::warn!(
             target: "zyrid",
             "denied {} request {} from uid {}: {}",
@@ -875,13 +789,13 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
                 model_version: zyri_ipc::model_contract_version(),
                 features: policy.features.to_vec(),
                 interface_types: crate::capabilities::interface_capabilities(
-                    policy.features,
+                    policy.features.as_slice(),
                 )
                 .into_iter()
                 .map(|capability| capability.name.to_owned())
                 .collect(),
                 commands: crate::capabilities::command_capabilities(
-                    policy.features,
+                    policy.features.as_slice(),
                     policy.privileged,
                 ),
             },
@@ -966,7 +880,7 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
                 network_state.materialize_wifi_profiles(Some(&observed));
                 configuration
                     .start_apply(
-                        manager,
+                        &manager,
                         network_state,
                         job_deadline_ms,
                         options,
@@ -1135,7 +1049,7 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
             configuration.overlay_wifi(&mut observed);
             configuration
                 .start_wifi_connect(
-                    manager,
+                    &manager,
                     ssid,
                     password,
                     hidden,
@@ -1185,29 +1099,25 @@ fn effective_uid() -> u32 {
     nix::unistd::geteuid().as_raw()
 }
 
-fn send_connection_failure(
-    stream: &mut UnixStream,
-    error: Error,
-    stop: &AtomicBool,
-) {
-    let _ = stream.set_write_timeout(Some(FRAME_READ_POLL_INTERVAL));
-    let deadline = Instant::now() + FRAME_READ_POLL_INTERVAL;
-    let _ = write_frame_with_deadline_and_cancel(
+async fn send_connection_failure(stream: &mut UnixStream, error: Error) {
+    let deadline =
+        Instant::now() + Duration::from_millis(FRAME_READ_POLL_INTERVAL_MS);
+    let _ = write_frame_async_with_deadline(
         stream,
         &ConnectionFailure { error },
         deadline,
-        || stop.load(Ordering::Acquire),
-    );
+    )
+    .await;
 }
 
-fn reject_overloaded(mut stream: UnixStream, stop: &AtomicBool) {
+async fn reject_overloaded(mut stream: UnixStream) {
     log::warn!(
         target: "zyri.ipc",
         "rejecting control connection because the client limit was reached"
     );
-    let _ = stream.set_write_timeout(Some(FRAME_READ_POLL_INTERVAL));
-    let deadline = Instant::now() + FRAME_READ_POLL_INTERVAL;
-    let _ = write_frame_with_deadline_and_cancel(
+    let deadline =
+        Instant::now() + Duration::from_millis(FRAME_READ_POLL_INTERVAL_MS);
+    let _ = write_frame_async_with_deadline(
         &mut stream,
         &ServerHello::rejected_with(Error::new(
             ErrorCode::TooManyConnection,
@@ -1215,28 +1125,8 @@ fn reject_overloaded(mut stream: UnixStream, stop: &AtomicBool) {
             Retryability::AfterDelay,
         )),
         deadline,
-        || stop.load(Ordering::Acquire),
-    );
-}
-
-// The non-deprecated `try_update` spelling is newer than the project MSRV.
-#[allow(deprecated)]
-fn try_acquire_client(active: &AtomicUsize, maximum: usize) -> bool {
-    active
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-            (current < maximum).then_some(current + 1)
-        })
-        .is_ok()
-}
-
-struct ClientGuard<'a> {
-    active: &'a AtomicUsize,
-}
-
-impl Drop for ClientGuard<'_> {
-    fn drop(&mut self) {
-        self.active.fetch_sub(1, Ordering::AcqRel);
-    }
+    )
+    .await;
 }
 
 fn prepare_parent(path: &Path) -> Result<(), Error> {
@@ -1344,7 +1234,7 @@ fn remove_stale_socket(path: &Path) -> Result<(), Error> {
         ));
     }
     let identity = SocketIdentity::from_metadata(&metadata);
-    match UnixStream::connect(path) {
+    match StdUnixStream::connect(path) {
         Ok(_) => {
             return Err(Error::new(
                 ErrorCode::AlreadyExists,

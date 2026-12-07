@@ -26,8 +26,9 @@ pub use constants::{
 pub use encoding::to_json_pretty;
 pub use error::{ConnectionFailure, protocol_error};
 pub use frame::{
-    FrameError, read_frame, read_frame_with_deadline,
-    read_frame_with_deadline_and_cancel, write_frame,
+    FrameError, read_frame, read_frame_async, read_frame_async_with_deadline,
+    read_frame_with_deadline, read_frame_with_deadline_and_cancel, write_frame,
+    write_frame_async, write_frame_async_with_deadline,
     write_frame_with_deadline, write_frame_with_deadline_and_cancel,
 };
 pub use handshake::{ClientHello, ServerHello};

@@ -677,7 +677,10 @@ and `ChangeNotify`. The daemon ingress carries typed `ReconcileEvent`
 envelopes with event metadata and class-specific admission: observations and
 detached-job hints coalesce, control events report a retryable busy error,
 and terminal job results and shutdown wait for capacity. Ingress counters are
-exposed through `zyri status`.
+exposed through `zyri status`. The control socket uses Tokio listeners and
+streams, one spawned task per connection, async frame I/O, and the bounded
+Tokio mpsc ingress. The reconciliation owner is a Tokio task. The remaining
+state-owner and worker-task migration is tracked below.
 
 Observed link transitions are coalesced by link identity, carry a daemon-assigned
 incarnation so reused ifindices do not alias, and open one five-second

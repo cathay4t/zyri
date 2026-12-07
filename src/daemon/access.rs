@@ -2,10 +2,7 @@
 
 //! Linux peer-credential extraction and command authorization.
 
-use std::{
-    io,
-    os::{fd::AsRawFd, unix::net::UnixStream},
-};
+use std::{io, os::fd::AsRawFd};
 
 use zyri::{Error, ErrorCode, ErrorContext, Retryability};
 use zyri_ipc::{AccessInfo, Command};
@@ -50,7 +47,7 @@ impl PeerIdentity {
 }
 
 /// Reads `SO_PEERCRED` for a connected Unix stream.
-pub fn peer_identity(stream: &UnixStream) -> io::Result<PeerIdentity> {
+pub fn peer_identity(stream: &impl AsRawFd) -> io::Result<PeerIdentity> {
     #[cfg(target_os = "linux")]
     {
         linux_peer_identity(stream)
@@ -66,7 +63,7 @@ pub fn peer_identity(stream: &UnixStream) -> io::Result<PeerIdentity> {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_peer_identity(stream: &UnixStream) -> io::Result<PeerIdentity> {
+fn linux_peer_identity(stream: &impl AsRawFd) -> io::Result<PeerIdentity> {
     let mut credentials = std::mem::MaybeUninit::<libc::ucred>::uninit();
     let mut length = libc::socklen_t::try_from(
         std::mem::size_of::<libc::ucred>(),

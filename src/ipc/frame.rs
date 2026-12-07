@@ -321,3 +321,88 @@ where
     }
     Ok(())
 }
+
+/// Reads one typed frame from an asynchronous stream.
+pub async fn read_frame_async<T, R>(reader: &mut R) -> Result<T, FrameError>
+where
+    T: DeserializeOwned,
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+
+    let mut header = [0_u8; 4];
+    reader.read_exact(&mut header).await?;
+    let length = u32::from_be_bytes(header) as usize;
+    if length == 0 {
+        return Err(FrameError::ZeroLength);
+    }
+    if length > MAX_FRAME_BYTES {
+        return Err(FrameError::TooLarge {
+            length,
+            maximum: MAX_FRAME_BYTES,
+        });
+    }
+    let mut body = vec![0_u8; length];
+    reader.read_exact(&mut body).await?;
+    serde_json::from_slice(&body).map_err(FrameError::InvalidJson)
+}
+
+/// Reads one typed frame with one absolute deadline.
+pub async fn read_frame_async_with_deadline<T, R>(
+    reader: &mut R,
+    deadline: Instant,
+) -> Result<T, FrameError>
+where
+    T: DeserializeOwned,
+    R: tokio::io::AsyncRead + Unpin,
+{
+    tokio::time::timeout_at(
+        tokio::time::Instant::from_std(deadline),
+        read_frame_async(reader),
+    )
+    .await
+    .map_err(|_| timeout_frame_error("frame read"))?
+}
+
+/// Writes one typed frame to an asynchronous stream.
+pub async fn write_frame_async<T, W>(
+    writer: &mut W,
+    value: &T,
+) -> Result<(), FrameError>
+where
+    T: Serialize + ?Sized,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+
+    let (header, body) = encode_frame(value)?;
+    writer.write_all(&header).await?;
+    writer.write_all(&body).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+/// Writes one typed frame with one absolute deadline.
+pub async fn write_frame_async_with_deadline<T, W>(
+    writer: &mut W,
+    value: &T,
+    deadline: Instant,
+) -> Result<(), FrameError>
+where
+    T: Serialize + ?Sized,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    tokio::time::timeout_at(
+        tokio::time::Instant::from_std(deadline),
+        write_frame_async(writer, value),
+    )
+    .await
+    .map_err(|_| timeout_frame_error("frame write"))?
+}
+
+fn timeout_frame_error(operation: &str) -> FrameError {
+    FrameError::Io(io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!("absolute {operation} deadline exceeded"),
+    ))
+}

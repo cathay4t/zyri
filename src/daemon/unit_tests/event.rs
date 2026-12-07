@@ -4,21 +4,23 @@ use std::time::Duration;
 
 use super::{ReconcileKind, channel, channel_with_capacity};
 
-#[test]
-fn ingress_preserves_fifo_order_and_drains_a_batch() {
-    let (sender, receiver) = channel_with_capacity(4);
+#[tokio::test]
+async fn ingress_preserves_fifo_order_and_drains_a_batch() {
+    let (sender, mut receiver) = channel_with_capacity(4);
     sender.notify_observation(1);
     sender.notify_job_activity(2);
     assert_eq!(
         receiver
-            .recv_timeout(Duration::ZERO)
+            .recv_until(Duration::ZERO)
+            .await
             .expect("observation event")
             .kind(),
         ReconcileKind::Observation
     );
     assert_eq!(
         receiver
-            .recv_timeout(Duration::ZERO)
+            .recv_until(Duration::ZERO)
+            .await
             .expect("job event")
             .kind(),
         ReconcileKind::JobActivity
@@ -27,7 +29,7 @@ fn ingress_preserves_fifo_order_and_drains_a_batch() {
 
 #[test]
 fn full_ingress_coalesces_notifications_instead_of_blocking() {
-    let (sender, receiver) = channel_with_capacity(1);
+    let (sender, mut receiver) = channel_with_capacity(1);
     sender.notify_observation(1);
     sender.notify_observation(2);
     assert_eq!(sender.coalesced(), 1);
@@ -38,7 +40,7 @@ fn full_ingress_coalesces_notifications_instead_of_blocking() {
 
 #[test]
 fn production_ingress_has_the_documented_capacity() {
-    let (sender, receiver) = channel();
+    let (sender, mut receiver) = channel();
     for generation in 0..1024 {
         sender.notify_observation(generation);
     }
@@ -49,7 +51,7 @@ fn production_ingress_has_the_documented_capacity() {
 
 #[test]
 fn full_ingress_reports_busy_for_control_events() {
-    let (sender, receiver) = channel_with_capacity(1);
+    let (sender, mut receiver) = channel_with_capacity(1);
     sender.notify_observation(1);
     let error = sender.notify_control(2).expect_err("control must be busy");
     assert_eq!(error.code(), zyri::ErrorCode::Busy);
@@ -57,26 +59,29 @@ fn full_ingress_reports_busy_for_control_events() {
     assert_eq!(receiver.drain().len(), 1);
 }
 
-#[test]
-fn reliable_results_and_shutdown_backpressure_until_admitted() {
-    let (sender, receiver) = channel_with_capacity(1);
+#[tokio::test]
+async fn reliable_results_and_shutdown_backpressure_until_admitted() {
+    let (sender, mut receiver) = channel_with_capacity(1);
     sender.notify_observation(1);
+    let producer_sender = sender.clone();
     let producer = std::thread::spawn(move || {
-        sender.notify_operation_result(2);
-        sender.shutdown();
+        producer_sender.notify_operation_result(2);
     });
     std::thread::sleep(Duration::from_millis(20));
     let first = receiver.drain();
     assert_eq!(first.len(), 1);
     let second = receiver
-        .recv_timeout(Duration::from_secs(1))
+        .recv_until(Duration::from_secs(1))
+        .await
         .expect("operation result");
     assert_eq!(second.kind(), ReconcileKind::OperationResult);
+    producer.join().expect("producer");
+    sender.shutdown().await;
     let third = receiver
-        .recv_timeout(Duration::from_secs(1))
+        .recv_until(Duration::from_secs(1))
+        .await
         .expect("shutdown");
     assert_eq!(third.kind(), ReconcileKind::Control);
-    producer.join().expect("producer");
 }
 
 #[test]

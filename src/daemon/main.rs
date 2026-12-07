@@ -132,17 +132,10 @@ async fn run() -> Result<(), zyri::Error> {
         }
         stop.store(true, Ordering::Release);
     });
-    let join_result = tokio::task::spawn_blocking(move || daemon.run()).await;
+    let join_result = daemon.run_async().await;
     shutdown.abort();
     let _ = shutdown.await;
-    let result = match join_result {
-        Ok(result) => result,
-        Err(error) => Err(zyri::Error::new(
-            zyri::ErrorCode::Internal,
-            format!("zyrid lifecycle task failed: {error}"),
-            zyri::Retryability::Never,
-        )),
-    };
+    let result = join_result;
     zyrid::notify_stopping();
     result
 }
