@@ -2,7 +2,10 @@
 
 use std::{sync::Arc, time::Duration};
 
-use zyri::{ChangeNotify, Error, NetworkState, ObservationHealth};
+use zyri::{
+    ChangeNotify, Error, LinkSelector, NetworkState, ObservationHealth,
+    VirtualLinkConfig,
+};
 
 /// Bridge between the control plane and Linux observation.
 pub(crate) struct ObservationService {
@@ -28,9 +31,23 @@ impl ObservationService {
         })
     }
 
+    /// Updates the link selectors used by the reconciliation snapshot.
+    pub(crate) fn set_link_interest(&self, desired: Option<&NetworkState>) {
+        self.inner.set_link_interest(link_interest(desired));
+    }
+
     pub(crate) fn cached(&self) -> Option<(NetworkState, ObservationHealth)> {
         self.inner
             .snapshot()
+            .ok()
+            .map(|snapshot| (snapshot, self.inner.health()))
+    }
+
+    pub(crate) fn cached_for_reconcile(
+        &self,
+    ) -> Option<(NetworkState, ObservationHealth)> {
+        self.inner
+            .snapshot_for_reconcile()
             .ok()
             .map(|snapshot| (snapshot, self.inner.health()))
     }
@@ -47,5 +64,115 @@ impl ObservationService {
     ) -> Result<(NetworkState, ObservationHealth), Error> {
         let snapshot = self.inner.fresh(deadline)?;
         Ok((snapshot, self.inner.health()))
+    }
+}
+
+fn link_interest(desired: Option<&NetworkState>) -> Vec<LinkSelector> {
+    let Some(desired) = desired else {
+        return Vec::new();
+    };
+    let mut selectors = Vec::new();
+    for profile in desired.profiles() {
+        if let Ok(selector) = profile.selector() {
+            push_selector(&mut selectors, selector);
+        }
+    }
+    for link in desired.virtual_links() {
+        match &link.config {
+            VirtualLinkConfig::Veth { peer } => {
+                push_name(&mut selectors, peer);
+            }
+            VirtualLinkConfig::Bridge { ports, .. }
+            | VirtualLinkConfig::Bond { ports, .. } => {
+                for port in ports {
+                    push_name(&mut selectors, port);
+                }
+            }
+            VirtualLinkConfig::Vlan { parent, .. }
+            | VirtualLinkConfig::IpVlan { parent, .. }
+            | VirtualLinkConfig::Vxlan { parent, .. }
+            | VirtualLinkConfig::Macsec { parent, .. } => {
+                push_name(&mut selectors, parent);
+            }
+            VirtualLinkConfig::OvsBridge { ports, .. } => {
+                for port in ports {
+                    push_name(&mut selectors, &port.name);
+                }
+            }
+            VirtualLinkConfig::Dummy
+            | VirtualLinkConfig::Vrf { .. }
+            | VirtualLinkConfig::WireGuard { .. } => {}
+        }
+    }
+    for route in desired.routes.config.iter().flatten() {
+        if let Some(interface) = route.next_hop_interface.as_deref() {
+            push_name(&mut selectors, interface);
+        }
+    }
+    for rule in desired
+        .route_rules
+        .iter()
+        .flat_map(|rules| rules.config.iter().flatten())
+    {
+        if let Some(interface) = rule.iif.as_deref() {
+            push_name(&mut selectors, interface);
+        }
+    }
+    selectors
+}
+
+fn push_name(selectors: &mut Vec<LinkSelector>, name: &str) {
+    push_selector(selectors, LinkSelector::Name(name.to_owned()));
+}
+
+fn push_selector(selectors: &mut Vec<LinkSelector>, selector: LinkSelector) {
+    if !selectors.contains(&selector) {
+        selectors.push(selector);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zyri::{
+        BaseInterface, InterfaceState, Interfaces, NetworkRoute, NetworkRoutes,
+        NetworkState, ifaces::veth_interface,
+    };
+
+    use super::link_interest;
+
+    #[test]
+    fn link_interest_includes_profiles_virtual_peers_and_route_targets() {
+        let base = BaseInterface {
+            name: "veth0".to_owned(),
+            kernel_iface_name: "veth0".to_owned(),
+            state: InterfaceState::Up,
+            ..BaseInterface::default()
+        };
+        let desired = NetworkState {
+            interfaces: Interfaces::from_vec(vec![veth_interface(
+                base, "veth1",
+            )]),
+            routes: NetworkRoutes {
+                config: Some(vec![NetworkRoute {
+                    state: None,
+                    destination: None,
+                    next_hop_interface: Some("eth2".to_owned()),
+                    next_hop_address: None,
+                    metric: None,
+                    table_id: None,
+                    route_type: None,
+                    source: None,
+                }]),
+                running: None,
+            },
+            ..NetworkState::default()
+        };
+        let interest = link_interest(Some(&desired));
+        for name in ["veth0", "veth1", "eth2"] {
+            assert!(
+                interest.contains(&zyri::LinkSelector::Name(name.to_owned())),
+                "missing interest for {name}: {interest:?}"
+            );
+        }
     }
 }

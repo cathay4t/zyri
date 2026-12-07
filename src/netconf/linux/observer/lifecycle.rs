@@ -13,7 +13,7 @@ use std::{
 
 use tokio::sync::{Notify, mpsc as tokio_mpsc};
 use zyri::{
-    ChangeNotify, Error, ErrorCode, LinkTransition, NetworkState,
+    ChangeNotify, Error, ErrorCode, LinkSelector, LinkTransition, NetworkState,
     ObservationFacet, ObservationHealth, ObservationSource, Retryability,
 };
 
@@ -89,6 +89,25 @@ pub struct ObserverHandle {
 }
 
 impl ObserverHandle {
+    /// Sets the managed link selectors used to filter the reconciliation view.
+    pub fn set_link_interest(&self, selectors: Vec<LinkSelector>) {
+        self.shared.set_link_interest(selectors);
+    }
+
+    /// Returns the latest active-interest snapshot for reconciliation.
+    pub fn snapshot_for_reconcile(&self) -> Result<NetworkState, Error> {
+        self.shared
+            .filtered_state()
+            .map(|cached| cached.state)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::DependencyUnavailable,
+                    "observed network state is not available",
+                    Retryability::AfterDelay,
+                )
+            })
+    }
+
     /// Drains observed link transitions collected since the last call.
     pub fn take_link_transitions(&self) -> (Vec<zyri::LinkTransition>, bool) {
         self.shared.take_link_transitions()
@@ -311,6 +330,8 @@ impl ObservedLinkIdentity {
 pub(crate) struct Shared {
     config: ObserverConfig,
     cache: RwLock<Option<CachedState>>,
+    filtered_cache: RwLock<Option<CachedState>>,
+    link_interest: RwLock<Option<Vec<LinkSelector>>>,
     health: Mutex<ObservationHealth>,
     stop: AtomicBool,
     source_events: AtomicU64,
@@ -338,6 +359,8 @@ impl Shared {
         Self {
             config,
             cache: RwLock::new(None),
+            filtered_cache: RwLock::new(None),
+            link_interest: RwLock::new(None),
             health: Mutex::new(ObservationHealth::default()),
             stop: AtomicBool::new(false),
             source_events: AtomicU64::new(0),
@@ -420,19 +443,30 @@ impl Shared {
 
     fn publish(&self, mut state: NetworkState) {
         self.assign_link_incarnations(&mut state);
-        let transitions = {
-            let cache = self
-                .cache
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            link_transitions(cache.as_ref().map(|cached| &cached.state), &state)
-        };
+        let filtered = self.filter_state(&state);
+        let previous_filtered = self
+            .filtered_cache
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map(|cached| cached.state.clone());
+        let filtered_changed = previous_filtered.as_ref() != Some(&filtered);
+        let transitions =
+            link_transitions(previous_filtered.as_ref(), &filtered);
         let generation = self.next_snapshot_generation();
         *self
             .cache
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) =
             Some(CachedState { generation, state });
+        *self
+            .filtered_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(CachedState {
+                generation,
+                state: filtered,
+            });
         if !transitions.is_empty() {
             let mut queue = self
                 .link_transitions
@@ -448,6 +482,12 @@ impl Shared {
         }
         self.refresh_count.fetch_add(1, Ordering::AcqRel);
         self.refresh_health();
+        if filtered_changed {
+            self.publish_change(generation);
+        }
+    }
+
+    fn publish_change(&self, generation: u64) {
         let _published = self
             .published_lock
             .lock()
@@ -455,6 +495,43 @@ impl Shared {
         self.published.notify_all();
         drop(_published);
         self.config.change.notify(generation);
+    }
+
+    fn filter_state(&self, state: &NetworkState) -> NetworkState {
+        let interest = self
+            .link_interest
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        filter_state(state, interest.as_deref())
+    }
+
+    fn set_link_interest(&self, selectors: Vec<LinkSelector>) {
+        *self
+            .link_interest
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(selectors);
+        let Some(full) = self.cached_state() else {
+            return;
+        };
+        let filtered = self.filter_state(&full.state);
+        let changed = {
+            let cache = self
+                .filtered_cache
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.as_ref().map(|cached| &cached.state) != Some(&filtered)
+        };
+        if changed {
+            *self
+                .filtered_cache
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                Some(CachedState {
+                    generation: full.generation,
+                    state: filtered,
+                });
+            self.publish_change(full.generation);
+        }
     }
 
     pub(super) fn take_link_transitions(&self) -> (Vec<LinkTransition>, bool) {
@@ -507,6 +584,13 @@ impl Shared {
             .clone()
     }
 
+    pub(super) fn filtered_state(&self) -> Option<CachedState> {
+        self.filtered_cache
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     fn take_pending_facets(&self) -> u8 {
         self.pending_facets.swap(0, Ordering::AcqRel)
     }
@@ -543,6 +627,20 @@ impl Shared {
     fn next_snapshot_generation(&self) -> u64 {
         self.refresh_count.load(Ordering::Acquire).saturating_add(1)
     }
+}
+
+fn filter_state(
+    state: &NetworkState,
+    selectors: Option<&[LinkSelector]>,
+) -> NetworkState {
+    let Some(selectors) = selectors else {
+        return state.clone();
+    };
+    let mut filtered = state.clone();
+    filtered.interfaces.retain(|interface| {
+        selectors.iter().any(|selector| selector.matches(interface))
+    });
+    filtered
 }
 
 fn link_transitions(

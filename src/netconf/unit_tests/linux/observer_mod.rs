@@ -3,7 +3,7 @@
 use std::{sync::Arc, time::Duration};
 
 use zyri::{
-    BaseInterface, ErrorCode, NetworkState, ObservationFacet,
+    BaseInterface, ErrorCode, LinkSelector, NetworkState, ObservationFacet,
     ObservationSource, ifaces::ethernet_interface,
 };
 
@@ -160,4 +160,28 @@ fn carrier_transitions_are_coalesced_by_link() {
     assert_eq!(transitions.len(), 2);
     assert!(transitions[0].is_up());
     assert!(transitions[1].is_down());
+}
+
+#[test]
+fn filtered_reconciliation_view_keeps_only_managed_links() {
+    let shared = Arc::new(Shared::new(ObserverConfig::default()));
+    shared.publish(NetworkState::from_interfaces(vec![
+        ethernet_interface(BaseInterface {
+            name: "eth0".to_owned(),
+            ifindex: 7,
+            ..BaseInterface::default()
+        }),
+        ethernet_interface(BaseInterface {
+            name: "eth1".to_owned(),
+            ifindex: 8,
+            ..BaseInterface::default()
+        }),
+    ]));
+    shared.set_link_interest(vec![LinkSelector::Name("eth1".to_owned())]);
+    let full = shared.cached_state().expect("full state");
+    let filtered = shared.filtered_state().expect("filtered state");
+    assert_eq!(full.state.interfaces.len(), 2);
+    assert_eq!(filtered.state.interfaces.len(), 1);
+    assert!(filtered.state.interface_by_name("eth1").is_some());
+    assert!(filtered.state.interface_by_name("eth0").is_none());
 }

@@ -685,10 +685,13 @@ stabilization window. Physical Ethernet and Wi-Fi activation waits for udev
 readiness while virtual links do not. Link-down bypasses stabilization. A
 central finite activation-monitor registry queries eligible links at 1, 2, 4,
 8, 16, 32 and 64 seconds and then every 64 seconds; the registry is exposed in
-status replies.
+status replies. The observer publishes filtered reconciliation snapshots
+that retain only configured profile selectors, virtual-link parents and
+ports, and route or rule targets. Full snapshots remain available for status
+and explicit running-state queries.
 
 The remaining migration work is tracked in `TODO.md` under the
-`Event Rewrite Checklist` section: a single state owner, observation filtering
-for unrelated links, generation-fenced protocol workers and deterministic
-event-injection tests. Until that migration is complete, this document
-describes the target contract rather than the full current behavior.
+`Event Rewrite Checklist` section: a single state owner, one-shot apply reply
+routing, generation-fenced Wi-Fi and security worker results, and
+deterministic event-injection tests. Until that migration is complete, this
+document describes the target contract rather than the full current behavior.

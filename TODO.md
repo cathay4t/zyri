@@ -17,7 +17,6 @@
 
 - [ ] Replace the remaining per-domain mutexes with the single global state
   owner lock.
-- [ ] Filter observations for links outside configured selectors.
 - [ ] Add one-shot apply reply routing and remove public job/cancel APIs.
 - [ ] Move Wi-Fi, MACsec, and IPsec work to supervised workers with
   generation-fenced result events.

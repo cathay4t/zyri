@@ -331,7 +331,8 @@ impl Daemon {
                 ),
             ],
         );
-        if let Some((mut snapshot, _)) = self.observation.cached() {
+        if let Some((mut snapshot, _)) = self.observation.cached_for_reconcile()
+        {
             if let Err(error) =
                 self.configuration.reconcile_wifi(&snapshot, false)
             {

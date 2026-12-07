@@ -312,6 +312,7 @@ impl ConfigurationService {
     ) -> Self {
         let initial_desired =
             loaded.as_ref().map(|loaded| loaded.desired.clone());
+        observation.set_link_interest(initial_desired.as_ref());
         let state = loaded.map_or_else(CommittedState::default, |loaded| {
             CommittedState {
                 revision: loaded.revision,
@@ -536,7 +537,9 @@ impl ConfigurationService {
     }
 
     fn cached_observation(&self) -> Option<NetworkState> {
-        self.observation.cached().map(|(snapshot, _)| snapshot)
+        self.observation
+            .cached_for_reconcile()
+            .map(|(snapshot, _)| snapshot)
     }
 
     /// Returns the cached observation with the authoritative Wi-Fi
@@ -911,7 +914,7 @@ impl ConfigurationService {
                     }
                     let mut snapshot = service
                         .observation
-                        .cached()
+                        .cached_for_reconcile()
                         .map(|(snapshot, _)| snapshot);
                     let _coalesced_observation = events.take_dirty();
                     if let Some(snapshot) = snapshot.as_mut() {
@@ -1645,6 +1648,7 @@ impl ConfigurationService {
         state.revision = revision;
         state.desired = Some(desired.clone());
         drop(state);
+        self.observation.set_link_interest(Some(desired));
         self.dns_environment.set_profiles(desired);
         if let Some(transaction_id) = transaction_id {
             warn_on_error(
