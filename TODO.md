@@ -19,7 +19,7 @@
   owner lock.
 - [ ] Filter observations for links outside configured selectors.
 - [ ] Add one-shot apply reply routing and remove public job/cancel APIs.
-- [ ] Move DHCPv6/RA, Wi-Fi, MACsec, and IPsec work to supervised workers
-  with generation-fenced result events.
+- [ ] Move Wi-Fi, MACsec, and IPsec work to supervised workers with
+  generation-fenced result events.
 - [ ] Add deterministic event-injection tests for ordering, backpressure,
   coalescing, stale generations, timers, link flaps, and shutdown.

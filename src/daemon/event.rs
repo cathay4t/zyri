@@ -33,7 +33,6 @@ pub(crate) enum ReconcileKind {
     /// A detached job changed or completed its runtime state.
     JobActivity,
     /// A protocol or operation worker produced a terminal result.
-    #[cfg_attr(not(test), allow(dead_code))]
     OperationResult,
     /// Administrative control that must not be dropped.
     Control,
@@ -82,7 +81,6 @@ impl ReconcileEvent {
     }
 
     /// Creates an operation result that must not be dropped.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn operation_result(generation: u64) -> Self {
         Self::new(ReconcileKind::OperationResult, generation)
     }
@@ -221,7 +219,6 @@ impl EventSender {
     }
 
     /// Publishes an operation result, waiting for ingress capacity.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn notify_operation_result(&self, generation: u64) {
         self.send_reliable(ReconcileEvent::operation_result(generation));
     }

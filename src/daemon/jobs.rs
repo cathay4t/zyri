@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use zyri::{ChangeNotify, Error, ErrorCode, ErrorContext, Retryability};
+use zyri::{Error, ErrorCode, ErrorContext, Retryability};
 use zyri_ipc::{
     EVENT_QUEUE_CAPACITY, JOB_QUEUE_CAPACITY, JobDetails, JobId, JobState,
     JobSummary,
@@ -110,6 +110,7 @@ impl Job {
 
 type JobTask =
     Box<dyn FnOnce(&JobContext) -> Result<(), Error> + Send + 'static>;
+type EventSink = dyn Fn(&RuntimeEvent, u64) + Send + Sync + 'static;
 
 struct Assignment {
     id: JobId,
@@ -135,9 +136,9 @@ struct Shared {
     changed: Condvar,
     event_sender: SyncSender<RuntimeEvent>,
     event_receiver: Mutex<Receiver<RuntimeEvent>>,
+    event_sink: Mutex<Option<Arc<EventSink>>>,
     dropped_events: AtomicU64,
     activity: AtomicU64,
-    change: Mutex<ChangeNotify>,
     shutting_down: AtomicBool,
     epoch: Instant,
 }
@@ -150,6 +151,16 @@ impl Shared {
     }
 
     fn publish(&self, event: RuntimeEvent) {
+        let generation = self.activity.fetch_add(1, Ordering::AcqRel) + 1;
+        let sink = self
+            .event_sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(sink) = sink {
+            sink(&event, generation);
+            return;
+        }
         if self.event_sender.try_send(event).is_err() {
             let dropped =
                 self.dropped_events.fetch_add(1, Ordering::Relaxed) + 1;
@@ -158,11 +169,6 @@ impl Shared {
                 "runtime event queue is full; dropped {dropped} event(s)"
             );
         }
-        let generation = self.activity.fetch_add(1, Ordering::AcqRel) + 1;
-        self.change
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .notify(generation);
     }
 }
 
@@ -207,9 +213,9 @@ impl JobManager {
             changed: Condvar::new(),
             event_sender,
             event_receiver: Mutex::new(event_receiver),
+            event_sink: Mutex::new(None),
             dropped_events: AtomicU64::new(0),
             activity: AtomicU64::new(0),
-            change: Mutex::new(ChangeNotify::default()),
             shutting_down: AtomicBool::new(false),
             epoch: Instant::now(),
         });
@@ -250,13 +256,17 @@ impl JobManager {
         self.config
     }
 
-    /// Installs the callback used to wake the reconciliation owner.
-    pub fn set_change(&self, change: ChangeNotify) {
+    /// Installs the sink that publishes typed job-result events.
+    pub fn set_event_sink<F>(&self, sink: F)
+    where
+        F: Fn(&RuntimeEvent, u64) + Send + Sync + 'static,
+    {
         *self
             .shared
-            .change
+            .event_sink
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = change;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(Arc::new(sink));
     }
 
     /// Enqueues a staged control-plane-only diagnostic job.

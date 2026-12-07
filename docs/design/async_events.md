@@ -676,7 +676,7 @@ The repository defines `EventId`, `RootEventId`, `EventClass`, `EventMetadata`
 and `ChangeNotify`. The daemon ingress carries typed `ReconcileEvent`
 envelopes with event metadata and class-specific admission: observations and
 detached-job hints coalesce, control events report a retryable busy error,
-and operation results and shutdown wait for capacity. Ingress counters are
+and terminal job results and shutdown wait for capacity. Ingress counters are
 exposed through `zyri status`.
 
 Observed link transitions are coalesced by link identity, carry a daemon-assigned

@@ -173,12 +173,16 @@ impl Daemon {
             queue_capacity: config.job_queue_capacity,
             event_capacity: config.event_capacity,
         })?);
-        manager.set_change(zyri::ChangeNotify::new({
+        manager.set_event_sink({
             let event_tx = event_tx.clone();
-            move |generation| {
-                event_tx.notify_job_activity(generation);
+            move |event: &crate::jobs::RuntimeEvent, generation| {
+                if event.state.is_terminal() {
+                    event_tx.notify_operation_result(generation);
+                } else {
+                    event_tx.notify_job_activity(generation);
+                }
             }
-        }));
+        });
         let (persistence, loaded) =
             PersistenceStore::open_with_config_directory(
                 config.state_directory.clone(),

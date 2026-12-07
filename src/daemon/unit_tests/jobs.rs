@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    sync::mpsc,
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -9,7 +9,7 @@ use std::{
 use zyri::{Error, ErrorCode, Retryability};
 use zyri_ipc::JobState;
 
-use super::{APPLY_JOB_STAGES, JobManager, JobManagerConfig};
+use super::{APPLY_JOB_STAGES, JobManager, JobManagerConfig, RuntimeEvent};
 
 fn manager(workers: usize, queue: usize) -> JobManager {
     JobManager::new(JobManagerConfig {
@@ -301,4 +301,34 @@ fn bounded_event_queue_counts_drops() {
         !manager.take_events().is_empty(),
         "status counters must not consume queued events"
     );
+}
+
+#[test]
+fn production_event_sink_receives_stage_and_terminal_results() {
+    let manager = manager(1, 8);
+    let events = Arc::new(Mutex::new(Vec::<RuntimeEvent>::new()));
+    let sink_events = Arc::clone(&events);
+    manager.set_event_sink(move |event, generation| {
+        assert!(generation > 0);
+        sink_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(event.clone());
+    });
+    let job = manager
+        .start_control_job(1, 2_000)
+        .expect("start event job");
+    manager
+        .wait(job.id, Duration::from_secs(2))
+        .expect("terminal job");
+    let events = events
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert!(events.iter().any(|event| event.state == JobState::Running));
+    assert!(
+        events
+            .iter()
+            .any(|event| event.state == JobState::Succeeded)
+    );
+    assert_eq!(manager.counters().2, 0);
 }
