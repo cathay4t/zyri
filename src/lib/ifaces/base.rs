@@ -412,6 +412,14 @@ pub struct BaseInterface {
     /// Whether the kernel currently reports carrier.
     #[serde(skip)]
     pub carrier: bool,
+    /// Whether udev has initialized this live physical link. `None` means
+    /// readiness does not gate the interface, such as synthetic or virtual
+    /// links and test fixtures.
+    #[serde(skip)]
+    pub udev_ready: Option<bool>,
+    /// Daemon-assigned incarnation that distinguishes reused ifindices.
+    #[serde(skip)]
+    pub link_incarnation: u64,
     /// Controller interface name for a running port.
     #[serde(skip)]
     pub controller: Option<String>,

@@ -17,8 +17,8 @@ use nix::{
 };
 use socket2::Socket;
 use zyri::{
-    Error, ErrorCode, Interface, IpPrefix, LinkId, RaDnsServer, RaMtu,
-    RaPreference, RaPrefix, RaRoute, RaRouter, RaSearchDomain, Retryability,
+    Error, ErrorCode, Interface, IpPrefix, RaDnsServer, RaMtu, RaPreference,
+    RaPrefix, RaRoute, RaRouter, RaSearchDomain, Retryability,
     RouterAdvertisementFacts,
 };
 
@@ -298,7 +298,7 @@ fn parse_advertisement(
     let preference = RaPreference::from_bits(payload[5]);
     let mut facts = RouterAdvertisementFacts::empty(
         request.profile,
-        LinkId::new(request.link.base().ifindex),
+        request.link.link_id(),
         request.network_key,
         request.profile_generation,
         received_at,

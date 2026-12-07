@@ -17,8 +17,7 @@
 
 - [ ] Replace the remaining per-domain mutexes with the single global state
   owner lock.
-- [ ] Add observation filtering, dirty-resource coalescing, and the five-second
-  link stabilization window.
+- [ ] Filter observations for links outside configured selectors.
 - [ ] Add monitor supervision and finite per-interface activation checks at
   1, 2, 4, 8, 16, 32, and 64 seconds.
 - [ ] Add one-shot apply reply routing and remove public job/cancel APIs.

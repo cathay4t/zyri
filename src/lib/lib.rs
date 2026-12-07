@@ -71,8 +71,8 @@ pub use network_state::{
     network_state_section_to_yaml, network_state_to_yaml, wifi_signal_percent,
 };
 pub use observed::{
-    AddressId, IpFamily, IpPrefix, LinkId, LinkSelector, ObservationFacet,
-    ObservationHealth, ObservationSource,
+    AddressId, IpFamily, IpPrefix, LinkId, LinkSelector, LinkTransition,
+    ObservationFacet, ObservationHealth, ObservationSource,
 };
 pub use resolver::{
     ResolverFacts, ResolverProfileFacts, ResolverSearchDomain, ResolverServer,

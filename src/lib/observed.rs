@@ -6,29 +6,55 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Error, ErrorCode, Interface, Retryability};
 
-/// Kernel ifindex for one live network interface.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    Serialize,
-    Deserialize,
-)]
-#[serde(transparent)]
+/// Kernel ifindex and daemon incarnation for one live network interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LinkId {
     pub ifindex: u32,
+    incarnation: u64,
 }
 
 impl LinkId {
-    /// Constructs a link identity from a kernel ifindex.
+    /// Constructs a link identity from a kernel ifindex without an observed
+    /// incarnation, primarily for requests and test fixtures.
     #[must_use]
     pub const fn new(ifindex: u32) -> Self {
-        Self { ifindex }
+        Self {
+            ifindex,
+            incarnation: 0,
+        }
+    }
+
+    /// Adds the daemon-assigned incarnation for a live link.
+    #[must_use]
+    pub const fn with_incarnation(ifindex: u32, incarnation: u64) -> Self {
+        Self {
+            ifindex,
+            incarnation,
+        }
+    }
+
+    /// Returns the daemon-assigned incarnation, or zero for synthetic IDs.
+    #[must_use]
+    pub const fn incarnation(self) -> u64 {
+        self.incarnation
+    }
+}
+
+impl Serialize for LinkId {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_u32(self.ifindex)
+    }
+}
+
+impl<'de> Deserialize<'de> for LinkId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        u32::deserialize(deserializer).map(Self::new)
     }
 }
 
@@ -206,4 +232,48 @@ pub struct ObservationHealth {
     pub source_events: u64,
     pub coalesced_events: u64,
     pub last_error: Option<Error>,
+}
+/// One observed link addition, removal, or carrier transition.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+)]
+pub struct LinkTransition {
+    pub link: LinkId,
+    pub previous_carrier: Option<bool>,
+    pub carrier: Option<bool>,
+}
+
+impl LinkTransition {
+    /// Returns whether the link appeared in the newer snapshot.
+    #[must_use]
+    pub const fn is_added(self) -> bool {
+        self.previous_carrier.is_none() && self.carrier.is_some()
+    }
+
+    /// Returns whether the link disappeared from the newer snapshot.
+    #[must_use]
+    pub const fn is_removed(self) -> bool {
+        self.previous_carrier.is_some() && self.carrier.is_none()
+    }
+
+    /// Returns whether the link is currently carrier-up.
+    #[must_use]
+    pub fn is_up(self) -> bool {
+        self.carrier == Some(true)
+    }
+
+    /// Returns whether the link is absent or carrier-down.
+    #[must_use]
+    pub const fn is_down(self) -> bool {
+        !matches!(self.carrier, Some(true))
+    }
 }

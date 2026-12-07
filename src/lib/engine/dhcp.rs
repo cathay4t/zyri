@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::{
-    Error, ErrorCode, Interface, InterfaceType, LinkId, LinkSelector,
-    Retryability, WifiState,
+    Error, ErrorCode, Interface, InterfaceType, LinkSelector, Retryability,
+    WifiState,
     engine::session::{
         SessionGenerationTracker, SessionIdentity, SessionSelection,
     },
@@ -57,7 +57,7 @@ pub fn dhcp4_session_identity(
     }
     Ok(Dhcp4SessionIdentity {
         profile: profile.profile_id().to_owned(),
-        link: LinkId::new(link.base().ifindex),
+        link: link.link_id(),
         network_key: dhcp4_network_key(link)?,
         profile_generation: dhcp4_profile_generation(profile),
     })

@@ -112,7 +112,7 @@ fn ipv6_session_identity(
     }
     Ok(Ipv6SessionIdentity {
         profile: profile.profile_id().to_owned(),
-        link: LinkId::new(link.base().ifindex),
+        link: link.link_id(),
         network_key: ipv6_network_key(link)?,
         profile_generation: ipv6_profile_generation(profile),
     })
@@ -230,10 +230,8 @@ pub fn ra_kernel_state(
     dad_retry: u32,
     now_unix_ms: u64,
 ) -> Ipv6KernelState {
-    let mut state = Ipv6KernelState::empty(
-        profile.profile_id().to_owned(),
-        LinkId::new(link.base().ifindex),
-    );
+    let mut state =
+        Ipv6KernelState::empty(profile.profile_id().to_owned(), link.link_id());
     let Some(config) = profile.ipv6_config().filter(|config| config.ra) else {
         return state;
     };
@@ -265,7 +263,7 @@ pub fn ra_kernel_state(
         }
         state.addresses.push(Ipv6ManagedAddress {
             id: crate::AddressId {
-                link: LinkId::new(link.base().ifindex),
+                link: link.link_id(),
                 address: IpAddr::V6(address),
                 prefix_len: 64,
             },
@@ -276,7 +274,7 @@ pub fn ra_kernel_state(
 
     if let Some(router) = facts.selected_router(now_unix_ms) {
         state.routes.push(ManagedRoute {
-            link: LinkId::new(link.base().ifindex),
+            link: link.link_id(),
             link_name: link.name().to_owned(),
             family: IpFamily::Ipv6,
             destination: None,
@@ -296,7 +294,7 @@ pub fn ra_kernel_state(
             continue;
         }
         state.routes.push(ManagedRoute {
-            link: LinkId::new(link.base().ifindex),
+            link: link.link_id(),
             link_name: link.name().to_owned(),
             family: IpFamily::Ipv6,
             destination: Some(route.destination),
@@ -634,7 +632,7 @@ pub fn plan_ipv6_kernel_state(
     let observed_mtu = observed
         .interfaces
         .iter()
-        .find(|item| LinkId::new(item.base().ifindex) == link)
+        .find(|item| item.link_id() == link)
         .and_then(|item| item.base().mtu)
         .and_then(|value| u32::try_from(value).ok());
     if let Some(new_mtu) = new_mtu
@@ -784,7 +782,7 @@ fn interface_address<'a>(
     let interface = observed
         .interfaces
         .iter()
-        .find(|interface| LinkId::new(interface.base().ifindex) == id.link)?;
+        .find(|interface| interface.link_id() == id.link)?;
     let base = interface.base();
     base.ipv4
         .as_ref()
@@ -807,7 +805,7 @@ fn link_name_for(observed: &NetworkState, link: LinkId) -> Option<&str> {
     observed
         .interfaces
         .iter()
-        .find(|interface| LinkId::new(interface.base().ifindex) == link)
+        .find(|interface| interface.link_id() == link)
         .map(Interface::name)
 }
 

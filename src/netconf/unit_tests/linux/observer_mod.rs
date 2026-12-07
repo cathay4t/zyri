@@ -2,7 +2,10 @@
 
 use std::{sync::Arc, time::Duration};
 
-use zyri::{ErrorCode, ObservationFacet, ObservationSource};
+use zyri::{
+    BaseInterface, ErrorCode, NetworkState, ObservationFacet,
+    ObservationSource, ifaces::ethernet_interface,
+};
 
 use super::{ObserverConfig, ObserverHandle, Shared};
 
@@ -64,4 +67,97 @@ fn monitor_reconnects_after_disconnect() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+fn observed_ethernet_with_carrier(
+    ifindex: u32,
+    name: &str,
+    mac: &str,
+    carrier: bool,
+) -> NetworkState {
+    NetworkState::from_interfaces(vec![ethernet_interface(BaseInterface {
+        name: name.to_owned(),
+        ifindex,
+        permanent_mac_address: Some(mac.to_owned()),
+        carrier,
+        ..BaseInterface::default()
+    })])
+}
+
+fn observed_ethernet(ifindex: u32, name: &str, mac: &str) -> NetworkState {
+    observed_ethernet_with_carrier(ifindex, name, mac, false)
+}
+
+#[test]
+fn reused_ifindex_receives_a_new_link_incarnation() {
+    let shared = Arc::new(Shared::new(ObserverConfig::default()));
+    shared.publish(observed_ethernet(7, "eth0", "02:00:00:00:00:01"));
+    let first = shared
+        .cached_state()
+        .expect("first state")
+        .state
+        .interface_by_name("eth0")
+        .expect("eth0")
+        .link_id();
+
+    shared.publish(observed_ethernet(7, "eth0", "02:00:00:00:00:02"));
+    let reused = shared
+        .cached_state()
+        .expect("reused state")
+        .state
+        .interface_by_name("eth0")
+        .expect("eth0")
+        .link_id();
+    assert_ne!(first, reused);
+    assert_eq!(first.ifindex, reused.ifindex);
+}
+
+#[test]
+fn stable_ifindex_identity_keeps_its_incarnation() {
+    let shared = Arc::new(Shared::new(ObserverConfig::default()));
+    shared.publish(observed_ethernet(7, "eth0", "02:00:00:00:00:01"));
+    let first = shared
+        .cached_state()
+        .expect("first state")
+        .state
+        .interface_by_name("eth0")
+        .expect("eth0")
+        .link_id();
+    shared.publish(observed_ethernet(7, "eth0", "02:00:00:00:00:01"));
+    let second = shared
+        .cached_state()
+        .expect("second state")
+        .state
+        .interface_by_name("eth0")
+        .expect("eth0")
+        .link_id();
+    assert_eq!(first, second);
+}
+
+#[test]
+fn carrier_transitions_are_coalesced_by_link() {
+    let shared = Arc::new(Shared::new(ObserverConfig::default()));
+    shared.publish(observed_ethernet_with_carrier(
+        7,
+        "eth0",
+        "02:00:00:00:00:01",
+        false,
+    ));
+    shared.publish(observed_ethernet_with_carrier(
+        7,
+        "eth0",
+        "02:00:00:00:00:01",
+        true,
+    ));
+    shared.publish(observed_ethernet_with_carrier(
+        7,
+        "eth0",
+        "02:00:00:00:00:01",
+        false,
+    ));
+    let (transitions, overflow) = shared.take_link_transitions();
+    assert!(!overflow);
+    assert_eq!(transitions.len(), 2);
+    assert!(transitions[0].is_up());
+    assert!(transitions[1].is_down());
 }

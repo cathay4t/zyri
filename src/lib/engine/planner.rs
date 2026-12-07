@@ -28,7 +28,7 @@ impl<'a> LiveLink<'a> {
         let base = interface.base();
         Self {
             interface,
-            id: LinkId::new(base.ifindex),
+            id: interface.link_id(),
             name: interface.name(),
             kind: Some(interface.iface_type().as_str()),
             admin_up: base.state.is_up(),
@@ -1024,6 +1024,7 @@ fn dhcp4_managed_routes(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileBootState {
     Absent,
+    UdevPending,
     Ambiguous,
     Ready,
 }
@@ -1063,12 +1064,15 @@ pub fn classify_profile(
             link_name: None,
         };
     };
+    let state = if !profile_kind_matches(profile, *link) {
+        ProfileBootState::Ambiguous
+    } else if link.interface.base().udev_ready == Some(false) {
+        ProfileBootState::UdevPending
+    } else {
+        ProfileBootState::Ready
+    };
     ProfileBootObservation {
-        state: if profile_kind_matches(profile, *link) {
-            ProfileBootState::Ready
-        } else {
-            ProfileBootState::Ambiguous
-        },
+        state,
         link: Some(link.id),
         link_name: Some(link.name.to_owned()),
     }

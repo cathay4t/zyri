@@ -143,3 +143,12 @@ fn explicit_only_profiles_are_never_carrier_activated() {
             .is_empty()
     );
 }
+
+#[test]
+fn carrier_activation_waits_for_udev_readiness() {
+    let mut observed_link = link(1, true);
+    observed_link.base_mut().udev_ready = Some(false);
+    let observed = snapshot(observed_link);
+    let tracker = ActivationTracker::new();
+    assert!(tracker.pending(&desired(), &observed, 1).is_empty());
+}

@@ -46,6 +46,7 @@ impl ActivationTracker {
                 continue;
             };
             if !link.carrier
+                || link.interface.base().udev_ready == Some(false)
                 || self.attempted.get(&link.id).copied()
                     == Some(config_revision)
             {

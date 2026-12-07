@@ -151,7 +151,10 @@ impl Interface {
     /// Returns the running kernel identity for this interface.
     #[must_use]
     pub fn link_id(&self) -> crate::LinkId {
-        crate::LinkId::new(self.base().ifindex)
+        crate::LinkId::with_incarnation(
+            self.base().ifindex,
+            self.base().link_incarnation,
+        )
     }
 
     /// Returns the interface name.

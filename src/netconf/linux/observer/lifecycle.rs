@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         Arc, Condvar, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
@@ -12,8 +13,8 @@ use std::{
 
 use tokio::sync::{Notify, mpsc as tokio_mpsc};
 use zyri::{
-    ChangeNotify, Error, ErrorCode, NetworkState, ObservationFacet,
-    ObservationHealth, ObservationSource, Retryability,
+    ChangeNotify, Error, ErrorCode, LinkTransition, NetworkState,
+    ObservationFacet, ObservationHealth, ObservationSource, Retryability,
 };
 
 use super::{dump, monitor, udev};
@@ -24,6 +25,7 @@ const DEFAULT_NETLINK_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_RECONNECT_DELAY: Duration = Duration::from_millis(100);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(2);
 const FRESH_QUEUE_CAPACITY: usize = 8;
+const MAX_LINK_TRANSITIONS: usize = 256;
 pub(crate) const FACET_LINKS: u8 = 1 << 0;
 pub(crate) const FACET_ADDRESSES: u8 = 1 << 1;
 pub(crate) const FACET_ROUTES: u8 = 1 << 2;
@@ -87,6 +89,11 @@ pub struct ObserverHandle {
 }
 
 impl ObserverHandle {
+    /// Drains observed link transitions collected since the last call.
+    pub fn take_link_transitions(&self) -> (Vec<zyri::LinkTransition>, bool) {
+        self.shared.take_link_transitions()
+    }
+
     /// Starts udev and rtnetlink observation before installing the initial
     /// snapshot.
     pub fn start(config: ObserverConfig) -> Result<Self, Error> {
@@ -277,6 +284,30 @@ impl Drop for ObserverHandle {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct ObservedLinkIdentity {
+    name: String,
+    permanent_mac: Option<String>,
+    kind: String,
+}
+
+impl ObservedLinkIdentity {
+    fn from_interface(interface: &zyri::Interface) -> Self {
+        Self {
+            name: interface.name().to_owned(),
+            permanent_mac: interface.base().permanent_mac_address.clone(),
+            kind: interface.iface_type().as_str().to_owned(),
+        }
+    }
+
+    fn same_link(&self, other: &Self) -> bool {
+        match (&self.permanent_mac, &other.permanent_mac) {
+            (Some(left), Some(right)) => left == right,
+            _ => self.name == other.name && self.kind == other.kind,
+        }
+    }
+}
+
 pub(crate) struct Shared {
     config: ObserverConfig,
     cache: RwLock<Option<CachedState>>,
@@ -285,6 +316,10 @@ pub(crate) struct Shared {
     source_events: AtomicU64,
     refresh_count: AtomicU64,
     pending_facets: AtomicU8,
+    link_incarnations: Mutex<BTreeMap<u32, (ObservedLinkIdentity, u64)>>,
+    next_link_incarnation: AtomicU64,
+    link_transitions: Mutex<VecDeque<LinkTransition>>,
+    transition_overflow: AtomicBool,
     pub(super) dirty: Notify,
     published: Condvar,
     published_lock: Mutex<()>,
@@ -308,6 +343,10 @@ impl Shared {
             source_events: AtomicU64::new(0),
             refresh_count: AtomicU64::new(0),
             pending_facets: AtomicU8::new(0),
+            link_incarnations: Mutex::new(BTreeMap::new()),
+            next_link_incarnation: AtomicU64::new(1),
+            link_transitions: Mutex::new(VecDeque::new()),
+            transition_overflow: AtomicBool::new(false),
             dirty: Notify::new(),
             published: Condvar::new(),
             published_lock: Mutex::new(()),
@@ -379,13 +418,34 @@ impl Shared {
             .last_error = Some(error);
     }
 
-    fn publish(&self, state: NetworkState) {
+    fn publish(&self, mut state: NetworkState) {
+        self.assign_link_incarnations(&mut state);
+        let transitions = {
+            let cache = self
+                .cache
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            link_transitions(cache.as_ref().map(|cached| &cached.state), &state)
+        };
         let generation = self.next_snapshot_generation();
         *self
             .cache
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) =
             Some(CachedState { generation, state });
+        if !transitions.is_empty() {
+            let mut queue = self
+                .link_transitions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for transition in transitions {
+                if queue.len() >= MAX_LINK_TRANSITIONS {
+                    queue.pop_front();
+                    self.transition_overflow.store(true, Ordering::Release);
+                }
+                queue.push_back(transition);
+            }
+        }
         self.refresh_count.fetch_add(1, Ordering::AcqRel);
         self.refresh_health();
         let _published = self
@@ -395,6 +455,49 @@ impl Shared {
         self.published.notify_all();
         drop(_published);
         self.config.change.notify(generation);
+    }
+
+    pub(super) fn take_link_transitions(&self) -> (Vec<LinkTransition>, bool) {
+        let transitions = self
+            .link_transitions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .drain(..)
+            .collect();
+        let overflow = self.transition_overflow.swap(false, Ordering::AcqRel);
+        (transitions, overflow)
+    }
+
+    fn assign_link_incarnations(&self, state: &mut NetworkState) {
+        let mut active = BTreeSet::new();
+        let mut incarnations = self
+            .link_incarnations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for interface in &mut state.interfaces {
+            let ifindex = interface.base().ifindex;
+            let identity = ObservedLinkIdentity::from_interface(interface);
+            let base = interface.base_mut();
+            if ifindex == 0 {
+                base.link_incarnation = 0;
+                continue;
+            }
+            let incarnation = incarnations
+                .get(&ifindex)
+                .filter(|(previous, _)| previous.same_link(&identity))
+                .map_or_else(
+                    || {
+                        self.next_link_incarnation
+                            .fetch_add(1, Ordering::AcqRel)
+                            .max(1)
+                    },
+                    |(_, incarnation)| *incarnation,
+                );
+            incarnations.insert(ifindex, (identity, incarnation));
+            base.link_incarnation = incarnation;
+            active.insert(ifindex);
+        }
+        incarnations.retain(|ifindex, _| active.contains(ifindex));
     }
 
     pub(super) fn cached_state(&self) -> Option<CachedState> {
@@ -440,6 +543,66 @@ impl Shared {
     fn next_snapshot_generation(&self) -> u64 {
         self.refresh_count.load(Ordering::Acquire).saturating_add(1)
     }
+}
+
+fn link_transitions(
+    previous: Option<&NetworkState>,
+    current: &NetworkState,
+) -> Vec<LinkTransition> {
+    let Some(previous) = previous else {
+        return Vec::new();
+    };
+    let previous_by_index = previous
+        .interfaces
+        .iter()
+        .map(|interface| (interface.base().ifindex, interface))
+        .collect::<BTreeMap<_, _>>();
+    let current_by_index = current
+        .interfaces
+        .iter()
+        .map(|interface| (interface.base().ifindex, interface))
+        .collect::<BTreeMap<_, _>>();
+    let mut transitions = Vec::new();
+    for (ifindex, old) in &previous_by_index {
+        match current_by_index.get(ifindex) {
+            Some(new) if new.link_id() == old.link_id() => {
+                if old.base().carrier != new.base().carrier {
+                    transitions.push(LinkTransition {
+                        link: new.link_id(),
+                        previous_carrier: Some(old.base().carrier),
+                        carrier: Some(new.base().carrier),
+                    });
+                }
+            }
+            Some(new) => {
+                transitions.push(LinkTransition {
+                    link: old.link_id(),
+                    previous_carrier: Some(old.base().carrier),
+                    carrier: None,
+                });
+                transitions.push(LinkTransition {
+                    link: new.link_id(),
+                    previous_carrier: None,
+                    carrier: Some(new.base().carrier),
+                });
+            }
+            None => transitions.push(LinkTransition {
+                link: old.link_id(),
+                previous_carrier: Some(old.base().carrier),
+                carrier: None,
+            }),
+        }
+    }
+    for (ifindex, new) in &current_by_index {
+        if !previous_by_index.contains_key(ifindex) {
+            transitions.push(LinkTransition {
+                link: new.link_id(),
+                previous_carrier: None,
+                carrier: Some(new.base().carrier),
+            });
+        }
+    }
+    transitions
 }
 
 struct FreshRequest {

@@ -740,3 +740,29 @@ fn missing_selector(name: &str) -> NetworkState {
     set_selector_name(state.interfaces.get_mut("lan").expect("lan"), name);
     state
 }
+
+#[test]
+fn boot_classification_waits_for_physical_udev_readiness() {
+    let desired = desired();
+    let mut observed = snapshot(true);
+    observed
+        .interfaces
+        .get_mut("eth0")
+        .expect("eth0")
+        .base_mut()
+        .udev_ready = Some(false);
+    assert_eq!(
+        classify_profile(desired.profile("lan").expect("lan"), &observed).state,
+        ProfileBootState::UdevPending
+    );
+    observed
+        .interfaces
+        .get_mut("eth0")
+        .expect("eth0")
+        .base_mut()
+        .udev_ready = Some(true);
+    assert_eq!(
+        classify_profile(desired.profile("lan").expect("lan"), &observed).state,
+        ProfileBootState::Ready
+    );
+}

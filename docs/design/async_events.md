@@ -679,9 +679,14 @@ detached-job hints coalesce, control events report a retryable busy error,
 and operation results and shutdown wait for capacity. Ingress counters are
 exposed through `zyri status`.
 
+Observed link transitions are coalesced by link identity, carry a daemon-assigned
+incarnation so reused ifindices do not alias, and open one five-second
+stabilization window. Physical Ethernet and Wi-Fi activation waits for udev
+readiness while virtual links do not. Link-down bypasses stabilization.
+
 The remaining migration work is tracked in `TODO.md` under the
-`Event Rewrite Checklist` section: a single state owner, per-resource payloads
-and dirty-resource coalescing, link stabilization, monitor supervision,
-generation-fenced protocol workers and deterministic event-injection tests.
-Until that migration is complete, this document describes the target
-contract rather than the full current behavior.
+`Event Rewrite Checklist` section: a single state owner, observation filtering
+for unrelated links, monitor supervision, generation-fenced protocol workers
+and deterministic event-injection tests. Until that migration is complete,
+this document describes the target contract rather than the full current
+behavior.

@@ -106,7 +106,7 @@ impl NetworkState {
     pub fn interface_by_id(&self, id: LinkId) -> Option<&Interface> {
         self.interfaces
             .iter()
-            .find(|interface| LinkId::new(interface.base().ifindex) == id)
+            .find(|interface| interface.link_id() == id)
     }
 
     /// Returns one running interface by kernel interface name.

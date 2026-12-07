@@ -35,6 +35,12 @@ impl ObservationService {
             .map(|snapshot| (snapshot, self.inner.health()))
     }
 
+    pub(crate) fn take_link_transitions(
+        &self,
+    ) -> (Vec<zyri::LinkTransition>, bool) {
+        self.inner.take_link_transitions()
+    }
+
     pub(crate) fn fresh(
         &self,
         deadline: Duration,

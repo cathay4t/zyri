@@ -15,7 +15,7 @@ use nix::{
 use socket2::{Domain, Protocol, Socket, Type};
 use zyri::{
     Dhcp6Address, Dhcp6DelegatedPrefix, DhcpLease6, Error, ErrorCode,
-    Interface, IpPrefix, LinkId, Retryability,
+    Interface, IpPrefix, Retryability,
 };
 
 const CLIENT_PORT: u16 = 546;
@@ -490,7 +490,7 @@ fn base_lease(
     .max(renew);
     let lease = DhcpLease6 {
         profile: request.profile.to_owned(),
-        link: LinkId::new(request.link.base().ifindex),
+        link: request.link.link_id(),
         network_key: request.network_key.to_owned(),
         profile_generation: request.profile_generation,
         iaid: message

@@ -13,7 +13,7 @@ use mozim::{
 };
 use zyri::{
     Dhcp4Config, Dhcp4Route, DhcpLease4, Error, ErrorCode, Interface, IpPrefix,
-    LinkId, Retryability, parse_mac_address,
+    Retryability, parse_mac_address,
 };
 
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -212,7 +212,7 @@ fn lease_from_mozim(
     };
     let lease = DhcpLease4 {
         profile: request.profile.to_owned(),
-        link: LinkId::new(request.link.base().ifindex),
+        link: request.link.link_id(),
         network_key: request.network_key.to_owned(),
         profile_generation: request.profile_generation,
         address: IpPrefix::new(IpAddr::V4(lease.yiaddr), prefix_len)?,

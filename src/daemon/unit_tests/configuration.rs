@@ -7,16 +7,21 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use zyri::{
     BaseInterface, Dhcp4Route, DhcpLease4, ErrorCode, EthernetInterface,
     Interface, InterfaceKind, InterfaceState, IpPrefix, LinkId, LinkSelector,
-    LinkState, NetworkState, WifiPhyInterface,
+    LinkState, LinkTransition, NetworkState, WifiPhyInterface,
 };
 
 use crate::{
-    configuration::ConfigurationService,
+    configuration::{
+        ConfigurationService, LINK_STABILIZATION_WINDOW, PendingLinkTransition,
+        next_link_stabilization_deadline, record_link_transition,
+        take_due_link_transitions,
+    },
     jobs::{JobManager, JobManagerConfig},
     observation::ObservationService,
     persistence::PersistenceStore,
@@ -571,4 +576,68 @@ fn wifi_connect_probe_removes_fallback_networks() {
             .collect::<Vec<_>>(),
         vec!["Second"]
     );
+}
+
+#[test]
+fn link_stabilization_keeps_the_first_deadline_and_latest_state() {
+    let start = std::time::Instant::now();
+    let link = LinkId::new(7);
+    let mut pending =
+        std::collections::BTreeMap::<LinkId, PendingLinkTransition>::new();
+    record_link_transition(
+        &mut pending,
+        LinkTransition {
+            link,
+            previous_carrier: Some(false),
+            carrier: Some(true),
+        },
+        start,
+    );
+    assert_eq!(
+        next_link_stabilization_deadline(&pending),
+        Some(start + LINK_STABILIZATION_WINDOW)
+    );
+    record_link_transition(
+        &mut pending,
+        LinkTransition {
+            link,
+            previous_carrier: Some(false),
+            carrier: Some(true),
+        },
+        start + Duration::from_secs(2),
+    );
+    assert_eq!(
+        next_link_stabilization_deadline(&pending),
+        Some(start + LINK_STABILIZATION_WINDOW)
+    );
+    assert!(
+        take_due_link_transitions(&mut pending, start + Duration::from_secs(4))
+            .is_empty()
+    );
+    let due = take_due_link_transitions(
+        &mut pending,
+        start + LINK_STABILIZATION_WINDOW,
+    );
+    assert_eq!(due.len(), 1);
+    assert!(due[0].is_up());
+}
+
+#[test]
+fn link_down_bypasses_the_stabilization_window() {
+    let now = std::time::Instant::now();
+    let link = LinkId::new(7);
+    let mut pending =
+        std::collections::BTreeMap::<LinkId, PendingLinkTransition>::new();
+    record_link_transition(
+        &mut pending,
+        LinkTransition {
+            link,
+            previous_carrier: Some(true),
+            carrier: Some(false),
+        },
+        now,
+    );
+    let due = take_due_link_transitions(&mut pending, now);
+    assert_eq!(due.len(), 1);
+    assert!(due[0].is_down());
 }

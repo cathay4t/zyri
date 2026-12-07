@@ -57,6 +57,7 @@ struct KernelLink {
     admin_up: bool,
     carrier: bool,
     oper_state: String,
+    udev_ready: Option<bool>,
     wifi_phy: bool,
     wireguard: Option<WireguardConfig>,
 }
@@ -168,9 +169,11 @@ async fn read_links(
         if let Some(message) = udev_probe.warning {
             push_warning(warnings, message);
         }
-        let _ = udev_probe.ready;
         let kind = link_kind(&name, &message);
         let wifi_phy = is_wifi_phy(&name);
+        let udev_ready = (wifi_phy
+            || matches!(kind.as_deref(), Some("ethernet")))
+        .then_some(udev_probe.ready);
         links.push(KernelLink {
             ifindex: index,
             name: name.clone(),
@@ -184,6 +187,7 @@ async fn read_links(
             admin_up: message.header.flags.contains(LinkFlags::Up),
             carrier: link_carrier(&message),
             oper_state: link_oper_state(&message),
+            udev_ready,
             wifi_phy,
             wireguard: None,
         });
@@ -296,6 +300,7 @@ fn interface_from_link(
         alternative_names: link.alternative_names.clone(),
         sysfs_path: link.sysfs_path.clone(),
         carrier: link.carrier,
+        udev_ready: link.udev_ready,
         controller: link.controller_index.and_then(|ifindex| {
             links
                 .iter()
