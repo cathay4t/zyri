@@ -121,8 +121,7 @@ async fn execute_with_handle(
             let message = address_message(id);
             handle
                 .address()
-                .add(message)
-                .replace()
+                .replace(message)
                 .execute()
                 .await
                 .map_err(netlink_error)
@@ -141,8 +140,7 @@ async fn execute_with_handle(
             }
             handle
                 .address()
-                .add(message)
-                .replace()
+                .replace(message)
                 .execute()
                 .await
                 .map_err(netlink_error)

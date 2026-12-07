@@ -3,14 +3,14 @@
 use std::{
     collections::HashMap,
     fs,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::IpAddr,
     path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use futures_util::TryStreamExt;
 use rtnetlink::{
-    Handle, RouteMessageBuilder, new_connection,
+    Handle, new_connection,
     packet_route::{
         AddressFamily,
         address::{AddressAttribute, AddressMessage},
@@ -776,11 +776,8 @@ async fn read_routes(
     warnings: &mut Vec<String>,
 ) -> Result<Vec<KernelRoute>, Error> {
     let mut routes = Vec::new();
-    for request in [
-        RouteMessageBuilder::<Ipv4Addr>::new().build(),
-        RouteMessageBuilder::<Ipv6Addr>::new().build(),
-    ] {
-        let mut stream = handle.route().get(request).execute();
+    for family in [AddressFamily::Inet, AddressFamily::Inet6] {
+        let mut stream = handle.route().dump().match_family(family).execute();
         while let Some(message) = stream
             .try_next()
             .await

@@ -10,8 +10,7 @@ use futures_util::TryStreamExt;
 use rtnetlink::{
     RouteMessageBuilder, new_connection_with_strict_check,
     packet_route::route::{
-        RouteAttribute, RouteFlags, RouteMessage, RouteProtocol, RouteScope,
-        RouteType, RouteVia,
+        RouteAttribute, RouteFlags, RouteMessage, RouteType, RouteVia,
     },
 };
 use zyri::{Error, ErrorCode, ErrorContext, IpFamily, LinkId, Retryability};
@@ -55,9 +54,7 @@ async fn lookup(
         IpAddr::V4(_) => 32,
         IpAddr::V6(_) => 128,
     };
-    builder = builder
-        .destination_prefix(address, prefix)
-        .map_err(|_| invalid("DNS route lookup address is invalid"))?;
+    builder = builder.destination_prefix(address, prefix);
     if let Some(ifindex) = output_ifindex {
         builder = builder.output_interface(ifindex);
     }
@@ -65,13 +62,8 @@ async fn lookup(
         builder = builder.mark(mark);
     }
     let mut message = builder.build();
-    // Strict route-get validation rejects non-zero table, protocol, scope,
-    // and type fields. The kernel selects the table through policy rules.
-    message.header.table =
-        rtnetlink::packet_route::route::RouteHeader::RT_TABLE_UNSPEC;
-    message.header.protocol = RouteProtocol::Unspec;
-    message.header.scope = RouteScope::Universe;
-    message.header.kind = RouteType::Unspec;
+    // Ask the kernel to resolve the route through policy rules and report the
+    // selected table. The neutral builder leaves add-only fields unset.
     message.header.flags = RouteFlags::LookupTable;
 
     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -85,12 +77,12 @@ async fn lookup(
                 &error,
             )
         })?;
+    let request = handle.route().lookup(message).map_err(|error| {
+        invalid(format!("DNS route lookup request is invalid: {error}"))
+    })?;
     let driver = tokio::spawn(connection);
-    let result = tokio::time::timeout(
-        remaining,
-        handle.route().get(message).execute().try_next(),
-    )
-    .await;
+    let result =
+        tokio::time::timeout(remaining, request.execute().try_next()).await;
     driver.abort();
     match result {
         Ok(Ok(Some(message))) => {
