@@ -294,6 +294,16 @@ pub struct EventIngressStatus {
     pub dirty: bool,
 }
 
+/// Central finite activation-monitor status for one profile and link.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivationMonitorStatus {
+    pub profile: String,
+    pub link: LinkId,
+    pub generation: u64,
+    pub query_attempt: u32,
+    pub next_query_in_ms: u64,
+}
+
 /// Non-secret control-plane status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
@@ -309,6 +319,8 @@ pub struct Status {
     pub dropped_events: u64,
     #[serde(default)]
     pub event_ingress: EventIngressStatus,
+    #[serde(default)]
+    pub activation_monitors: Vec<ActivationMonitorStatus>,
     pub job_count: usize,
     pub running_job_count: usize,
     pub secret_material: SecretValue,

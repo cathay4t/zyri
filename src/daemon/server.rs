@@ -845,6 +845,8 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
                     event_capacity: config.event_capacity,
                     dropped_events,
                     event_ingress: event_tx.status(),
+                    activation_monitors: configuration
+                        .activation_monitor_status(),
                     job_count,
                     running_job_count,
                     secret_material,

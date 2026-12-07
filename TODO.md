@@ -18,8 +18,6 @@
 - [ ] Replace the remaining per-domain mutexes with the single global state
   owner lock.
 - [ ] Filter observations for links outside configured selectors.
-- [ ] Add monitor supervision and finite per-interface activation checks at
-  1, 2, 4, 8, 16, 32, and 64 seconds.
 - [ ] Add one-shot apply reply routing and remove public job/cancel APIs.
 - [ ] Move DHCPv6/RA, Wi-Fi, MACsec, and IPsec work to supervised workers
   with generation-fenced result events.

@@ -682,11 +682,13 @@ exposed through `zyri status`.
 Observed link transitions are coalesced by link identity, carry a daemon-assigned
 incarnation so reused ifindices do not alias, and open one five-second
 stabilization window. Physical Ethernet and Wi-Fi activation waits for udev
-readiness while virtual links do not. Link-down bypasses stabilization.
+readiness while virtual links do not. Link-down bypasses stabilization. A
+central finite activation-monitor registry queries eligible links at 1, 2, 4,
+8, 16, 32 and 64 seconds and then every 64 seconds; the registry is exposed in
+status replies.
 
 The remaining migration work is tracked in `TODO.md` under the
 `Event Rewrite Checklist` section: a single state owner, observation filtering
-for unrelated links, monitor supervision, generation-fenced protocol workers
-and deterministic event-injection tests. Until that migration is complete,
-this document describes the target contract rather than the full current
-behavior.
+for unrelated links, generation-fenced protocol workers and deterministic
+event-injection tests. Until that migration is complete, this document
+describes the target contract rather than the full current behavior.

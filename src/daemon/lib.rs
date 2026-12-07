@@ -3,6 +3,7 @@
 //! Foreground `zyrid` control plane and lifecycle support.
 
 mod access;
+mod activation;
 mod capabilities;
 mod configuration;
 mod dhcp;

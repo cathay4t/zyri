@@ -45,6 +45,7 @@ use zyri_netconf::{
 };
 
 use crate::{
+    activation::{ActivationMonitorKey, ActivationMonitorRegistry},
     dhcp::{Dhcp4JobKind, Dhcp4JobRequest, Dhcp4Runtime, retry_delay_ms},
     event::{EventReceiver, ReconcileKind},
     ipv6::{
@@ -286,6 +287,7 @@ pub(crate) struct ConfigurationService {
     persistence: Arc<PersistenceStore>,
     leases: ResourceLeaseManager,
     activation: Mutex<ActivationTracker>,
+    activation_monitors: Mutex<ActivationMonitorRegistry>,
     executor: zyri_netconf::linux::NetworkExecutor,
     boot: Mutex<BootRuntime>,
     dhcp: Mutex<Dhcp4Runtime>,
@@ -326,6 +328,9 @@ impl ConfigurationService {
             persistence,
             leases: ResourceLeaseManager::new(),
             activation: Mutex::new(ActivationTracker::new()),
+            activation_monitors: Mutex::new(
+                ActivationMonitorRegistry::default(),
+            ),
             executor: zyri_netconf::linux::NetworkExecutor::new(),
             boot: Mutex::new(BootRuntime::default()),
             dhcp: Mutex::new(Dhcp4Runtime::default()),
@@ -882,12 +887,24 @@ impl ConfigurationService {
                     }
                     let due_transitions =
                         take_due_link_transitions(&mut pending_links, now);
+                    let due_activation =
+                        service.take_due_activation_monitors(now);
+                    if !due_activation.is_empty()
+                        && let Err(error) =
+                            service.observation.fresh(Duration::from_secs(2))
+                    {
+                        log::warn!(
+                            target: "zyrid",
+                            "activation monitor query failed: {error}"
+                        );
+                    }
                     let service_due = now >= service_deadline;
                     let should_reconcile = !observation_only
                         || service_due
                         || wifi_recovery
                         || transition_overflow
                         || !due_transitions.is_empty()
+                        || !due_activation.is_empty()
                         || pending_links.is_empty();
                     if !should_reconcile {
                         continue;
@@ -1069,6 +1086,14 @@ impl ConfigurationService {
             }
         }
 
+        if let Some(deadline) = self
+            .activation_monitors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .next_deadline()
+        {
+            next = next.min(deadline);
+        }
         next.saturating_duration_since(now).max(MIN_RECONCILE_DELAY)
     }
 
@@ -2025,6 +2050,38 @@ impl ConfigurationService {
         }
     }
 
+    fn synchronize_activation_monitors(
+        &self,
+        desired: &NetworkState,
+        snapshot: &NetworkState,
+        revision: u64,
+    ) {
+        self.activation_monitors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .synchronize(desired, snapshot, revision, Instant::now());
+    }
+
+    fn take_due_activation_monitors(
+        &self,
+        now: Instant,
+    ) -> Vec<ActivationMonitorKey> {
+        self.activation_monitors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_due(now)
+    }
+
+    /// Returns the finite per-interface activation monitor registry.
+    pub(crate) fn activation_monitor_status(
+        &self,
+    ) -> Vec<zyri_ipc::ActivationMonitorStatus> {
+        self.activation_monitors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .status(Instant::now())
+    }
+
     pub(crate) fn reconcile_boot_activation(
         self: &Arc<Self>,
         manager: &Arc<JobManager>,
@@ -2032,8 +2089,13 @@ impl ConfigurationService {
     ) -> Result<(), Error> {
         let (revision, desired) = self.show();
         let Some(desired) = desired else {
+            self.activation_monitors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
             return Ok(());
         };
+        self.synchronize_activation_monitors(&desired, snapshot, revision);
         let explicitly_applied = self
             .boot
             .lock()

@@ -103,6 +103,7 @@ fn status_reply_trace_redacts_revealed_secret_material() {
                 event_capacity: 1024,
                 dropped_events: 0,
                 event_ingress: EventIngressStatus::default(),
+                activation_monitors: Vec::new(),
                 job_count: 0,
                 running_job_count: 0,
                 secret_material: SecretValue::revealed(SECRET.to_owned()),
