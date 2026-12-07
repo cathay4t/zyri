@@ -672,14 +672,16 @@ Deterministic event injection should cover at least:
 
 ## Current Implementation Status
 
-The repository already defines `EventId`, `RootEventId`, `EventClass`,
-`EventMetadata` and `ChangeNotify`. The daemon ingress currently carries
-lightweight `ReconcileEvent` wake-ups and coalesces notifications when the
-bounded channel is full.
+The repository defines `EventId`, `RootEventId`, `EventClass`, `EventMetadata`
+and `ChangeNotify`. The daemon ingress carries typed `ReconcileEvent`
+envelopes with event metadata and class-specific admission: observations and
+detached-job hints coalesce, control events report a retryable busy error,
+and operation results and shutdown wait for capacity. Ingress counters are
+exposed through `zyri status`.
 
 The remaining migration work is tracked in `TODO.md` under the
-`Event Rewrite Checklist` section: a single state owner, typed event payloads,
-dirty-resource coalescing, link stabilization, monitor supervision,
-generation-fenced protocol workers, explicit verification expectations and
-deterministic event-injection tests. Until that migration is complete, this
-document describes the target contract rather than the full current behavior.
+`Event Rewrite Checklist` section: a single state owner, per-resource payloads
+and dirty-resource coalescing, link stabilization, monitor supervision,
+generation-fenced protocol workers and deterministic event-injection tests.
+Until that migration is complete, this document describes the target
+contract rather than the full current behavior.

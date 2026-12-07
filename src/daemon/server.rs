@@ -37,7 +37,7 @@ use zyri_schema::{NetworkDnsResolver, from_yaml, network_state_to_yaml};
 use crate::{
     access::{PeerIdentity, authorize, peer_identity},
     configuration::ConfigurationService,
-    event::{EventReceiver, EventSender, ReconcileEvent, channel},
+    event::{EventReceiver, EventSender, channel},
     jobs::{JobManager, JobManagerConfig},
     observation::ObservationService,
     persistence::PersistenceStore,
@@ -176,7 +176,7 @@ impl Daemon {
         manager.set_change(zyri::ChangeNotify::new({
             let event_tx = event_tx.clone();
             move |generation| {
-                event_tx.notify(ReconcileEvent::JobActivity(generation));
+                event_tx.notify_job_activity(generation);
             }
         }));
         let (persistence, loaded) =
@@ -189,7 +189,7 @@ impl Daemon {
             zyri::ChangeNotify::new({
                 let event_tx = event_tx.clone();
                 move |generation| {
-                    event_tx.notify(ReconcileEvent::Observation(generation));
+                    event_tx.notify_observation(generation);
                 }
             }),
         )?);
@@ -379,6 +379,7 @@ impl Daemon {
                     let privileged = self.privileged;
                     let epoch = self.epoch;
                     let stop = Arc::clone(&self.stop);
+                    let event_tx = self.event_tx.clone();
                     let active_clients = Arc::clone(&active_clients);
                     let worker_active_clients = Arc::clone(&active_clients);
                     let client = thread::Builder::new()
@@ -390,15 +391,18 @@ impl Daemon {
                             if !stop.load(Ordering::Acquire)
                                 && let Err(error) = handle_connection(
                                     stream,
-                                    &manager,
-                                    &observation,
-                                    &configuration,
-                                    DaemonPolicy {
-                                        features: &features,
-                                        privileged,
+                                    &ConnectionContext {
+                                        manager: &manager,
+                                        observation: &observation,
+                                        configuration: &configuration,
+                                        event_tx: &event_tx,
+                                        policy: DaemonPolicy {
+                                            features: &features,
+                                            privileged,
+                                        },
+                                        epoch,
+                                        stop: &stop,
                                     },
-                                    epoch,
-                                    &stop,
                                 )
                             {
                                 log::warn!(
@@ -432,7 +436,7 @@ impl Daemon {
                 );
             }
         }
-        self.event_tx.notify(ReconcileEvent::Shutdown);
+        self.event_tx.shutdown();
         if reconciler.join().is_err() {
             log::warn!(
                 target: "zyrid",
@@ -507,15 +511,28 @@ impl Drop for Daemon {
     }
 }
 
+struct ConnectionContext<'a> {
+    manager: &'a Arc<JobManager>,
+    observation: &'a ObservationService,
+    configuration: &'a Arc<ConfigurationService>,
+    event_tx: &'a EventSender,
+    policy: DaemonPolicy<'a>,
+    epoch: Instant,
+    stop: &'a AtomicBool,
+}
+
 fn handle_connection(
     mut stream: UnixStream,
-    manager: &Arc<JobManager>,
-    observation: &ObservationService,
-    configuration: &Arc<ConfigurationService>,
-    policy: DaemonPolicy<'_>,
-    epoch: Instant,
-    stop: &AtomicBool,
+    context: &ConnectionContext<'_>,
 ) -> Result<(), Error> {
+    handle_connection_inner(&mut stream, context)
+}
+
+fn handle_connection_inner(
+    stream: &mut UnixStream,
+    context: &ConnectionContext<'_>,
+) -> Result<(), Error> {
+    let stop = context.stop;
     stream
         .set_read_timeout(Some(FRAME_READ_POLL_INTERVAL))
         .map_err(|error| {
@@ -529,7 +546,7 @@ fn handle_connection(
 
     let handshake_deadline =
         Instant::now() + Duration::from_millis(HANDSHAKE_TIMEOUT_MS);
-    let peer = peer_identity(&stream)
+    let peer = peer_identity(stream)
         .map_err(|error| Error::from_io("read SO_PEERCRED", &error))?;
     let access = peer.access_info();
     log::debug!(
@@ -540,7 +557,7 @@ fn handle_connection(
         access.gid
     );
     let hello: ClientHello = match read_frame_with_deadline_and_cancel(
-        &mut stream,
+        stream,
         handshake_deadline,
         || stop.load(Ordering::Acquire),
     ) {
@@ -553,7 +570,7 @@ fn handle_connection(
                 access.uid,
                 error
             );
-            send_connection_failure(&mut stream, error, stop);
+            send_connection_failure(stream, error, stop);
             return Ok(());
         }
     };
@@ -577,7 +594,7 @@ fn handle_connection(
             zyri_ipc::model_contract_version()
         ));
         let _ = write_frame_with_deadline_and_cancel(
-            &mut stream,
+            stream,
             &response,
             handshake_deadline,
             || stop.load(Ordering::Acquire),
@@ -585,7 +602,7 @@ fn handle_connection(
         return Ok(());
     }
     write_frame_with_deadline_and_cancel(
-        &mut stream,
+        stream,
         &ServerHello::accepted(),
         handshake_deadline,
         || stop.load(Ordering::Acquire),
@@ -605,7 +622,7 @@ fn handle_connection(
     loop {
         let frame_deadline = Instant::now() + IDLE_CONNECTION_TIMEOUT;
         let request: Request = match read_frame_with_deadline_and_cancel(
-            &mut stream,
+            stream,
             frame_deadline,
             || stop.load(Ordering::Acquire),
         ) {
@@ -631,7 +648,7 @@ fn handle_connection(
                     access.uid,
                     error
                 );
-                send_connection_failure(&mut stream, error, stop);
+                send_connection_failure(stream, error, stop);
                 return Ok(());
             }
         };
@@ -651,11 +668,12 @@ fn handle_connection(
         let reply = process_request(
             RequestContext {
                 peer: &peer,
-                manager,
-                observation,
-                configuration,
-                policy,
-                epoch,
+                manager: context.manager,
+                observation: context.observation,
+                configuration: context.configuration,
+                event_tx: context.event_tx,
+                policy: context.policy,
+                epoch: context.epoch,
                 received_at,
                 stop,
             },
@@ -687,7 +705,7 @@ fn handle_connection(
             .max(Instant::now())
             + FRAME_READ_POLL_INTERVAL;
         if write_frame_with_deadline_and_cancel(
-            &mut stream,
+            stream,
             &reply,
             reply_deadline,
             || stop.load(Ordering::Acquire),
@@ -713,6 +731,7 @@ struct RequestContext<'a> {
     manager: &'a Arc<JobManager>,
     observation: &'a ObservationService,
     configuration: &'a Arc<ConfigurationService>,
+    event_tx: &'a EventSender,
     policy: DaemonPolicy<'a>,
     epoch: Instant,
     received_at: Instant,
@@ -731,6 +750,7 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
         manager,
         observation,
         configuration,
+        event_tx,
         policy,
         epoch,
         received_at,
@@ -824,6 +844,7 @@ fn process_request(context: RequestContext<'_>, request: Request) -> Reply {
                     queue_capacity: config.queue_capacity,
                     event_capacity: config.event_capacity,
                     dropped_events,
+                    event_ingress: event_tx.status(),
                     job_count,
                     running_job_count,
                     secret_material,

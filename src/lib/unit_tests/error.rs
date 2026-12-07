@@ -14,6 +14,7 @@ fn every_error_code_has_a_stable_wire_value() {
         (ErrorCode::Conflict, "conflict"),
         (ErrorCode::PermissionDenied, "permission_denied"),
         (ErrorCode::TooManyConnection, "too_many_connection"),
+        (ErrorCode::Busy, "busy"),
         (ErrorCode::UnsupportedCapability, "unsupported_capability"),
         (ErrorCode::DependencyUnavailable, "dependency_unavailable"),
         (ErrorCode::AuthenticationFailed, "authentication_failed"),

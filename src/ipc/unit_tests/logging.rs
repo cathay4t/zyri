@@ -4,9 +4,9 @@ use serde_json::json;
 use zyri::NetworkState;
 
 use crate::{
-    AccessInfo, ApplyOptions, Command, PersistenceSource, PersistenceState,
-    PersistenceStatus, Reply, ReplyPayload, Request, RequestId, RestorePolicy,
-    SecretValue, Status,
+    AccessInfo, ApplyOptions, Command, EventIngressStatus, PersistenceSource,
+    PersistenceState, PersistenceStatus, Reply, ReplyPayload, Request,
+    RequestId, RestorePolicy, SecretValue, Status,
     logging::{reply_yaml, request_yaml},
 };
 
@@ -102,6 +102,7 @@ fn status_reply_trace_redacts_revealed_secret_material() {
                 queue_capacity: 32,
                 event_capacity: 1024,
                 dropped_events: 0,
+                event_ingress: EventIngressStatus::default(),
                 job_count: 0,
                 running_job_count: 0,
                 secret_material: SecretValue::revealed(SECRET.to_owned()),

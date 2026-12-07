@@ -46,7 +46,7 @@ use zyri_netconf::{
 
 use crate::{
     dhcp::{Dhcp4JobKind, Dhcp4JobRequest, Dhcp4Runtime, retry_delay_ms},
-    event::{EventReceiver, ReconcileEvent},
+    event::{EventReceiver, ReconcileKind},
     ipv6::{
         Ipv6JobKind, Ipv6JobRequest, Ipv6Runtime, ManagedDhcp6Session,
         ipv6_retry_delay_ms,
@@ -774,13 +774,22 @@ impl ConfigurationService {
                             .saturating_duration_since(Instant::now())
                             .max(MIN_RECONCILE_DELAY),
                     );
-                    match events.recv_timeout(timeout) {
-                        Ok(ReconcileEvent::Shutdown) => break,
-                        Ok(_) => {
-                            let _ = events.drain();
-                        }
-                        Err(RecvTimeoutError::Timeout) => {}
+                    let first = match events.recv_timeout(timeout) {
+                        Ok(event) => Some(event),
+                        Err(RecvTimeoutError::Timeout) => None,
                         Err(RecvTimeoutError::Disconnected) => break,
+                    };
+                    if first.as_ref().is_some_and(|event| {
+                        event.kind() == ReconcileKind::Control
+                    }) {
+                        break;
+                    }
+                    if events
+                        .drain()
+                        .iter()
+                        .any(|event| event.kind() == ReconcileKind::Control)
+                    {
+                        break;
                     }
                     let wifi_recovery = Instant::now() >= next_wifi_recovery;
                     if wifi_recovery {
@@ -791,6 +800,7 @@ impl ConfigurationService {
                         .observation
                         .cached()
                         .map(|(snapshot, _)| snapshot);
+                    let _coalesced_observation = events.take_dirty();
                     if let Some(snapshot) = snapshot.as_mut() {
                         if let Err(error) =
                             service.reconcile_wifi(snapshot, wifi_recovery)

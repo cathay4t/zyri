@@ -280,6 +280,20 @@ pub struct WifiStatus {
     pub links: Vec<WifiLinkStatus>,
 }
 
+/// Bounded daemon event-ingress admission counters.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct EventIngressStatus {
+    pub capacity: usize,
+    pub received: u64,
+    pub coalesced: u64,
+    pub busy: u64,
+    pub backpressured: u64,
+    pub disconnected: u64,
+    pub dirty: bool,
+}
+
 /// Non-secret control-plane status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
@@ -293,6 +307,8 @@ pub struct Status {
     pub queue_capacity: usize,
     pub event_capacity: usize,
     pub dropped_events: u64,
+    #[serde(default)]
+    pub event_ingress: EventIngressStatus,
     pub job_count: usize,
     pub running_job_count: usize,
     pub secret_material: SecretValue,

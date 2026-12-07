@@ -24,6 +24,8 @@ pub enum ErrorCode {
     PermissionDenied,
     /// The daemon cannot accept another control connection.
     TooManyConnection,
+    /// The daemon cannot currently admit the operation.
+    Busy,
     /// The requested capability was not compiled into this build.
     UnsupportedCapability,
     /// A required external service or dependency is unavailable.
@@ -55,6 +57,7 @@ impl ErrorCode {
             Self::Conflict => "conflict",
             Self::PermissionDenied => "permission_denied",
             Self::TooManyConnection => "too_many_connection",
+            Self::Busy => "busy",
             Self::UnsupportedCapability => "unsupported_capability",
             Self::DependencyUnavailable => "dependency_unavailable",
             Self::AuthenticationFailed => "authentication_failed",
