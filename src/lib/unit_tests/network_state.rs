@@ -59,6 +59,40 @@ fn hidden_wifi_password_preserves_the_saved_secret_when_merged() {
 }
 
 #[test]
+fn down_wifi_cfg_is_excluded_from_the_phy_policy() {
+    let mut state: NetworkState = serde_json::from_value(json!({
+        "version": 1,
+        "interfaces": [
+            {
+                "name": "wlan0",
+                "type": "wifi-phy",
+                "state": "up"
+            },
+            {
+                "name": "office",
+                "type": "wifi-cfg",
+                "state": "up",
+                "wifi": {
+                    "ssid": "Office",
+                    "base-iface": "wlan0"
+                }
+            }
+        ]
+    }))
+    .expect("Wi-Fi state");
+
+    assert_eq!(state.wifi_for_profile("wlan0").unwrap().networks.len(), 1);
+    state
+        .interfaces
+        .iter_mut()
+        .find(|interface| interface.name() == "office")
+        .expect("office")
+        .base_mut()
+        .state = crate::InterfaceState::Down;
+    assert!(state.wifi_for_profile("wlan0").is_none());
+}
+
+#[test]
 fn dns_cache_fallback_and_split_groups_are_preserved() {
     let state: NetworkState = serde_json::from_value(json!({
         "version": 1,

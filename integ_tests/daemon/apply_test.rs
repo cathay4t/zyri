@@ -438,6 +438,129 @@ routes:
     });
 }
 
+#[rstest]
+fn down_deactivates_a_saved_profile_without_persisting(
+    netns: NetworkNamespace,
+    test_directory: TestDirectory,
+) {
+    netns.run(
+        "down_deactivates_a_saved_profile_without_persisting",
+        || {
+            let directory = test_directory.path();
+            let socket = directory.join("control.sock");
+            let state_directory = directory.join("state");
+            let (stop, daemon_thread) = start_daemon(&socket, &state_directory);
+            wait_for_socket(&socket);
+            let mut client = Client::connect(&socket).expect("connect client");
+
+            let desired: PublicNetworkState = zyri_schema::from_yaml(
+                br#"
+version: 1
+interfaces:
+- name: zdn0
+  profile-name: zdn-office
+  type: dummy
+  state: up
+  auto-connect: false
+  ipv4:
+    enabled: true
+    dhcp: false
+    address:
+    - ip: 192.0.2.78
+      prefix-length: 24
+  ipv6:
+    enabled: false
+routes:
+  config:
+  - destination: 198.51.100.0/24
+    next-hop-interface: zdn0
+"#,
+            )
+            .expect("down configuration");
+            let job = start_apply(&mut client, desired);
+            let job = wait_for_job(&mut client, job);
+            assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+
+            let job = start_down(&mut client, "zdn-office");
+            let job = wait_for_job(&mut client, job);
+            assert_eq!(
+                job.state,
+                JobState::Succeeded,
+                "down failed: {:?}",
+                job.error
+            );
+
+            let status = match execute(
+                &mut client,
+                Command::Status {
+                    include_secrets: false,
+                    fresh: true,
+                },
+            ) {
+                ReplyPayload::Status { status } => status,
+                _ => panic!("unexpected status reply"),
+            };
+            let observed = status.observed.expect("fresh observation");
+            assert!(
+                observed.interface_by_name("zdn0").is_none(),
+                "virtual profile was not removed from the runtime state"
+            );
+            assert!(!has_address(&observed, "192.0.2.78", 24));
+            assert!(!has_route(&observed, MAIN_ROUTE_TABLE, "198.51.100.0/24"));
+
+            let ReplyPayload::DesiredConfiguration {
+                configuration_yaml: Some(saved_yaml),
+                ..
+            } = execute(
+                &mut client,
+                Command::ShowConfig {
+                    include_secrets: false,
+                },
+            )
+            else {
+                panic!("unexpected saved configuration reply");
+            };
+            let saved: PublicNetworkState =
+                zyri_schema::from_yaml(saved_yaml.as_bytes())
+                    .expect("parse saved configuration");
+            assert_eq!(
+                saved
+                    .profile("zdn-office")
+                    .expect("saved profile")
+                    .base()
+                    .state,
+                InterfaceState::Up,
+                "down must not persist a state change"
+            );
+
+            let job = start_up(&mut client, "zdn-office");
+            let job = wait_for_job(&mut client, job);
+            assert_eq!(
+                job.state,
+                JobState::Succeeded,
+                "up after down failed: {:?}",
+                job.error
+            );
+            let status = match execute(
+                &mut client,
+                Command::Status {
+                    include_secrets: false,
+                    fresh: true,
+                },
+            ) {
+                ReplyPayload::Status { status } => status,
+                _ => panic!("unexpected status reply"),
+            };
+            let observed = status.observed.expect("fresh observation");
+            assert!(observed.interface_by_name("zdn0").is_some());
+            assert!(has_address(&observed, "192.0.2.78", 24));
+
+            stop.store(true, Ordering::Release);
+            daemon_thread.join().expect("daemon lifecycle");
+        },
+    );
+}
+
 fn has_address(state: &NetworkState, address: &str, prefix_len: u8) -> bool {
     let address = address.parse::<IpAddr>().expect("test address");
     state.interfaces.iter().any(|interface| {
@@ -723,6 +846,19 @@ fn start_up(client: &mut Client, name: &str) -> JobId {
     ) {
         ReplyPayload::Job { job } => job.id,
         _ => panic!("up did not return a job"),
+    }
+}
+
+fn start_down(client: &mut Client, name: &str) -> JobId {
+    match execute(
+        client,
+        Command::Down {
+            name: name.to_owned(),
+            job_deadline_ms: 30_000,
+        },
+    ) {
+        ReplyPayload::Job { job } => job.id,
+        _ => panic!("down did not return a job"),
     }
 }
 

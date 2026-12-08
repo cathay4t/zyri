@@ -139,7 +139,7 @@ fn activation_key(
     snapshot: &NetworkState,
     revision: u64,
 ) -> Option<ActivationMonitorKey> {
-    if !profile.auto_connect() {
+    if !profile.up() || !profile.auto_connect() {
         return None;
     }
     let readiness = classify_profile(profile, snapshot);

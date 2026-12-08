@@ -129,6 +129,12 @@ pub enum Command {
         name: String,
         job_deadline_ms: u64,
     },
+    /// Deactivates one saved interface or profile without changing the
+    /// durable configuration.
+    Down {
+        name: String,
+        job_deadline_ms: u64,
+    },
     /// Returns the current durable desired configuration.
     ShowConfig {
         #[serde(default)]
@@ -194,6 +200,7 @@ impl Command {
             } | Self::Cancel { .. }
                 | Self::Apply { .. }
                 | Self::Up { .. }
+                | Self::Down { .. }
                 | Self::WifiScan { dump: false, .. }
                 | Self::WifiControl { .. }
                 | Self::WifiConnect { .. }
@@ -214,6 +221,7 @@ impl Command {
             Self::Cancel { .. } => "cancel",
             Self::Apply { .. } => "apply",
             Self::Up { .. } => "up",
+            Self::Down { .. } => "down",
             Self::ShowConfig { .. } => "show_config",
             Self::ShowRunning => "show_running",
             Self::WifiScan { .. } => "wifi_scan",

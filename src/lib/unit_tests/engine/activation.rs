@@ -145,6 +145,23 @@ fn explicit_only_profiles_are_never_carrier_activated() {
 }
 
 #[test]
+fn down_profiles_are_never_carrier_activated() {
+    let mut desired = desired();
+    desired
+        .interfaces
+        .get_mut("lan")
+        .expect("lan")
+        .base_mut()
+        .state = crate::InterfaceState::Down;
+    let tracker = ActivationTracker::new();
+    assert!(
+        tracker
+            .pending(&desired, &snapshot(link(1, true)), 1)
+            .is_empty()
+    );
+}
+
+#[test]
 fn carrier_activation_waits_for_udev_readiness() {
     let mut observed_link = link(1, true);
     observed_link.base_mut().udev_ready = Some(false);

@@ -8,10 +8,10 @@ use super::{
     plan_profile_restore, verify_plan,
 };
 use crate::{
-    Dhcp4Config, Dhcp4Route, DhcpLease4, Interface, InterfaceKind, IpFamily,
-    IpPrefix, LinkId, LinkSelector, NetworkRoute, NetworkState, StaticRoute,
-    StaticRule, WifiDesired, WifiNetworkConfig, WifiProfile, WifiSecurity,
-    WifiState,
+    Dhcp4Config, Dhcp4Route, DhcpLease4, Interface, InterfaceKind,
+    InterfaceState, IpFamily, IpPrefix, LinkId, LinkSelector, NetworkRoute,
+    NetworkState, StaticRoute, StaticRule, WifiDesired, WifiNetworkConfig,
+    WifiProfile, WifiSecurity, WifiState,
     tests::support::{interface, live_interface, running_state, state},
 };
 
@@ -338,6 +338,22 @@ fn carrier_activation_plans_only_layer3() {
 fn carrier_activation_reports_no_match_after_a_transient_event() {
     assert!(
         plan_carrier_activation(&desired(), None, &snapshot(false), link_id(),)
+            .expect("plan")
+            .is_none()
+    );
+}
+
+#[test]
+fn down_profiles_are_not_carrier_activated() {
+    let mut desired = desired();
+    desired
+        .interfaces
+        .get_mut("lan")
+        .expect("lan")
+        .base_mut()
+        .state = InterfaceState::Down;
+    assert!(
+        plan_carrier_activation(&desired, None, &snapshot(true), link_id())
             .expect("plan")
             .is_none()
     );

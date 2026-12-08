@@ -663,6 +663,75 @@ interfaces:
     });
 }
 
+#[rstest]
+fn quick_guide_down_deactivates_a_saved_profile(
+    netns: NetworkNamespace,
+    test_directory: TestDirectory,
+) {
+    netns.run("quick_guide_down_deactivates_a_saved_profile", || {
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let _daemon =
+            RunningDaemon::start(&socket, &state_directory, &resolver);
+
+        let config = write_config(
+            directory,
+            "down.yml",
+            r#"version: 1
+interfaces:
+- name: qgdn0
+  profile-name: qgdn-office
+  type: dummy
+  state: up
+  auto-connect: false
+  ipv4:
+    enabled: true
+    dhcp: false
+    address:
+    - ip: 192.0.2.92
+      prefix-length: 24
+  ipv6:
+    enabled: false
+"#,
+        );
+        let job = zyri_apply(&socket, &[path(&config), "--timeout", "60s"]);
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+
+        let output =
+            zyri_output(&socket, &["down", "qgdn-office", "--timeout", "60s"]);
+        assert!(
+            output.status.success(),
+            "zyri down failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout)
+                .contains("Interface qgdn-office is down"),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+
+        let running = zyri_state(&socket, &["show", "--all"]);
+        assert!(
+            running
+                .interfaces
+                .iter()
+                .all(|interface| interface.name() != "qgdn0"),
+            "down did not remove the virtual profile from running state"
+        );
+        let saved = zyri_state(&socket, &["show", "-s"]);
+        assert!(
+            saved
+                .interfaces
+                .iter()
+                .any(|interface| interface.name() == "qgdn0"),
+            "down changed the durable configuration"
+        );
+    });
+}
+
 fn path(path: &Path) -> &str {
     path.to_str().expect("UTF-8 path")
 }

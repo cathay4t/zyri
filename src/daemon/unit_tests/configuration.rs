@@ -764,3 +764,138 @@ fn up_state_for_a_wifi_profile_includes_its_phy() {
             .all(|interface| interface.base().state.is_up())
     );
 }
+
+#[test]
+fn down_state_downs_a_physical_profile_and_purges_l3() {
+    let saved = crate::test_support::state(serde_json::json!({
+        "version": 1,
+        "interfaces": [{
+            "name": "eth0",
+            "profile-name": "office",
+            "type": "ethernet",
+            "state": "up",
+            "auto-connect": true,
+            "ipv4": {
+                "enabled": true,
+                "dhcp": true,
+                "address": [{
+                    "ip": "192.0.2.10",
+                    "prefix-length": 24
+                }]
+            },
+            "ipv6": {
+                "enabled": true,
+                "autoconf": true,
+                "address": [{
+                    "ip": "2001:db8::10",
+                    "prefix-length": 64
+                }]
+            }
+        }],
+        "routes": {
+            "config": [{
+                "destination": "198.51.100.0/24",
+                "next-hop-interface": "office"
+            }]
+        },
+        "route-rules": {
+            "config": [{
+                "family": "ipv4",
+                "iif": "eth0",
+                "priority": 100,
+                "table-id": 100
+            }]
+        }
+    }));
+
+    let profile =
+        super::find_saved_profile(&saved, "office").expect("profile name");
+    let desired = super::down_state_for_profile(&saved, profile);
+    let target = desired.interfaces.iter().next().expect("target profile");
+    assert_eq!(target.base().state, InterfaceState::Down);
+    assert_eq!(target.base().auto_connect, profile.base().auto_connect);
+    let ipv4 = target.base().ipv4.as_ref().expect("IPv4");
+    assert_eq!(ipv4.enabled, Some(false));
+    assert_eq!(ipv4.dhcp, Some(false));
+    assert_eq!(ipv4.addresses, Some(Vec::new()));
+    let ipv6 = target.base().ipv6.as_ref().expect("IPv6");
+    assert_eq!(ipv6.enabled, Some(true));
+    assert_eq!(ipv6.autoconf, Some(false));
+    assert_eq!(ipv6.dhcp, Some(false));
+    assert_eq!(ipv6.addresses, Some(Vec::new()));
+    assert_eq!(
+        desired
+            .routes
+            .config
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|route| route.state)
+            .collect::<Vec<_>>(),
+        [Some(zyri::NetworkRouteState::Absent)]
+    );
+    assert_eq!(
+        desired
+            .route_rules
+            .as_ref()
+            .and_then(|rules| rules.config.as_deref())
+            .unwrap_or_default()
+            .iter()
+            .map(|rule| rule.state)
+            .collect::<Vec<_>>(),
+        [Some(zyri::NetworkRouteState::Absent)]
+    );
+}
+
+#[test]
+fn down_state_removes_a_virtual_profile() {
+    let saved = crate::test_support::state(serde_json::json!({
+        "version": 1,
+        "interfaces": [{
+            "name": "dummy0",
+            "type": "dummy",
+            "state": "up",
+            "ipv4": {"enabled": true, "dhcp": true}
+        }]
+    }));
+
+    let profile = super::find_saved_profile(&saved, "dummy0").expect("dummy");
+    let desired = super::down_state_for_profile(&saved, profile);
+    let target = desired.interfaces.iter().next().expect("target profile");
+    assert_eq!(target.base().state, InterfaceState::Absent);
+    assert_eq!(
+        target.base().ipv4.as_ref().and_then(|ipv4| ipv4.dhcp),
+        Some(false)
+    );
+}
+
+#[test]
+fn down_state_drops_a_wifi_cfg_network_from_the_phy_policy() {
+    let saved = crate::test_support::state(serde_json::json!({
+        "version": 1,
+        "interfaces": [
+            {
+                "name": "wlan0",
+                "type": "wifi-phy",
+                "state": "up"
+            },
+            {
+                "name": "office-network",
+                "type": "wifi-cfg",
+                "state": "up",
+                "wifi": {
+                    "ssid": "OfficeNetwork",
+                    "base-iface": "wlan0"
+                }
+            }
+        ]
+    }));
+
+    let profile =
+        super::find_saved_profile(&saved, "OfficeNetwork").expect("SSID");
+    assert_eq!(saved.wifi_for_profile("wlan0").unwrap().networks.len(), 1);
+    let desired = super::down_state_for_profile(&saved, profile);
+    let target = desired.interfaces.iter().next().expect("target profile");
+    assert_eq!(target.base().state, InterfaceState::Down);
+    assert!(desired.wifi_for_profile("wlan0").is_none());
+}

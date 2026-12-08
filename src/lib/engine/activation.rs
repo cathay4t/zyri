@@ -39,7 +39,7 @@ impl ActivationTracker {
     ) -> Vec<ActivationCandidate> {
         let mut pending = BTreeMap::new();
         for profile in desired.profiles() {
-            if !profile.auto_connect() {
+            if !profile.up() || !profile.auto_connect() {
                 continue;
             }
             let Ok(link) = resolve_profile(profile, observed) else {

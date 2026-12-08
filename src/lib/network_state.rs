@@ -470,6 +470,12 @@ impl NetworkState {
                         .wifi()
                         .map(|wifi| (interface.profile_id().to_owned(), wifi))
                 } else if interface.iface_type() == InterfaceType::WifiCfg {
+                    // An explicitly down userspace profile must not keep its
+                    // network in the PHY policy; otherwise it would be
+                    // reconnected by the next policy refresh.
+                    if !interface.up() {
+                        return None;
+                    }
                     let wifi = interface.wifi()?;
                     let profile = wifi
                         .base_iface

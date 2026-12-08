@@ -84,6 +84,25 @@ fn carrier_down_link_is_monitored_and_carrier_up_stops_it() {
 }
 
 #[test]
+fn down_profiles_do_not_create_activation_monitors() {
+    let mut desired = desired();
+    desired
+        .interfaces
+        .get_mut("eth0")
+        .expect("eth0")
+        .base_mut()
+        .state = InterfaceState::Down;
+    let mut registry = ActivationMonitorRegistry::default();
+    registry.synchronize(
+        &desired,
+        &snapshot(false, Some(true)),
+        3,
+        Instant::now(),
+    );
+    assert_eq!(registry.len(), 0);
+}
+
+#[test]
 fn revision_change_replaces_the_monitor_generation() {
     let mut registry = ActivationMonitorRegistry::default();
     let now = Instant::now();

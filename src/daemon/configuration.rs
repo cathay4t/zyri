@@ -16,10 +16,11 @@ use zyri::{
     AutoConnect, BaseInterface, Dhcp6Mode, DhcpLease4, DhcpLease6,
     DnsCacheDesired, DnsCacheStatus, Error, ErrorCause, ErrorCode,
     ErrorContext, EthernetInterface, Interface, InterfaceIdentifier,
-    InterfaceState, InterfaceType, Ipv4, LinkId, LinkSelector, LinkTransition,
-    MAIN_ROUTE_TABLE, NetworkRouteRules, NetworkState, ResolverFacts,
-    ResolverStatus, Retryability, RouterAdvertisementFacts, WifiAuthType,
-    WifiCfgInterface, WifiNetworkConfig,
+    InterfaceState, InterfaceType, Ipv4, Ipv6, LinkId, LinkSelector,
+    LinkTransition, MAIN_ROUTE_TABLE, NetworkRouteRules, NetworkRouteState,
+    NetworkState, ResolverFacts, ResolverStatus, Retryability,
+    RouterAdvertisementFacts, WifiAuthType, WifiCfgInterface,
+    WifiNetworkConfig,
     engine::{
         ActivationTracker, Ipv6KernelState, MergedNetworkState,
         NetworkOperation, Plan, ResourceLeaseKey, ResourceLeaseManager,
@@ -876,6 +877,62 @@ impl ConfigurationService {
                 service.wait_wifi_connected(context, &profile, &ssid)?;
             }
             Ok(())
+        })
+    }
+
+    /// Validates and enqueues a one-time deactivation of one saved profile.
+    ///
+    /// This mirrors nipart's `down` action: physical profiles are set down
+    /// with their L3 state purged, virtual profiles are removed from the
+    /// runtime state, and `wifi-cfg` profiles are removed from the active PHY
+    /// policy. The partial state is applied memory-only so the durable
+    /// configuration is untouched.
+    pub(crate) fn start_down(
+        self: &Arc<Self>,
+        manager: &Arc<JobManager>,
+        name: &str,
+        job_deadline_ms: u64,
+        snapshot: &NetworkState,
+    ) -> Result<JobDetails, Error> {
+        let (_, saved) = self.show_saved();
+        let Some(mut saved) = saved else {
+            return Err(down_error(
+                ErrorCode::NotFound,
+                "no saved configuration is available",
+                name,
+            ));
+        };
+        saved.materialize_wifi_profiles(Some(snapshot));
+        let profile = find_saved_profile(&saved, name).ok_or_else(|| {
+            down_error(
+                ErrorCode::NotFound,
+                format!(
+                    "No interface or profile '{name}' found in saved state"
+                ),
+                name,
+            )
+        })?;
+        let desired = down_state_for_profile(&saved, profile);
+        log::debug!(
+            target: "zyrid",
+            "accepted down request for profile {:?}",
+            profile.profile_id()
+        );
+        desired.validate()?;
+        crate::capabilities::validate_configuration(
+            &desired,
+            &crate::enabled_features(),
+        )?;
+        let service = Arc::clone(self);
+        manager.start_job(job_deadline_ms, APPLY_JOB_STAGES, move |context| {
+            service.apply(
+                context,
+                &desired,
+                ApplyOptions {
+                    memory_only: true,
+                    ..ApplyOptions::default()
+                },
+            )
         })
     }
 
@@ -2170,13 +2227,15 @@ impl ConfigurationService {
                     .link
                     .and_then(|link| snapshot.interface_carrier(link))
                     .unwrap_or(false);
-                let auto_active = profile.auto_connect() && carrier;
+                let auto_active =
+                    profile.up() && profile.auto_connect() && carrier;
                 if auto_active {
                     active_rule_profiles
                         .insert(profile.profile_id().to_owned());
                 }
                 let active_after_success = auto_active;
-                if !explicitly_applied && profile.auto_connect() {
+                if !explicitly_applied && profile.up() && profile.auto_connect()
+                {
                     match plan_profile_restore(
                         &desired,
                         snapshot,
@@ -2301,6 +2360,9 @@ impl ConfigurationService {
             } else if key.is_some_and(|key| boot.active.contains(&key)) {
                 status.state = BootActivationState::Applying;
             } else if status.state == BootActivationState::Ready
+                && desired
+                    .profile(&status.profile)
+                    .is_some_and(|profile| profile.up())
                 && desired
                     .profile(&status.profile)
                     .is_some_and(|profile| profile.auto_connect())
@@ -5961,6 +6023,18 @@ fn up_error(code: ErrorCode, message: impl Into<String>, name: &str) -> Error {
     )
 }
 
+fn down_error(
+    code: ErrorCode,
+    message: impl Into<String>,
+    name: &str,
+) -> Error {
+    Error::new(code, message, Retryability::Never).with_context(
+        ErrorContext::default()
+            .with_operation("down")
+            .with_resource_id(name),
+    )
+}
+
 /// Finds a saved profile by profile ID, interface name, kernel name, or SSID.
 fn find_saved_profile<'a>(
     saved: &'a NetworkState,
@@ -6044,6 +6118,106 @@ fn up_state_for_profile(
         });
     }
     state
+}
+
+/// Builds the partial state used by an explicit `down` action.
+///
+/// Virtual profiles are removed from the runtime state, physical profiles are
+/// administratively downed with their configured L3 state purged, and a
+/// `wifi-cfg` profile is kept in the document as down so the Wi-Fi worker
+/// drops its network from the PHY policy.
+fn down_state_for_profile(
+    saved: &NetworkState,
+    profile: &Interface,
+) -> NetworkState {
+    let mut target = profile.clone();
+    target.base_mut().state = InterfaceState::Down;
+    if profile.iface_type() == InterfaceType::WifiCfg {
+        return NetworkState::from_interfaces(vec![target]);
+    }
+
+    let aliases = profile_name_aliases(profile);
+    if is_virtual_profile(profile) {
+        target.base_mut().state = InterfaceState::Absent;
+    }
+    // Explicit values are required: a partial merge would otherwise keep the
+    // saved DHCP and address properties.
+    target.base_mut().ipv4 = Some(Ipv4 {
+        enabled: Some(false),
+        dhcp: Some(false),
+        addresses: Some(Vec::new()),
+        ..Ipv4::default()
+    });
+    target.base_mut().ipv6 = Some(Ipv6 {
+        enabled: Some(true),
+        dhcp: Some(false),
+        autoconf: Some(false),
+        addresses: Some(Vec::new()),
+        ..Ipv6::default()
+    });
+    let mut state = NetworkState::from_interfaces(vec![target]);
+
+    let routes = saved
+        .routes
+        .config
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter(|route| {
+            route
+                .next_hop_interface
+                .as_deref()
+                .is_some_and(|interface| aliases.contains(interface))
+        })
+        .cloned()
+        .map(|mut route| {
+            route.state = Some(NetworkRouteState::Absent);
+            route
+        })
+        .collect::<Vec<_>>();
+    state.routes.config = (!routes.is_empty()).then_some(routes);
+
+    let rules = saved
+        .route_rules
+        .as_ref()
+        .and_then(|rules| rules.config.as_deref())
+        .unwrap_or_default()
+        .iter()
+        .filter(|rule| {
+            rule.iif
+                .as_deref()
+                .is_some_and(|interface| aliases.contains(interface))
+        })
+        .cloned()
+        .map(|mut rule| {
+            rule.state = Some(NetworkRouteState::Absent);
+            rule
+        })
+        .collect::<Vec<_>>();
+    if !rules.is_empty() {
+        state.route_rules = Some(NetworkRouteRules {
+            running: None,
+            config: Some(rules),
+        });
+    }
+    state
+}
+
+fn is_virtual_profile(profile: &Interface) -> bool {
+    matches!(
+        profile.iface_type(),
+        InterfaceType::Dummy
+            | InterfaceType::Veth
+            | InterfaceType::LinuxBridge
+            | InterfaceType::Bond
+            | InterfaceType::Vlan
+            | InterfaceType::IpVlan
+            | InterfaceType::Vrf
+            | InterfaceType::Vxlan
+            | InterfaceType::Wireguard
+            | InterfaceType::Macsec
+            | InterfaceType::OvsBridge
+    )
 }
 
 fn profile_name_aliases(profile: &Interface) -> BTreeSet<String> {

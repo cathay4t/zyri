@@ -237,6 +237,32 @@ fn up_requires_a_name_and_starts_an_activation_job() {
 }
 
 #[test]
+fn down_requires_a_name_and_starts_a_deactivation_job() {
+    let default = options(&["down", "eth1"]);
+    assert_eq!(default.wait_after_start, Some(120_000));
+
+    let options = options(&["down", "eth1", "--timeout", "30s"]);
+    assert_eq!(
+        options.command,
+        Command::Down {
+            name: "eth1".to_owned(),
+            job_deadline_ms: 30_000,
+        }
+    );
+    assert_eq!(
+        options.output_mode,
+        OutputMode::Down {
+            name: "eth1".to_owned(),
+        }
+    );
+    assert_eq!(options.wait_after_start, Some(30_000));
+
+    let error = parse_args([OsString::from("down")].into_iter())
+        .expect_err("down without a name must fail");
+    assert!(error.to_string().contains("IFNAME_OR_PROFILE"), "{error}");
+}
+
+#[test]
 fn edit_filter_keeps_selected_interface_routes_and_rules() {
     let state = from_yaml::<NetworkState>(
         br#"version: 1

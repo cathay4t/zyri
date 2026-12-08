@@ -531,7 +531,8 @@ pub fn plan_apply(
             ));
         }
         resolved_links.insert(profile.profile_id(), link.id);
-        let include_l3 = (!profile.auto_connect() || link.carrier)
+        let include_l3 = profile.up()
+            && (!profile.auto_connect() || link.carrier)
             && link_l3_ready(profile, link);
         if include_l3 {
             active_profiles.insert(profile.profile_id());
@@ -627,7 +628,7 @@ pub fn plan_carrier_activation(
     let mut groups = BTreeMap::new();
     let mut active_profiles = BTreeSet::new();
     for profile in desired.profiles() {
-        if !profile.auto_connect() {
+        if !profile.up() || !profile.auto_connect() {
             continue;
         }
         let Ok(observed_link) = resolve_profile(profile, observed) else {
@@ -687,7 +688,8 @@ pub fn plan_profile_restore(
         invalid(format!("desired profile {profile_id:?} does not exist"))
     })?;
     let link = resolve_profile(profile, observed)?;
-    let include_l3 = (!profile.auto_connect() || link.carrier)
+    let include_l3 = profile.up()
+        && (!profile.auto_connect() || link.carrier)
         && link_l3_ready(profile, link);
     let mut groups = BTreeMap::new();
     plan_profile(
