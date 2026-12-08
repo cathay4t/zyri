@@ -126,6 +126,24 @@ fn reused_ifindex_receives_a_new_link_incarnation() {
 }
 
 #[test]
+fn published_state_returns_the_assigned_incarnation() {
+    let shared = Arc::new(Shared::new(ObserverConfig::default()));
+    let published =
+        shared.publish(observed_ethernet(7, "eth0", "02:00:00:00:00:01"));
+    let cached = shared.cached_state().expect("cached state").state;
+    assert_eq!(
+        published
+            .interface_by_name("eth0")
+            .expect("published eth0")
+            .link_id(),
+        cached
+            .interface_by_name("eth0")
+            .expect("cached eth0")
+            .link_id()
+    );
+}
+
+#[test]
 fn stable_ifindex_identity_keeps_its_incarnation() {
     let shared = Arc::new(Shared::new(ObserverConfig::default()));
     shared.publish(observed_ethernet(7, "eth0", "02:00:00:00:00:01"));

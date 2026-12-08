@@ -49,6 +49,72 @@ const UNBOUND_SSID: &str = "Zyri-Unbound";
 const ROLLBACK_SSID: &str = "Zyri-Rollback";
 const REJECTED_SSID: &str = "Zyri-Rejected";
 
+const MAC_RESTART_SSID: &str = "Zyri-MAC-Restart";
+
+#[rstest]
+fn live_mac_identified_wifi_reconnects_after_daemon_restart(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run(
+        "live_mac_identified_wifi_reconnects_after_daemon_restart",
+        || {
+            let hwsim = Hwsim::start(2);
+            let original = hwsim.client().name.clone();
+            let mac = hwsim.client().permanent_mac.clone();
+            rename_interface(&original, "zyri-mac0");
+            let ap = ApHandle::start(ApConfig {
+                control_socket: None,
+                radios: vec![ap_radio(
+                    hwsim.ap(0),
+                    1,
+                    vec![wpa2_bss(MAC_RESTART_SSID, PSK)],
+                )],
+            });
+            wait_for_scan_ready("zyri-mac0", MAC_RESTART_SSID);
+
+            let directory = test_directory.path();
+            let socket = directory.join("control.sock");
+            let state_directory = directory.join("state");
+            let resolver = directory.join("resolv.conf");
+            let mut daemon =
+                DaemonHandle::start(&socket, &state_directory, &resolver);
+            wait_for_socket(&socket);
+            let session = Session::new(&socket);
+
+            session.apply(&mac_restart_configuration(&mac));
+            wait_for_wifi(&session, MAC_RESTART_SSID);
+            wait_for_address("wlan0", STATIC_ADDRESS);
+            session.wait_for_no_running_jobs();
+
+            daemon.stop();
+            wait_for(
+                "Wi-Fi to disconnect on daemon stop",
+                common::WAIT,
+                || connected_ssid("wlan0").is_none(),
+            );
+            rename_interface("wlan0", "zyri-mac0");
+
+            let mut restarted =
+                DaemonHandle::start(&socket, &state_directory, &resolver);
+            wait_for_socket(&socket);
+            let session = Session::new(&socket);
+            wait_for_wifi(&session, MAC_RESTART_SSID);
+            wait_for(
+                "the renamed PHY to reconnect after restart",
+                common::WAIT,
+                || connected_ssid("wlan0").as_deref() == Some(MAC_RESTART_SSID),
+            );
+            wait_for_address("wlan0", STATIC_ADDRESS);
+
+            session.apply(EMPTY_CONFIGURATION);
+            restarted.stop();
+            drop(ap);
+            drop(hwsim);
+        },
+    );
+}
+
 #[rstest]
 fn live_mac_identified_wifi_phy_renames_to_kernel_iface_name(
     root: Root,
@@ -735,6 +801,36 @@ fn live_bssid_pin_connects_to_selected_ap(
         drop(ap);
         drop(hwsim);
     });
+}
+
+fn mac_restart_configuration(mac: &str) -> String {
+    format!(
+        r#"---
+version: 1
+interfaces:
+  - name: uplink
+    type: wifi-phy
+    identifier: mac-address
+    mac-address: {mac}
+    kernel-iface-name: wlan0
+    state: up
+    auto-connect: true
+    ipv4:
+      enabled: true
+      dhcp: false
+      address:
+        - ip: 192.0.2.99
+          prefix-length: 24
+  - name: {MAC_RESTART_SSID}
+    type: wifi-cfg
+    state: up
+    auto-connect: true
+    wifi:
+      ssid: {MAC_RESTART_SSID}
+      password: {PSK}
+      base-iface: wlan0
+"#
+    )
 }
 
 fn mac_rename_configuration(mac: &str) -> String {

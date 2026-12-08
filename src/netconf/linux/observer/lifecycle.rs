@@ -467,7 +467,7 @@ impl Shared {
             .last_error = Some(error);
     }
 
-    fn publish(&self, mut state: NetworkState) {
+    fn publish(&self, mut state: NetworkState) -> NetworkState {
         self.assign_link_incarnations(&mut state);
         let filtered = self.filter_state(&state);
         let previous_filtered = self
@@ -484,7 +484,10 @@ impl Shared {
             .cache
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-            Some(CachedState { generation, state });
+            Some(CachedState {
+                generation,
+                state: state.clone(),
+            });
         *self
             .filtered_cache
             .write()
@@ -511,6 +514,7 @@ impl Shared {
         if filtered_changed {
             self.publish_change(generation);
         }
+        state
     }
 
     fn publish_change(&self, generation: u64) {
@@ -943,8 +947,7 @@ async fn refresh_once(
             Retryability::AfterDelay,
         )
     })??;
-    shared.publish(state.clone());
-    Ok(state)
+    Ok(shared.publish(state))
 }
 
 #[cfg(test)]
