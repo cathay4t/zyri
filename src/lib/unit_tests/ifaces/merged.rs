@@ -5,6 +5,10 @@ use crate::{
     tests::support::{interface, live_interface, running_state, state},
 };
 
+const PRIVATE_KEY: &str = "6LTHiAM4vgKEgi5vm30f/EBIEWFDmySkTc9EWCcIqEs=";
+const PEER_KEY: &str = "8bdQrVLqiw3ZoHCucNh1YfH0iCWuyStniRr8t7H24Fk=";
+const PRESHARED_KEY: &str = "TqIkTsTSxWJ1vSnhUW2oXFAtB5l9hRFWdgn2BrKX3ik=";
+
 fn snapshot() -> NetworkState {
     running_state(vec![live_interface(
         7,
@@ -297,4 +301,232 @@ fn userspace_wifi_profiles_are_kept_in_generated_states() {
             .is_none()
     );
     assert!(repeated.gen_state_for_apply().is_empty());
+}
+
+#[test]
+fn unbound_wifi_cfg_aux_state_includes_its_current_phy() {
+    let mut desired: NetworkState = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "interfaces": [{
+            "name": "Zyri-Pin",
+            "type": "wifi-cfg",
+            "state": "up",
+            "auto-connect": true,
+            "wifi": {
+                "ssid": "Zyri-Pin",
+                "base-iface": "wlan0"
+            }
+        }]
+    }))
+    .expect("wifi cfg state");
+    let current = running_state(vec![live_interface(
+        7,
+        "wlan0",
+        InterfaceKind::Wifi,
+        true,
+    )]);
+    desired.materialize_wifi_profiles(Some(&current));
+    let merged = MergedNetworkState::new(desired, current, None)
+        .expect("merged wifi state");
+    let aux = merged.gen_aux_state();
+    assert!(
+        aux.profile("wlan0").is_some(),
+        "aux state is missing wlan0: {aux:#?}"
+    );
+    aux.validate().expect("aux state must validate");
+}
+
+fn wireguard_desired(mtu: u64) -> crate::Interface {
+    serde_json::from_value(serde_json::json!({
+        "name": "wg0",
+        "profile-name": "wg-manual",
+        "type": "wireguard",
+        "state": "up",
+        "auto-connect": false,
+        "mtu": mtu,
+        "ipv4": {
+            "enabled": true,
+            "dhcp": false,
+            "address": [{
+                "ip": "10.200.0.2",
+                "prefix-length": 24
+            }]
+        },
+        "ipv6": {
+            "enabled": false
+        },
+        "wireguard": {
+            "private-key": PRIVATE_KEY,
+            "listen-port": 51820,
+            "peers": [{
+                "public-key": PEER_KEY,
+                "preshared-key": PRESHARED_KEY,
+                "endpoint": "192.0.2.1:51820",
+                "persistent-keepalive": 25,
+                "allowed-ips": [{
+                    "ip": "10.200.0.0",
+                    "prefix-length": 24
+                }]
+            }]
+        }
+    }))
+    .expect("desired WireGuard interface")
+}
+
+fn wireguard_observed(
+    mtu: u64,
+    listen_port: u16,
+    with_peer: bool,
+) -> crate::Interface {
+    let peers = if with_peer {
+        serde_json::json!([{
+            "public-key": PEER_KEY,
+            "preshared-key": PRESHARED_KEY,
+            "endpoint": "192.0.2.1:51820",
+            "persistent-keepalive": 25,
+            "allowed-ips": [{
+                "ip": "10.200.0.0",
+                "prefix-length": 24
+            }],
+            "rx-bytes": 0,
+            "tx-bytes": 0,
+            "protocol-version": 1
+        }])
+    } else {
+        serde_json::json!([])
+    };
+    let mut interface: crate::Interface =
+        serde_json::from_value(serde_json::json!({
+            "name": "wg0",
+            "type": "wireguard",
+            "state": "up",
+            "mtu": mtu,
+            "ipv4": {
+                "enabled": true,
+                "dhcp": false,
+                "address": [{
+                    "ip": "10.200.0.2",
+                    "prefix-length": 24
+                }]
+            },
+            "ipv6": {
+                "enabled": false
+            },
+            "wireguard": {
+                "public-key": "JKossUAjywXuJ2YVcaeD6PaHs+afPmIthDuqEVlspwA=",
+                "private-key": PRIVATE_KEY,
+                "listen-port": listen_port,
+                "peers": peers
+            }
+        }))
+        .expect("observed WireGuard interface");
+    interface.hide_secrets();
+    interface
+}
+
+fn merged_wireguard(
+    desired: crate::Interface,
+    current: crate::Interface,
+) -> MergedNetworkState {
+    let saved = NetworkState::from_interfaces(vec![desired.clone()]);
+    MergedNetworkState::new(
+        NetworkState::from_interfaces(vec![desired]),
+        NetworkState::from_interfaces(vec![current]),
+        Some(saved),
+    )
+    .expect("merged WireGuard state")
+}
+
+#[test]
+fn matching_wireguard_runtime_has_no_apply_state() {
+    let merged = merged_wireguard(
+        wireguard_desired(1420),
+        wireguard_observed(1420, 51820, true),
+    );
+    let interface = merged.ifaces.get("wg-manual").expect("WireGuard");
+    assert!(
+        interface.for_apply.is_none(),
+        "matching WireGuard state produced for_apply: {:#?}",
+        interface.for_apply
+    );
+    assert!(merged.gen_state_for_apply().is_empty());
+    assert!(merged.gen_aux_state().profile("wg-manual").is_none());
+}
+
+#[test]
+fn stale_wireguard_runtime_produces_apply_state() {
+    let merged = merged_wireguard(
+        wireguard_desired(1420),
+        wireguard_observed(1420, 56085, false),
+    );
+    let for_apply = merged
+        .ifaces
+        .get("wg-manual")
+        .and_then(|interface| interface.for_apply.as_ref())
+        .expect("WireGuard for_apply");
+    let crate::Interface::Wireguard(for_apply) = for_apply else {
+        panic!("for_apply is not WireGuard");
+    };
+    let wireguard = for_apply.wireguard.as_ref().expect("wireguard section");
+    assert_eq!(wireguard.private_key.as_deref(), Some(PRIVATE_KEY));
+    assert_eq!(wireguard.listen_port, Some(51820));
+    assert_eq!(
+        wireguard.peers.as_ref().expect("peers")[0].public_key,
+        PEER_KEY
+    );
+
+    let aux = merged.gen_aux_state();
+    let aux = aux.profile("wg-manual").expect("aux WireGuard profile");
+    assert!(aux.virtual_link().expect("virtual link").is_some());
+}
+
+#[test]
+fn unchanged_wireguard_section_is_omitted_from_unrelated_apply_state() {
+    let merged = merged_wireguard(
+        wireguard_desired(1500),
+        wireguard_observed(1400, 51820, true),
+    );
+    let for_apply = merged
+        .ifaces
+        .get("wg-manual")
+        .and_then(|interface| interface.for_apply.as_ref())
+        .expect("MTU for_apply");
+    assert_eq!(for_apply.base().mtu, Some(1500));
+    let crate::Interface::Wireguard(for_apply) = for_apply else {
+        panic!("for_apply is not WireGuard");
+    };
+    assert!(
+        for_apply.wireguard.is_none(),
+        "unchanged WireGuard config entered for_apply"
+    );
+    let aux = merged.gen_aux_state();
+    let aux = aux.profile("wg-manual").expect("aux WireGuard profile");
+    let crate::Interface::Wireguard(aux) = aux else {
+        panic!("aux profile is not WireGuard");
+    };
+    assert!(aux.wireguard.is_none());
+    assert!(merged.gen_aux_state().virtual_links().is_empty());
+}
+
+#[test]
+fn absent_wireguard_cleanup_ignores_hidden_runtime_key() {
+    let saved = NetworkState::from_interfaces(vec![wireguard_desired(1420)]);
+    let current = NetworkState::from_interfaces(vec![wireguard_observed(
+        1420, 51820, true,
+    )]);
+    let absent: crate::Interface = serde_json::from_value(serde_json::json!({
+        "name": "wg0",
+        "profile-name": "wg-manual",
+        "type": "wireguard",
+        "state": "absent"
+    }))
+    .expect("absent WireGuard interface");
+    let merged = MergedNetworkState::new(
+        NetworkState::from_interfaces(vec![absent]),
+        current,
+        Some(saved),
+    )
+    .expect("merged absent WireGuard state");
+    merged.gen_aux_state().validate().expect("aux state");
+    merged.plan().expect("WireGuard cleanup plan");
 }

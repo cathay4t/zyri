@@ -318,10 +318,42 @@ impl MergedNetworkState {
     /// must not be created by an unrelated partial apply.
     #[must_use]
     pub fn gen_aux_state(&self) -> NetworkState {
+        // Auxiliary phases consume the per-interface apply view so an
+        // unchanged section is never sent to a worker just because another
+        // property on the same interface changed.
+        let apply = self.gen_state_for_apply().without_absent_profiles();
+        let mut state =
+            NetworkState::from_interfaces(apply.interfaces.into_vec());
+        state.version = self.desired.version;
+        state.description.clone_from(&self.desired.description);
         let committed = self.gen_state_for_save().without_absent_profiles();
+        let mut resolution = committed.clone();
+        for interface in self.current.interfaces.iter() {
+            if profile_by_any_name(&resolution, interface.profile_id())
+                .is_none()
+            {
+                resolution.interfaces.push(interface.clone());
+            }
+        }
         let mut profiles = self.aux_changed_profiles();
-        extend_aux_dependencies(&committed, &mut profiles);
-        scope_interfaces(&committed, &profiles)
+        extend_aux_dependencies(&resolution, &mut profiles);
+        for profile in profiles {
+            if self
+                .ifaces
+                .get(&profile)
+                .is_some_and(MergedInterface::is_absent)
+            {
+                continue;
+            }
+            if profile_by_any_name(&state, &profile).is_some() {
+                continue;
+            }
+            if let Some(interface) = profile_by_any_name(&resolution, &profile)
+            {
+                state.interfaces.push(interface.clone());
+            }
+        }
+        state
     }
 
     /// Generates the scoped previous state for auxiliary phases.
@@ -352,11 +384,6 @@ impl MergedNetworkState {
                     .or(entry.desired.as_ref())
                     .map(|interface| interface.profile_id().to_owned())
             })
-            .chain(
-                self.desired
-                    .profiles()
-                    .map(|interface| interface.profile_id().to_owned()),
-            )
             .collect()
     }
 
@@ -513,12 +540,10 @@ fn profile_by_any_name<'a>(
     state: &'a NetworkState,
     name: &str,
 ) -> Option<&'a Interface> {
-    state.profile(name).or_else(|| {
-        state.profiles().find(|profile| {
-            profile.name() == name
-                || profile.base().kernel_iface_name == name
-                || profile.profile_id() == name
-        })
+    state.interfaces.iter().find(|profile| {
+        profile.name() == name
+            || profile.base().kernel_iface_name == name
+            || profile.profile_id() == name
     })
 }
 
@@ -708,7 +733,7 @@ fn diff_interface(
         if value.is_null() {
             continue;
         }
-        let identity_field = matches!(
+        let ignored_field = matches!(
             key.as_str(),
             "name"
                 | "type"
@@ -719,8 +744,9 @@ fn diff_interface(
                 | "link-state"
                 | "iface-index"
                 | "description"
+                | "auto-connect"
         );
-        if identity_field || (key == "mac-address" && mac_is_identity) {
+        if ignored_field || (key == "mac-address" && mac_is_identity) {
             continue;
         }
         let always_include = matches!(
@@ -734,11 +760,13 @@ fn diff_interface(
                 | "ipvlan"
                 | "vrf"
                 | "vxlan"
-                | "wireguard"
                 | "macsec"
                 | "wifi"
         );
-        if current.get(key) != Some(value) {
+        let matches_current = current
+            .get(key)
+            .is_some_and(|current| json_values_match(value, current));
+        if !matches_current {
             changed = true;
             diff.insert(key.to_string(), value.clone());
         } else if always_include {
@@ -763,6 +791,32 @@ fn diff_interface(
         }
     }
     serde_json::from_value(Value::Object(diff)).ok()
+}
+
+fn json_values_match(desired: &Value, current: &Value) -> bool {
+    match (desired, current) {
+        (Value::Object(desired), Value::Object(current)) => {
+            desired.iter().all(|(key, desired)| {
+                current
+                    .get(key)
+                    .is_some_and(|current| json_values_match(desired, current))
+            })
+        }
+        (Value::Array(desired), Value::Array(current)) => {
+            desired.len() == current.len()
+                && desired.iter().zip(current).all(|(desired, current)| {
+                    json_values_match(desired, current)
+                })
+        }
+        (Value::String(_), Value::String(current))
+            if crate::is_hide_secret_str(current) =>
+        {
+            // Internal observations hide secret values. A non-empty desired
+            // secret is considered satisfied unless the runtime changed it.
+            true
+        }
+        (desired, current) => desired == current,
+    }
 }
 
 #[cfg(test)]

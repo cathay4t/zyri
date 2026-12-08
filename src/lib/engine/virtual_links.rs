@@ -391,11 +391,6 @@ pub fn plan_wireguard_phase(
                 item.profile == link.profile && item.config.is_wireguard()
             })
             .map(|item| item.config.clone());
-        if previous_config.as_ref().is_some_and(|previous| {
-            wireguard_config_matches(&link.config, previous)
-        }) {
-            continue;
-        }
         let inverse = previous_config.unwrap_or_else(|| link.config.clone());
         operations.push(PlannedOperation::new(
             NetworkOperation::SetWireguard {
@@ -416,36 +411,6 @@ pub fn plan_wireguard_phase(
     ))
 }
 
-fn wireguard_config_matches(
-    desired: &VirtualLinkConfig,
-    previous: &VirtualLinkConfig,
-) -> bool {
-    let (
-        VirtualLinkConfig::WireGuard {
-            private_key: desired_key,
-            listen_port: desired_port,
-            fwmark: desired_mark,
-            peers: desired_peers,
-        },
-        VirtualLinkConfig::WireGuard {
-            private_key: previous_key,
-            listen_port: previous_port,
-            fwmark: previous_mark,
-            peers: previous_peers,
-        },
-    ) = (desired, previous)
-    else {
-        return false;
-    };
-    (match (desired_key, previous_key) {
-        (None, _) => true,
-        (Some(desired), Some(previous)) => desired == previous,
-        (Some(_), None) => false,
-    }) && desired_port == previous_port
-        && desired_mark == previous_mark
-        && match (desired_peers, previous_peers) {
-            (None, _) => true,
-            (Some(desired), Some(previous)) => desired == previous,
-            (Some(_), None) => false,
-        }
-}
+#[cfg(test)]
+#[path = "../unit_tests/engine/virtual_links.rs"]
+mod tests;

@@ -423,6 +423,145 @@ interfaces:
 }
 
 #[rstest]
+fn auto_connect_false_wireguard_is_reactivated_with_its_configuration(
+    netns: NetworkNamespace,
+    test_directory: TestDirectory,
+) {
+    netns.run(
+        "auto_connect_false_wireguard_is_reactivated_with_its_configuration",
+        || {
+            let directory = test_directory.path();
+            let socket = directory.join("control.sock");
+            let state_directory = directory.join("state");
+            let (stop, daemon_thread) = start_daemon(&socket, &state_directory);
+            wait_for_socket(&socket);
+            let mut client = Client::connect(&socket).expect("connect");
+
+            let desired = format!(
+                r#"
+version: 1
+interfaces:
+- name: wg0
+  profile-name: wg-manual
+  type: wireguard
+  state: up
+  auto-connect: false
+  ipv4:
+    enabled: true
+    dhcp: false
+    address:
+    - ip: 10.200.0.2
+      prefix-length: 24
+  ipv6:
+    enabled: false
+  wireguard:
+    private-key: {PRIVATE_KEY}
+    listen-port: 51820
+    peers:
+    - public-key: {PEER_KEY}
+      endpoint: 192.0.2.1:51820
+      persistent-keepalive: 25
+      allowed-ips:
+      - ip: 10.200.0.0
+        prefix-length: 24
+"#
+            );
+            let job = start_apply(&mut client, &desired);
+            let job = wait_for_job(&mut client, job);
+            assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+            assert_wireguard_runtime();
+
+            let job = start_down(&mut client, "wg-manual");
+            let job = wait_for_job(&mut client, job);
+            assert_eq!(
+                job.state,
+                JobState::Succeeded,
+                "down failed: {:?}",
+                job.error
+            );
+            assert!(!ip_show("wg0"), "down left wg0 in runtime state");
+
+            let saved = match client
+                .execute(
+                    Command::ShowConfig {
+                        include_secrets: true,
+                    },
+                    30_000,
+                )
+                .expect("show saved")
+            {
+                ReplyPayload::DesiredConfiguration {
+                    configuration_yaml: Some(yaml),
+                    ..
+                } => yaml,
+                _ => panic!("unexpected show config reply"),
+            };
+            let saved: NetworkState =
+                zyri_schema::from_yaml(saved.as_bytes()).expect("parse saved");
+            let saved = saved.profile("wg-manual").expect("saved profile");
+            assert_eq!(saved.base().state, zyri::InterfaceState::Up);
+            assert_eq!(
+                saved.base().auto_connect,
+                Some(zyri::AutoConnect::Bool(false))
+            );
+
+            let job = start_up(&mut client, "wg-manual");
+            let job = wait_for_job(&mut client, job);
+            assert_eq!(
+                job.state,
+                JobState::Succeeded,
+                "up failed: {:?}",
+                job.error
+            );
+            assert!(ip_show("wg0"), "up did not recreate wg0");
+            assert_wireguard_runtime();
+
+            let cleanup = start_apply(&mut client, CLEANUP_YAML);
+            let cleanup = wait_for_job(&mut client, cleanup);
+            assert_eq!(
+                cleanup.state,
+                JobState::Succeeded,
+                "cleanup failed: {:?}",
+                cleanup.error
+            );
+            stop.store(true, Ordering::Release);
+            daemon_thread.join().expect("daemon lifecycle");
+        },
+    );
+}
+
+fn assert_wireguard_runtime() {
+    let addresses = command_output("ip", &["-4", "addr", "show", "dev", "wg0"]);
+    assert!(addresses.contains("10.200.0.2/24"), "{addresses}");
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let (connection, mut handle, _) =
+            nl_wireguard::new_connection().expect("WireGuard connection");
+        tokio::spawn(connection);
+        let config = handle.get_by_name("wg0").await.expect("WireGuard query");
+        assert_eq!(config.private_key.as_deref(), Some(PRIVATE_KEY));
+        assert_eq!(config.listen_port, Some(51820));
+        let peers = config.peers.expect("peers");
+        assert_eq!(peers.len(), 1);
+        let peer = &peers[0];
+        assert_eq!(peer.public_key.as_deref(), Some(PEER_KEY));
+        assert_eq!(
+            peer.endpoint,
+            Some("192.0.2.1:51820".parse().expect("endpoint"))
+        );
+        assert_eq!(peer.persistent_keepalive, Some(25));
+        let allowed_ips = peer.allowed_ips.as_ref().expect("allowed IPs");
+        assert_eq!(allowed_ips.len(), 1);
+        assert_eq!(allowed_ips[0].ip_addr.to_string(), "10.200.0.0");
+        assert_eq!(allowed_ips[0].prefix_length, 24);
+    });
+}
+
+#[rstest]
 fn omitted_peers_preserve_existing_wireguard_peers(
     netns: NetworkNamespace,
     test_directory: TestDirectory,
@@ -806,6 +945,38 @@ fn start_apply(client: &mut Client, yaml: &str) -> JobId {
     {
         ReplyPayload::Job { job } => job.id,
         _ => panic!("apply did not return a job"),
+    }
+}
+
+fn start_up(client: &mut Client, name: &str) -> JobId {
+    match client
+        .execute(
+            Command::Up {
+                name: name.to_owned(),
+                job_deadline_ms: 30_000,
+            },
+            30_000,
+        )
+        .expect("up command")
+    {
+        ReplyPayload::Job { job } => job.id,
+        _ => panic!("up did not return a job"),
+    }
+}
+
+fn start_down(client: &mut Client, name: &str) -> JobId {
+    match client
+        .execute(
+            Command::Down {
+                name: name.to_owned(),
+                job_deadline_ms: 30_000,
+            },
+            30_000,
+        )
+        .expect("down command")
+    {
+        ReplyPayload::Job { job } => job.id,
+        _ => panic!("down did not return a job"),
     }
 }
 
