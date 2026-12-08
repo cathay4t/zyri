@@ -4,7 +4,8 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use super::{
     NetworkExpectation, NetworkOperation, ProfileBootState, classify_profile,
-    plan_apply, plan_boot_rules, plan_carrier_activation, plan_dhcp4_lease,
+    operation_is_satisfied, plan_apply, plan_boot_rules,
+    plan_carrier_activation, plan_dhcp4_lease, plan_link_renames,
     plan_profile_restore, verify_plan,
 };
 use crate::{
@@ -316,6 +317,63 @@ fn carrier_down_still_cleans_up_l3_resources_removed_from_network_state() {
             )
         })
     }));
+}
+
+#[test]
+fn mac_identifier_with_kernel_name_plans_a_rename() {
+    let desired: NetworkState = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "interfaces": [{
+            "name": "uplink",
+            "type": "wifi-phy",
+            "identifier": "mac-address",
+            "mac-address": "02:00:00:00:00:01",
+            "kernel-iface-name": "wlan0",
+            "state": "up"
+        }]
+    }))
+    .expect("desired rename state");
+    let mut observed = snapshot(true);
+    observed.interfaces = crate::Interfaces::from_vec(vec![live_interface(
+        7,
+        "wlp0",
+        InterfaceKind::Wifi,
+        true,
+    )]);
+
+    let plan = plan_link_renames(&desired, &observed).expect("rename plan");
+    let operation = plan
+        .resources
+        .iter()
+        .flat_map(|resource| &resource.operations)
+        .find_map(|planned| match &planned.operation {
+            NetworkOperation::SetLinkName { name, .. } => {
+                Some((planned, name.as_str()))
+            }
+            _ => None,
+        })
+        .expect("rename operation");
+    assert_eq!(operation.1, "wlan0");
+    assert!(matches!(
+        &operation.0.inverse,
+        NetworkOperation::SetLinkName { name, .. } if name == "wlp0"
+    ));
+    assert!(!operation_is_satisfied(&operation.0.operation, &observed));
+
+    let renamed = observed.interface_by_name("wlp0").expect("observed link");
+    let mut after_rename = observed.clone();
+    after_rename
+        .interfaces
+        .as_mut_slice()
+        .iter_mut()
+        .find(|interface| interface.link_id() == renamed.link_id())
+        .expect("renamed link")
+        .base_mut()
+        .name = "wlan0".to_owned();
+    assert!(operation_is_satisfied(
+        &operation.0.operation,
+        &after_rename
+    ));
 }
 
 #[test]

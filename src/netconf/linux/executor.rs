@@ -117,6 +117,17 @@ async fn execute_with_handle(
                 .await
                 .map_err(netlink_error)
         }
+        NetworkOperation::SetLinkName { link, name } => {
+            let message = LinkUnspec::new_with_ifindex(link.ifindex)
+                .name(name.clone())
+                .build();
+            handle
+                .link()
+                .set(message)
+                .execute()
+                .await
+                .map_err(netlink_error)
+        }
         NetworkOperation::AddAddress(id) => {
             let message = address_message(id);
             handle

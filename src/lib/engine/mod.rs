@@ -34,7 +34,7 @@ pub use planner::{
     PlannedOperation, ProfileBootObservation, ProfileBootState, ResourcePlan,
     classify_profile, operation_is_satisfied, plan_apply, plan_boot_rules,
     plan_carrier_activation, plan_dhcp4_lease, plan_global_rules,
-    plan_profile_restore, resolve_profile, verify_plan,
+    plan_link_renames, plan_profile_restore, resolve_profile, verify_plan,
 };
 pub use session::{
     SessionGenerationTracker, SessionIdentity, SessionSelection,

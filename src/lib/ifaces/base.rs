@@ -551,6 +551,14 @@ impl BaseInterface {
                 "profile name must contain 1 to 128 printable bytes",
             ));
         }
+        if !self.kernel_iface_name.is_empty()
+            && (self.kernel_iface_name.len() > 15
+                || self.kernel_iface_name.chars().any(char::is_control))
+        {
+            return Err(invalid(
+                "kernel interface name must contain 1 to 15 printable bytes",
+            ));
+        }
         if let Some(mtu) = self.mtu
             && !(68..=65_536).contains(&mtu)
         {

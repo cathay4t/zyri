@@ -29,9 +29,9 @@ use zyri::{
         dhcp6_kernel_state, dhcp6_onlink_prefixes, dhcp6_session_identity,
         execute_plan, execute_plan_without_verify, plan_apply, plan_boot_rules,
         plan_carrier_activation, plan_controller_phase, plan_dhcp4_lease,
-        plan_ipv6_kernel_state, plan_profile_restore, plan_virtual_link_phase,
-        plan_wireguard_phase, ra_kernel_state, ra_session_identity,
-        resolve_profile,
+        plan_ipv6_kernel_state, plan_link_renames, plan_profile_restore,
+        plan_virtual_link_phase, plan_wireguard_phase, ra_kernel_state,
+        ra_session_identity, resolve_profile,
     },
 };
 use zyri_ipc::{
@@ -1269,6 +1269,47 @@ impl ConfigurationService {
                 .map_err(|error| with_job(error, context.id()))?;
         }
         let mut compensation = Vec::new();
+        let rename_plan = match plan_link_renames(&resolved_desired, &observed)
+        {
+            Ok(plan) => plan,
+            Err(error) => {
+                if journal_transaction {
+                    warn_on_error(
+                        "finish apply transaction",
+                        self.persistence.finish_transaction(transaction_id),
+                    );
+                }
+                return Err(with_job(error, context.id()));
+            }
+        };
+        if !rename_plan.is_empty() {
+            if let Err(error) = self.execute_aux_plan(context, &rename_plan) {
+                if journal_transaction {
+                    warn_on_error(
+                        "finish apply transaction",
+                        self.persistence.finish_transaction(transaction_id),
+                    );
+                }
+                return Err(with_job(error, context.id()));
+            }
+            compensation.push(rename_plan);
+            observed = match self.reobserve_after_link_change(context) {
+                Ok(observed) => observed,
+                Err(error) => {
+                    warn_on_error(
+                        "apply compensation",
+                        self.compensate_plans(context, &compensation),
+                    );
+                    if journal_transaction {
+                        warn_on_error(
+                            "finish apply transaction",
+                            self.persistence.finish_transaction(transaction_id),
+                        );
+                    }
+                    return Err(with_job(error, context.id()));
+                }
+            };
+        }
         let link_plan = match plan_virtual_link_phase(
             desired,
             aux_previous.as_ref(),
@@ -1276,6 +1317,10 @@ impl ConfigurationService {
         ) {
             Ok(plan) => plan,
             Err(error) => {
+                warn_on_error(
+                    "apply compensation",
+                    self.compensate_plans(context, &compensation),
+                );
                 if journal_transaction {
                     warn_on_error(
                         "finish apply transaction",

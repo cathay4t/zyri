@@ -310,6 +310,16 @@ fn apply_operation(snapshot: &mut NetworkState, operation: &NetworkOperation) {
                 });
             }
         }
+        NetworkOperation::SetLinkName { link, name } => {
+            if let Some(interface) = snapshot
+                .interfaces
+                .as_mut_slice()
+                .iter_mut()
+                .find(|interface| interface.link_id() == *link)
+            {
+                interface.base_mut().name.clone_from(name);
+            }
+        }
         NetworkOperation::SetMtu { .. }
         | NetworkOperation::SetMacAddress { .. }
         | NetworkOperation::AddRule(_)

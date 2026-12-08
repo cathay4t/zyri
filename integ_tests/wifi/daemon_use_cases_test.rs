@@ -28,7 +28,7 @@ mod common;
 
 use common::{
     ApHandle, Hwsim, add_ipv4_address, ap_radio, connected_ssid,
-    interface_addresses, open_bss, wait_for, wpa2_bss,
+    interface_addresses, open_bss, rename_interface, wait_for, wpa2_bss,
 };
 
 const SSID: &str = "Zyri-WPA2";
@@ -48,6 +48,41 @@ const LONG_SSID: &str = "Zyri-Connect-Long-SSID-123456";
 const UNBOUND_SSID: &str = "Zyri-Unbound";
 const ROLLBACK_SSID: &str = "Zyri-Rollback";
 const REJECTED_SSID: &str = "Zyri-Rejected";
+
+#[rstest]
+fn live_mac_identified_wifi_phy_renames_to_kernel_iface_name(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run(
+        "live_mac_identified_wifi_phy_renames_to_kernel_iface_name",
+        || {
+            let hwsim = Hwsim::start(1);
+            let original = hwsim.client().name.clone();
+            let mac = hwsim.client().permanent_mac.clone();
+            rename_interface(&original, "zyri-mac0");
+
+            let directory = test_directory.path();
+            let socket = directory.join("control.sock");
+            let state_directory = directory.join("state");
+            let resolver = directory.join("resolv.conf");
+            let mut daemon =
+                DaemonHandle::start(&socket, &state_directory, &resolver);
+            wait_for_socket(&socket);
+            let session = Session::new(&socket);
+
+            session.apply(&mac_rename_configuration(&mac));
+            wait_for(
+                "the Wi-Fi PHY to be renamed to wlan0",
+                common::WAIT,
+                || interface_exists("wlan0") && !interface_exists("zyri-mac0"),
+            );
+
+            daemon.stop();
+            drop(hwsim);
+        },
+    );
+}
 
 #[rstest]
 fn live_static_ipv4_connects_and_unrelated_apply_keeps_link(
@@ -700,6 +735,26 @@ fn live_bssid_pin_connects_to_selected_ap(
         drop(ap);
         drop(hwsim);
     });
+}
+
+fn mac_rename_configuration(mac: &str) -> String {
+    format!(
+        r#"---
+version: 1
+interfaces:
+  - name: uplink
+    type: wifi-phy
+    identifier: mac-address
+    mac-address: {mac}
+    kernel-iface-name: wlan0
+    state: up
+    auto-connect: false
+"#
+    )
+}
+
+fn interface_exists(name: &str) -> bool {
+    Path::new("/sys/class/net").join(name).exists()
 }
 
 fn unbound_configuration_with_ignored_phy(

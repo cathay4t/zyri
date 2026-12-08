@@ -307,6 +307,10 @@ pub enum NetworkOperation {
         link: LinkId,
         address: String,
     },
+    SetLinkName {
+        link: LinkId,
+        name: String,
+    },
     AddAddress(AddressId),
     /// Adds or updates an address together with its preferred and valid
     /// lifetimes in seconds.
@@ -335,7 +339,8 @@ impl NetworkOperation {
         match self {
             Self::SetAdminState { link, .. }
             | Self::SetMtu { link, .. }
-            | Self::SetMacAddress { link, .. } => Some(*link),
+            | Self::SetMacAddress { link, .. }
+            | Self::SetLinkName { link, .. } => Some(*link),
             Self::AddAddress(id)
             | Self::AddAddressWithLifetime(ManagedAddress { id, .. })
             | Self::RemoveAddress(id) => Some(id.link),
@@ -355,7 +360,8 @@ impl NetworkOperation {
         match self {
             Self::SetAdminState { link, .. }
             | Self::SetMtu { link, .. }
-            | Self::SetMacAddress { link, .. } => link.to_string(),
+            | Self::SetMacAddress { link, .. }
+            | Self::SetLinkName { link, .. } => link.to_string(),
             Self::AddAddress(id)
             | Self::AddAddressWithLifetime(ManagedAddress { id, .. })
             | Self::RemoveAddress(id) => {
@@ -417,6 +423,10 @@ pub enum NetworkExpectation {
     LinkMac {
         link: LinkId,
         address: String,
+    },
+    LinkName {
+        link: LinkId,
+        name: String,
     },
     Address {
         id: AddressId,
@@ -492,6 +502,40 @@ impl Plan {
             .map(|planned| planned.inverse.clone())
             .collect()
     }
+}
+
+/// Plans kernel interface renames requested by MAC-identified profiles.
+///
+/// The rename is kept separate from the main apply plan so later planning and
+/// verification observe the final kernel name. Without this phase, routes and
+/// address work planned against the old name would fail after the rename.
+pub fn plan_link_renames(
+    desired: &NetworkState,
+    observed: &NetworkState,
+) -> Result<Plan, Error> {
+    desired.validate()?;
+    let mut groups = BTreeMap::new();
+    for profile in desired.profiles() {
+        if profile.base().state.is_absent() {
+            continue;
+        }
+        let Ok(link) = resolve_profile(profile, observed) else {
+            continue;
+        };
+        let Some(new_name) =
+            requested_link_name(profile).filter(|name| *name != link.name)
+        else {
+            continue;
+        };
+        let lease = ResourceLeaseKey::Link(link.id);
+        let group = groups.entry(lease).or_insert_with(|| {
+            ResourcePlan::new(lease, Some(profile.profile_id().to_owned()))
+        });
+        plan_link_rename(link, new_name, group);
+    }
+    Ok(Plan {
+        resources: groups.into_values().collect(),
+    })
 }
 
 /// Plans an explicit apply.
@@ -1186,6 +1230,11 @@ fn plan_link(
     link: LiveLink<'_>,
     group: &mut ResourcePlan,
 ) -> Result<(), Error> {
+    if let Some(name) =
+        requested_link_name(profile).filter(|name| *name != link.name)
+    {
+        plan_link_rename(link, name, group);
+    }
     if link.admin_up != profile.up() {
         group.operations.push(PlannedOperation::new(
             NetworkOperation::SetAdminState {
@@ -1264,6 +1313,36 @@ fn plan_link(
         });
     }
     Ok(())
+}
+
+fn requested_link_name(profile: &Interface) -> Option<&str> {
+    if profile.base().identifier != Some(crate::InterfaceIdentifier::MacAddress)
+    {
+        return None;
+    }
+    let name = profile.base().kernel_iface_name.trim();
+    (!name.is_empty()).then_some(name)
+}
+
+fn plan_link_rename(
+    link: LiveLink<'_>,
+    new_name: &str,
+    group: &mut ResourcePlan,
+) {
+    group.operations.push(PlannedOperation::new(
+        NetworkOperation::SetLinkName {
+            link: link.id,
+            name: new_name.to_owned(),
+        },
+        NetworkOperation::SetLinkName {
+            link: link.id,
+            name: link.name.to_owned(),
+        },
+    ));
+    group.expectations.push(NetworkExpectation::LinkName {
+        link: link.id,
+        name: new_name.to_owned(),
+    });
 }
 
 fn plan_addresses(
@@ -1724,6 +1803,9 @@ fn expectation_matches(
                     .is_some_and(|actual| mac_equal(actual, address))
             })
         }
+        NetworkExpectation::LinkName { link: id, name } => {
+            link_by_id(observed, *id).is_some_and(|link| link.name == name)
+        }
         NetworkExpectation::Address { id, present } => {
             address_present(observed, id) == *present
         }
@@ -1773,6 +1855,9 @@ pub fn operation_is_satisfied(
             link_by_id(observed, *link)
                 .and_then(|item| item.interface.base().mac_address.clone())
                 .is_some_and(|actual| mac_equal(&actual, address))
+        }
+        NetworkOperation::SetLinkName { link, name } => {
+            link_by_id(observed, *link).is_some_and(|item| item.name == name)
         }
         NetworkOperation::AddAddress(id) => address_present(observed, id),
         NetworkOperation::AddAddressWithLifetime(ManagedAddress {
