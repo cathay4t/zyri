@@ -48,6 +48,8 @@ const LONG_SSID: &str = "Zyri-Connect-Long-SSID-123456";
 const UNBOUND_SSID: &str = "Zyri-Unbound";
 const ROLLBACK_SSID: &str = "Zyri-Rollback";
 const REJECTED_SSID: &str = "Zyri-Rejected";
+const UP_DHCP_SSID: &str = "Zyri-Up-DHCP";
+const UP_DHCP_PREFIX: &str = "203.0.113.";
 
 const MAC_RESTART_SSID: &str = "Zyri-MAC-Restart";
 
@@ -524,6 +526,70 @@ fn live_failed_wifi_connect_restores_previous_saved_network(
 }
 
 #[rstest]
+fn live_up_wifi_cfg_starts_dhcp_on_bound_phy(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run("live_up_wifi_cfg_starts_dhcp_on_bound_phy", || {
+        let hwsim = Hwsim::start(2);
+        let client = hwsim.client().name.clone();
+
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let mut daemon =
+            DaemonHandle::start(&socket, &state_directory, &resolver);
+        wait_for_socket(&socket);
+        let session = Session::new(&socket);
+
+        // Save the userspace profile before the AP exists. Its IP config is
+        // deliberately not duplicated on the bound PHY.
+        session.apply(&wifi_cfg_with_phy_without_ip(
+            &client,
+            UP_DHCP_SSID,
+            PSK,
+        ));
+
+        let ap_name = hwsim.ap(0).name.clone();
+        let ap = ApHandle::start(ApConfig {
+            control_socket: None,
+            radios: vec![ap_radio(
+                hwsim.ap(0),
+                1,
+                vec![wpa2_bss(UP_DHCP_SSID, PSK)],
+            )],
+        });
+        wait_for_scan_ready(&client, UP_DHCP_SSID);
+        add_ipv4_address(&ap_name, "203.0.113.1/24");
+        let mut dnsmasq = Dnsmasq::start(&[
+            ("--interface", &ap_name),
+            (
+                "--dhcp-range",
+                "203.0.113.100,203.0.113.110,255.255.255.0,1h",
+            ),
+        ]);
+
+        let job = session
+            .up(UP_DHCP_SSID, 60_000)
+            .expect("start explicit Wi-Fi profile activation");
+        let job = session.wait_job_terminal(job.id, Duration::from_secs(120));
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+
+        wait_for_wifi(&session, UP_DHCP_SSID);
+        let address = wait_for_address_prefix(&client, UP_DHCP_PREFIX);
+        wait_for_dhcp_bound(&session, &client);
+        assert!(!address.is_empty());
+
+        session.apply(EMPTY_CONFIGURATION);
+        daemon.stop();
+        dnsmasq.stop();
+        drop(ap);
+        drop(hwsim);
+    });
+}
+
+#[rstest]
 fn live_dhcpv4_ssid_switch_purges_previous_lease(
     root: Root,
     test_directory: TestDirectory,
@@ -975,6 +1041,34 @@ fn connected_bssid_by_observation(
     })
 }
 
+fn wifi_cfg_with_phy_without_ip(
+    interface: &str,
+    ssid: &str,
+    password: &str,
+) -> String {
+    format!(
+        r#"---
+version: 1
+interfaces:
+  - name: {interface}
+    type: wifi-phy
+    state: up
+    auto-connect: false
+  - name: {ssid}
+    type: wifi-cfg
+    state: up
+    auto-connect: false
+    ipv4:
+      enabled: true
+      dhcp: true
+    wifi:
+      ssid: {ssid}
+      password: {password}
+      base-iface: {interface}
+"#
+    )
+}
+
 fn dhcp_configuration(interface: &str, ssid: &str, password: &str) -> String {
     let password_line = if password.is_empty() {
         String::new()
@@ -1130,6 +1224,23 @@ impl Session {
             "apply failed: {:?}",
             job.error
         );
+    }
+
+    fn up(
+        &self,
+        name: &str,
+        job_deadline_ms: u64,
+    ) -> Result<JobDetails, zyri::Error> {
+        match self.execute(
+            Command::Up {
+                name: name.to_owned(),
+                job_deadline_ms,
+            },
+            30_000,
+        )? {
+            ReplyPayload::Job { job } => Ok(job),
+            reply => panic!("up returned {reply:?}"),
+        }
     }
 
     fn connect(

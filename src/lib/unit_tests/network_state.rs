@@ -314,6 +314,48 @@ fn pinned_wifi_cfg_materializes_a_phy_profile_from_observation() {
 }
 
 #[test]
+fn wifi_cfg_ip_config_propagates_to_an_existing_phy() {
+    let mut state: NetworkState = serde_json::from_value(json!({
+        "version": 1,
+        "interfaces": [
+            {
+                "name": "wlan0",
+                "type": "wifi-phy",
+                "state": "up"
+            },
+            {
+                "name": "Home",
+                "type": "wifi-cfg",
+                "state": "up",
+                "ipv4": {
+                    "enabled": true,
+                    "dhcp": true
+                },
+                "ipv6": {
+                    "enabled": true,
+                    "autoconf": true
+                },
+                "wifi": {
+                    "ssid": "Home",
+                    "base-iface": "wlan0"
+                }
+            }
+        ]
+    }))
+    .expect("wifi state");
+    state.materialize_wifi_profiles(None);
+    let phy = state.profile("wlan0").expect("phy profile");
+    assert_eq!(
+        phy.base().ipv4.as_ref().and_then(|ipv4| ipv4.dhcp),
+        Some(true)
+    );
+    assert_eq!(
+        phy.base().ipv6.as_ref().and_then(|ipv6| ipv6.autoconf),
+        Some(true)
+    );
+}
+
+#[test]
 fn absent_wifi_cfg_still_resolves_its_materialized_phy() {
     let mut state: NetworkState = serde_json::from_value(json!({
         "version": 1,

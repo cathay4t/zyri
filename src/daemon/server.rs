@@ -423,8 +423,20 @@ impl Daemon {
                 "the configuration reconciler panicked"
             );
         }
-        configuration.shutdown_dhcp4(&self.manager)?;
-        configuration.shutdown_ipv6(&self.manager)?;
+        let shutdown_configuration = Arc::clone(&configuration);
+        let shutdown_manager = Arc::clone(&self.manager);
+        tokio::task::spawn_blocking(move || {
+            shutdown_configuration.shutdown_dhcp4(&shutdown_manager)?;
+            shutdown_configuration.shutdown_ipv6(&shutdown_manager)
+        })
+        .await
+        .map_err(|error| {
+            Error::new(
+                ErrorCode::Internal,
+                format!("DHCP shutdown task failed: {error}"),
+                Retryability::Never,
+            )
+        })??;
         self.manager.shutdown(JOB_SHUTDOWN_TIMEOUT).await;
         observation.shutdown(OBSERVER_SHUTDOWN_TIMEOUT).await;
         configuration.shutdown_wifi();

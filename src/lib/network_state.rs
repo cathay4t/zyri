@@ -387,6 +387,9 @@ impl NetworkState {
             let Some(wifi) = interface.wifi().cloned() else {
                 continue;
             };
+            let propagate_l3 = interface.up();
+            let cfg_ipv4 = interface.base().ipv4.clone();
+            let cfg_ipv6 = interface.base().ipv6.clone();
             let requested = wifi
                 .base_iface
                 .clone()
@@ -443,6 +446,22 @@ impl NetworkState {
                 self.interfaces.push(Interface::WifiPhy(
                     crate::WifiPhyInterface { base, wifi: None },
                 ));
+            }
+            if propagate_l3
+                && let Some(phy_index) =
+                    self.interfaces.iter().position(|interface| {
+                        interface.profile_id() == profile_id
+                            && interface.iface_type() == InterfaceType::WifiPhy
+                    })
+            {
+                let base = self.interfaces.as_mut_slice()[phy_index].base_mut();
+                base.state = InterfaceState::Up;
+                if base.ipv4.is_none() {
+                    base.ipv4 = cfg_ipv4;
+                }
+                if base.ipv6.is_none() {
+                    base.ipv6 = cfg_ipv6;
+                }
             }
             if let Some(interface) =
                 self.interfaces.as_mut_slice().get_mut(index)

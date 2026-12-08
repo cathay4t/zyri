@@ -304,6 +304,76 @@ fn userspace_wifi_profiles_are_kept_in_generated_states() {
 }
 
 #[test]
+fn adding_a_wifi_cfg_after_another_was_saved_keeps_the_phy_profile() {
+    let mut desired: crate::NetworkState =
+        serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "interfaces": [
+                {
+                    "name": "Fallback",
+                    "type": "wifi-cfg",
+                    "state": "absent",
+                    "wifi": {
+                        "ssid": "Fallback",
+                        "base-iface": "wlan0"
+                    }
+                },
+                {
+                    "name": "Priority",
+                    "type": "wifi-cfg",
+                    "state": "up",
+                    "auto-connect": true,
+                    "wifi": {
+                        "ssid": "Priority",
+                        "password": "12345678",
+                        "base-iface": "wlan0"
+                    }
+                }
+            ]
+        }))
+        .expect("desired state");
+    let observed = running_state(vec![live_interface(
+        7,
+        "wlan0",
+        InterfaceKind::Wifi,
+        true,
+    )]);
+    let saved: crate::NetworkState =
+        serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "interfaces": [
+                {
+                    "name": "Fallback",
+                    "type": "wifi-cfg",
+                    "state": "up",
+                    "auto-connect": true,
+                    "wifi": {
+                        "ssid": "Fallback",
+                        "base-iface": "wlan0"
+                    }
+                },
+                {
+                    "name": "wlan0",
+                    "type": "wifi-phy",
+                    "kernel-iface-name": "wlan0",
+                    "profile-name": "wlan0",
+                    "identifier": "mac-address",
+                    "state": "up",
+                    "auto-connect": true,
+                    "permanent-mac-address": "02:00:00:00:00:01"
+                }
+            ]
+        }))
+        .expect("saved state");
+    desired.materialize_wifi_profiles(Some(&observed));
+    let merged = MergedNetworkState::new(desired, observed, Some(saved))
+        .expect("merged state");
+    let saved = merged.gen_state_for_save();
+    assert!(saved.profile("wlan0").is_some(), "{saved:#?}");
+    assert!(saved.interfaces.wifi_cfg("Priority").is_some());
+}
+
+#[test]
 fn unbound_wifi_cfg_aux_state_includes_its_current_phy() {
     let mut desired: NetworkState = serde_json::from_value(serde_json::json!({
         "version": 1,
