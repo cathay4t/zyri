@@ -59,3 +59,7 @@ netlink-packet-macsec = { path = "../netlink/netlink-packet-macsec" }
 
 [patch.crates-io.wl-nl80211]
 git = "https://github.com/rust-netlink/wl-nl80211.git"
+
+# Upstream AP/regulatory/event attributes, not released yet.
+[patch.crates-io.netlink-packet-nl80211]
+git = "https://github.com/rust-netlink/netlink-packet-nl80211.git"
