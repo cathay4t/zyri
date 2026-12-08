@@ -647,3 +647,120 @@ fn link_down_bypasses_the_stabilization_window() {
     assert_eq!(due.len(), 1);
     assert!(due[0].is_down());
 }
+
+#[test]
+fn up_state_marks_the_saved_profile_up_with_its_routes_and_rules() {
+    let saved = crate::test_support::state(serde_json::json!({
+        "version": 1,
+        "interfaces": [{
+            "name": "eth0",
+            "profile-name": "office",
+            "type": "ethernet",
+            "state": "down",
+            "auto-connect": false,
+            "ipv4": {"enabled": true, "dhcp": true}
+        }],
+        "routes": {
+            "config": [
+                {
+                    "destination": "198.51.100.0/24",
+                    "next-hop-interface": "office"
+                },
+                {
+                    "destination": "203.0.113.0/24",
+                    "next-hop-interface": "unrelated"
+                }
+            ]
+        },
+        "route-rules": {
+            "config": [{
+                "family": "ipv4",
+                "iif": "eth0",
+                "priority": 100,
+                "table-id": 100
+            }]
+        }
+    }));
+
+    let profile =
+        super::find_saved_profile(&saved, "office").expect("profile name");
+    let desired = super::up_state_for_profile(&saved, profile);
+    assert_eq!(desired.interfaces.len(), 1);
+    let target = desired.interfaces.iter().next().expect("target profile");
+    assert_eq!(target.profile_id(), "office");
+    assert!(target.base().state.is_up());
+    assert_eq!(
+        target.base().auto_connect,
+        Some(zyri::AutoConnect::Bool(false)),
+        "explicit activation must not change the saved policy"
+    );
+    assert_eq!(
+        desired
+            .routes
+            .config
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|route| route.destination.as_deref())
+            .collect::<Vec<_>>(),
+        ["198.51.100.0/24"]
+    );
+    assert_eq!(
+        desired
+            .route_rules
+            .as_ref()
+            .and_then(|rules| rules.config.as_deref())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|rule| rule.iif.as_deref())
+            .collect::<Vec<_>>(),
+        ["eth0"]
+    );
+    assert!(super::find_saved_profile(&saved, "eth0").is_some());
+    assert!(super::find_saved_profile(&saved, "missing").is_none());
+}
+
+#[test]
+fn up_state_for_a_wifi_profile_includes_its_phy() {
+    let saved = crate::test_support::state(serde_json::json!({
+        "version": 1,
+        "interfaces": [
+            {
+                "name": "wlan0",
+                "type": "wifi-phy",
+                "state": "down"
+            },
+            {
+                "name": "office-network",
+                "type": "wifi-cfg",
+                "state": "down",
+                "wifi": {
+                    "ssid": "OfficeNetwork",
+                    "base-iface": "wlan0"
+                }
+            }
+        ]
+    }));
+
+    let profile =
+        super::find_saved_profile(&saved, "OfficeNetwork").expect("SSID");
+    assert_eq!(
+        super::wifi_activation_target(&saved, profile),
+        Some(("wlan0".to_owned(), "OfficeNetwork".to_owned()))
+    );
+    let desired = super::up_state_for_profile(&saved, profile);
+    assert_eq!(
+        desired
+            .interfaces
+            .iter()
+            .map(Interface::name)
+            .collect::<Vec<_>>(),
+        ["wlan0", "office-network"]
+    );
+    assert!(
+        desired
+            .interfaces
+            .iter()
+            .all(|interface| interface.base().state.is_up())
+    );
+}

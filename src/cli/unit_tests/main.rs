@@ -211,6 +211,32 @@ fn edit_requires_a_name_and_reads_redacted_saved_config() {
 }
 
 #[test]
+fn up_requires_a_name_and_starts_an_activation_job() {
+    let default = options(&["up", "eth1"]);
+    assert_eq!(default.wait_after_start, Some(120_000));
+
+    let options = options(&["up", "eth1", "--timeout", "2m"]);
+    assert_eq!(
+        options.command,
+        Command::Up {
+            name: "eth1".to_owned(),
+            job_deadline_ms: 120_000,
+        }
+    );
+    assert_eq!(
+        options.output_mode,
+        OutputMode::Up {
+            name: "eth1".to_owned(),
+        }
+    );
+    assert_eq!(options.wait_after_start, Some(120_000));
+
+    let error = parse_args([OsString::from("up")].into_iter())
+        .expect_err("up without a name must fail");
+    assert!(error.to_string().contains("IFNAME_OR_PROFILE"), "{error}");
+}
+
+#[test]
 fn edit_filter_keeps_selected_interface_routes_and_rules() {
     let state = from_yaml::<NetworkState>(
         br#"version: 1

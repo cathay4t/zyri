@@ -11,7 +11,7 @@ use std::{
 
 use rstest::rstest;
 use zyri_integ_tests::support::{
-    Binary, NetworkNamespace, TestDirectory, netns, test_directory,
+    Binary, NetworkNamespace, TestDirectory, netns, run_ip, test_directory,
     wait_for_socket,
 };
 use zyri_ipc::{JobState, ReplyPayload};
@@ -589,6 +589,76 @@ interfaces:
                 .contains("No interface or profile 'no-such-profile'"),
             "{}",
             String::from_utf8_lossy(&missing.stderr)
+        );
+    });
+}
+
+#[rstest]
+fn quick_guide_up_activates_a_saved_manual_profile(
+    netns: NetworkNamespace,
+    test_directory: TestDirectory,
+) {
+    netns.run("quick_guide_up_activates_a_saved_manual_profile", || {
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let _daemon =
+            RunningDaemon::start(&socket, &state_directory, &resolver);
+
+        let config = write_config(
+            directory,
+            "up.yml",
+            r#"version: 1
+interfaces:
+- name: qgup0
+  profile-name: qgup-office
+  type: dummy
+  state: up
+  auto-connect: false
+  ipv4:
+    enabled: true
+    dhcp: false
+    address:
+    - ip: 192.0.2.91
+      prefix-length: 24
+  ipv6:
+    enabled: false
+"#,
+        );
+        let job = zyri_apply(&socket, &[path(&config), "--timeout", "60s"]);
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+
+        run_ip(&["link", "set", "qgup0", "down"]);
+        run_ip(&["address", "flush", "dev", "qgup0"]);
+        let output =
+            zyri_output(&socket, &["up", "qgup-office", "--timeout", "60s"]);
+        assert!(
+            output.status.success(),
+            "zyri up failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout)
+                .contains("Interface qgup-office is up"),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+
+        let state = zyri_state(&socket, &["show", "qgup0"]);
+        let link = state
+            .interfaces
+            .iter()
+            .find(|interface| interface.name() == "qgup0")
+            .expect("activated dummy");
+        let addresses = link
+            .addresses()
+            .into_iter()
+            .map(|address| address.to_string())
+            .collect::<Vec<_>>();
+        assert!(
+            addresses.iter().any(|address| address == "192.0.2.91/24"),
+            "{addresses:?}"
         );
     });
 }

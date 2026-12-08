@@ -48,6 +48,12 @@ pub const WIFI_CONNECT_JOB_STAGES: &[&str] = &[
     "finalize", "complete",
 ];
 
+/// Stages reported by one explicit interface/profile activation.
+pub const UP_JOB_STAGES: &[&str] = &[
+    "queued", "prepare", "execute", "verify", "connect", "rollback",
+    "finalize", "complete",
+];
+
 /// Stages reported by one DHCPv4 lifecycle job.
 pub const DHCP4_JOB_STAGES: &[&str] = &[
     "queued", "prepare", "discover", "request", "restore", "execute", "verify",

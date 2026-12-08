@@ -123,6 +123,12 @@ pub enum Command {
         #[serde(default)]
         options: ApplyOptions,
     },
+    /// Activates one saved interface or profile without changing the durable
+    /// configuration.
+    Up {
+        name: String,
+        job_deadline_ms: u64,
+    },
     /// Returns the current durable desired configuration.
     ShowConfig {
         #[serde(default)]
@@ -187,6 +193,7 @@ impl Command {
                 include_secrets: true,
             } | Self::Cancel { .. }
                 | Self::Apply { .. }
+                | Self::Up { .. }
                 | Self::WifiScan { dump: false, .. }
                 | Self::WifiControl { .. }
                 | Self::WifiConnect { .. }
@@ -206,6 +213,7 @@ impl Command {
             Self::WaitForJob { .. } => "wait_for_job",
             Self::Cancel { .. } => "cancel",
             Self::Apply { .. } => "apply",
+            Self::Up { .. } => "up",
             Self::ShowConfig { .. } => "show_config",
             Self::ShowRunning => "show_running",
             Self::WifiScan { .. } => "wifi_scan",

@@ -25,6 +25,9 @@ use zyri_schema::{
 };
 
 const DEFAULT_JOB_DEADLINE_MS: u64 = 30_000;
+// Activation may wait for Wi-Fi association, so allow the same budget as an
+// interactive Wi-Fi connect job.
+const DEFAULT_UP_DEADLINE_MS: u64 = 120_000;
 const DEFAULT_WIFI_CONNECT_DEADLINE_MS: u64 = 120_000;
 const WAIT_ONLINE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -90,6 +93,12 @@ fn run() -> Result<(), Error> {
         Some(saved) => Some(query_state(&mut client, deadline_ms, saved)?),
         None => None,
     };
+    let pre_up_state = match &output_mode {
+        OutputMode::Up { .. } => {
+            Some(query_state(&mut client, deadline_ms, false)?)
+        }
+        _ => None,
+    };
     let payload_result = match command {
         Command::WaitForJob { job_id } => {
             wait_for_job(&mut client, job_id, deadline_ms)
@@ -153,6 +162,13 @@ fn run() -> Result<(), Error> {
                 ),
             )
         }
+        OutputMode::Up { name } => render_up(
+            &name,
+            &mut client,
+            payload,
+            deadline_ms,
+            pre_up_state.as_ref(),
+        ),
         OutputMode::Edit {
             name,
             job_deadline_ms,
@@ -316,6 +332,7 @@ enum OutputMode {
     Json,
     Show(ShowQuery),
     Apply { wait: bool, memory_only: bool },
+    Up { name: String },
     Edit { name: String, job_deadline_ms: u64 },
     WifiScan { yaml: bool },
     WifiControl,
@@ -435,6 +452,22 @@ fn parse_args(
                     no_verify: matches.get_flag("no-verify"),
                     memory_only,
                 },
+            }
+        }
+        "up" => {
+            let name = matches
+                .get_one::<String>("ifname-or-profile")
+                .expect("clap requires interface or profile name")
+                .clone();
+            let job_deadline_ms = matches
+                .get_one::<u64>("timeout")
+                .copied()
+                .unwrap_or(DEFAULT_UP_DEADLINE_MS);
+            output_mode = OutputMode::Up { name: name.clone() };
+            wait_after_start = Some(job_deadline_ms);
+            Command::Up {
+                name,
+                job_deadline_ms,
             }
         }
         "show" => {
@@ -696,6 +729,26 @@ fn cli() -> clap::Command {
                         .value_parser(clap::value_parser!(u64))
                         .hide(true)
                         .help("Apply job deadline in milliseconds"),
+                ),
+        )
+        .subcommand(
+            clap::Command::new("up")
+                .about("Activate a saved interface or profile")
+                .arg(
+                    clap::Arg::new("ifname-or-profile")
+                        .value_name("IFNAME_OR_PROFILE")
+                        .index(1)
+                        .required(true)
+                        .help("Saved interface or profile name"),
+                )
+                .arg(
+                    clap::Arg::new("timeout")
+                        .long("timeout")
+                        .value_name("DURATION")
+                        .value_parser(parse_duration_value)
+                        .help(
+                            "Bound the activation job, for example 60s or 2m",
+                        ),
                 ),
         )
         .subcommand(
@@ -983,6 +1036,39 @@ fn render_diff(mut diff: NetworkState) -> Result<(), Error> {
         println!("Nothing changed");
     } else {
         println!("Changed state:\n---\n{}", network_state_to_yaml(&diff)?);
+    }
+    Ok(())
+}
+
+fn render_up(
+    name: &str,
+    client: &mut Client,
+    payload: ReplyPayload,
+    deadline_ms: u64,
+    pre_state: Option<&NetworkState>,
+) -> Result<(), Error> {
+    let ReplyPayload::Job { job } = payload else {
+        return Err(invalid_argument("daemon returned an unexpected up reply"));
+    };
+    if job.state != JobState::Succeeded {
+        return Err(job.error.unwrap_or_else(|| {
+            Error::new(
+                ErrorCode::Internal,
+                format!("up job ended in state {:?}", job.state),
+                Retryability::AfterExternalChange,
+            )
+        }));
+    }
+    let post = query_state(client, deadline_ms, false)?;
+    let mut diff = post.diff(pre_state.expect("up pre-state was captured"));
+    diff.hide_secrets();
+    if diff.is_diff_empty() {
+        println!("Interface {name} is up");
+    } else {
+        println!(
+            "Interface {name} is up:\n---\n{}",
+            network_state_to_yaml(&diff)?
+        );
     }
     Ok(())
 }

@@ -892,6 +892,38 @@ fn process_request(context: RequestContext, request: Request) -> Reply {
                     .map(|job| ReplyPayload::Job { job })
             }
         }
+        Command::Up {
+            name,
+            job_deadline_ms,
+        } => {
+            if !policy.privileged {
+                Err(Error::new(
+                    ErrorCode::PermissionDenied,
+                    "zyrid must run with effective UID 0 to activate network \
+                     profiles",
+                    Retryability::Never,
+                )
+                .with_context(ErrorContext::default().with_operation("up")))
+            } else {
+                let mut observed = match observation.cached() {
+                    Some((snapshot, _)) => snapshot,
+                    None => {
+                        let remaining = request_deadline
+                            .saturating_duration_since(Instant::now());
+                        match observation.fresh(remaining) {
+                            Ok((snapshot, _)) => snapshot,
+                            Err(error) => {
+                                return Reply::error(request_id, error);
+                            }
+                        }
+                    }
+                };
+                configuration.overlay_wifi(&mut observed);
+                configuration
+                    .start_up(&manager, &name, job_deadline_ms, &observed)
+                    .map(|job| ReplyPayload::Job { job })
+            }
+        }
         Command::ShowConfig { include_secrets } => {
             let (revision, configuration) = configuration.show_saved();
             visible_configuration(

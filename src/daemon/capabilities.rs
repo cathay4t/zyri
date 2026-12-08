@@ -123,7 +123,7 @@ pub fn command_capabilities(
         ]);
     }
     if privileged && features.iter().any(|feature| feature == "core-network") {
-        commands.push("apply".to_owned());
+        commands.extend(["apply".to_owned(), "up".to_owned()]);
     }
     commands
 }

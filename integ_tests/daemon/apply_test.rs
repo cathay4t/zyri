@@ -13,9 +13,9 @@ use std::{
 
 use rstest::rstest;
 use zyri::{
-    Interface, InterfaceState, IpFamily, IpPrefix, NetworkRoute,
-    NetworkRouteRule, NetworkRouteRules, NetworkRouteState, NetworkRoutes,
-    NetworkState, StaticRoute, StaticRule,
+    Interface, InterfaceState, IpFamily, IpPrefix, MAIN_ROUTE_TABLE,
+    NetworkRoute, NetworkRouteRule, NetworkRouteRules, NetworkRouteState,
+    NetworkRoutes, NetworkState, StaticRoute, StaticRule,
 };
 use zyri_integ_tests::support::{
     NetworkNamespace, TestDirectory, netns, test_directory,
@@ -326,6 +326,118 @@ routes:
     );
 }
 
+#[rstest]
+fn up_activates_a_saved_auto_connect_false_profile(
+    netns: NetworkNamespace,
+    test_directory: TestDirectory,
+) {
+    netns.run("up_activates_a_saved_auto_connect_false_profile", || {
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let (stop, daemon_thread) = start_daemon(&socket, &state_directory);
+        wait_for_socket(&socket);
+        let mut client = Client::connect(&socket).expect("connect client");
+
+        let desired: PublicNetworkState = zyri_schema::from_yaml(
+            br#"
+version: 1
+interfaces:
+- name: zup0
+  profile-name: zup-office
+  type: dummy
+  state: up
+  auto-connect: false
+  ipv4:
+    enabled: true
+    dhcp: false
+    address:
+    - ip: 192.0.2.77
+      prefix-length: 24
+  ipv6:
+    enabled: false
+routes:
+  config:
+  - destination: 198.51.100.0/24
+    next-hop-interface: zup0
+"#,
+        )
+        .expect("auto-connect false configuration");
+        let job = start_apply(&mut client, desired);
+        let job = wait_for_job(&mut client, job);
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+
+        // Simulate the link being administratively down after the initial
+        // apply. An explicit `up` must restore it even though auto-connect is
+        // false.
+        for arguments in [
+            ["link", "set", "zup0", "down"],
+            ["address", "flush", "dev", "zup0"],
+        ] {
+            let status = ProcessCommand::new("ip")
+                .args(arguments)
+                .status()
+                .expect("run ip");
+            assert!(status.success(), "failed to run ip {arguments:?}");
+        }
+
+        let job = start_up(&mut client, "zup-office");
+        let job = wait_for_job(&mut client, job);
+        assert_eq!(
+            job.state,
+            JobState::Succeeded,
+            "up failed: {:?}",
+            job.error
+        );
+
+        let status = match execute(
+            &mut client,
+            Command::Status {
+                include_secrets: false,
+                fresh: true,
+            },
+        ) {
+            ReplyPayload::Status { status } => status,
+            _ => panic!("unexpected status reply"),
+        };
+        let observed = status.observed.expect("fresh observation");
+        let link = observed
+            .interface_by_name("zup0")
+            .expect("running dummy link");
+        assert!(
+            link.base().state.is_up(),
+            "explicit up did not bring the link up"
+        );
+        assert!(has_address(&observed, "192.0.2.77", 24));
+        assert!(has_route(&observed, MAIN_ROUTE_TABLE, "198.51.100.0/24"));
+
+        let ReplyPayload::DesiredConfiguration {
+            configuration_yaml: Some(saved_yaml),
+            ..
+        } = execute(
+            &mut client,
+            Command::ShowConfig {
+                include_secrets: false,
+            },
+        )
+        else {
+            panic!("unexpected saved configuration reply");
+        };
+        let saved: PublicNetworkState =
+            zyri_schema::from_yaml(saved_yaml.as_bytes())
+                .expect("parse saved configuration");
+        let saved_profile = saved.profile("zup-office").expect("saved profile");
+        assert_eq!(
+            saved_profile.base().auto_connect,
+            Some(zyri::AutoConnect::Bool(false)),
+            "up must not persist an auto-connect change"
+        );
+
+        stop.store(true, Ordering::Release);
+        daemon_thread.join().expect("daemon lifecycle");
+    });
+}
+
 fn has_address(state: &NetworkState, address: &str, prefix_len: u8) -> bool {
     let address = address.parse::<IpAddr>().expect("test address");
     state.interfaces.iter().any(|interface| {
@@ -598,6 +710,19 @@ fn start_apply(client: &mut Client, configuration: NetworkState) -> JobId {
     ) {
         ReplyPayload::Job { job } => job.id,
         _ => panic!("apply did not return a job"),
+    }
+}
+
+fn start_up(client: &mut Client, name: &str) -> JobId {
+    match execute(
+        client,
+        Command::Up {
+            name: name.to_owned(),
+            job_deadline_ms: 30_000,
+        },
+    ) {
+        ReplyPayload::Job { job } => job.id,
+        _ => panic!("up did not return a job"),
     }
 }
 

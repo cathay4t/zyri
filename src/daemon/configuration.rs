@@ -17,9 +17,9 @@ use zyri::{
     DnsCacheDesired, DnsCacheStatus, Error, ErrorCause, ErrorCode,
     ErrorContext, EthernetInterface, Interface, InterfaceIdentifier,
     InterfaceState, InterfaceType, Ipv4, LinkId, LinkSelector, LinkTransition,
-    MAIN_ROUTE_TABLE, NetworkState, ResolverFacts, ResolverStatus,
-    Retryability, RouterAdvertisementFacts, WifiAuthType, WifiCfgInterface,
-    WifiNetworkConfig,
+    MAIN_ROUTE_TABLE, NetworkRouteRules, NetworkState, ResolverFacts,
+    ResolverStatus, Retryability, RouterAdvertisementFacts, WifiAuthType,
+    WifiCfgInterface, WifiNetworkConfig,
     engine::{
         ActivationTracker, Ipv6KernelState, MergedNetworkState,
         NetworkOperation, Plan, ResourceLeaseKey, ResourceLeaseManager,
@@ -53,7 +53,7 @@ use crate::{
     },
     jobs::{
         APPLY_JOB_STAGES, DHCP4_JOB_STAGES, JobContext, JobManager,
-        WIFI_CONNECT_JOB_STAGES,
+        UP_JOB_STAGES, WIFI_CONNECT_JOB_STAGES,
     },
     observation::ObservationService,
     persistence::{LoadedConfiguration, PendingTransaction, PersistenceStore},
@@ -809,6 +809,73 @@ impl ConfigurationService {
         let service = Arc::clone(self);
         manager.start_job(job_deadline_ms, APPLY_JOB_STAGES, move |context| {
             service.apply(context, &configuration, options)
+        })
+    }
+
+    /// Validates and enqueues a one-time activation of one saved profile.
+    ///
+    /// This mirrors nipart's `up` action: the saved profile is marked up and
+    /// its routes and route rules are included, then the partial state is
+    /// applied memory-only so the durable configuration is untouched.
+    pub(crate) fn start_up(
+        self: &Arc<Self>,
+        manager: &Arc<JobManager>,
+        name: &str,
+        job_deadline_ms: u64,
+        snapshot: &NetworkState,
+    ) -> Result<JobDetails, Error> {
+        let (_, saved) = self.show_saved();
+        let Some(mut saved) = saved else {
+            return Err(up_error(
+                ErrorCode::NotFound,
+                "no saved configuration is available",
+                name,
+            ));
+        };
+        // Saved Wi-Fi documents from older releases may only carry a
+        // `wifi-cfg` profile. Resolve it against the current PHY inventory so
+        // the partial apply can validate instead of referencing a missing
+        // physical profile.
+        saved.materialize_wifi_profiles(Some(snapshot));
+        let profile = find_saved_profile(&saved, name).ok_or_else(|| {
+            up_error(
+                ErrorCode::NotFound,
+                format!(
+                    "No interface or profile '{name}' found in saved state"
+                ),
+                name,
+            )
+        })?;
+        let desired = up_state_for_profile(&saved, profile);
+        let wifi_wait = wifi_activation_target(&saved, profile);
+        if wifi_wait.is_some() && !self.wifi_enabled() {
+            return Err(up_error(ErrorCode::Conflict, "WIFI is off", name));
+        }
+        log::debug!(
+            target: "zyrid",
+            "accepted up request for profile {:?}",
+            profile.profile_id()
+        );
+        desired.validate()?;
+        crate::capabilities::validate_configuration(
+            &desired,
+            &crate::enabled_features(),
+        )?;
+        let service = Arc::clone(self);
+        manager.start_job(job_deadline_ms, UP_JOB_STAGES, move |context| {
+            service.apply(
+                context,
+                &desired,
+                ApplyOptions {
+                    memory_only: true,
+                    ..ApplyOptions::default()
+                },
+            )?;
+            if let Some((profile, ssid)) = wifi_wait {
+                context.stage("connect")?;
+                service.wait_wifi_connected(context, &profile, &ssid)?;
+            }
+            Ok(())
         })
     }
 
@@ -5884,6 +5951,137 @@ fn with_job(error: Error, job_id: JobId) -> Error {
         context = context.with_transaction_id(value);
     }
     error.with_context(context.with_job_id(job_id.to_string()))
+}
+
+fn up_error(code: ErrorCode, message: impl Into<String>, name: &str) -> Error {
+    Error::new(code, message, Retryability::Never).with_context(
+        ErrorContext::default()
+            .with_operation("up")
+            .with_resource_id(name),
+    )
+}
+
+/// Finds a saved profile by profile ID, interface name, kernel name, or SSID.
+fn find_saved_profile<'a>(
+    saved: &'a NetworkState,
+    name: &str,
+) -> Option<&'a Interface> {
+    saved.interfaces.iter().find(|profile| {
+        profile_matches_name(profile, name)
+            || profile.wifi().is_some_and(|wifi| wifi.ssid == name)
+    })
+}
+
+fn profile_matches_name(profile: &Interface, name: &str) -> bool {
+    profile.profile_id() == name
+        || profile.name() == name
+        || profile.base().kernel_iface_name == name
+        || profile.base().profile_name.as_deref() == Some(name)
+}
+
+/// Builds the partial state used by an explicit `up` action.
+///
+/// The target profile and its routes and route rules are taken from the saved
+/// document. A `wifi-cfg` profile also carries its bound PHY so the partial
+/// state passes validation and the Wi-Fi worker can activate it.
+fn up_state_for_profile(
+    saved: &NetworkState,
+    profile: &Interface,
+) -> NetworkState {
+    let mut aliases = profile_name_aliases(profile);
+    let mut interfaces = Vec::new();
+    if profile.iface_type() == InterfaceType::WifiCfg
+        && let Some(base) =
+            profile.wifi().and_then(|wifi| wifi.base_iface.as_deref())
+        && let Some(phy) = saved.profile(base)
+    {
+        let mut phy = phy.clone();
+        // A Wi-Fi profile cannot be activated without its PHY.
+        phy.base_mut().state = InterfaceState::Up;
+        aliases.extend(profile_name_aliases(&phy));
+        interfaces.push(phy);
+    }
+    let mut target = profile.clone();
+    target.base_mut().state = InterfaceState::Up;
+    interfaces.push(target);
+    let mut state = NetworkState::from_interfaces(interfaces);
+
+    let routes = saved
+        .routes
+        .config
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter(|route| route.state.is_none())
+        .filter(|route| {
+            route
+                .next_hop_interface
+                .as_deref()
+                .is_some_and(|interface| aliases.contains(interface))
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    state.routes.config = (!routes.is_empty()).then_some(routes);
+
+    let rules = saved
+        .route_rules
+        .as_ref()
+        .and_then(|rules| rules.config.as_deref())
+        .unwrap_or_default()
+        .iter()
+        .filter(|rule| rule.state.is_none())
+        .filter(|rule| {
+            rule.iif
+                .as_deref()
+                .is_some_and(|interface| aliases.contains(interface))
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    if !rules.is_empty() {
+        state.route_rules = Some(NetworkRouteRules {
+            running: None,
+            config: Some(rules),
+        });
+    }
+    state
+}
+
+fn profile_name_aliases(profile: &Interface) -> BTreeSet<String> {
+    let kernel_name = profile.base().kernel_iface_name.as_str();
+    let mut aliases = BTreeSet::new();
+    for name in [
+        Some(profile.name()),
+        Some(profile.profile_id()),
+        profile.base().profile_name.as_deref(),
+        (!kernel_name.is_empty()).then_some(kernel_name),
+        profile.wifi().map(|wifi| wifi.ssid.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        aliases.insert(name.to_owned());
+    }
+    aliases
+}
+
+/// Returns the Wi-Fi worker profile and SSID that an explicit `up` must wait
+/// for, matching nipart's Wi-Fi activation wait.
+fn wifi_activation_target(
+    saved: &NetworkState,
+    profile: &Interface,
+) -> Option<(String, String)> {
+    match profile {
+        Interface::WifiCfg(cfg) => {
+            let wifi = cfg.wifi.as_ref()?;
+            let base = saved.profile(wifi.base_iface.as_deref()?)?;
+            Some((base.profile_id().to_owned(), wifi.ssid.clone()))
+        }
+        Interface::WifiPhy(phy) => {
+            let wifi = phy.wifi.as_ref()?;
+            Some((phy.base.profile_id().to_owned(), wifi.ssid.clone()))
+        }
+        _ => None,
+    }
 }
 
 /// Removes fallback Wi-Fi networks from the target PHY while probing one

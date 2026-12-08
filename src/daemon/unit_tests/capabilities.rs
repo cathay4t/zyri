@@ -34,8 +34,16 @@ fn interface_and_command_capabilities_follow_capability_groups() {
             .contains(&"apply".to_owned())
     );
     assert!(
+        command_capabilities(&features(&["core-network"]), true)
+            .contains(&"up".to_owned())
+    );
+    assert!(
         !command_capabilities(&features(&["core-network"]), false)
             .contains(&"apply".to_owned())
+    );
+    assert!(
+        !command_capabilities(&features(&["core-network"]), false)
+            .contains(&"up".to_owned())
     );
 
     let virtual_l2 =
