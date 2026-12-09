@@ -732,6 +732,47 @@ fn live_wpa3_wifi_phy_dhcpv4(root: Root, test_directory: TestDirectory) {
 }
 
 #[rstest]
+fn live_wifi_connect_hidden_ssid(root: Root, test_directory: TestDirectory) {
+    root.run("live_wifi_connect_hidden_ssid", || {
+        let hwsim = Hwsim::start(2);
+        let client = hwsim.client().name.clone();
+        let ap_handle = ApHandle::start(ApConfig {
+            control_socket: None,
+            radios: vec![ap_radio(
+                hwsim.ap(0),
+                1,
+                vec![hidden_wpa2_bss(HIDDEN_SSID, HIDDEN_PSK)],
+            )],
+        });
+
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let mut daemon =
+            DaemonHandle::start(&socket, &state_directory, &resolver);
+        wait_for_socket(&socket);
+        let session = Session::new(&socket);
+
+        let job = session
+            .connect(HIDDEN_SSID, Some(HIDDEN_PSK), true, 60_000)
+            .expect("start hidden Wi-Fi connect");
+        let job = session.wait_job(job.id, 30_000);
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        assert_eq!(connected_ssid(&client).as_deref(), Some(HIDDEN_SSID));
+        assert!(
+            session.show_config().contains(HIDDEN_SSID),
+            "the connected hidden profile was not persisted"
+        );
+
+        session.apply(EMPTY_CONFIGURATION);
+        daemon.stop();
+        drop(ap_handle);
+        drop(hwsim);
+    });
+}
+
+#[rstest]
 fn live_wifi_connect_supports_a_long_ssid(
     root: Root,
     test_directory: TestDirectory,
