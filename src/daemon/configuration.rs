@@ -2064,9 +2064,10 @@ impl ConfigurationService {
         profile: &str,
         ssid: &str,
     ) -> Result<(), Error> {
+        let mut settled_other: Option<(Instant, String)> = None;
         loop {
             context.check_active("wifi_connect")?;
-            let (associated, error) = {
+            let (associated, error, linked) = {
                 let wifi = self
                     .wifi
                     .lock()
@@ -2074,6 +2075,7 @@ impl ConfigurationService {
                 (
                     wifi.associated_ssid(profile, ssid),
                     wifi.connection_error(profile),
+                    wifi.linked_ssid(profile),
                 )
             };
             if associated {
@@ -2081,6 +2083,39 @@ impl ConfigurationService {
             }
             if let Some(error) = error {
                 return Err(error);
+            }
+            // A profile can fall back to another saved network while the
+            // requested SSID is unreachable. Failing after a short grace
+            // period keeps `up <unavailable SSID>` from burning the whole
+            // job deadline when the phy settled on a different network.
+            match linked {
+                Some(other) => {
+                    let first_seen = match &settled_other {
+                        Some((since, previous)) if *previous == other => *since,
+                        _ => {
+                            let now = Instant::now();
+                            settled_other = Some((now, other.clone()));
+                            now
+                        }
+                    };
+                    if first_seen.elapsed() >= Duration::from_secs(3) {
+                        return Err(Error::new(
+                            ErrorCode::Conflict,
+                            format!(
+                                    "Wi-Fi profile {profile:?} is associated \
+                                     with                                  \
+                                     {other:?} while waiting for {ssid:?}"
+                                ),
+                            Retryability::AfterExternalChange,
+                        )
+                        .with_context(
+                            ErrorContext::default()
+                                .with_operation("wifi_connect")
+                                .with_profile(profile),
+                        ));
+                    }
+                }
+                None => settled_other = None,
             }
             thread::sleep(Duration::from_millis(100));
         }
@@ -6258,8 +6293,45 @@ fn up_state_for_profile(
         let mut phy = phy.clone();
         // A Wi-Fi profile cannot be activated without its PHY.
         phy.base_mut().state = InterfaceState::Up;
+        let phy_id = phy.profile_id().to_owned();
+        let phy_name = phy.name().to_owned();
+        let phy_kernel = phy.base().kernel_iface_name.clone();
+        let phy_mac = phy
+            .base()
+            .permanent_mac_address
+            .as_deref()
+            .or(phy.base().mac_address.as_deref())
+            .map(str::to_owned);
         aliases.extend(profile_name_aliases(&phy));
         interfaces.push(phy);
+        // Keep the other saved networks bound to this PHY as fallback, with
+        // the requested profile pushed last so it gets the highest priority.
+        for fallback in saved.interfaces.wifi_profiles() {
+            if fallback.profile_id() == profile.profile_id() || !fallback.up() {
+                continue;
+            }
+            let Some(fallback_wifi) = fallback.wifi() else {
+                continue;
+            };
+            let targets_phy = match fallback_wifi.base_iface.as_deref() {
+                Some(base) if !base.is_empty() => {
+                    base == phy_id
+                        || base == phy_name
+                        || base == phy_kernel
+                        || phy_mac
+                            .as_deref()
+                            .is_some_and(|mac| mac.eq_ignore_ascii_case(base))
+                }
+                _ => true,
+            };
+            if !targets_phy {
+                continue;
+            }
+            let mut fallback = fallback.clone();
+            fallback.base_mut().state = InterfaceState::Up;
+            aliases.extend(profile_name_aliases(&fallback));
+            interfaces.push(fallback);
+        }
     }
     let mut target = profile.clone();
     target.base_mut().state = InterfaceState::Up;

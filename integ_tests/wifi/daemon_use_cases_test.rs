@@ -1305,6 +1305,69 @@ fn live_up_of_connected_profile_keeps_link(
 }
 
 #[rstest]
+fn live_up_of_unavailable_ssid_fails_fast(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run("live_up_of_unavailable_ssid_fails_fast", || {
+        let hwsim = Hwsim::start(2);
+        let client = hwsim.client().name.clone();
+        let ap = ApHandle::start(ApConfig {
+            control_socket: None,
+            radios: vec![ap_radio(
+                hwsim.ap(0),
+                1,
+                vec![wpa2_bss(PRIORITY_SSID, PSK)],
+            )],
+        });
+        wait_for_scan_ready(&client, PRIORITY_SSID);
+
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let mut daemon =
+            DaemonHandle::start(&socket, &state_directory, &resolver);
+        wait_for_socket(&socket);
+        let session = Session::new(&socket);
+
+        let missing_ssid = "No-Such-SSID-XY";
+        session.apply(&wifi_cfg_networks(
+            &client,
+            &[
+                (missing_ssid, None, false),
+                (PRIORITY_SSID, Some(PSK), false),
+            ],
+        ));
+        wait_for_wifi(&session, PRIORITY_SSID);
+
+        // An explicit activation of an unavailable SSID must fail quickly
+        // while the reachable saved profile remains available as fallback.
+        let started = std::time::Instant::now();
+        let job = session
+            .up(missing_ssid, 60_000)
+            .expect("start Wi-Fi profile activation");
+        let job = session.wait_job_terminal(job.id, Duration::from_secs(120));
+        let elapsed = started.elapsed();
+        assert_eq!(job.state, JobState::Failed, "{job:?}");
+        assert!(
+            elapsed < Duration::from_secs(30),
+            "`up {missing_ssid}` took {elapsed:?} instead of failing fast"
+        );
+        wait_for(
+            "the reachable saved profile to be restored",
+            common::WAIT,
+            || connected_ssid(&client).as_deref() == Some(PRIORITY_SSID),
+        );
+
+        session.apply(EMPTY_CONFIGURATION);
+        daemon.stop();
+        drop(ap);
+        drop(hwsim);
+    });
+}
+
+#[rstest]
 fn live_bssid_pin_connects_to_selected_ap(
     root: Root,
     test_directory: TestDirectory,

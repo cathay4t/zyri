@@ -143,6 +143,19 @@ impl WifiManager {
         })
     }
 
+    /// Returns the SSID the requested profile is currently associated with.
+    pub(crate) fn linked_ssid(&self, profile: &str) -> Option<String> {
+        let config = self
+            .configs
+            .iter()
+            .find(|config| config.profile == profile)?;
+        self.service
+            .as_ref()?
+            .link(&config.interface)?
+            .observed
+            .map(|observed| observed.ssid)
+    }
+
     /// Returns a fatal connection error for the requested profile.
     pub(crate) fn connection_error(&self, profile: &str) -> Option<Error> {
         let config = self
