@@ -1221,6 +1221,90 @@ fn live_down_does_not_wait_for_another_ssid(
 }
 
 #[rstest]
+fn live_up_of_connected_profile_keeps_link(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run("live_up_of_connected_profile_keeps_link", || {
+        let hwsim = Hwsim::start(3);
+        let client = hwsim.client().name.clone();
+        let ap = ApHandle::start(ApConfig {
+            control_socket: None,
+            radios: vec![
+                ap_radio(hwsim.ap(0), 1, vec![wpa2_bss(PRIORITY_SSID, PSK)]),
+                ap_radio(hwsim.ap(1), 6, vec![open_bss(FALLBACK_SSID)]),
+            ],
+        });
+        wait_for_scan_ready(&client, PRIORITY_SSID);
+        wait_for_scan_ready(&client, FALLBACK_SSID);
+
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let mut daemon =
+            DaemonHandle::start(&socket, &state_directory, &resolver);
+        wait_for_socket(&socket);
+        let session = Session::new(&socket);
+
+        session.apply(&wifi_cfg_networks(
+            &client,
+            &[
+                (PRIORITY_SSID, Some(PSK), false),
+                (FALLBACK_SSID, None, false),
+            ],
+        ));
+        let mut connected = None;
+        wait_for(
+            "either saved Wi-Fi profile to associate",
+            common::WAIT,
+            || {
+                connected = connected_ssid(&client);
+                connected.as_deref().is_some_and(|ssid| {
+                    ssid == PRIORITY_SSID || ssid == FALLBACK_SSID
+                })
+            },
+        );
+        let connected = connected.expect("connected SSID");
+
+        let job = session
+            .up(&connected, 60_000)
+            .expect("start Wi-Fi profile activation");
+        let mut lost = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        let job = loop {
+            let job = match session
+                .execute(Command::JobStatus { job_id: job.id }, 5_000)
+                .expect("job status")
+            {
+                ReplyPayload::Job { job } => job,
+                reply => panic!("job status returned {reply:?}"),
+            };
+            if connected_ssid(&client).as_deref() != Some(connected.as_str()) {
+                lost = true;
+                break job;
+            }
+            if job.state.is_terminal() || std::time::Instant::now() >= deadline
+            {
+                break job;
+            }
+            thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        assert!(!lost, "`up {connected}` dropped the existing association");
+        assert_eq!(
+            connected_ssid(&client).as_deref(),
+            Some(connected.as_str())
+        );
+
+        session.apply(EMPTY_CONFIGURATION);
+        daemon.stop();
+        drop(ap);
+        drop(hwsim);
+    });
+}
+
+#[rstest]
 fn live_bssid_pin_connects_to_selected_ap(
     root: Root,
     test_directory: TestDirectory,
