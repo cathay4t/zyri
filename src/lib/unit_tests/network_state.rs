@@ -511,6 +511,52 @@ fn absent_profiles_and_their_routes_are_not_persisted() {
 }
 
 #[test]
+fn route_by_wifi_cfg_name_targets_the_bound_phy() {
+    let state: NetworkState = serde_json::from_value(json!({
+        "version": 1,
+        "interfaces": [
+            {
+                "name": "wlan0",
+                "type": "wifi-phy",
+                "state": "up"
+            },
+            {
+                "name": "office",
+                "type": "wifi-cfg",
+                "state": "up",
+                "wifi": {
+                    "ssid": "Office",
+                    "password": "secret",
+                    "base-iface": "wlan0"
+                }
+            }
+        ],
+        "routes": {
+            "config": [
+                {
+                    "destination": "198.51.100.0/24",
+                    "next-hop-interface": "office",
+                    "next-hop-address": "192.0.2.1"
+                },
+                {
+                    "destination": "203.0.113.0/24",
+                    "next-hop-interface": "Office",
+                    "next-hop-address": "192.0.2.1"
+                }
+            ]
+        }
+    }))
+    .expect("Wi-Fi state");
+    state.validate().expect("valid desired state");
+
+    let routes = state.configured_routes().expect("routes");
+    assert_eq!(routes.len(), 2);
+    for route in routes {
+        assert_eq!(route.profile, "wlan0");
+    }
+}
+
+#[test]
 fn loopback_with_omitted_auto_connect_is_valid() {
     let state: NetworkState = serde_json::from_value(json!({
         "version": 1,

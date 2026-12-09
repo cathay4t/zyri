@@ -548,7 +548,7 @@ impl NetworkState {
 
     /// Converts configured route entries into planner routes.
     pub fn configured_routes(&self) -> Result<Vec<StaticRoute>, Error> {
-        let aliases = self.profile_aliases();
+        let aliases = self.route_profile_aliases();
         self.routes
             .config
             .as_deref()
@@ -1136,6 +1136,54 @@ impl NetworkState {
             }
             if let Some(profile_name) = &interface.base().profile_name {
                 aliases.insert(profile_name.clone(), profile);
+            }
+        }
+        aliases
+    }
+
+    /// Returns aliases that configured routes may use as next-hop targets.
+    ///
+    /// Routes cannot target a userspace `wifi-cfg` profile directly, so its
+    /// names and SSID resolve to the physical PHY profile the profile is
+    /// bound to.
+    fn route_profile_aliases(&self) -> BTreeMap<String, String> {
+        let mut aliases = self.profile_aliases();
+        let default_phy = self
+            .interfaces
+            .profiles()
+            .find(|interface| interface.iface_type() == InterfaceType::WifiPhy)
+            .map(Interface::profile_id);
+        for interface in self.interfaces.wifi_profiles() {
+            let Some(wifi) = interface.wifi() else {
+                continue;
+            };
+            let target = wifi
+                .base_iface
+                .as_deref()
+                .filter(|base| !base.is_empty())
+                .and_then(|base| {
+                    aliases.get(base).cloned().or_else(|| {
+                        self.profile(base)
+                            .map(|profile| profile.profile_id().to_owned())
+                    })
+                })
+                .or_else(|| default_phy.map(str::to_owned));
+            let Some(target) = target else {
+                continue;
+            };
+            for name in [
+                Some(interface.name()),
+                Some(interface.profile_id()),
+                interface.base().profile_name.as_deref(),
+                Some(wifi.ssid.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|name| !name.is_empty())
+            {
+                aliases
+                    .entry(name.to_owned())
+                    .or_insert_with(|| target.clone());
             }
         }
         aliases

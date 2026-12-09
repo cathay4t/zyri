@@ -291,6 +291,49 @@ fn live_wifi_cfg_down_and_absent_disconnects(
 }
 
 #[rstest]
+fn live_wifi_cfg_routes_by_profile_name(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run("live_wifi_cfg_routes_by_profile_name", || {
+        let hwsim = Hwsim::start(2);
+        let client = hwsim.client().name.clone();
+        let ap = ApHandle::start(ApConfig {
+            control_socket: None,
+            radios: vec![ap_radio(hwsim.ap(0), 1, vec![wpa2_bss(SSID, PSK)])],
+        });
+        add_ipv4_address(&hwsim.ap(0).name, "192.0.2.1/24");
+        wait_for_scan_ready(&client, SSID);
+
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let mut daemon =
+            DaemonHandle::start(&socket, &state_directory, &resolver);
+        wait_for_socket(&socket);
+        let session = Session::new(&socket);
+
+        session.apply(&wifi_cfg_with_route(&client, SSID, PSK));
+        wait_for_wifi(&session, SSID);
+        wait_for_address(&client, STATIC_ADDRESS);
+        wait_for(
+            "the route by wifi-cfg profile name to be installed",
+            common::WAIT,
+            || {
+                interface_routes(&client)
+                    .contains("198.51.100.0/24 via 192.0.2.1")
+            },
+        );
+
+        session.apply(EMPTY_CONFIGURATION);
+        daemon.stop();
+        drop(ap);
+        drop(hwsim);
+    });
+}
+
+#[rstest]
 fn live_hidden_wifi_phy_nipart_yaml_connects_with_static_ipv4(
     root: Root,
     test_directory: TestDirectory,
@@ -1129,6 +1172,42 @@ interfaces:
 {password_line}      base-iface: {interface}
 "#
     )
+}
+
+fn wifi_cfg_with_route(interface: &str, ssid: &str, password: &str) -> String {
+    format!(
+        r#"---
+version: 1
+interfaces:
+  - name: {ssid}
+    type: wifi-cfg
+    state: up
+    wifi:
+      ssid: {ssid}
+      password: {password}
+      base-iface: {interface}
+    ipv4:
+      enabled: true
+      dhcp: false
+      address:
+        - ip: 192.0.2.99
+          prefix-length: 24
+routes:
+  config:
+    - destination: 198.51.100.0/24
+      next-hop-interface: {ssid}
+      next-hop-address: 192.0.2.1
+      table-id: 254
+"#
+    )
+}
+
+fn interface_routes(interface: &str) -> String {
+    let output = ProcessCommand::new("ip")
+        .args(["-4", "route", "show", "dev", interface])
+        .output()
+        .expect("run ip route");
+    String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
 fn wifi_cfg_networks(

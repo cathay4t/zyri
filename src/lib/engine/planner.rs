@@ -2199,13 +2199,34 @@ fn profile_by_route_target<'a>(
     state: &'a NetworkState,
     target: &str,
 ) -> Option<&'a Interface> {
-    state.profile(target).or_else(|| {
-        state.profiles().find(|profile| {
-            profile.name() == target
-                || profile.base().kernel_iface_name == target
-                || profile.profile_id() == target
+    state
+        .profile(target)
+        .or_else(|| {
+            state.profiles().find(|profile| {
+                profile.name() == target
+                    || profile.base().kernel_iface_name == target
+                    || profile.profile_id() == target
+            })
         })
-    })
+        .or_else(|| {
+            // Routes may use a `wifi-cfg` profile name or SSID as their
+            // next-hop target. Resolve it to the physical PHY profile the
+            // userspace profile is bound to.
+            let cfg = state.interfaces.wifi_profiles().find(|profile| {
+                profile.name() == target
+                    || profile.base().kernel_iface_name == target
+                    || profile.profile_id() == target
+                    || profile.base().profile_name.as_deref() == Some(target)
+                    || profile.wifi().is_some_and(|wifi| wifi.ssid == target)
+            })?;
+            let base = cfg
+                .wifi()
+                .and_then(|wifi| wifi.base_iface.as_deref())
+                .filter(|base| !base.is_empty())?;
+            state.profile(base).filter(|profile| {
+                profile.iface_type() == InterfaceType::WifiPhy
+            })
+        })
 }
 
 /// Builds an identity-only interface used to resolve a route target without
