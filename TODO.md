@@ -1,8 +1,5 @@
 ## Known Issues
 
-- DHCPv6 over Wi-Fi: the first DHCPv6 send races the IPv6 link-local address
-  (`EADDRNOTAVAIL`), and the retry can fail with "DHCPv6 server did not
-  advertise" even though the DHCPv6 server keeps sending Advertise.
 - `wifi connect` has no PHY selector. With multiple Wi-Fi PHYs it creates the
   profile on the first Wi-Fi PHY in the observed snapshot.
 - Running-state Wi-Fi `generation`, `rx-bitrate-mb`, and `tx-bitrate-mb` are
