@@ -88,6 +88,21 @@ fn wifi_profiles_without_auto_connect_wait_for_an_explicit_apply() {
 }
 
 #[test]
+fn omitted_auto_connect_defaults_to_automatic_activation() {
+    let mut desired = desired();
+    desired
+        .interfaces
+        .get_mut("lan")
+        .expect("lan")
+        .base_mut()
+        .auto_connect = None;
+    let pending =
+        ActivationTracker::new().pending(&desired, &snapshot(link(1, true)), 4);
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].profile, "lan");
+}
+
+#[test]
 fn duplicate_carrier_events_activate_only_once() {
     let observed = snapshot(link(1, true));
     let desired = desired();

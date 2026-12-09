@@ -28,7 +28,8 @@ mod common;
 
 use common::{
     ApHandle, Hwsim, add_ipv4_address, ap_radio, connected_ssid,
-    interface_addresses, open_bss, rename_interface, wait_for, wpa2_bss,
+    hidden_wpa2_bss, interface_addresses, open_bss, rename_interface, wait_for,
+    wpa2_bss,
 };
 
 const SSID: &str = "Zyri-WPA2";
@@ -227,6 +228,96 @@ fn live_static_ipv4_connects_and_unrelated_apply_keeps_link(
             }
             wait_for_wifi(&session, SSID);
             wait_for_address(&client, STATIC_ADDRESS);
+
+            session.apply(EMPTY_CONFIGURATION);
+            daemon.stop();
+            drop(ap);
+            drop(hwsim);
+        },
+    );
+}
+
+#[rstest]
+fn live_hidden_wifi_phy_nipart_yaml_connects_with_static_ipv4(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run(
+        "live_hidden_wifi_phy_nipart_yaml_connects_with_static_ipv4",
+        || {
+            let hwsim = Hwsim::start(2);
+            let client = hwsim.client().name.clone();
+            assert_eq!(client, "wlan0", "hwsim client interface");
+            let ap = ApHandle::start(ApConfig {
+                control_socket: None,
+                radios: vec![ap_radio(
+                    hwsim.ap(0),
+                    1,
+                    vec![hidden_wpa2_bss(
+                        "Test-WIFI",
+                        // PBKDF2-HMAC-SHA1("passwd", "Test-WIFI")
+                        "389801b363a548362c570ccaf4c1575ac1d9e8f7ea51fbb87c8d785c8d4a4580",
+                    )],
+                )],
+            });
+
+            let directory = test_directory.path();
+            let socket = directory.join("control.sock");
+            let state_directory = directory.join("state");
+            let resolver = directory.join("resolv.conf");
+            let mut daemon =
+                DaemonHandle::start(&socket, &state_directory, &resolver);
+            wait_for_socket(&socket);
+            let session = Session::new(&socket);
+
+            session.apply(
+                r#"---
+interfaces:
+  - name: wlan0
+    type: wifi-phy
+    wifi:
+      ssid: Test-WIFI
+      password: passwd
+      hidden: true
+    ipv4:
+      enabled: true
+      dhcp: false
+      address:
+        - ip: 192.0.2.99
+          prefix-length: 24
+"#,
+            );
+            wait_for_wifi(&session, "Test-WIFI");
+            wait_for_address(&client, STATIC_ADDRESS);
+            assert_eq!(
+                connected_ssid(&client).as_deref(),
+                Some("Test-WIFI")
+            );
+            wait_for(
+                "the hidden AP to be classified as WPA2-PSK",
+                common::WAIT,
+                || {
+                    session.status().wifi.links.iter().any(|link| {
+                        link.observed.as_ref().is_some_and(|observed| {
+                            observed.ssid == "Test-WIFI"
+                                && observed.security
+                                    == zyri::WifiSecurity::Wpa2Psk
+                        })
+                    })
+                },
+            );
+            let running = match session
+                .execute(Command::ShowRunning, 30_000)
+                .expect("show running state")
+            {
+                ReplyPayload::RunningState { state_yaml } => state_yaml,
+                reply => panic!("show running returned {reply:?}"),
+            };
+            assert!(
+                running.contains("auth-type: WPA2-PSK"),
+                "running state did not report the discovered auth type: \
+                 {running}"
+            );
 
             session.apply(EMPTY_CONFIGURATION);
             daemon.stop();

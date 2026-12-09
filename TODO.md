@@ -5,8 +5,6 @@
   advertise" even though the DHCPv6 server keeps sending Advertise.
 - `wifi connect` has no PHY selector. With multiple Wi-Fi PHYs it creates the
   profile on the first Wi-Fi PHY in the observed snapshot.
-- Omitted `auto-connect` currently behaves as `false`, while
-  `docs/features/conditional-activation.md` documents a default of `true`.
 - Running-state Wi-Fi `generation`, `rx-bitrate-mb`, and `tx-bitrate-mb` are
   not populated.
 - The observer emits one "link N contains unsupported attributes" warning per

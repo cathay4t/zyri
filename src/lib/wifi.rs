@@ -14,8 +14,6 @@ pub const REDACTED_WIFI_SECRET: &str = crate::HIDE_SECRET_STR;
 
 const MAX_WIFI_NETWORKS: usize = 64;
 const MAX_SSID_BYTES: usize = 32;
-const MIN_PSK_BYTES: usize = 8;
-const MAX_PSK_BYTES: usize = 63;
 const MIN_ROAM_THRESHOLD_DBM: i32 = -100;
 const MAX_ROAM_THRESHOLD_DBM: i32 = -20;
 
@@ -148,18 +146,7 @@ impl WifiProfile {
                     self.ssid
                 )));
             }
-            (WifiSecurity::Wpa2Psk | WifiSecurity::Wpa3Psk, Some(password)) => {
-                if password.len() < MIN_PSK_BYTES
-                    || password.len() > MAX_PSK_BYTES
-                    || password.chars().any(char::is_control)
-                {
-                    return Err(invalid(format!(
-                        "Wi-Fi SSID {:?} passphrase must contain \
-                         {MIN_PSK_BYTES} to {MAX_PSK_BYTES} printable bytes",
-                        self.ssid
-                    )));
-                }
-            }
+            (WifiSecurity::Wpa2Psk | WifiSecurity::Wpa3Psk, Some(_)) => {}
         }
         if let Some(bssid) = &self.bssid {
             parse_mac_address(bssid).map_err(|error| {

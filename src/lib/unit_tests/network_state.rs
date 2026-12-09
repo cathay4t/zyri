@@ -93,6 +93,28 @@ fn down_wifi_cfg_is_excluded_from_the_phy_policy() {
 }
 
 #[test]
+fn auth_type_is_ignored_when_building_wifi_policy() {
+    let state: NetworkState = serde_json::from_value(json!({
+        "version": 1,
+        "interfaces": [{
+            "name": "wlan0",
+            "type": "wifi-phy",
+            "wifi": {
+                "ssid": "Home",
+                "auth-type": "OPEN",
+                "password": "passwd"
+            }
+        }]
+    }))
+    .expect("Wi-Fi state");
+
+    state.validate().expect("auth-type is query-only");
+    let wifi = state.wifi_for_profile("wlan0").expect("Wi-Fi policy");
+    assert_eq!(wifi.networks[0].security, crate::WifiSecurity::Wpa2Psk);
+    assert_eq!(wifi.networks[0].password.as_deref(), Some("passwd"));
+}
+
+#[test]
 fn dns_cache_fallback_and_split_groups_are_preserved() {
     let state: NetworkState = serde_json::from_value(json!({
         "version": 1,

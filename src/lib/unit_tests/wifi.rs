@@ -62,7 +62,7 @@ fn security_and_passphrase_rules_are_enforced() {
     assert!(profile.validate().is_err());
 
     profile.password = Some("short".to_owned());
-    assert!(profile.validate().is_err());
+    profile.validate().expect("shuli validates the credentials");
 
     profile.security = WifiSecurity::Open;
     profile.password = Some("unexpected".to_owned());

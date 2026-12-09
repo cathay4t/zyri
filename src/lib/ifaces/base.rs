@@ -442,9 +442,12 @@ impl BaseInterface {
     }
 
     /// Returns whether an auto-connect policy is enabled.
+    ///
+    /// An omitted policy defaults to `true`, matching the nmstate and nipart
+    /// schema.
     #[must_use]
     pub fn auto_connect(&self) -> bool {
-        self.auto_connect.as_ref().is_some_and(AutoConnect::enabled)
+        self.auto_connect.as_ref().is_none_or(AutoConnect::enabled)
     }
 
     /// Returns the configured MTU in the driver-facing range.

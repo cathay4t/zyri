@@ -15,7 +15,7 @@ use crate::{
     ErrorCode, Interface, InterfaceIdentifier, InterfaceState, InterfaceType,
     Interfaces, IpFamily, IpPrefix, LinkId, ResolverDesired, Retryability,
     StaticRoute, StaticRule, UnknownInterface, VirtualLinkConfig,
-    VirtualLinkDesired, WaitOnline, WifiAuthType, WifiDesired, WifiLinkState,
+    VirtualLinkDesired, WaitOnline, WifiDesired, WifiLinkState,
     WifiNetworkConfig, WifiObserved, WifiProfile, WifiSecurity, WifiState,
 };
 
@@ -1170,16 +1170,13 @@ fn add_wifi_network(desired: &mut WifiDesired, wifi: &WifiNetworkConfig) {
     if wifi.ssid.is_empty() {
         return;
     }
-    let security = match wifi.auth_type {
-        Some(WifiAuthType::Open) => WifiSecurity::Open,
-        Some(WifiAuthType::Wpa3Psk) => WifiSecurity::Wpa3Psk,
-        Some(WifiAuthType::Wpa2Psk) | Some(WifiAuthType::Unknown) | None => {
-            if wifi.password.is_some() {
-                WifiSecurity::Wpa2Psk
-            } else {
-                WifiSecurity::Open
-            }
-        }
+    // `auth-type` is query-only. On apply, the authentication mode is
+    // discovered from the AP by shuli; the stored password only determines
+    // whether this is an open or encrypted profile.
+    let security = if wifi.password.is_some() {
+        WifiSecurity::Wpa2Psk
+    } else {
+        WifiSecurity::Open
     };
     desired.enabled &= !matches!(wifi.state, Some(WifiState::Disconnected));
     desired.networks.retain(|network| network.ssid != wifi.ssid);
