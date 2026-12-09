@@ -238,6 +238,59 @@ fn live_static_ipv4_connects_and_unrelated_apply_keeps_link(
 }
 
 #[rstest]
+fn live_wifi_cfg_down_and_absent_disconnects(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run("live_wifi_cfg_down_and_absent_disconnects", || {
+        let hwsim = Hwsim::start(2);
+        let client = hwsim.client().name.clone();
+        let ap = ApHandle::start(ApConfig {
+            control_socket: None,
+            radios: vec![ap_radio(hwsim.ap(0), 1, vec![wpa2_bss(SSID, PSK)])],
+        });
+        wait_for_scan_ready(&client, SSID);
+
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let mut daemon =
+            DaemonHandle::start(&socket, &state_directory, &resolver);
+        wait_for_socket(&socket);
+        let session = Session::new(&socket);
+
+        session.apply(&wifi_cfg_state(&client, SSID, Some(PSK), "up"));
+        wait_for_wifi(&session, SSID);
+
+        session.apply(&wifi_cfg_state(&client, SSID, Some(PSK), "down"));
+        wait_for(
+            "`down` to disconnect the Wi-Fi profile",
+            common::WAIT,
+            || connected_ssid(&client).is_none(),
+        );
+        assert!(
+            session.show_config().contains("state: down"),
+            "the down state was not persisted: {}",
+            session.show_config()
+        );
+
+        session.apply(&wifi_cfg_state(&client, SSID, Some(PSK), "absent"));
+        thread::sleep(Duration::from_secs(1));
+        assert!(connected_ssid(&client).is_none());
+        assert!(
+            !session.show_config().contains(SSID),
+            "the absent profile is still saved: {}",
+            session.show_config()
+        );
+
+        daemon.stop();
+        drop(ap);
+        drop(hwsim);
+    });
+}
+
+#[rstest]
 fn live_hidden_wifi_phy_nipart_yaml_connects_with_static_ipv4(
     root: Root,
     test_directory: TestDirectory,
@@ -1053,6 +1106,29 @@ fn wait_for_dhcp_bound(session: &Session, profile: &str) {
             })
         },
     );
+}
+
+fn wifi_cfg_state(
+    interface: &str,
+    ssid: &str,
+    password: Option<&str>,
+    state: &str,
+) -> String {
+    let password_line = password
+        .map(|password| format!("      password: {password}\n"))
+        .unwrap_or_default();
+    format!(
+        r#"---
+version: 1
+interfaces:
+  - name: {ssid}
+    type: wifi-cfg
+    state: {state}
+    wifi:
+      ssid: {ssid}
+{password_line}      base-iface: {interface}
+"#
+    )
 }
 
 fn wifi_cfg_networks(
