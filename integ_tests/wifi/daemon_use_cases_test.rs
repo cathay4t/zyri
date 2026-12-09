@@ -30,8 +30,8 @@ use common::{
     ApHandle, Hostapd, Hwsim, TestNamespace, add_address, add_ipv4_address,
     ap_radio, connected_ssid, hidden_wpa2_bss, interface_addresses,
     interface_ipv6_addresses, move_phy_to_main_netns, move_phy_to_netns,
-    open_bss, rename_interface, set_link_up, wait_for, wait_for_interface,
-    wpa2_bss,
+    open_bss, rename_interface, sae_bss, set_link_up, wait_for,
+    wait_for_interface, wpa2_bss,
 };
 
 const SSID: &str = "Zyri-WPA2";
@@ -54,6 +54,7 @@ const HOTPLUG_SSID: &str = "Zyri-Hotplug-Connected";
 const HIDDEN_SSID: &str = "Zyri-Hidden";
 const HIDDEN_PSK: &str = "hidden password";
 const OPEN_SSID: &str = "Zyri-Open";
+const WPA3_SSID: &str = "Zyri-WPA3";
 const ROLLBACK_SSID: &str = "Zyri-Rollback";
 const REJECTED_SSID: &str = "Zyri-Rejected";
 const UP_DHCP_SSID: &str = "Zyri-Up-DHCP";
@@ -647,6 +648,41 @@ fn live_open_wifi_phy_dhcpv4(root: Root, test_directory: TestDirectory) {
         session.apply(EMPTY_CONFIGURATION);
         daemon.stop();
         dnsmasq.stop();
+        drop(ap_handle);
+        drop(hwsim);
+    });
+}
+
+#[rstest]
+fn live_wpa3_wifi_phy_static_ipv4(root: Root, test_directory: TestDirectory) {
+    root.run("live_wpa3_wifi_phy_static_ipv4", || {
+        let hwsim = Hwsim::start(2);
+        let client = hwsim.client().name.clone();
+        let ap_handle = ApHandle::start(ApConfig {
+            control_socket: None,
+            radios: vec![ap_radio(
+                hwsim.ap(0),
+                1,
+                vec![sae_bss(WPA3_SSID, PSK)],
+            )],
+        });
+        wait_for_scan_ready(&client, WPA3_SSID);
+
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let mut daemon =
+            DaemonHandle::start(&socket, &state_directory, &resolver);
+        wait_for_socket(&socket);
+        let session = Session::new(&socket);
+
+        session.apply(&static_ipv4_configuration_for(&client, WPA3_SSID, PSK));
+        wait_for_wifi(&session, WPA3_SSID);
+        wait_for_address(&client, STATIC_ADDRESS);
+
+        session.apply(EMPTY_CONFIGURATION);
+        daemon.stop();
         drop(ap_handle);
         drop(hwsim);
     });
