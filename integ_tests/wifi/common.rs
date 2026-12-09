@@ -196,6 +196,66 @@ pub fn hidden_wpa2_bss(ssid: &str, password: &str) -> BssConfig {
     bss
 }
 
+/// A temporary network namespace used to hide a simulated PHY.
+pub struct TestNamespace {
+    name: String,
+}
+
+impl TestNamespace {
+    /// Creates an empty, uniquely named network namespace.
+    #[must_use]
+    pub fn create(prefix: &str) -> Self {
+        let name = format!("{prefix}-{}", std::process::id());
+        let status = ProcessCommand::new("ip")
+            .args(["netns", "add", &name])
+            .status()
+            .expect("run ip netns add");
+        assert!(status.success(), "failed to create network namespace");
+        Self { name }
+    }
+
+    /// Returns the namespace name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl Drop for TestNamespace {
+    fn drop(&mut self) {
+        let _ = ProcessCommand::new("ip")
+            .args(["netns", "del", &self.name])
+            .status();
+    }
+}
+
+/// Moves a simulated PHY into `namespace`.
+pub fn move_phy_to_netns(phy: &str, namespace: &str) {
+    let status = ProcessCommand::new("iw")
+        .args(["phy", phy, "set", "netns", "name", namespace])
+        .status()
+        .expect("run iw phy set netns");
+    assert!(status.success(), "failed to move {phy} to {namespace}");
+}
+
+/// Moves a simulated PHY from `namespace` back to the main namespace.
+pub fn move_phy_to_main_netns(phy: &str, namespace: &str) {
+    let status = ProcessCommand::new("ip")
+        .args([
+            "netns", "exec", namespace, "iw", "phy", phy, "set", "netns", "1",
+        ])
+        .status()
+        .expect("run iw phy set netns 1");
+    assert!(status.success(), "failed to move {phy} back to the main ns");
+}
+
+/// Waits until a kernel interface with `name` exists.
+pub fn wait_for_interface(name: &str) {
+    wait_for(&format!("interface {name} to appear"), WAIT, || {
+        Path::new("/sys/class/net").join(name).exists()
+    });
+}
+
 /// Returns the SSID currently associated on `interface`, if any.
 #[must_use]
 pub fn connected_ssid(interface: &str) -> Option<String> {

@@ -27,9 +27,10 @@ use zyrid::{Daemon, DaemonConfig};
 mod common;
 
 use common::{
-    ApHandle, Hwsim, add_ipv4_address, ap_radio, connected_ssid,
-    hidden_wpa2_bss, interface_addresses, open_bss, rename_interface, wait_for,
-    wpa2_bss,
+    ApHandle, Hwsim, TestNamespace, add_ipv4_address, ap_radio, connected_ssid,
+    hidden_wpa2_bss, interface_addresses, move_phy_to_main_netns,
+    move_phy_to_netns, open_bss, rename_interface, wait_for,
+    wait_for_interface, wpa2_bss,
 };
 
 const SSID: &str = "Zyri-WPA2";
@@ -48,6 +49,7 @@ const LATE_SSID: &str = "Zyri-Later";
 const LONG_SSID: &str = "Zyri-Connect-Long-SSID-123456";
 const UNBOUND_SSID: &str = "Zyri-Unbound";
 const IGNORE_CONNECTED_SSID: &str = "Zyri-Ignore-Connected";
+const HOTPLUG_SSID: &str = "Zyri-Hotplug-Connected";
 const ROLLBACK_SSID: &str = "Zyri-Rollback";
 const REJECTED_SSID: &str = "Zyri-Rejected";
 const UP_DHCP_SSID: &str = "Zyri-Up-DHCP";
@@ -664,6 +666,80 @@ fn live_ignoring_connected_phy_disconnects_it(
             connected_ssid(&ignored).is_none(),
             "the ignored PHY reconnected after Wi-Fi was enabled"
         );
+
+        session.apply(EMPTY_CONFIGURATION);
+        daemon.stop();
+        drop(ap);
+        drop(hwsim);
+    });
+}
+
+#[rstest]
+fn live_new_phy_insert_keeps_connection(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run("live_new_phy_insert_keeps_connection", || {
+        let hwsim = Hwsim::start(3);
+        let client = hwsim.interfaces[0].name.clone();
+        let extra = hwsim.interfaces[1].name.clone();
+        let extra_phy = hwsim.interfaces[1].phy.clone();
+        let namespace = TestNamespace::create("zyri-wifi-hotplug");
+        move_phy_to_netns(&extra_phy, namespace.name());
+        assert!(
+            !Path::new("/sys/class/net").join(&extra).exists(),
+            "the extra PHY is still visible in the main namespace"
+        );
+
+        let ap = ApHandle::start(ApConfig {
+            control_socket: None,
+            radios: vec![ap_radio(
+                hwsim.ap(1),
+                1,
+                vec![wpa2_bss(HOTPLUG_SSID, PSK)],
+            )],
+        });
+        wait_for_scan_ready(&client, HOTPLUG_SSID);
+
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let mut daemon =
+            DaemonHandle::start(&socket, &state_directory, &resolver);
+        wait_for_socket(&socket);
+        let session = Session::new(&socket);
+
+        // Both profiles are saved before the second PHY exists. The first
+        // one connects immediately, the second waits for its PHY.
+        session.apply(&wifi_cfg_on_two_phys(
+            &client,
+            &extra,
+            HOTPLUG_SSID,
+            PSK,
+        ));
+        wait_for_wifi(&session, HOTPLUG_SSID);
+        wait_for("the present PHY to associate", common::WAIT, || {
+            connected_ssid(&client).as_deref() == Some(HOTPLUG_SSID)
+        });
+
+        // Plug the extra radio back in.
+        move_phy_to_main_netns(&extra_phy, namespace.name());
+        wait_for_interface(&extra);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
+            assert_eq!(
+                connected_ssid(&client).as_deref(),
+                Some(HOTPLUG_SSID),
+                "the existing association dropped when a PHY appeared"
+            );
+            thread::sleep(Duration::from_millis(200));
+        }
+        wait_for("the hot-plugged PHY to associate", common::WAIT, || {
+            connected_ssid(&extra).as_deref() == Some(HOTPLUG_SSID)
+        });
+        assert_eq!(connected_ssid(&client).as_deref(), Some(HOTPLUG_SSID));
 
         session.apply(EMPTY_CONFIGURATION);
         daemon.stop();

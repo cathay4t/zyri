@@ -561,9 +561,14 @@ pub fn plan_apply(
         let link = match resolve_profile(profile, observed) {
             Ok(link) => link,
             Err(error)
-                if profile.base().state.is_absent()
-                    && error.code() == ErrorCode::DependencyUnavailable =>
+                if error.code() == ErrorCode::DependencyUnavailable
+                    && (profile.base().state.is_absent()
+                        || profile.iface_type() == InterfaceType::WifiPhy) =>
             {
+                // A missing Wi-Fi PHY may appear later. Userspace
+                // `wifi-cfg` profiles bind to a materialized PHY before it
+                // is present, and the Wi-Fi worker hands the policy over
+                // once the PHY shows up.
                 continue;
             }
             Err(error) => return Err(error),
