@@ -689,6 +689,49 @@ fn live_wpa3_wifi_phy_static_ipv4(root: Root, test_directory: TestDirectory) {
 }
 
 #[rstest]
+fn live_wpa3_wifi_phy_dhcpv4(root: Root, test_directory: TestDirectory) {
+    root.run("live_wpa3_wifi_phy_dhcpv4", || {
+        let hwsim = Hwsim::start(2);
+        let client = hwsim.client().name.clone();
+        let ap = hwsim.ap(0).name.clone();
+        let ap_handle = ApHandle::start(ApConfig {
+            control_socket: None,
+            radios: vec![ap_radio(
+                hwsim.ap(0),
+                1,
+                vec![sae_bss(WPA3_SSID, PSK)],
+            )],
+        });
+        add_ipv4_address(&ap, "192.0.2.1/24");
+        wait_for_scan_ready(&client, WPA3_SSID);
+        let mut dnsmasq = Dnsmasq::start(&[
+            ("--interface", &ap),
+            ("--dhcp-range", "192.0.2.100,192.0.2.110,255.255.255.0,1h"),
+        ]);
+
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let mut daemon =
+            DaemonHandle::start(&socket, &state_directory, &resolver);
+        wait_for_socket(&socket);
+        let session = Session::new(&socket);
+
+        session.apply(&dhcp_configuration(&client, WPA3_SSID, PSK));
+        wait_for_wifi(&session, WPA3_SSID);
+        wait_for_address_prefix(&client, DHCP_A_PREFIX);
+        wait_for_dhcp_bound(&session, &client);
+
+        session.apply(EMPTY_CONFIGURATION);
+        daemon.stop();
+        dnsmasq.stop();
+        drop(ap_handle);
+        drop(hwsim);
+    });
+}
+
+#[rstest]
 fn live_wifi_connect_supports_a_long_ssid(
     root: Root,
     test_directory: TestDirectory,
