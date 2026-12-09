@@ -41,6 +41,41 @@ pub(crate) const ALL_FACETS: u8 = FACET_LINKS
     | FACET_RULES
     | FACET_WIFI_PHYS;
 
+/// Facet currently being queried by the observer coordinator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ObservationPhase {
+    Idle,
+    Links,
+    Wireguard,
+    Addresses,
+    Routes,
+    Rules,
+}
+
+impl ObservationPhase {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Links => "links",
+            Self::Wireguard => "wireguard",
+            Self::Addresses => "addresses",
+            Self::Routes => "routes",
+            Self::Rules => "rules",
+        }
+    }
+
+    const fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Links,
+            2 => Self::Wireguard,
+            3 => Self::Addresses,
+            4 => Self::Routes,
+            5 => Self::Rules,
+            _ => Self::Idle,
+        }
+    }
+}
+
 /// Runtime policy for the current-network-namespace observer.
 #[derive(Debug, Clone)]
 pub struct ObserverConfig {
@@ -214,6 +249,9 @@ impl ObserverHandle {
     }
 
     /// Requests and waits for one direct kernel query.
+    ///
+    /// This blocks the calling thread. Async callers must use
+    /// [`Self::fresh_async`] instead.
     pub fn fresh(&self, deadline: Duration) -> Result<NetworkState, Error> {
         if deadline.is_zero() {
             return Err(Error::new(
@@ -225,7 +263,7 @@ impl ObserverHandle {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let request = FreshRequest {
             expires_at: Instant::now() + deadline,
-            reply: reply_tx,
+            reply: FreshReply::Blocking(reply_tx),
         };
         self.fresh_tx
             .try_send(request)
@@ -246,7 +284,10 @@ impl ObserverHandle {
             .map_err(|error| match error {
                 mpsc::RecvTimeoutError::Timeout => Error::new(
                     ErrorCode::Timeout,
-                    "fresh observed-state query exceeded its deadline",
+                    format!(
+                        "fresh observed-state query exceeded its {deadline:?} \
+                         deadline"
+                    ),
                     Retryability::AfterDelay,
                 ),
                 mpsc::RecvTimeoutError::Disconnected => Error::new(
@@ -255,6 +296,55 @@ impl ObserverHandle {
                     Retryability::AfterDelay,
                 ),
             })?
+    }
+
+    /// Requests one direct kernel query without blocking a runtime worker.
+    pub async fn fresh_async(
+        &self,
+        deadline: Duration,
+    ) -> Result<NetworkState, Error> {
+        if deadline.is_zero() {
+            return Err(Error::new(
+                ErrorCode::Timeout,
+                "fresh observed-state query has no remaining deadline",
+                Retryability::AfterDelay,
+            ));
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let request = FreshRequest {
+            expires_at: Instant::now() + deadline,
+            reply: FreshReply::Async(reply_tx),
+        };
+        self.fresh_tx
+            .try_send(request)
+            .map_err(|error| match error {
+                tokio_mpsc::error::TrySendError::Full(_) => Error::new(
+                    ErrorCode::DependencyUnavailable,
+                    "fresh observation queue is saturated",
+                    Retryability::AfterDelay,
+                ),
+                tokio_mpsc::error::TrySendError::Closed(_) => Error::new(
+                    ErrorCode::DependencyUnavailable,
+                    "observed-state worker is unavailable",
+                    Retryability::AfterDelay,
+                ),
+            })?;
+        match tokio::time::timeout(deadline, reply_rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(Error::new(
+                ErrorCode::DependencyUnavailable,
+                "observed-state worker stopped during fresh query",
+                Retryability::AfterDelay,
+            )),
+            Err(_) => Err(Error::new(
+                ErrorCode::Timeout,
+                format!(
+                    "fresh observed-state query exceeded its {deadline:?} \
+                     deadline"
+                ),
+                Retryability::AfterDelay,
+            )),
+        }
     }
 
     /// Waits until a snapshot newer than `generation` is published or the
@@ -367,6 +457,7 @@ pub(crate) struct Shared {
     next_link_incarnation: AtomicU64,
     link_transitions: Mutex<VecDeque<LinkTransition>>,
     transition_overflow: AtomicBool,
+    observation_phase: AtomicU8,
     pub(super) dirty: Notify,
     published: Condvar,
     published_lock: Mutex<()>,
@@ -396,6 +487,7 @@ impl Shared {
             next_link_incarnation: AtomicU64::new(1),
             link_transitions: Mutex::new(VecDeque::new()),
             transition_overflow: AtomicBool::new(false),
+            observation_phase: AtomicU8::new(ObservationPhase::Idle as u8),
             dirty: Notify::new(),
             published: Condvar::new(),
             published_lock: Mutex::new(()),
@@ -451,6 +543,16 @@ impl Shared {
         }
         drop(health);
         self.dirty.notify_one();
+    }
+
+    pub(super) fn set_observation_phase(&self, phase: ObservationPhase) {
+        self.observation_phase.store(phase as u8, Ordering::Relaxed);
+    }
+
+    pub(super) fn observation_phase(&self) -> ObservationPhase {
+        ObservationPhase::from_u8(
+            self.observation_phase.load(Ordering::Relaxed),
+        )
     }
 
     pub(super) fn set_udev_available(&self, available: bool) {
@@ -733,9 +835,27 @@ fn link_transitions(
     transitions
 }
 
+enum FreshReply {
+    Blocking(SyncSender<Result<NetworkState, Error>>),
+    Async(oneshot::Sender<Result<NetworkState, Error>>),
+}
+
+impl FreshReply {
+    fn send(self, result: Result<NetworkState, Error>) {
+        match self {
+            Self::Blocking(reply) => {
+                let _ = reply.send(result);
+            }
+            Self::Async(reply) => {
+                let _ = reply.send(result);
+            }
+        }
+    }
+}
+
 struct FreshRequest {
     expires_at: Instant,
-    reply: SyncSender<Result<NetworkState, Error>>,
+    reply: FreshReply,
 }
 
 async fn run_coordinator(
@@ -870,7 +990,7 @@ async fn refresh_coalesced(
 ) {
     if let RefreshCause::Fresh(request) = cause {
         if Instant::now() >= request.expires_at {
-            let _ = request.reply.send(Err(Error::new(
+            request.reply.send(Err(Error::new(
                 ErrorCode::Timeout,
                 "fresh observation request was queued past its deadline",
                 Retryability::AfterDelay,
@@ -881,7 +1001,7 @@ async fn refresh_coalesced(
             request.expires_at.saturating_duration_since(Instant::now());
         let timeout = remaining.min(config.netlink_timeout);
         let result = refresh_once(shared, udev_available, timeout, None).await;
-        let _ = request.reply.send(result);
+        request.reply.send(result);
         return;
     }
 
@@ -943,7 +1063,10 @@ async fn refresh_once(
     .map_err(|_| {
         Error::new(
             ErrorCode::Timeout,
-            "kernel observation exceeded its deadline",
+            format!(
+                "kernel observation of {} exceeded its {limit:?} deadline",
+                shared.observation_phase().as_str()
+            ),
             Retryability::AfterDelay,
         )
     })??;

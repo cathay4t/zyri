@@ -3,8 +3,9 @@
 use std::collections::BTreeMap;
 
 use zyri::{
-    Error, ErrorCode, ErrorContext, Interface, InterfaceKind, LinkSelector,
-    NetworkState, Retryability, WifiLinkState, engine::classify_profile,
+    Error, ErrorCode, ErrorContext, Interface, InterfaceIdentifier,
+    InterfaceKind, LinkSelector, NetworkState, Retryability, WifiLinkState,
+    engine::classify_profile,
 };
 use zyri_ipc::{WifiLinkStatus, WifiStatus};
 use zyri_netconf::wifi::{WifiInterfaceConfig, WifiLinkFacts, WifiService};
@@ -309,15 +310,27 @@ pub(crate) fn configs_from_network_state(
     configs.into_values().collect()
 }
 
+/// Resolves the kernel interface that should run this Wi-Fi policy.
+///
+/// A MAC-identified profile may request a different kernel name. Keep the
+/// policy inactive until the rename has been observed, otherwise shuli would
+/// start a worker on the old name that is about to disappear.
 fn interface_name(
-    profile: &zyri::Interface,
+    profile: &Interface,
     snapshot: &NetworkState,
 ) -> Option<String> {
     let selector = profile.selector().ok()?;
-    match selector {
-        LinkSelector::Name(name) => Some(name),
-        _ => classify_profile(profile, snapshot).link_name,
+    let name = match selector {
+        LinkSelector::Name(name) => name,
+        _ => classify_profile(profile, snapshot).link_name?,
+    };
+    if profile.base().identifier == Some(InterfaceIdentifier::MacAddress) {
+        let requested = profile.base().kernel_iface_name.trim();
+        if !requested.is_empty() && requested != name {
+            return None;
+        }
     }
+    Some(name)
 }
 
 #[cfg(test)]

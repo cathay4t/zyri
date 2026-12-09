@@ -7,7 +7,7 @@ use zyri::{
     ObservationSource, ifaces::ethernet_interface,
 };
 
-use super::{ObserverConfig, ObserverHandle, Shared};
+use super::{ObservationPhase, ObserverConfig, ObserverHandle, Shared};
 
 #[tokio::test]
 async fn invalid_observer_policy_is_rejected_without_starting_a_task() {
@@ -48,6 +48,27 @@ async fn burst_events_leave_one_coalesced_refresh_signal() {
         .is_err(),
         "burst must not enqueue one refresh per source event"
     );
+}
+
+#[test]
+fn observation_phase_tracks_the_active_facet() {
+    let shared = Arc::new(Shared::new(ObserverConfig::default()));
+    assert_eq!(shared.observation_phase(), ObservationPhase::Idle);
+    shared.set_observation_phase(ObservationPhase::Routes);
+    assert_eq!(shared.observation_phase().as_str(), "routes");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn async_fresh_returns_a_snapshot() {
+    let observer = ObserverHandle::start(ObserverConfig::default())
+        .await
+        .expect("start");
+    let snapshot = observer
+        .fresh_async(Duration::from_secs(2))
+        .await
+        .expect("fresh snapshot");
+    assert!(!snapshot.interfaces.is_empty());
+    observer.shutdown(Duration::from_secs(2)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

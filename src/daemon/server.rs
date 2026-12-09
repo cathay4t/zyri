@@ -315,10 +315,21 @@ impl Daemon {
             &self.config.state_directory,
         ));
         self.configuration = Some(Arc::clone(&configuration));
-        configuration.validate_capabilities()?;
-        configuration.recover_pending_transactions()?;
-        configuration.load_dhcp4_leases()?;
-        configuration.initialize_dns_cache()?;
+        let startup_configuration = Arc::clone(&configuration);
+        tokio::task::spawn_blocking(move || -> Result<(), Error> {
+            startup_configuration.validate_capabilities()?;
+            startup_configuration.recover_pending_transactions()?;
+            startup_configuration.load_dhcp4_leases()?;
+            startup_configuration.initialize_dns_cache()
+        })
+        .await
+        .map_err(|error| {
+            Error::new(
+                ErrorCode::Internal,
+                format!("daemon startup task failed: {error}"),
+                Retryability::Never,
+            )
+        })??;
         crate::notify_ready()?;
         if let Some((mut snapshot, _)) = observation.cached_for_reconcile() {
             if let Err(error) = configuration.reconcile_wifi(&snapshot, false) {

@@ -1230,6 +1230,7 @@ fn plan_link(
     link: LiveLink<'_>,
     group: &mut ResourcePlan,
 ) -> Result<(), Error> {
+    // Rename first so later operations and verification use the final name.
     if let Some(name) =
         requested_link_name(profile).filter(|name| *name != link.name)
     {

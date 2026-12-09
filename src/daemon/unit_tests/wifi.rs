@@ -19,9 +19,13 @@ fn desired() -> NetworkState {
 }
 
 fn snapshot() -> NetworkState {
+    snapshot_with_name("wlan0")
+}
+
+fn snapshot_with_name(name: &str) -> NetworkState {
     let base = BaseInterface {
-        name: "wlan0".to_owned(),
-        kernel_iface_name: "wlan0".to_owned(),
+        name: name.to_owned(),
+        kernel_iface_name: name.to_owned(),
         state: InterfaceState::Up,
         link_state: Some(LinkState::Down),
         mtu: Some(1500),
@@ -97,6 +101,54 @@ fn down_profile_or_disabled_wifi_stays_attached_but_disabled() {
     }
     let configs = configs_from_network_state(&desired, &snapshot());
     assert!(!configs[0].enabled);
+}
+
+fn mac_identified_desired() -> NetworkState {
+    crate::test_support::state(serde_json::json!({
+        "version": 1,
+        "interfaces": [
+            {
+                "name": "wlan0",
+                "type": "wifi-phy",
+                "identifier": "mac-address",
+                "mac-address": "02:00:00:00:00:01",
+                "kernel-iface-name": "wlan0",
+                "state": "up",
+                "auto-connect": true,
+                "ipv4": {"enabled": false},
+                "ipv6": {"enabled": false}
+            },
+            {
+                "name": "Home",
+                "type": "wifi-cfg",
+                "state": "up",
+                "auto-connect": true,
+                "wifi": {
+                    "ssid": "Home",
+                    "auth-type": "WPA2-PSK",
+                    "password": "correct horse",
+                    "hidden": false,
+                    "base-iface": "wlan0"
+                }
+            }
+        ]
+    }))
+}
+
+#[test]
+fn pending_mac_rename_defers_wifi_configuration() {
+    let desired = mac_identified_desired();
+    assert!(
+        configs_from_network_state(&desired, &snapshot_with_name("wlp0"))
+            .is_empty()
+    );
+
+    let configs =
+        configs_from_network_state(&desired, &snapshot_with_name("wlan0"));
+    assert_eq!(configs.len(), 1);
+    assert_eq!(configs[0].profile, "wlan0");
+    assert_eq!(configs[0].interface, "wlan0");
+    assert_eq!(configs[0].networks[0].ssid, "Home");
 }
 
 #[test]

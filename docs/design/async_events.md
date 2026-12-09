@@ -306,20 +306,15 @@ through rtnetlink do not wait for unrelated udev readiness. If udev is
 unavailable, the daemon reports degraded health and keeps readiness-dependent
 profiles pending while allowing independent virtual-link work.
 
-### Link transition stabilization
+### Link transitions
 
-A link observation does not immediately run a full reconcile or start expensive
-protocol work. The first transition opens a five-second stabilization window.
-Later transitions replace the pending latest state without opening another
-window or running another reconcile pass.
+Observation events are coalesced per batch, but the reconciler acts on the
+latest state immediately. There is no fixed stabilization window and no delayed
+activation deadline. A flapping link is handled by normal reconciliation:
+later transitions replace the latest state.
 
-At expiry, the reconciler uses the latest transition. This coalesces interface
-bursts and prevents a flapping link from repeatedly starting and stopping
-workers.
-
-Safety actions are not debounced. Link-down still immediately fences DHCP and RA
-sessions whose link generation became stale. Only activation, general
-reconciliation and worker startup wait for stabilization.
+Safety actions remain immediate. Link-down fences DHCP and RA sessions whose
+link generation became stale before the reconciler runs.
 
 ## Handling Pipeline
 
@@ -546,9 +541,8 @@ reported separately.
 1. A multicast notification or activation query observes link-up.
 2. The state owner updates observed state and marks the link dirty.
 3. The finite activation monitor stops.
-4. The stabilization window records the latest transition.
-5. At expiry, the reconciler validates incarnation, carrier and udev readiness.
-6. It activates administrative and static state and starts eligible workers.
+4. The reconciler validates incarnation, carrier and udev readiness.
+5. It activates administrative and static state and starts eligible workers.
 
 A link event never generates a full desired-state apply. A later link-up may
 repair missing static state; a successful activation must not suppress future
@@ -653,7 +647,7 @@ Deterministic event injection should cover at least:
 - Busy responses for saturated control events;
 - dirty-resource wake-up when observations are dropped;
 - backpressure for protocol and operation results;
-- five-second link stabilization and latest-state-wins behavior;
+- link transition coalescing and latest-state-wins behavior;
 - udev readiness gating, replacement of pending events and degraded operation;
 - stale link, Wi-Fi association, DHCP and monitor generations;
 - activation queries at 1, 2, 4, 8, 16, 32 and 64 seconds;
@@ -689,16 +683,15 @@ The observer coordinator, udev watcher and rtnetlink supervisor also run on the
 daemon runtime. Observer startup is asynchronous, and shutdown waits for the
 observer and its child tasks within a bounded timeout before aborting them.
 
-Observed link transitions are coalesced by link identity, carry a daemon-assigned
-incarnation so reused ifindices do not alias, and open one five-second
-stabilization window. Physical Ethernet and Wi-Fi activation waits for udev
-readiness while virtual links do not. Link-down bypasses stabilization. A
-central finite activation-monitor registry queries eligible links at 1, 2, 4,
-8, 16, 32 and 64 seconds and then every 64 seconds; the registry is exposed in
-status replies. The observer publishes filtered reconciliation snapshots
-that retain only configured profile selectors, virtual-link parents and
-ports, and route or rule targets. Full snapshots remain available for status
-and explicit running-state queries.
+Observed link transitions are coalesced by link identity and carry a
+daemon-assigned incarnation so reused ifindices do not alias. Physical
+Ethernet and Wi-Fi activation waits for udev readiness while virtual links do
+not. A central finite activation-monitor registry queries eligible links at
+1, 2, 4, 8, 16, 32 and 64 seconds and then every 64 seconds; the registry
+is exposed in status replies. The observer publishes filtered reconciliation
+snapshots that retain only configured profile selectors, virtual-link parents
+and ports, and route or rule targets. Full snapshots remain available for
+status and explicit running-state queries.
 
 The remaining migration work is tracked in `TODO.md` under the
 `Event Rewrite Checklist` section: a single state owner, one-shot apply reply

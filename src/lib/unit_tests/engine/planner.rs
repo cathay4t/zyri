@@ -377,6 +377,48 @@ fn mac_identifier_with_kernel_name_plans_a_rename() {
 }
 
 #[test]
+fn rename_is_planned_before_other_link_changes() {
+    let desired: NetworkState = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "interfaces": [{
+            "name": "uplink",
+            "type": "wifi-phy",
+            "identifier": "mac-address",
+            "mac-address": "02:00:00:00:00:01",
+            "kernel-iface-name": "wlan0",
+            "state": "up",
+            "mtu": 1400
+        }]
+    }))
+    .expect("desired rename state");
+    let mut observed = snapshot(true);
+    let mut link = live_interface(7, "wlp0", InterfaceKind::Wifi, true);
+    link.base_mut().state = InterfaceState::Down;
+    observed.interfaces = crate::Interfaces::from_vec(vec![link]);
+
+    let plan =
+        plan_profile_restore(&desired, &observed, "uplink").expect("plan");
+    let operations = plan
+        .resources
+        .iter()
+        .flat_map(|resource| &resource.operations)
+        .map(|planned| &planned.operation)
+        .collect::<Vec<_>>();
+    assert!(matches!(
+        operations.first(),
+        Some(NetworkOperation::SetLinkName { name, .. }) if name == "wlan0"
+    ));
+    assert!(operations.iter().any(|operation| matches!(
+        operation,
+        NetworkOperation::SetAdminState { up: true, .. }
+    )));
+    assert!(operations.iter().any(|operation| matches!(
+        operation,
+        NetworkOperation::SetMtu { mtu: 1400, .. }
+    )));
+}
+
+#[test]
 fn carrier_activation_plans_only_layer3() {
     let plan =
         plan_carrier_activation(&desired(), None, &snapshot(true), link_id())

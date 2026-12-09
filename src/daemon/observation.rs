@@ -72,6 +72,14 @@ impl ObservationService {
         let snapshot = self.inner.fresh(deadline)?;
         Ok((snapshot, self.inner.health()))
     }
+
+    pub(crate) async fn fresh_async(
+        &self,
+        deadline: Duration,
+    ) -> Result<(NetworkState, ObservationHealth), Error> {
+        let snapshot = self.inner.fresh_async(deadline).await?;
+        Ok((snapshot, self.inner.health()))
+    }
 }
 
 fn link_interest(desired: Option<&NetworkState>) -> Vec<LinkSelector> {

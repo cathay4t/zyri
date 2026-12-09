@@ -17,10 +17,9 @@ use zyri::{
     DnsCacheDesired, DnsCacheStatus, Error, ErrorCause, ErrorCode,
     ErrorContext, EthernetInterface, Interface, InterfaceIdentifier,
     InterfaceState, InterfaceType, Ipv4, Ipv6, LinkId, LinkSelector,
-    LinkTransition, MAIN_ROUTE_TABLE, NetworkRouteRules, NetworkRouteState,
-    NetworkState, ResolverFacts, ResolverStatus, Retryability,
-    RouterAdvertisementFacts, WifiAuthType, WifiCfgInterface,
-    WifiNetworkConfig,
+    MAIN_ROUTE_TABLE, NetworkRouteRules, NetworkRouteState, NetworkState,
+    ResolverFacts, ResolverStatus, Retryability, RouterAdvertisementFacts,
+    WifiAuthType, WifiCfgInterface, WifiNetworkConfig,
     engine::{
         ActivationTracker, Ipv6KernelState, MergedNetworkState,
         NetworkOperation, Plan, ResourceLeaseKey, ResourceLeaseManager,
@@ -63,7 +62,6 @@ use crate::{
 
 const RECOVERY_AUDIT_INTERVAL: Duration = Duration::from_secs(64);
 const MIN_RECONCILE_DELAY: Duration = Duration::from_millis(10);
-const LINK_STABILIZATION_WINDOW: Duration = Duration::from_secs(5);
 const LARGE_CONFIGURATION_INTERFACE_WARNING: usize = 1000;
 const BOOT_JOB_DEADLINE_MS: u64 = 30_000;
 const DHCP4_JOB_DEADLINE_MS: u64 = 20_000;
@@ -224,55 +222,6 @@ impl zyri_netconf::dns::DnsEnvironment for CacheEnvironment {
             )
         }
     }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct PendingLinkTransition {
-    deadline: Instant,
-    transition: LinkTransition,
-}
-
-fn record_link_transition(
-    pending: &mut BTreeMap<LinkId, PendingLinkTransition>,
-    transition: LinkTransition,
-    now: Instant,
-) {
-    let deadline = if transition.is_down() {
-        now
-    } else {
-        pending
-            .get(&transition.link)
-            .map_or(now + LINK_STABILIZATION_WINDOW, |pending| pending.deadline)
-    };
-    pending.insert(
-        transition.link,
-        PendingLinkTransition {
-            deadline,
-            transition,
-        },
-    );
-}
-
-fn next_link_stabilization_deadline(
-    pending: &BTreeMap<LinkId, PendingLinkTransition>,
-) -> Option<Instant> {
-    pending.values().map(|pending| pending.deadline).min()
-}
-
-fn take_due_link_transitions(
-    pending: &mut BTreeMap<LinkId, PendingLinkTransition>,
-    now: Instant,
-) -> Vec<LinkTransition> {
-    let due = pending
-        .iter()
-        .filter(|(_, pending)| pending.deadline <= now)
-        .map(|(link, _)| *link)
-        .collect::<Vec<_>>();
-    due.into_iter()
-        .filter_map(|link| {
-            pending.remove(&link).map(|pending| pending.transition)
-        })
-        .collect()
 }
 
 /// Durable committed desired state and network transaction coordinator.
@@ -947,34 +896,21 @@ impl ConfigurationService {
         tokio::spawn(async move {
             let mut next_wifi_recovery =
                 Instant::now() + RECOVERY_AUDIT_INTERVAL;
-            let mut pending_links =
-                BTreeMap::<LinkId, PendingLinkTransition>::new();
             while !stop.load(Ordering::Acquire) {
                 let now = Instant::now();
                 let service_timeout = service.next_reconcile_timeout();
                 let service_deadline = now + service_timeout;
                 let wifi_deadline = next_wifi_recovery;
-                let stabilization_timeout = next_link_stabilization_deadline(
-                    &pending_links,
-                )
-                .map_or(service_timeout, |deadline| {
-                    deadline.saturating_duration_since(now).min(service_timeout)
-                });
-                let timeout = service_timeout
-                    .min(
-                        wifi_deadline
-                            .saturating_duration_since(now)
-                            .max(MIN_RECONCILE_DELAY),
-                    )
-                    .min(stabilization_timeout.max(MIN_RECONCILE_DELAY));
+                let timeout = service_timeout.min(
+                    wifi_deadline
+                        .saturating_duration_since(now)
+                        .max(MIN_RECONCILE_DELAY),
+                );
                 let first = match events.recv_until(timeout).await {
                     Ok(event) => Some(event),
                     Err(EventRecvError::Timeout) => None,
                     Err(EventRecvError::Disconnected) => break,
                 };
-                let mut observation_only = first.as_ref().is_none_or(|event| {
-                    event.kind() == ReconcileKind::Observation
-                });
                 if first
                     .as_ref()
                     .is_some_and(|event| event.kind() == ReconcileKind::Control)
@@ -988,42 +924,37 @@ impl ConfigurationService {
                 {
                     break;
                 }
-                if drained
-                    .iter()
-                    .any(|event| event.kind() != ReconcileKind::Observation)
-                {
-                    observation_only = false;
-                }
                 let now = Instant::now();
                 let wifi_recovery = now >= wifi_deadline;
                 if wifi_recovery {
                     next_wifi_recovery = now + RECOVERY_AUDIT_INTERVAL;
                 }
-                let (transitions, transition_overflow) =
+                // Drain the transition queue so it cannot grow. The
+                // reconciler now acts on the observation batch immediately.
+                let (_, transition_overflow) =
                     service.observation.take_link_transitions();
-                for transition in transitions {
-                    record_link_transition(&mut pending_links, transition, now);
-                }
-                let due_transitions =
-                    take_due_link_transitions(&mut pending_links, now);
                 let due_activation = service.take_due_activation_monitors(now);
-                if !due_activation.is_empty()
-                    && let Err(error) =
-                        service.observation.fresh(Duration::from_secs(2))
-                {
-                    log::warn!(
-                        target: "zyrid",
-                        "activation monitor query failed: {error}"
-                    );
+                if !due_activation.is_empty() {
+                    let observation = Arc::clone(&service.observation);
+                    tokio::spawn(async move {
+                        if let Err(error) = observation
+                            .fresh_async(Duration::from_secs(2))
+                            .await
+                        {
+                            log::warn!(
+                                target: "zyrid",
+                                "activation monitor query failed: {error}"
+                            );
+                        }
+                    });
                 }
                 let service_due = now >= service_deadline;
-                let should_reconcile = !observation_only
+                let should_reconcile = first.is_some()
+                    || !drained.is_empty()
                     || service_due
                     || wifi_recovery
                     || transition_overflow
-                    || !due_transitions.is_empty()
-                    || !due_activation.is_empty()
-                    || pending_links.is_empty();
+                    || !due_activation.is_empty();
                 if !should_reconcile {
                     continue;
                 }

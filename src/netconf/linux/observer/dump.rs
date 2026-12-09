@@ -33,7 +33,7 @@ use zyri::{
     WireguardIpAddress, ifaces::WireguardPeer,
 };
 
-use super::{Shared, udev};
+use super::{Shared, lifecycle::ObservationPhase, udev};
 
 const MAX_LINKS: usize = 512;
 const MAX_ADDRESSES: usize = 2048;
@@ -113,17 +113,23 @@ pub(crate) async fn read_snapshot(
 }
 
 async fn read_with_handle(
-    _shared: &Shared,
+    shared: &Shared,
     udev_available: bool,
     handle: Handle,
 ) -> Result<NetworkState, Error> {
     let mut warnings = Vec::new();
+    shared.set_observation_phase(ObservationPhase::Links);
     let (mut links, link_names) =
         read_links(&handle, udev_available, &mut warnings).await?;
+    shared.set_observation_phase(ObservationPhase::Wireguard);
     read_wireguard_configs(&mut links, &mut warnings).await;
+    shared.set_observation_phase(ObservationPhase::Addresses);
     let addresses = read_addresses(&handle, &link_names, &mut warnings).await?;
+    shared.set_observation_phase(ObservationPhase::Routes);
     let routes = read_routes(&handle, &link_names, &mut warnings).await?;
+    shared.set_observation_phase(ObservationPhase::Rules);
     let rules = read_rules(&handle, &mut warnings).await?;
+    shared.set_observation_phase(ObservationPhase::Idle);
 
     links.truncate(MAX_LINKS);
     let state = build_network_state(&links, &addresses, &routes, &rules);
