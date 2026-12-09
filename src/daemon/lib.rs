@@ -15,6 +15,7 @@ pub(crate) mod logging;
 mod notify;
 mod observation;
 mod persistence;
+mod resume;
 mod server;
 mod wifi;
 

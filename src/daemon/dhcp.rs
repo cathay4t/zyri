@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use zyri::{
-    DhcpLease4, Error, Interface,
+    DhcpLease4, Error, Interface, LinkId,
     engine::{
         Dhcp4GenerationTracker, Dhcp4SessionIdentity, Dhcp4SessionSelection,
     },
@@ -73,6 +73,16 @@ impl ManagedDhcp4Session {
 pub(crate) struct ActiveDhcp4Job {
     pub profile: String,
     pub job_id: Option<JobId>,
+}
+
+/// A DHCPv4 session fenced because its link lost carrier.
+#[derive(Debug, Clone)]
+pub(crate) struct Dhcp4LinkFence {
+    pub identity: Dhcp4SessionIdentity,
+    pub generation: u64,
+    pub lease: Option<DhcpLease4>,
+    pub active_job: bool,
+    pub active_job_id: Option<JobId>,
 }
 
 /// In-memory DHCPv4 state plus durable lease cache.
@@ -169,6 +179,46 @@ impl Dhcp4Runtime {
             session.state = Dhcp4SessionState::Releasing;
         }
         Some(generation)
+    }
+
+    /// Invalidates every session whose link is in `links` and returns the
+    /// sessions which must have their old lease withdrawn.
+    ///
+    /// The generation bump fences a job that is still running, so its
+    /// lease result cannot be committed after the link went away.
+    pub(crate) fn fence_link(
+        &mut self,
+        links: &BTreeSet<LinkId>,
+    ) -> Vec<Dhcp4LinkFence> {
+        let fenced = self
+            .sessions
+            .iter()
+            .filter(|(_, session)| links.contains(&session.identity.link))
+            .map(|(profile, _)| profile.clone())
+            .collect::<Vec<_>>();
+        let mut fences = Vec::new();
+        for profile in fenced {
+            let active = self.active_for_profile(&profile).cloned();
+            if let Some(session) = self.sessions.get(&profile)
+                && session.state != Dhcp4SessionState::Releasing
+            {
+                self.invalidate_profile(&profile);
+            }
+            let Some(session) = self.sessions.get(&profile) else {
+                continue;
+            };
+            fences.push(Dhcp4LinkFence {
+                identity: session.identity.clone(),
+                generation: session.generation,
+                lease: session
+                    .lease
+                    .clone()
+                    .or_else(|| session.obsolete_lease.clone()),
+                active_job: active.is_some(),
+                active_job_id: active.and_then(|job| job.job_id),
+            });
+        }
+        fences
     }
 
     pub(crate) fn status(&self) -> Dhcp4Status {

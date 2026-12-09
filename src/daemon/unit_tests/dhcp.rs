@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeSet;
+
 use zyri::{LinkId, engine::Dhcp4SessionIdentity};
 use zyri_ipc::{Dhcp4SessionState, JobId};
 
@@ -40,6 +42,60 @@ fn status_tracks_job_id_for_the_current_profile() {
     assert_eq!(status.sessions[0].generation, generation);
     assert_eq!(status.sessions[0].job_id, Some(JobId::new(42)));
     assert_eq!(status.sessions[0].state, Dhcp4SessionState::Discovering);
+}
+
+#[test]
+fn link_down_fences_the_session_for_cleanup() {
+    let mut runtime = Dhcp4Runtime::default();
+    let identity = identity("wifi:ssid:a");
+    let generation = runtime.select(identity.clone()).generation;
+    {
+        let session = runtime.sessions.get_mut("lan").expect("session");
+        session.lease = Some(dhcp_lease("wifi:ssid:a"));
+        session.state = Dhcp4SessionState::Bound;
+    }
+
+    let fences = runtime.fence_link(&BTreeSet::from([identity.link]));
+
+    assert_eq!(fences.len(), 1);
+    assert_eq!(fences[0].identity, identity);
+    assert_ne!(fences[0].generation, generation);
+    assert!(fences[0].lease.is_some());
+    assert!(!fences[0].active_job);
+    assert_eq!(
+        runtime.sessions.get("lan").expect("session").state,
+        Dhcp4SessionState::Releasing
+    );
+}
+
+#[test]
+fn link_down_fence_reports_the_running_job() {
+    let mut runtime = Dhcp4Runtime::default();
+    let identity = identity("wired");
+    runtime.select(identity.clone());
+    let token = runtime.begin_job("lan");
+    runtime.attach_job_id(token, JobId::new(42));
+
+    let fences = runtime.fence_link(&BTreeSet::from([identity.link]));
+
+    assert_eq!(fences.len(), 1);
+    assert!(fences[0].active_job);
+    assert_eq!(fences[0].active_job_id, Some(JobId::new(42)));
+}
+
+#[test]
+fn link_down_fence_ignores_other_links() {
+    let mut runtime = Dhcp4Runtime::default();
+    let identity = identity("wired");
+    runtime.select(identity.clone());
+
+    let fences = runtime.fence_link(&BTreeSet::from([LinkId::new(8)]));
+
+    assert!(fences.is_empty());
+    assert_eq!(
+        runtime.sessions.get("lan").expect("session").state,
+        Dhcp4SessionState::Discovering
+    );
 }
 
 #[test]

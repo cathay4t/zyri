@@ -77,6 +77,14 @@ impl WifiManager {
         }
     }
 
+    /// Notifies the live shuli client that the host resumed from suspend.
+    pub(crate) fn notify_resume(&self) -> Result<(), Error> {
+        match self.service.as_ref() {
+            Some(service) => service.notify_resume(),
+            None => Ok(()),
+        }
+    }
+
     /// Enables or disables all Wi-Fi activity without changing desired state.
     pub(crate) fn control(
         &mut self,

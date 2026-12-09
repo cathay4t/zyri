@@ -58,6 +58,7 @@ use crate::{
     },
     observation::ObservationService,
     persistence::{LoadedConfiguration, PendingTransaction, PersistenceStore},
+    resume::ResumeMonitor,
     wifi::WifiManager,
 };
 
@@ -897,16 +898,21 @@ impl ConfigurationService {
         tokio::spawn(async move {
             let mut next_wifi_recovery =
                 Instant::now() + RECOVERY_AUDIT_INTERVAL;
+            let mut resume_monitor = ResumeMonitor::new();
             while !stop.load(Ordering::Acquire) {
                 let now = Instant::now();
                 let service_timeout = service.next_reconcile_timeout();
                 let service_deadline = now + service_timeout;
                 let wifi_deadline = next_wifi_recovery;
-                let timeout = service_timeout.min(
-                    wifi_deadline
-                        .saturating_duration_since(now)
-                        .max(MIN_RECONCILE_DELAY),
-                );
+                let resume_deadline =
+                    resume_monitor.next_poll_in().max(MIN_RECONCILE_DELAY);
+                let timeout = service_timeout
+                    .min(
+                        wifi_deadline
+                            .saturating_duration_since(now)
+                            .max(MIN_RECONCILE_DELAY),
+                    )
+                    .min(resume_deadline);
                 let first = match events.recv_until(timeout).await {
                     Ok(event) => Some(event),
                     Err(EventRecvError::Timeout) => None,
@@ -930,10 +936,29 @@ impl ConfigurationService {
                 if wifi_recovery {
                     next_wifi_recovery = now + RECOVERY_AUDIT_INTERVAL;
                 }
-                // Drain the transition queue so it cannot grow. The
-                // reconciler now acts on the observation batch immediately.
-                let (_, transition_overflow) =
+                let resumed = resume_monitor.poll();
+                if let Some(suspended) = resumed {
+                    log::info!(
+                        target: "zyrid",
+                        "system resumed after {} seconds of suspend",
+                        suspended.as_secs()
+                    );
+                    service.notify_system_resume();
+                }
+                // Preserve the carrier transitions for the protocol
+                // reconcilers. A short Wi-Fi reconnect can be entirely
+                // hidden by event coalescing, but the queued transition
+                // still tells DHCP/RA that the old session was fenced.
+                let (transitions, transition_overflow) =
                     service.observation.take_link_transitions();
+                let mut fence_links = transitions
+                    .iter()
+                    .filter(|transition| {
+                        matches!(transition.previous_carrier, Some(true))
+                            && transition.carrier != Some(true)
+                    })
+                    .map(|transition| transition.link)
+                    .collect::<BTreeSet<_>>();
                 let due_activation = service.take_due_activation_monitors(now);
                 if !due_activation.is_empty() {
                     let observation = Arc::clone(&service.observation);
@@ -954,17 +979,59 @@ impl ConfigurationService {
                     || !drained.is_empty()
                     || service_due
                     || wifi_recovery
+                    || resumed.is_some()
                     || transition_overflow
                     || !due_activation.is_empty();
                 if !should_reconcile {
                     continue;
                 }
-                let mut snapshot = service
-                    .observation
-                    .cached_for_reconcile()
-                    .map(|(snapshot, _)| snapshot);
+                let mut snapshot = if resumed.is_some() {
+                    match service
+                        .observation
+                        .fresh_async(Duration::from_secs(2))
+                        .await
+                    {
+                        Ok((snapshot, _)) => Some(snapshot),
+                        Err(error) => {
+                            log::warn!(
+                                target: "zyrid",
+                                "post-resume observation failed: {error}"
+                            );
+                            service
+                                .observation
+                                .cached_for_reconcile()
+                                .map(|(snapshot, _)| snapshot)
+                        }
+                    }
+                } else {
+                    service
+                        .observation
+                        .cached_for_reconcile()
+                        .map(|(snapshot, _)| snapshot)
+                };
                 let _coalesced_observation = events.take_dirty();
                 if let Some(snapshot) = snapshot.as_mut() {
+                    if transition_overflow {
+                        // The monitor lost events, so it cannot name the
+                        // links that flapped. Re-acquire DHCP on every
+                        // present link rather than keeping a lease whose
+                        // network path may have changed.
+                        for interface in &snapshot.interfaces {
+                            fence_links.insert(interface.link_id());
+                        }
+                    }
+                    if resumed.is_some() {
+                        // A suspended Wi-Fi link may re-associate to the
+                        // same SSID on a different network path. Force a
+                        // fresh DHCP exchange even when netlink did not
+                        // report an intermediate carrier transition.
+                        for interface in &snapshot.interfaces {
+                            if interface.iface_type() == InterfaceType::WifiPhy
+                            {
+                                fence_links.insert(interface.link_id());
+                            }
+                        }
+                    }
                     if let Err(error) =
                         service.reconcile_wifi(snapshot, wifi_recovery)
                     {
@@ -998,7 +1065,7 @@ impl ConfigurationService {
                         );
                     }
                     if let Err(error) =
-                        service.reconcile_dhcp(&manager, snapshot)
+                        service.reconcile_dhcp(&manager, snapshot, &fence_links)
                     {
                         log::warn!(
                             target: "zyrid",
@@ -1852,6 +1919,25 @@ impl ConfigurationService {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .reconcile(&desired, snapshot, recovery_audit)
+    }
+
+    /// Notifies resume-sensitive components that the host resumed.
+    ///
+    /// Wi-Fi is the only component with an internal retry backoff that
+    /// must be cancelled promptly after wake. DHCP and RA work is driven
+    /// by the observation of the link transitions in the reconciler.
+    pub(crate) fn notify_system_resume(&self) {
+        if let Err(error) = self
+            .wifi
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .notify_resume()
+        {
+            log::warn!(
+                target: "zyrid",
+                "failed to notify Wi-Fi about system resume: {error}"
+            );
+        }
     }
 
     pub(crate) fn overlay_wifi(&self, snapshot: &mut NetworkState) {
@@ -2843,6 +2929,7 @@ impl ConfigurationService {
         self: &Arc<Self>,
         manager: &Arc<JobManager>,
         snapshot: &NetworkState,
+        fence_links: &BTreeSet<LinkId>,
     ) -> Result<(), Error> {
         self.load_dhcp4_leases()?;
         let (_, desired) = self.show();
@@ -2874,7 +2961,86 @@ impl ConfigurationService {
                 return Ok(());
             }
 
+            for fence in runtime.fence_link(fence_links) {
+                if let Some(job_id) = fence.active_job_id {
+                    cancel_jobs.push(job_id);
+                }
+                if fence.active_job {
+                    continue;
+                }
+                let Some(lease) = fence.lease else {
+                    continue;
+                };
+                log::info!(
+                    target: "zyrid",
+                    "link {} went down; withdrawing DHCPv4 lease for \
+                     profile {:?}",
+                    fence.identity.link,
+                    fence.identity.profile
+                );
+                let link = snapshot
+                    .interface_by_id(fence.identity.link)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        link_placeholder_for(
+                            fence.identity.link,
+                            &fence.identity.network_key,
+                        )
+                    });
+                let token = runtime.begin_job(&fence.identity.profile);
+                actions.push(Dhcp4Action {
+                    token,
+                    request: Dhcp4JobRequest {
+                        identity: fence.identity,
+                        generation: fence.generation,
+                        kind: Dhcp4JobKind::Cleanup,
+                        link,
+                        previous: None,
+                        cleanup: Some(lease),
+                        restore: None,
+                    },
+                });
+            }
+
             for profile in &profiles {
+                if let Some(session) =
+                    runtime.sessions.get(profile.profile_id()).cloned()
+                    && session.state == Dhcp4SessionState::Releasing
+                    && runtime
+                        .active_for_profile(profile.profile_id())
+                        .is_none()
+                    && let Some(lease) = session
+                        .lease
+                        .clone()
+                        .or_else(|| session.obsolete_lease.clone())
+                {
+                    // A fenced session whose previous job was cancelled
+                    // reaches this path once the job has finished. The
+                    // lease must be withdrawn before a new acquisition.
+                    let link = snapshot
+                        .interface_by_id(session.identity.link)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            link_placeholder_for(
+                                session.identity.link,
+                                &session.identity.network_key,
+                            )
+                        });
+                    let token = runtime.begin_job(profile.profile_id());
+                    actions.push(Dhcp4Action {
+                        token,
+                        request: Dhcp4JobRequest {
+                            identity: session.identity,
+                            generation: session.generation,
+                            kind: Dhcp4JobKind::Cleanup,
+                            link,
+                            previous: None,
+                            cleanup: Some(lease),
+                            restore: None,
+                        },
+                    });
+                    continue;
+                }
                 let link = match resolve_profile(profile, snapshot) {
                     Ok(link) => link,
                     Err(error) => {

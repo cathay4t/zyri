@@ -27,7 +27,7 @@ libc = "0.2"
 log = "0.4"
 mozim = { version = "0.3.4", default-features = false }
 mudz = { version = "0.1.0", path = "../mudz/src/lib", default-features = false }
-nix = { version = "0.32", features = ["net", "poll", "socket", "uio", "user"] }
+nix = { version = "0.32", features = ["net", "poll", "socket", "time", "uio", "user"] }
 quote = "1.0"
 rmsd_yaml = "0.3"
 rtnetlink = { version = "1.0.0-rc1" }
