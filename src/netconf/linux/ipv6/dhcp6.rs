@@ -383,8 +383,20 @@ where
             return Ok(messages);
         }
         if now >= next_send {
-            context.socket.send(packet)?;
-            next_send = now + RETRANSMIT_INTERVAL;
+            match context.socket.send(packet) {
+                Ok(()) => next_send = now + RETRANSMIT_INTERVAL,
+                Err(error)
+                    if error.cause().and_then(zyri::ErrorCause::code)
+                        == Some("io.address_unavailable") =>
+                {
+                    // The first send can race the automatic IPv6
+                    // link-local address assignment after association.
+                    // Retry shortly instead of failing the whole exchange
+                    // and paying a daemon-level retry backoff.
+                    next_send = now + Duration::from_millis(100);
+                }
+                Err(error) => return Err(error),
+            }
         }
         let Some(payload) = context.socket.receive()? else {
             continue;

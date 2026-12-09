@@ -149,6 +149,108 @@ impl Drop for ApHandle {
     }
 }
 
+/// A hostapd access point used by tests that need a full IPv6 data path.
+///
+/// `shuli-ap` reliably delivers group-addressed DHCPv4 traffic, but the
+/// simulated station does not receive unicast IPv6 frames through it.
+/// DHCPv6 needs neighbour discovery and unicast Advertise/Reply frames, so
+/// those cases use hostapd like the nipart suite.
+pub struct Hostapd {
+    interface: String,
+    pid_path: PathBuf,
+    conf_path: PathBuf,
+}
+
+impl Hostapd {
+    /// Starts hostapd on `interface`.
+    #[must_use]
+    pub fn start(
+        interface: &str,
+        ssid: &str,
+        password: Option<&str>,
+        hidden: bool,
+    ) -> Self {
+        use std::fmt::Write as _;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let base = std::env::temp_dir()
+            .join(format!("zyri-hostapd-{}-{nonce}", std::process::id()));
+        let conf_path = base.with_extension("conf");
+        let pid_path = base.with_extension("pid");
+        let mut conf = String::new();
+        writeln!(conf, "interface={interface}").expect("write config");
+        writeln!(conf, "driver=nl80211").expect("write config");
+        writeln!(conf, "hw_mode=g").expect("write config");
+        writeln!(conf, "channel=1").expect("write config");
+        writeln!(conf, "ssid={ssid}").expect("write config");
+        if hidden {
+            writeln!(conf, "ignore_broadcast_ssid=1").expect("write config");
+        }
+        match password {
+            Some(password) => {
+                writeln!(conf, "wpa=2").expect("write config");
+                writeln!(conf, "wpa_key_mgmt=WPA-PSK").expect("write config");
+                writeln!(conf, "wpa_pairwise=CCMP").expect("write config");
+                writeln!(conf, "wpa_passphrase={password}")
+                    .expect("write config");
+            }
+            None => {
+                writeln!(conf, "wpa=0").expect("write config");
+                writeln!(conf, "auth_algs=1").expect("write config");
+            }
+        }
+        fs::write(&conf_path, conf).expect("write hostapd configuration");
+        let status = ProcessCommand::new("hostapd")
+            .args(["-B", "-d"])
+            .arg(&conf_path)
+            .arg("-P")
+            .arg(&pid_path)
+            .status()
+            .expect("run hostapd");
+        assert!(status.success(), "hostapd failed to start");
+        wait_for("hostapd to start", Duration::from_secs(10), || {
+            let pid = fs::read_to_string(&pid_path)
+                .ok()
+                .and_then(|pid| pid.trim().parse::<i32>().ok());
+            pid.is_some_and(|pid| {
+                nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None)
+                    .is_ok()
+            })
+        });
+        Self {
+            interface: interface.to_owned(),
+            pid_path,
+            conf_path,
+        }
+    }
+}
+
+impl Drop for Hostapd {
+    fn drop(&mut self) {
+        if let Some(pid) = fs::read_to_string(&self.pid_path)
+            .ok()
+            .and_then(|pid| pid.trim().parse::<i32>().ok())
+        {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(pid),
+                nix::sys::signal::Signal::SIGTERM,
+            );
+        }
+        let _ = fs::remove_file(&self.conf_path);
+        let _ = fs::remove_file(&self.pid_path);
+    }
+}
+
+impl Hostapd {
+    /// Returns the AP interface name.
+    #[must_use]
+    pub fn interface(&self) -> &str {
+        &self.interface
+    }
+}
+
 /// Builds one AP radio configuration for a simulated interface.
 #[must_use]
 pub fn ap_radio(
@@ -367,12 +469,42 @@ pub fn interface_addresses(interface: &str) -> BTreeSet<String> {
 }
 
 /// Adds one IPv4 or IPv6 address to `interface`.
-pub fn add_ipv4_address(interface: &str, address: &str) {
+pub fn add_address(interface: &str, address: &str) {
     let status = ProcessCommand::new("ip")
         .args(["address", "add", address, "dev", interface])
         .status()
         .expect("run ip address add");
     assert!(status.success(), "failed to add {address} to {interface}");
+}
+
+/// Adds one IPv4 address to `interface`.
+pub fn add_ipv4_address(interface: &str, address: &str) {
+    add_address(interface, address);
+}
+
+/// Returns the IPv6 addresses currently assigned to `interface` in CIDR
+/// form.
+#[must_use]
+pub fn interface_ipv6_addresses(interface: &str) -> BTreeSet<String> {
+    let output = ProcessCommand::new("ip")
+        .args(["-6", "-o", "addr", "show", "dev", interface])
+        .output()
+        .expect("run ip -6 addr");
+    if !output.status.success() {
+        return BTreeSet::new();
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            while let Some(part) = parts.next() {
+                if part == "inet6" {
+                    return parts.next().map(str::to_owned);
+                }
+            }
+            None
+        })
+        .collect()
 }
 
 /// Removes one IPv4 address from `interface`, ignoring absence.

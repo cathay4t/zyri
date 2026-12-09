@@ -18,8 +18,8 @@ use zyri_integ_tests::support::{
     Root, TestDirectory, root, test_directory, wait_for_socket,
 };
 use zyri_ipc::{
-    Client, Command, Dhcp4SessionState, JobDetails, JobState, ReplyPayload,
-    WifiAuthType, WifiScanResult,
+    Client, Command, Dhcp4SessionState, Dhcp6SessionState, JobDetails,
+    JobState, ReplyPayload, WifiAuthType, WifiScanResult,
 };
 use zyrid::{Daemon, DaemonConfig};
 
@@ -27,10 +27,10 @@ use zyrid::{Daemon, DaemonConfig};
 mod common;
 
 use common::{
-    ApHandle, Hwsim, TestNamespace, add_ipv4_address, ap_radio, connected_ssid,
-    hidden_wpa2_bss, interface_addresses, move_phy_to_main_netns,
-    move_phy_to_netns, open_bss, rename_interface, wait_for,
-    wait_for_interface, wpa2_bss,
+    ApHandle, Hostapd, Hwsim, TestNamespace, add_address, add_ipv4_address,
+    ap_radio, connected_ssid, hidden_wpa2_bss, interface_addresses,
+    interface_ipv6_addresses, move_phy_to_main_netns, move_phy_to_netns,
+    open_bss, rename_interface, wait_for, wait_for_interface, wpa2_bss,
 };
 
 const SSID: &str = "Zyri-WPA2";
@@ -54,6 +54,7 @@ const ROLLBACK_SSID: &str = "Zyri-Rollback";
 const REJECTED_SSID: &str = "Zyri-Rejected";
 const UP_DHCP_SSID: &str = "Zyri-Up-DHCP";
 const UP_DHCP_PREFIX: &str = "203.0.113.";
+const DHCPV6_PREFIX: &str = "2001:db8:5::";
 
 const MAC_RESTART_SSID: &str = "Zyri-MAC-Restart";
 
@@ -1081,6 +1082,55 @@ fn live_wifi_cfg_profile_switch_purges_previous_dhcp(
 }
 
 #[rstest]
+fn live_wifi_phy_dhcpv6(root: Root, test_directory: TestDirectory) {
+    root.run("live_wifi_phy_dhcpv6", || {
+        let hwsim = Hwsim::start(2);
+        let client = hwsim.client().name.clone();
+        let ap = hwsim.ap(0).name.clone();
+        let hostapd = Hostapd::start(&ap, SSID, Some(PSK), false);
+        add_address(&ap, &format!("{DHCPV6_PREFIX}1/64"));
+        wait_for_scan_ready(&client, SSID);
+        let mut dnsmasq = Dnsmasq::start(&[
+            ("--interface", &ap),
+            ("--enable-ra", ""),
+            (
+                "--dhcp-range",
+                "2001:db8:5::2,2001:db8:5::fff,ra-names,slaac,64,2m",
+            ),
+            ("--no-ping", ""),
+        ]);
+
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let mut daemon =
+            DaemonHandle::start(&socket, &state_directory, &resolver);
+        wait_for_socket(&socket);
+        let session = Session::new(&socket);
+
+        session.apply(&wifi_phy_dhcpv6_configuration(&client, SSID, PSK));
+        wait_for_wifi(&session, SSID);
+        wait_for_dhcp6_bound(&session, &client);
+        wait_for(
+            "the DHCPv6 address to be assigned to the Wi-Fi PHY",
+            common::WAIT,
+            || {
+                interface_ipv6_addresses(&client)
+                    .iter()
+                    .any(|address| address.starts_with(DHCPV6_PREFIX))
+            },
+        );
+
+        session.apply(EMPTY_CONFIGURATION);
+        daemon.stop();
+        dnsmasq.stop();
+        drop(hostapd);
+        drop(hwsim);
+    });
+}
+
+#[rstest]
 fn live_daemon_connects_when_ap_starts_later(
     root: Root,
     test_directory: TestDirectory,
@@ -1650,6 +1700,42 @@ interfaces:
     wifi:
       ssid: {ssid}
       password: {password}
+"#
+    )
+}
+
+fn wait_for_dhcp6_bound(session: &Session, profile: &str) {
+    wait_for(
+        &format!("DHCPv6 profile {profile} to commit its lease"),
+        common::WAIT,
+        || {
+            session.status().ipv6.dhcp6_sessions.iter().any(|session| {
+                session.profile == profile
+                    && session.state == Dhcp6SessionState::Bound
+                    && session.lease.is_some()
+            })
+        },
+    );
+}
+
+fn wifi_phy_dhcpv6_configuration(
+    interface: &str,
+    ssid: &str,
+    password: &str,
+) -> String {
+    format!(
+        r#"---
+version: 1
+interfaces:
+  - name: {interface}
+    type: wifi-phy
+    state: up
+    wifi:
+      ssid: {ssid}
+      password: {password}
+    ipv6:
+      enabled: true
+      dhcp: true
 "#
     )
 }
