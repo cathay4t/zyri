@@ -53,6 +53,7 @@ const IGNORE_CONNECTED_SSID: &str = "Zyri-Ignore-Connected";
 const HOTPLUG_SSID: &str = "Zyri-Hotplug-Connected";
 const HIDDEN_SSID: &str = "Zyri-Hidden";
 const HIDDEN_PSK: &str = "hidden password";
+const OPEN_SSID: &str = "Zyri-Open";
 const ROLLBACK_SSID: &str = "Zyri-Rollback";
 const REJECTED_SSID: &str = "Zyri-Rejected";
 const UP_DHCP_SSID: &str = "Zyri-Up-DHCP";
@@ -573,6 +574,37 @@ fn live_hidden_wifi_connects_when_ap_starts_later(
         wait_for_wifi(&session, HIDDEN_SSID);
         wait_for_address(&client, STATIC_ADDRESS);
         session.wait_for_no_running_jobs();
+
+        session.apply(EMPTY_CONFIGURATION);
+        daemon.stop();
+        drop(ap_handle);
+        drop(hwsim);
+    });
+}
+
+#[rstest]
+fn live_open_wifi_phy_static_ipv4(root: Root, test_directory: TestDirectory) {
+    root.run("live_open_wifi_phy_static_ipv4", || {
+        let hwsim = Hwsim::start(2);
+        let client = hwsim.client().name.clone();
+        let ap_handle = ApHandle::start(ApConfig {
+            control_socket: None,
+            radios: vec![ap_radio(hwsim.ap(0), 1, vec![open_bss(OPEN_SSID)])],
+        });
+        wait_for_scan_ready(&client, OPEN_SSID);
+
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let mut daemon =
+            DaemonHandle::start(&socket, &state_directory, &resolver);
+        wait_for_socket(&socket);
+        let session = Session::new(&socket);
+
+        session.apply(&wifi_phy_open_static_configuration(&client));
+        wait_for_wifi(&session, OPEN_SSID);
+        wait_for_address(&client, STATIC_ADDRESS);
 
         session.apply(EMPTY_CONFIGURATION);
         daemon.stop();
@@ -1997,6 +2029,26 @@ interfaces:
     ipv6:
       enabled: true
       dhcp: true
+"#
+    )
+}
+
+fn wifi_phy_open_static_configuration(interface: &str) -> String {
+    format!(
+        r#"---
+version: 1
+interfaces:
+  - name: {interface}
+    type: wifi-phy
+    state: up
+    wifi:
+      ssid: {OPEN_SSID}
+    ipv4:
+      enabled: true
+      dhcp: false
+      address:
+        - ip: 192.0.2.99
+          prefix-length: 24
 "#
     )
 }
