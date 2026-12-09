@@ -50,6 +50,8 @@ const LONG_SSID: &str = "Zyri-Connect-Long-SSID-123456";
 const UNBOUND_SSID: &str = "Zyri-Unbound";
 const IGNORE_CONNECTED_SSID: &str = "Zyri-Ignore-Connected";
 const HOTPLUG_SSID: &str = "Zyri-Hotplug-Connected";
+const HIDDEN_SSID: &str = "Zyri-Hidden";
+const HIDDEN_PSK: &str = "hidden password";
 const ROLLBACK_SSID: &str = "Zyri-Rollback";
 const REJECTED_SSID: &str = "Zyri-Rejected";
 const UP_DHCP_SSID: &str = "Zyri-Up-DHCP";
@@ -425,6 +427,48 @@ interfaces:
             drop(hwsim);
         },
     );
+}
+
+#[rstest]
+fn live_hidden_wifi_phy_dhcpv4(root: Root, test_directory: TestDirectory) {
+    root.run("live_hidden_wifi_phy_dhcpv4", || {
+        let hwsim = Hwsim::start(2);
+        let client = hwsim.client().name.clone();
+        let ap = hwsim.ap(0).name.clone();
+        let ap_handle = ApHandle::start(ApConfig {
+            control_socket: None,
+            radios: vec![ap_radio(
+                hwsim.ap(0),
+                1,
+                vec![hidden_wpa2_bss(HIDDEN_SSID, HIDDEN_PSK)],
+            )],
+        });
+        add_ipv4_address(&ap, "192.0.2.1/24");
+        let mut dnsmasq = Dnsmasq::start(&[
+            ("--interface", &ap),
+            ("--dhcp-range", "192.0.2.100,192.0.2.110,255.255.255.0,1h"),
+        ]);
+
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let mut daemon =
+            DaemonHandle::start(&socket, &state_directory, &resolver);
+        wait_for_socket(&socket);
+        let session = Session::new(&socket);
+
+        session.apply(&wifi_phy_hidden_dhcp_configuration(&client));
+        wait_for_wifi(&session, HIDDEN_SSID);
+        wait_for_address_prefix(&client, DHCP_A_PREFIX);
+        wait_for_dhcp_bound(&session, &client);
+
+        session.apply(EMPTY_CONFIGURATION);
+        daemon.stop();
+        dnsmasq.stop();
+        drop(ap_handle);
+        drop(hwsim);
+    });
 }
 
 #[rstest]
@@ -1841,6 +1885,25 @@ interfaces:
       ssid: {ssid}
 {password_line}      base-iface: {interface}
     ipv6:
+      enabled: true
+      dhcp: true
+"#
+    )
+}
+
+fn wifi_phy_hidden_dhcp_configuration(interface: &str) -> String {
+    format!(
+        r#"---
+version: 1
+interfaces:
+  - name: {interface}
+    type: wifi-phy
+    state: up
+    wifi:
+      ssid: {HIDDEN_SSID}
+      password: {HIDDEN_PSK}
+      hidden: true
+    ipv4:
       enabled: true
       dhcp: true
 "#
