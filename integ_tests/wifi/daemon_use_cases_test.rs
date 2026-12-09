@@ -15,7 +15,7 @@ use rstest::rstest;
 use shuli_ap::ApConfig;
 use zyri::{ErrorCode, WifiLinkState};
 use zyri_integ_tests::support::{
-    Root, TestDirectory, root, test_directory, wait_for_socket,
+    Binary, Root, TestDirectory, root, test_directory, wait_for_socket,
 };
 use zyri_ipc::{
     Client, Command, Dhcp4SessionState, Dhcp6SessionState, JobDetails,
@@ -764,6 +764,60 @@ fn live_wifi_connect_hidden_ssid(root: Root, test_directory: TestDirectory) {
             session.show_config().contains(HIDDEN_SSID),
             "the connected hidden profile was not persisted"
         );
+
+        session.apply(EMPTY_CONFIGURATION);
+        daemon.stop();
+        drop(ap_handle);
+        drop(hwsim);
+    });
+}
+
+#[rstest]
+fn live_wifi_cli_dumps_cached_scan_results(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run("live_wifi_cli_dumps_cached_scan_results", || {
+        let hwsim = Hwsim::start(2);
+        let client = hwsim.client().name.clone();
+        let ap_handle = ApHandle::start(ApConfig {
+            control_socket: None,
+            radios: vec![ap_radio(hwsim.ap(0), 1, vec![wpa2_bss(SSID, PSK)])],
+        });
+        wait_for_scan_ready(&client, SSID);
+
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let mut daemon =
+            DaemonHandle::start(&socket, &state_directory, &resolver);
+        wait_for_socket(&socket);
+        let session = Session::new(&socket);
+
+        session.apply(&static_ipv4_configuration(&client));
+        wait_for_wifi(&session, SSID);
+
+        // `zyri wifi` without a subcommand dumps the kernel scan cache in
+        // the same table format as `zyri wifi scan`.
+        let output = ProcessCommand::new(Binary::Zyri.path())
+            .arg("--socket")
+            .arg(&socket)
+            .arg("wifi")
+            .output()
+            .expect("run zyri wifi");
+        assert!(
+            output.status.success(),
+            "zyri wifi failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for expected in ["IN-USE", "SSID", "SECURITY", SSID] {
+            assert!(
+                stdout.contains(expected),
+                "zyri wifi output is missing {expected:?}: {stdout}"
+            );
+        }
 
         session.apply(EMPTY_CONFIGURATION);
         daemon.stop();
