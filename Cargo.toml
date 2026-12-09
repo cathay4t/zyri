@@ -51,12 +51,6 @@ zyri-netconf = { version = "0.1.0", path = "src/netconf" }
 [patch."https://github.com/rust-netlink/netlink-packet-wireguard"]
 netlink-packet-wireguard = { path = "../netlink/netlink-packet-wireguard" }
 
-[patch."https://github.com/rust-netlink/nl-macsec.git"]
-nl-macsec = { path = "../netlink/nl-macsec" }
-
-[patch."https://github.com/rust-netlink/netlink-packet-macsec"]
-netlink-packet-macsec = { path = "../netlink/netlink-packet-macsec" }
-
 [patch.crates-io.wl-nl80211]
 git = "https://github.com/rust-netlink/wl-nl80211.git"
 
