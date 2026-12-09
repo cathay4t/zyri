@@ -1084,6 +1084,82 @@ fn live_priority_selection_switches_ssid(
 }
 
 #[rstest]
+fn live_up_and_down_wifi_cfg_profile(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run("live_up_and_down_wifi_cfg_profile", || {
+        let hwsim = Hwsim::start(3);
+        let client = hwsim.client().name.clone();
+        let ap = ApHandle::start(ApConfig {
+            control_socket: None,
+            radios: vec![
+                ap_radio(hwsim.ap(0), 1, vec![wpa2_bss(PRIORITY_SSID, PSK)]),
+                ap_radio(hwsim.ap(1), 6, vec![open_bss(FALLBACK_SSID)]),
+            ],
+        });
+        wait_for_scan_ready(&client, PRIORITY_SSID);
+        wait_for_scan_ready(&client, FALLBACK_SSID);
+
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let mut daemon =
+            DaemonHandle::start(&socket, &state_directory, &resolver);
+        wait_for_socket(&socket);
+        let session = Session::new(&socket);
+
+        session.apply(&wifi_cfg_networks(
+            &client,
+            &[
+                (PRIORITY_SSID, Some(PSK), false),
+                (FALLBACK_SSID, None, false),
+            ],
+        ));
+        let mut connected = None;
+        wait_for(
+            "either saved Wi-Fi profile to associate",
+            common::WAIT,
+            || {
+                connected = connected_ssid(&client);
+                connected.as_deref().is_some_and(|ssid| {
+                    ssid == PRIORITY_SSID || ssid == FALLBACK_SSID
+                })
+            },
+        );
+        let connected = connected.expect("connected SSID");
+
+        let job = session
+            .down(&connected, 60_000)
+            .expect("start Wi-Fi profile deactivation");
+        let job = session.wait_job_terminal(job.id, Duration::from_secs(120));
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        assert_ne!(
+            connected_ssid(&client).as_deref(),
+            Some(connected.as_str()),
+            "`down` returned before leaving {connected}"
+        );
+
+        let job = session
+            .up(&connected, 60_000)
+            .expect("start Wi-Fi profile activation");
+        let job = session.wait_job_terminal(job.id, Duration::from_secs(120));
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        assert_eq!(
+            connected_ssid(&client).as_deref(),
+            Some(connected.as_str()),
+            "`up` returned before associating with {connected}"
+        );
+
+        session.apply(EMPTY_CONFIGURATION);
+        daemon.stop();
+        drop(ap);
+        drop(hwsim);
+    });
+}
+
+#[rstest]
 fn live_bssid_pin_connects_to_selected_ap(
     root: Root,
     test_directory: TestDirectory,
@@ -1582,6 +1658,23 @@ impl Session {
         )? {
             ReplyPayload::Job { job } => Ok(job),
             reply => panic!("up returned {reply:?}"),
+        }
+    }
+
+    fn down(
+        &self,
+        name: &str,
+        job_deadline_ms: u64,
+    ) -> Result<JobDetails, zyri::Error> {
+        match self.execute(
+            Command::Down {
+                name: name.to_owned(),
+                job_deadline_ms,
+            },
+            30_000,
+        )? {
+            ReplyPayload::Job { job } => Ok(job),
+            reply => panic!("down returned {reply:?}"),
         }
     }
 
