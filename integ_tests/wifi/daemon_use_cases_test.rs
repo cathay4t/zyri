@@ -530,6 +530,58 @@ fn live_wifi_scan_hides_hidden_ssid(root: Root, test_directory: TestDirectory) {
 }
 
 #[rstest]
+fn live_hidden_wifi_connects_when_ap_starts_later(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run("live_hidden_wifi_connects_when_ap_starts_later", || {
+        let hwsim = Hwsim::start(2);
+        let client = hwsim.client().name.clone();
+
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let mut daemon =
+            DaemonHandle::start(&socket, &state_directory, &resolver);
+        wait_for_socket(&socket);
+        let session = Session::new(&socket);
+
+        // Apply while no AP exists: the profile is saved and the Wi-Fi
+        // worker keeps probing the hidden SSID in the background.
+        session.apply(&wifi_phy_hidden_static_configuration(&client));
+        wait_for("the Wi-Fi worker to start scanning", common::WAIT, || {
+            session.status().wifi.links.iter().any(|link| {
+                link.observed.is_none()
+                    && matches!(
+                        link.state,
+                        WifiLinkState::Scanning
+                            | WifiLinkState::Reconnecting
+                            | WifiLinkState::Associating
+                    )
+            })
+        });
+
+        let ap_handle = ApHandle::start(ApConfig {
+            control_socket: None,
+            radios: vec![ap_radio(
+                hwsim.ap(0),
+                1,
+                vec![hidden_wpa2_bss(HIDDEN_SSID, HIDDEN_PSK)],
+            )],
+        });
+        wait_for_wifi(&session, HIDDEN_SSID);
+        wait_for_address(&client, STATIC_ADDRESS);
+        session.wait_for_no_running_jobs();
+
+        session.apply(EMPTY_CONFIGURATION);
+        daemon.stop();
+        drop(ap_handle);
+        drop(hwsim);
+    });
+}
+
+#[rstest]
 fn live_wifi_connect_supports_a_long_ssid(
     root: Root,
     test_directory: TestDirectory,
@@ -1945,6 +1997,28 @@ interfaces:
     ipv6:
       enabled: true
       dhcp: true
+"#
+    )
+}
+
+fn wifi_phy_hidden_static_configuration(interface: &str) -> String {
+    format!(
+        r#"---
+version: 1
+interfaces:
+  - name: {interface}
+    type: wifi-phy
+    state: up
+    wifi:
+      ssid: {HIDDEN_SSID}
+      password: {HIDDEN_PSK}
+      hidden: true
+    ipv4:
+      enabled: true
+      dhcp: false
+      address:
+        - ip: 192.0.2.99
+          prefix-length: 24
 "#
     )
 }
