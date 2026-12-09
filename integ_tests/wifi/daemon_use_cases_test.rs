@@ -1685,6 +1685,82 @@ fn live_wifi_cfg_dhcpv6_already_connected(
 }
 
 #[rstest]
+fn live_unrelated_up_does_not_restart_wifi_dhcp(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run("live_unrelated_up_does_not_restart_wifi_dhcp", || {
+        let hwsim = Hwsim::start(2);
+        let client = hwsim.client().name.clone();
+        let ap = hwsim.ap(0).name.clone();
+        let ap_handle = ApHandle::start(ApConfig {
+            control_socket: None,
+            radios: vec![ap_radio(
+                hwsim.ap(0),
+                1,
+                vec![wpa2_bss(SSID, PSK)],
+            )],
+        });
+        add_ipv4_address(&ap, "192.0.2.1/24");
+        wait_for_scan_ready(&client, SSID);
+        let mut dnsmasq = Dnsmasq::start(&[
+            ("--interface", &ap),
+            ("--dhcp-range", "192.0.2.100,192.0.2.110,255.255.255.0,1h"),
+        ]);
+
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let mut daemon =
+            DaemonHandle::start(&socket, &state_directory, &resolver);
+        wait_for_socket(&socket);
+        let session = Session::new(&socket);
+
+        session.apply(&format!(
+            r#"---
+version: 1
+interfaces:
+  - name: {DUMMY}
+    type: dummy
+    state: up
+  - name: {client}
+    type: wifi-phy
+    state: up
+    wifi:
+      ssid: {SSID}
+      password: {PSK}
+    ipv4:
+      enabled: true
+      dhcp: true
+"#
+        ));
+        wait_for_wifi(&session, SSID);
+        let address = wait_for_address_prefix(&client, DHCP_A_PREFIX);
+        wait_for_dhcp_bound(&session, &client);
+
+        // With no DHCP server available, a spurious DHCP restart caused by
+        // the observation after an unrelated `up` purges the lease.
+        dnsmasq.stop();
+        let job = session
+            .up(DUMMY, 60_000)
+            .expect("start unrelated profile activation");
+        let job = session.wait_job_terminal(job.id, Duration::from_secs(120));
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        thread::sleep(Duration::from_secs(3));
+        assert!(
+            interface_addresses(&client).contains(&address),
+            "unrelated `up` restarted the Wi-Fi DHCP client and purged              {address}"
+        );
+
+        session.apply(EMPTY_CONFIGURATION);
+        daemon.stop();
+        drop(ap_handle);
+        drop(hwsim);
+    });
+}
+
+#[rstest]
 fn live_daemon_connects_when_ap_starts_later(
     root: Root,
     test_directory: TestDirectory,
