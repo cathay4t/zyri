@@ -1131,6 +1131,55 @@ fn live_wifi_phy_dhcpv6(root: Root, test_directory: TestDirectory) {
 }
 
 #[rstest]
+fn live_wifi_cfg_dhcpv6(root: Root, test_directory: TestDirectory) {
+    root.run("live_wifi_cfg_dhcpv6", || {
+        let hwsim = Hwsim::start(2);
+        let client = hwsim.client().name.clone();
+        let ap = hwsim.ap(0).name.clone();
+        let hostapd = Hostapd::start(&ap, SSID, Some(PSK), false);
+        add_address(&ap, &format!("{DHCPV6_PREFIX}1/64"));
+        wait_for_scan_ready(&client, SSID);
+        let mut dnsmasq = Dnsmasq::start(&[
+            ("--interface", &ap),
+            ("--enable-ra", ""),
+            (
+                "--dhcp-range",
+                "2001:db8:5::2,2001:db8:5::fff,ra-names,slaac,64,2m",
+            ),
+            ("--no-ping", ""),
+        ]);
+
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let mut daemon =
+            DaemonHandle::start(&socket, &state_directory, &resolver);
+        wait_for_socket(&socket);
+        let session = Session::new(&socket);
+
+        session.apply(&wifi_cfg_dhcpv6_configuration(&client, SSID, Some(PSK)));
+        wait_for_wifi(&session, SSID);
+        wait_for_dhcp6_bound(&session, &client);
+        wait_for(
+            "the DHCPv6 address to be assigned to the wifi-cfg",
+            common::WAIT,
+            || {
+                interface_ipv6_addresses(&client)
+                    .iter()
+                    .any(|address| address.starts_with(DHCPV6_PREFIX))
+            },
+        );
+
+        session.apply(EMPTY_CONFIGURATION);
+        daemon.stop();
+        dnsmasq.stop();
+        drop(hostapd);
+        drop(hwsim);
+    });
+}
+
+#[rstest]
 fn live_daemon_connects_when_ap_starts_later(
     root: Root,
     test_directory: TestDirectory,
@@ -1716,6 +1765,31 @@ fn wait_for_dhcp6_bound(session: &Session, profile: &str) {
             })
         },
     );
+}
+
+fn wifi_cfg_dhcpv6_configuration(
+    interface: &str,
+    ssid: &str,
+    password: Option<&str>,
+) -> String {
+    let password_line = password
+        .map(|password| format!("      password: {password}\n"))
+        .unwrap_or_default();
+    format!(
+        r#"---
+version: 1
+interfaces:
+  - name: {ssid}
+    type: wifi-cfg
+    state: up
+    wifi:
+      ssid: {ssid}
+{password_line}      base-iface: {interface}
+    ipv6:
+      enabled: true
+      dhcp: true
+"#
+    )
 }
 
 fn wifi_phy_dhcpv6_configuration(
