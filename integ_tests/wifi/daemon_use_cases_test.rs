@@ -1180,6 +1180,61 @@ fn live_wifi_cfg_dhcpv6(root: Root, test_directory: TestDirectory) {
 }
 
 #[rstest]
+fn live_wifi_cfg_dhcpv6_already_connected(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run("live_wifi_cfg_dhcpv6_already_connected", || {
+        let hwsim = Hwsim::start(2);
+        let client = hwsim.client().name.clone();
+        let ap = hwsim.ap(0).name.clone();
+        let hostapd = Hostapd::start(&ap, SSID, Some(PSK), false);
+        add_address(&ap, &format!("{DHCPV6_PREFIX}1/64"));
+        wait_for_scan_ready(&client, SSID);
+        let mut dnsmasq = Dnsmasq::start(&[
+            ("--interface", &ap),
+            ("--enable-ra", ""),
+            (
+                "--dhcp-range",
+                "2001:db8:5::2,2001:db8:5::fff,ra-names,slaac,64,2m",
+            ),
+            ("--no-ping", ""),
+        ]);
+
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let mut daemon =
+            DaemonHandle::start(&socket, &state_directory, &resolver);
+        wait_for_socket(&socket);
+        let session = Session::new(&socket);
+
+        session.apply(&wifi_cfg_state(&client, SSID, Some(PSK), "up"));
+        wait_for_wifi(&session, SSID);
+        assert_eq!(connected_ssid(&client).as_deref(), Some(SSID));
+
+        session.apply(&wifi_cfg_dhcpv6_configuration(&client, SSID, Some(PSK)));
+        wait_for_dhcp6_bound(&session, &client);
+        wait_for(
+            "the DHCPv6 address to be assigned after enabling it",
+            common::WAIT,
+            || {
+                interface_ipv6_addresses(&client)
+                    .iter()
+                    .any(|address| address.starts_with(DHCPV6_PREFIX))
+            },
+        );
+
+        session.apply(EMPTY_CONFIGURATION);
+        daemon.stop();
+        dnsmasq.stop();
+        drop(hostapd);
+        drop(hwsim);
+    });
+}
+
+#[rstest]
 fn live_daemon_connects_when_ap_starts_later(
     root: Root,
     test_directory: TestDirectory,
