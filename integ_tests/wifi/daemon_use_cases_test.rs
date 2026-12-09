@@ -848,6 +848,75 @@ fn live_dhcpv4_ssid_switch_purges_previous_lease(
 }
 
 #[rstest]
+fn live_wifi_cfg_profile_switch_purges_previous_dhcp(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run("live_wifi_cfg_profile_switch_purges_previous_dhcp", || {
+        let hwsim = Hwsim::start(3);
+        let client = hwsim.client().name.clone();
+        let ap_a = hwsim.ap(0).name.clone();
+        let ap_b = hwsim.ap(1).name.clone();
+        let ap = ApHandle::start(ApConfig {
+            control_socket: None,
+            radios: vec![
+                ap_radio(hwsim.ap(0), 1, vec![wpa2_bss(DHCP_A_SSID, PSK)]),
+                ap_radio(hwsim.ap(1), 6, vec![open_bss(DHCP_B_SSID)]),
+            ],
+        });
+        wait_for_scan_ready(&client, DHCP_A_SSID);
+        wait_for_scan_ready(&client, DHCP_B_SSID);
+        add_ipv4_address(&ap_a, "192.0.2.1/24");
+        add_ipv4_address(&ap_b, "198.51.100.1/24");
+        let mut dnsmasq = Dnsmasq::start(&[
+            ("--interface", &ap_a),
+            ("--interface", &ap_b),
+            ("--dhcp-range", "192.0.2.100,192.0.2.110,255.255.255.0,1h"),
+            (
+                "--dhcp-range",
+                "198.51.100.100,198.51.100.110,255.255.255.0,1h",
+            ),
+        ]);
+
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let mut daemon =
+            DaemonHandle::start(&socket, &state_directory, &resolver);
+        wait_for_socket(&socket);
+        let session = Session::new(&socket);
+
+        session.apply(&wifi_cfg_dhcp_configuration(&client, DHCP_B_SSID, ""));
+        wait_for_wifi(&session, DHCP_B_SSID);
+        wait_for_address_prefix(&client, DHCP_B_PREFIX);
+        wait_for_dhcp_bound(&session, &client);
+
+        // Switching the userspace profile to another SSID must purge the
+        // previous network's DHCP address within the apply.
+        session.apply(&wifi_cfg_dhcp_configuration(&client, DHCP_A_SSID, PSK));
+        wait_for_wifi(&session, DHCP_A_SSID);
+        wait_for(
+            "the previous DHCP address to be purged",
+            common::WAIT,
+            || {
+                !interface_addresses(&client)
+                    .iter()
+                    .any(|address| address.starts_with(DHCP_B_PREFIX))
+            },
+        );
+        wait_for_address_prefix(&client, DHCP_A_PREFIX);
+        wait_for_dhcp_bound(&session, &client);
+
+        session.apply(EMPTY_CONFIGURATION);
+        daemon.stop();
+        dnsmasq.stop();
+        drop(ap);
+        drop(hwsim);
+    });
+}
+
+#[rstest]
 fn live_daemon_connects_when_ap_starts_later(
     root: Root,
     test_directory: TestDirectory,
@@ -1167,6 +1236,33 @@ interfaces:
   - name: {ssid}
     type: wifi-cfg
     state: {state}
+    wifi:
+      ssid: {ssid}
+{password_line}      base-iface: {interface}
+"#
+    )
+}
+
+fn wifi_cfg_dhcp_configuration(
+    interface: &str,
+    ssid: &str,
+    password: &str,
+) -> String {
+    let password_line = if password.is_empty() {
+        String::new()
+    } else {
+        format!("      password: {password}\n")
+    };
+    format!(
+        r#"---
+version: 1
+interfaces:
+  - name: {ssid}
+    type: wifi-cfg
+    state: up
+    ipv4:
+      enabled: true
+      dhcp: true
     wifi:
       ssid: {ssid}
 {password_line}      base-iface: {interface}

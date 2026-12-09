@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use zyri::{
     Error, ErrorCode, ErrorContext, Interface, InterfaceIdentifier,
@@ -14,6 +14,7 @@ use zyri_netconf::wifi::{WifiInterfaceConfig, WifiLinkFacts, WifiService};
 pub(crate) struct WifiManager {
     service: Option<WifiService>,
     configs: Vec<WifiInterfaceConfig>,
+    preferred_networks: BTreeSet<(String, String)>,
     enabled: bool,
 }
 
@@ -28,6 +29,7 @@ impl WifiManager {
         Self {
             service: None,
             configs: Vec::new(),
+            preferred_networks: BTreeSet::new(),
             enabled: true,
         }
     }
@@ -43,7 +45,18 @@ impl WifiManager {
             self.shutdown();
             return Ok(());
         }
-        let configs = configs_from_network_state(desired, snapshot);
+        let mut configs = configs_from_network_state(desired, snapshot);
+        let previous_preferred = self.preferred_networks.clone();
+        update_preferred_networks(
+            &self.configs,
+            &mut configs,
+            &mut self.preferred_networks,
+        );
+        let reconnect_interfaces = self
+            .preferred_networks
+            .difference(&previous_preferred)
+            .map(|(interface, _)| interface.clone())
+            .collect::<BTreeSet<_>>();
         if configs.is_empty() || configs.iter().all(|config| !config.active()) {
             if let Some(mut service) = self.service.take() {
                 service.shutdown();
@@ -60,6 +73,13 @@ impl WifiManager {
                 return Ok(());
             }
             service.configure(configs.clone())?;
+            // shuli keeps a live association when its SSID is still in the
+            // new network list. A profile that was just added must win over
+            // that saved network, so restart the client and let the new
+            // preference decide the first association.
+            for interface in reconnect_interfaces {
+                service.retry(&interface)?;
+            }
             self.configs = configs;
             return Ok(());
         }
@@ -245,6 +265,53 @@ impl WifiManager {
             service.shutdown();
         }
         self.configs.clear();
+    }
+}
+
+fn network_keys(configs: &[WifiInterfaceConfig]) -> BTreeSet<(String, String)> {
+    configs
+        .iter()
+        .flat_map(|config| {
+            config.networks.iter().map(move |network| {
+                (config.interface.clone(), network.ssid.clone())
+            })
+        })
+        .collect()
+}
+
+/// Marks the networks a new apply introduced as preferred for shuli.
+///
+/// The durable state keeps saved profiles, so a partial apply that adds a
+/// `wifi-cfg` profile leaves the previous ones in the PHY policy. The
+/// network list order alone cannot tell shuli to switch to the newly
+/// requested profile: boost profiles that were not part of the previous
+/// policy.
+fn update_preferred_networks(
+    previous: &[WifiInterfaceConfig],
+    configs: &mut [WifiInterfaceConfig],
+    preferred: &mut BTreeSet<(String, String)>,
+) {
+    let previous = network_keys(previous);
+    let current = network_keys(configs);
+    if previous != current {
+        *preferred = current.difference(&previous).cloned().collect();
+    }
+    for config in configs.iter_mut() {
+        let mut next = config
+            .networks
+            .iter()
+            .map(|network| network.priority)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        for network in &mut config.networks {
+            if preferred
+                .contains(&(config.interface.clone(), network.ssid.clone()))
+            {
+                network.priority = next;
+                next = next.saturating_add(1);
+            }
+        }
     }
 }
 

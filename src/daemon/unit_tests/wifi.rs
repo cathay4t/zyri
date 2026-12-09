@@ -240,3 +240,84 @@ fn recovery_retries_missing_interfaces_but_not_auth_failures() {
     );
     assert!(!super::should_retry(&auth));
 }
+
+#[test]
+fn newly_applied_wifi_cfg_network_is_preferred_over_saved_networks() {
+    use super::{configs_from_network_state, update_preferred_networks};
+
+    fn state(interfaces: serde_json::Value) -> NetworkState {
+        serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "interfaces": interfaces,
+        }))
+        .expect("Wi-Fi state")
+    }
+
+    let previous_state = state(serde_json::json!([
+        {
+            "name": "wlan0",
+            "type": "wifi-phy",
+            "state": "up"
+        },
+        {
+            "name": "Old-SSID",
+            "type": "wifi-cfg",
+            "state": "up",
+            "wifi": {
+                "ssid": "Old-SSID",
+                "base-iface": "wlan0"
+            }
+        }
+    ]));
+    let next_state = state(serde_json::json!([
+        {
+            "name": "New-SSID",
+            "type": "wifi-cfg",
+            "state": "up",
+            "wifi": {
+                "ssid": "New-SSID",
+                "base-iface": "wlan0"
+            }
+        },
+        {
+            "name": "wlan0",
+            "type": "wifi-phy",
+            "state": "up"
+        },
+        {
+            "name": "Old-SSID",
+            "type": "wifi-cfg",
+            "state": "up",
+            "wifi": {
+                "ssid": "Old-SSID",
+                "base-iface": "wlan0"
+            }
+        }
+    ]));
+    let previous =
+        configs_from_network_state(&previous_state, &NetworkState::empty());
+    let mut configs =
+        configs_from_network_state(&next_state, &NetworkState::empty());
+    let mut preferred = std::collections::BTreeSet::new();
+
+    update_preferred_networks(&previous, &mut configs, &mut preferred);
+
+    assert_eq!(
+        preferred,
+        std::collections::BTreeSet::from([(
+            "wlan0".to_owned(),
+            "New-SSID".to_owned()
+        )])
+    );
+    let new = configs[0]
+        .networks
+        .iter()
+        .find(|network| network.ssid == "New-SSID")
+        .expect("new network");
+    let old = configs[0]
+        .networks
+        .iter()
+        .find(|network| network.ssid == "Old-SSID")
+        .expect("old network");
+    assert!(new.priority > old.priority);
+}
