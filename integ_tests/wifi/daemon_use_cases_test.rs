@@ -827,6 +827,57 @@ fn live_wifi_cli_dumps_cached_scan_results(
 }
 
 #[rstest]
+fn live_wifi_cfg_for_other_phy_not_loaded_when_phy_appears(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run(
+        "live_wifi_cfg_for_other_phy_not_loaded_when_phy_appears",
+        || {
+            let hwsim = Hwsim::start(2);
+            let client_phy = hwsim.interfaces[0].phy.clone();
+            let client = hwsim.interfaces[0].name.clone();
+            let namespace = TestNamespace::create("zyri-wifi-other-phy");
+            move_phy_to_netns(&client_phy, namespace.name());
+
+            let ap_handle = ApHandle::start(ApConfig {
+                control_socket: None,
+                radios: vec![ap_radio(
+                    hwsim.ap(0),
+                    1,
+                    vec![wpa2_bss(LATE_SSID, PSK)],
+                )],
+            });
+
+            let directory = test_directory.path();
+            let socket = directory.join("control.sock");
+            let state_directory = directory.join("state");
+            let resolver = directory.join("resolv.conf");
+            let mut daemon =
+                DaemonHandle::start(&socket, &state_directory, &resolver);
+            wait_for_socket(&socket);
+            let session = Session::new(&socket);
+
+            session.apply(&wifi_cfg_for_other_phy_configuration());
+            assert!(session.show_config().contains("zyri-other-phy9"));
+
+            move_phy_to_main_netns(&client_phy, namespace.name());
+            wait_for_interface(&client);
+            thread::sleep(Duration::from_secs(10));
+            assert!(
+                connected_ssid(&client).is_none(),
+                "the profile bound to another PHY was applied to {client}"
+            );
+
+            session.apply(EMPTY_CONFIGURATION);
+            daemon.stop();
+            drop(ap_handle);
+            drop(hwsim);
+        },
+    );
+}
+
+#[rstest]
 fn live_wifi_connect_supports_a_long_ssid(
     root: Root,
     test_directory: TestDirectory,
@@ -2286,6 +2337,28 @@ interfaces:
     ipv6:
       enabled: true
       dhcp: true
+"#
+    )
+}
+
+fn wifi_cfg_for_other_phy_configuration() -> String {
+    format!(
+        r#"---
+version: 1
+interfaces:
+  - name: {LATE_SSID}
+    type: wifi-cfg
+    state: up
+    wifi:
+      ssid: {LATE_SSID}
+      password: {PSK}
+      base-iface: zyri-other-phy9
+    ipv4:
+      enabled: true
+      dhcp: false
+      address:
+        - ip: 192.0.2.99
+          prefix-length: 24
 "#
     )
 }
