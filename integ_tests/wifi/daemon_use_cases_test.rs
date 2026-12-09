@@ -30,7 +30,8 @@ use common::{
     ApHandle, Hostapd, Hwsim, TestNamespace, add_address, add_ipv4_address,
     ap_radio, connected_ssid, hidden_wpa2_bss, interface_addresses,
     interface_ipv6_addresses, move_phy_to_main_netns, move_phy_to_netns,
-    open_bss, rename_interface, wait_for, wait_for_interface, wpa2_bss,
+    open_bss, rename_interface, set_link_up, wait_for, wait_for_interface,
+    wpa2_bss,
 };
 
 const SSID: &str = "Zyri-WPA2";
@@ -472,6 +473,63 @@ fn live_hidden_wifi_phy_dhcpv4(root: Root, test_directory: TestDirectory) {
 }
 
 #[rstest]
+fn live_wifi_scan_hides_hidden_ssid(root: Root, test_directory: TestDirectory) {
+    root.run("live_wifi_scan_hides_hidden_ssid", || {
+        let hwsim = Hwsim::start(2);
+        let client = hwsim.client().name.clone();
+        let ap = hwsim.ap(0).name.clone();
+        let ap_handle = ApHandle::start(ApConfig {
+            control_socket: None,
+            radios: vec![ap_radio(
+                hwsim.ap(0),
+                1,
+                vec![hidden_wpa2_bss(HIDDEN_SSID, HIDDEN_PSK)],
+            )],
+        });
+        add_ipv4_address(&ap, "192.0.2.1/24");
+
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let mut daemon =
+            DaemonHandle::start(&socket, &state_directory, &resolver);
+        wait_for_socket(&socket);
+        let session = Session::new(&socket);
+
+        set_link_up(&client);
+        wait_for(
+            "an initial scan on the Wi-Fi PHY to succeed",
+            Duration::from_secs(30),
+            || {
+                ProcessCommand::new("iw")
+                    .args(["dev", &client, "scan"])
+                    .output()
+                    .is_ok_and(|output| output.status.success())
+            },
+        );
+        thread::sleep(Duration::from_millis(500));
+
+        let results = session.scan(Some(&client), Vec::new());
+        assert!(
+            !results.iter().any(|result| result.ssid == HIDDEN_SSID),
+            "a hidden SSID was reported without probing: {results:?}"
+        );
+
+        let results = session.scan(Some(&client), vec![HIDDEN_SSID.to_owned()]);
+        assert!(
+            results.iter().any(|result| result.ssid == HIDDEN_SSID),
+            "a probed hidden SSID was not reported: {results:?}"
+        );
+
+        session.apply(EMPTY_CONFIGURATION);
+        daemon.stop();
+        drop(ap_handle);
+        drop(hwsim);
+    });
+}
+
+#[rstest]
 fn live_wifi_connect_supports_a_long_ssid(
     root: Root,
     test_directory: TestDirectory,
@@ -816,7 +874,7 @@ fn live_scan_reports_wpa2_akm_and_cipher_suites(
         wait_for_socket(&socket);
         let session = Session::new(&socket);
 
-        let results = session.scan(Some(&client));
+        let results = session.scan(Some(&client), Vec::new());
         let entry = results
             .iter()
             .find(|result| result.ssid == SSID)
@@ -2405,20 +2463,33 @@ impl Session {
         }
     }
 
-    fn scan(&self, interface: Option<&str>) -> Vec<WifiScanResult> {
-        match self
-            .execute(
+    fn scan(
+        &self,
+        interface: Option<&str>,
+        hidden_ssids: Vec<String>,
+    ) -> Vec<WifiScanResult> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            match self.execute(
                 Command::WifiScan {
                     interface: interface.map(str::to_owned),
-                    hidden_ssids: Vec::new(),
+                    hidden_ssids: hidden_ssids.clone(),
                     dump: false,
                 },
                 30_000,
-            )
-            .expect("scan Wi-Fi")
-        {
-            ReplyPayload::WifiScan { results, .. } => results,
-            reply => panic!("scan returned {reply:?}"),
+            ) {
+                Ok(ReplyPayload::WifiScan { results, .. }) => return results,
+                Ok(reply) => panic!("scan returned {reply:?}"),
+                Err(error)
+                    if std::time::Instant::now() < deadline
+                        && error
+                            .message()
+                            .contains("Device or resource busy") =>
+                {
+                    thread::sleep(Duration::from_millis(500));
+                }
+                Err(error) => panic!("scan Wi-Fi: {error}"),
+            }
         }
     }
 
