@@ -509,3 +509,33 @@ fn absent_profiles_and_their_routes_are_not_persisted() {
     assert_eq!(routes[0].profile, "dummy0");
     durable.validate().expect("valid durable state");
 }
+
+#[test]
+fn loopback_with_omitted_auto_connect_is_valid() {
+    let state: NetworkState = serde_json::from_value(json!({
+        "version": 1,
+        "interfaces": [{
+            "name": "lo",
+            "type": "loopback",
+            "state": "up",
+            "ipv4": {
+                "enabled": true,
+                "address": [{
+                    "ip": "198.51.100.10",
+                    "prefix-length": 32
+                }]
+            }
+        }]
+    }))
+    .expect("loopback state");
+
+    state
+        .validate()
+        .expect("loopback must accept omitted auto-connect");
+    assert!(
+        state
+            .profile("lo")
+            .expect("loopback profile")
+            .auto_connect()
+    );
+}

@@ -72,6 +72,12 @@ impl InterfaceType {
             Self::Unknown => "unknown",
         }
     }
+
+    /// Returns whether this interface type represents a physical link.
+    #[must_use]
+    pub const fn is_physical(self) -> bool {
+        matches!(self, Self::Ethernet | Self::WifiPhy)
+    }
 }
 
 /// Interface administrative state.

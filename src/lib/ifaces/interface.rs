@@ -466,12 +466,6 @@ impl Interface {
         }
         match self {
             Self::Loopback(_) => {
-                if self.auto_connect() {
-                    return Err(invalid(format!(
-                        "loopback interface {:?} cannot auto-connect",
-                        self.name()
-                    )));
-                }
                 if self.mac_address().is_some() {
                     return Err(invalid(format!(
                         "loopback interface {:?} cannot set a MAC address",

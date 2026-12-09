@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::{
-    InterfaceKind, IpPrefix, LinkSelector, MergedNetworkState, NetworkState,
+    InterfaceKind, InterfaceType, IpPrefix, LinkSelector, MergedNetworkState,
+    NetworkState,
     tests::support::{interface, live_interface, running_state, state},
 };
 
@@ -167,6 +168,53 @@ fn hidden_wifi_password_preserves_saved_for_save_value() {
     assert_eq!(
         for_save.wifi().and_then(|wifi| wifi.password.as_deref()),
         Some("correct horse battery staple")
+    );
+}
+
+#[test]
+fn wifi_cfg_with_the_phy_profile_id_is_not_duplicated() {
+    let saved: NetworkState = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "interfaces": [
+            {
+                "name": "wlan0",
+                "profile-name": "Home",
+                "type": "wifi-phy",
+                "identifier": "mac-address",
+                "permanent-mac-address": "02:00:00:00:00:01",
+                "state": "up"
+            },
+            {
+                "name": "Home",
+                "profile-name": "Home",
+                "type": "wifi-cfg",
+                "state": "up",
+                "wifi": {
+                    "ssid": "Home",
+                    "password": "12345678",
+                    "base-iface": "Home"
+                }
+            }
+        ]
+    }))
+    .expect("saved Wi-Fi state");
+    let observed = running_state(vec![live_interface(
+        7,
+        "wlan0",
+        InterfaceKind::Wifi,
+        true,
+    )]);
+    let merged = MergedNetworkState::new(saved.clone(), observed, Some(saved))
+        .expect("merged state");
+    let durable = merged.gen_state_for_save();
+    assert_eq!(
+        durable
+            .interfaces
+            .iter()
+            .filter(|interface| interface.iface_type() == InterfaceType::WifiCfg)
+            .count(),
+        1,
+        "{durable:#?}"
     );
 }
 

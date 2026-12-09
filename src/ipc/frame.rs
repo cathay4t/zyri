@@ -323,6 +323,7 @@ where
 }
 
 /// Reads one typed frame from an asynchronous stream.
+#[cfg(feature = "async")]
 pub async fn read_frame_async<T, R>(reader: &mut R) -> Result<T, FrameError>
 where
     T: DeserializeOwned,
@@ -348,6 +349,7 @@ where
 }
 
 /// Reads one typed frame with one absolute deadline.
+#[cfg(feature = "async")]
 pub async fn read_frame_async_with_deadline<T, R>(
     reader: &mut R,
     deadline: Instant,
@@ -365,6 +367,7 @@ where
 }
 
 /// Writes one typed frame to an asynchronous stream.
+#[cfg(feature = "async")]
 pub async fn write_frame_async<T, W>(
     writer: &mut W,
     value: &T,
@@ -383,6 +386,7 @@ where
 }
 
 /// Writes one typed frame with one absolute deadline.
+#[cfg(feature = "async")]
 pub async fn write_frame_async_with_deadline<T, W>(
     writer: &mut W,
     value: &T,
@@ -400,6 +404,7 @@ where
     .map_err(|_| timeout_frame_error("frame write"))?
 }
 
+#[cfg(feature = "async")]
 fn timeout_frame_error(operation: &str) -> FrameError {
     FrameError::Io(io::Error::new(
         io::ErrorKind::TimedOut,

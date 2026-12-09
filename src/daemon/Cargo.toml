@@ -23,7 +23,7 @@ nix.workspace = true
 serde.workspace = true
 tokio.workspace = true
 zyri.workspace = true
-zyri-ipc.workspace = true
+zyri-ipc = { workspace = true, features = ["async"] }
 zyri-schema.workspace = true
 zyri-netconf.workspace = true
 

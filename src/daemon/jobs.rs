@@ -933,9 +933,9 @@ fn finish_job(
     job.worker_done = true;
     let deadline_event = expire_job(job, id, Instant::now());
     if let Some(event) = deadline_event {
-        shared.changed.notify_all();
         drop(state);
         shared.publish(event);
+        shared.changed.notify_all();
         return;
     }
     if job.state.is_terminal() {
@@ -954,10 +954,12 @@ fn finish_job(
                 state: job.state,
                 stage: job.stage.clone(),
             };
-            shared.changed.notify_all();
             drop(state);
             shared.publish(event);
+            shared.changed.notify_all();
+            return;
         }
+        drop(state);
         shared.changed.notify_all();
         return;
     }
@@ -977,10 +979,10 @@ fn finish_job(
         state: job.state,
         stage: job.stage.clone(),
     };
-    shared.changed.notify_all();
     drop(state);
     log::debug!(target: "zyrid", "job {id} finished in state {terminal:?}");
     shared.publish(event);
+    shared.changed.notify_all();
 }
 
 fn mark_worker_done(shared: &Shared, id: JobId) {

@@ -16,8 +16,9 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 use zyri::{
-    ChangeNotify, Error, ErrorCode, LinkSelector, LinkTransition, NetworkState,
-    ObservationFacet, ObservationHealth, ObservationSource, Retryability,
+    ChangeNotify, Error, ErrorCode, InterfaceType, LinkSelector,
+    LinkTransition, NetworkState, ObservationFacet, ObservationHealth,
+    ObservationSource, Retryability,
 };
 
 use super::{dump, monitor, udev};
@@ -423,7 +424,7 @@ async fn stop_observer_task(
 struct ObservedLinkIdentity {
     name: String,
     permanent_mac: Option<String>,
-    kind: String,
+    iface_type: InterfaceType,
 }
 
 impl ObservedLinkIdentity {
@@ -431,14 +432,20 @@ impl ObservedLinkIdentity {
         Self {
             name: interface.name().to_owned(),
             permanent_mac: interface.base().permanent_mac_address.clone(),
-            kind: interface.iface_type().as_str().to_owned(),
+            iface_type: interface.iface_type(),
         }
     }
 
     fn same_link(&self, other: &Self) -> bool {
+        if self.iface_type != other.iface_type {
+            return false;
+        }
+        if !self.iface_type.is_physical() {
+            return self.name == other.name;
+        }
         match (&self.permanent_mac, &other.permanent_mac) {
             (Some(left), Some(right)) => left == right,
-            _ => self.name == other.name && self.kind == other.kind,
+            _ => self.name == other.name,
         }
     }
 }

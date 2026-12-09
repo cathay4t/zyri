@@ -16,10 +16,11 @@ use zyri::{
     AutoConnect, BaseInterface, Dhcp6Mode, DhcpLease4, DhcpLease6,
     DnsCacheDesired, DnsCacheStatus, Error, ErrorCause, ErrorCode,
     ErrorContext, EthernetInterface, Interface, InterfaceIdentifier,
-    InterfaceState, InterfaceType, Ipv4, Ipv6, LinkId, LinkSelector,
-    MAIN_ROUTE_TABLE, NetworkRouteRules, NetworkRouteState, NetworkState,
-    ResolverFacts, ResolverStatus, Retryability, RouterAdvertisementFacts,
-    WifiAuthType, WifiCfgInterface, WifiNetworkConfig,
+    InterfaceKind, InterfaceState, InterfaceType, Ipv4, Ipv6, LinkId,
+    LinkSelector, MAIN_ROUTE_TABLE, NetworkRouteRules, NetworkRouteState,
+    NetworkState, ResolverFacts, ResolverStatus, Retryability,
+    RouterAdvertisementFacts, WifiAuthType, WifiCfgInterface,
+    WifiNetworkConfig,
     engine::{
         ActivationTracker, Ipv6KernelState, MergedNetworkState,
         NetworkOperation, Plan, ResourceLeaseKey, ResourceLeaseManager,
@@ -1941,7 +1942,8 @@ impl ConfigurationService {
                 if let Err(error) =
                     service.wait_wifi_connected(context, &profile, &ssid)
                 {
-                    let rollback = previous.unwrap_or_default();
+                    let rollback =
+                        wifi_connect_rollback_state(previous.as_ref(), &probe);
                     let _ = service.apply(
                         context,
                         &rollback,
@@ -1954,7 +1956,10 @@ impl ConfigurationService {
                 if let Err(error) =
                     service.apply(context, &desired, ApplyOptions::default())
                 {
-                    let rollback = previous.unwrap_or_default();
+                    let rollback = wifi_connect_rollback_state(
+                        previous.as_ref(),
+                        &desired,
+                    );
                     let _ = service.apply(
                         context,
                         &rollback,
@@ -2304,6 +2309,7 @@ impl ConfigurationService {
             .boot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut explicitly_applied_links = BTreeSet::new();
         for status in &statuses {
             if status.state != BootActivationState::Ready {
                 boot.errors.remove(&status.profile);
@@ -2319,6 +2325,27 @@ impl ConfigurationService {
                         revision,
                         0,
                     ));
+                    let l3_ready =
+                        snapshot.interface_by_id(link).is_some_and(|link| {
+                            desired.profile(&status.profile).is_some_and(
+                                |profile| {
+                                    profile.kind().ok()
+                                        != Some(InterfaceKind::Wifi)
+                                        || link
+                                            .wifi()
+                                            .and_then(|wifi| wifi.state)
+                                            == Some(zyri::WifiState::Completed)
+                                },
+                            )
+                        });
+                    if snapshot.interface_carrier(link).unwrap_or(false)
+                        && l3_ready
+                        && desired.profile(&status.profile).is_some_and(
+                            |profile| profile.up() && profile.auto_connect(),
+                        )
+                    {
+                        explicitly_applied_links.insert(link);
+                    }
                 }
             }
             boot.attempted.insert((
@@ -2354,6 +2381,16 @@ impl ConfigurationService {
             status.job_id = key.and_then(|key| boot.jobs.get(&key).copied());
         }
         boot.statuses = statuses;
+        drop(boot);
+        if !explicitly_applied_links.is_empty() {
+            let mut activation = self
+                .activation
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for link in explicitly_applied_links {
+                activation.mark_attempted(link, revision);
+            }
+        }
         Ok(())
     }
 
@@ -2522,16 +2559,23 @@ impl ConfigurationService {
         let Some(desired) = desired else {
             return Ok(());
         };
+        let (explicitly_applied, active_boot) = {
+            let boot = self
+                .boot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                boot.explicitly_applied_revision == Some(revision),
+                boot.active.clone(),
+            )
+        };
+        if explicitly_applied {
+            return Ok(());
+        }
         let mut activation = self
             .activation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let active_boot = self
-            .boot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .active
-            .clone();
         let pending = activation
             .pending(&desired, snapshot, revision)
             .into_iter()
@@ -6292,6 +6336,35 @@ fn wifi_connect_probe(
         }
     }
     probe
+}
+
+fn wifi_connect_rollback_state(
+    previous: Option<&NetworkState>,
+    attempted: &NetworkState,
+) -> NetworkState {
+    let mut rollback = previous.cloned().unwrap_or_default();
+    let previous_networks = previous
+        .map(|state| {
+            state
+                .interfaces
+                .wifi_profiles()
+                .filter_map(|interface| interface.wifi())
+                .map(|wifi| wifi.ssid.clone())
+                .collect::<BTreeSet<_>>()
+        })
+        .unwrap_or_default();
+    for interface in attempted.interfaces.wifi_profiles() {
+        let Some(wifi) = interface.wifi() else {
+            continue;
+        };
+        if previous_networks.contains(&wifi.ssid) {
+            continue;
+        }
+        let mut absent = interface.clone();
+        absent.base_mut().state = InterfaceState::Absent;
+        rollback.interfaces.push(absent);
+    }
+    rollback
 }
 
 fn prepare_wifi_connect(

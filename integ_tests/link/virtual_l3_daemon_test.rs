@@ -191,14 +191,12 @@ fn ip_show(name: &str) -> bool {
 fn start_daemon(
     socket: &Path,
     state_directory: &Path,
-) -> (
-    zyrid::StopHandle,
-    thread::JoinHandle<()>,
-) {
+) -> (zyrid::StopHandle, thread::JoinHandle<()>) {
     let daemon = Daemon::bind(
         DaemonConfig {
             socket_path: socket.to_path_buf(),
             state_directory: state_directory.to_path_buf(),
+            resolver_path: socket.with_file_name("resolv.conf"),
             restore_policy: RestorePolicy::Degraded,
             ..DaemonConfig::default()
         },

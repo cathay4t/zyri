@@ -296,7 +296,11 @@ interfaces:
             &socket,
             &["apply", path(&changed), "--timeout", "60s"],
         );
-        assert!(output.status.success());
+        assert!(
+            output.status.success(),
+            "idempotent apply failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert!(
             String::from_utf8_lossy(&output.stdout).contains("Nothing changed"),
             "{}",

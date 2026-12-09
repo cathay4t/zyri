@@ -16,5 +16,5 @@ clap.workspace = true
 env_logger.workspace = true
 log.workspace = true
 zyri.workspace = true
-zyri-ipc.workspace = true
+zyri-ipc = { workspace = true, default-features = false }
 zyri-schema.workspace = true

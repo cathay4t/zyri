@@ -3,8 +3,8 @@
 use std::{sync::Arc, time::Duration};
 
 use zyri::{
-    BaseInterface, ErrorCode, LinkSelector, NetworkState, ObservationFacet,
-    ObservationSource, ifaces::ethernet_interface,
+    BaseInterface, ErrorCode, Interface, LinkSelector, NetworkState,
+    ObservationFacet, ObservationSource, ifaces::ethernet_interface,
 };
 
 use super::{ObservationPhase, ObserverConfig, ObserverHandle, Shared};
@@ -122,6 +122,20 @@ fn observed_ethernet(ifindex: u32, name: &str, mac: &str) -> NetworkState {
     observed_ethernet_with_carrier(ifindex, name, mac, false)
 }
 
+fn observed_bridge(ifindex: u32, name: &str, mac: &str) -> NetworkState {
+    NetworkState::from_interfaces(vec![Interface::LinuxBridge(
+        zyri::LinuxBridgeInterface {
+            base: BaseInterface {
+                name: name.to_owned(),
+                ifindex,
+                permanent_mac_address: Some(mac.to_owned()),
+                ..BaseInterface::default()
+            },
+            bridge: Some(zyri::BridgeConfig::default()),
+        },
+    )])
+}
+
 #[test]
 fn reused_ifindex_receives_a_new_link_incarnation() {
     let shared = Arc::new(Shared::new(ObserverConfig::default()));
@@ -182,6 +196,29 @@ fn stable_ifindex_identity_keeps_its_incarnation() {
         .state
         .interface_by_name("eth0")
         .expect("eth0")
+        .link_id();
+    assert_eq!(first, second);
+}
+
+#[test]
+fn virtual_link_mac_change_keeps_its_incarnation() {
+    let shared = Arc::new(Shared::new(ObserverConfig::default()));
+    shared.publish(observed_bridge(7, "br0", "02:00:00:00:00:01"));
+    let first = shared
+        .cached_state()
+        .expect("first state")
+        .state
+        .interface_by_name("br0")
+        .expect("br0")
+        .link_id();
+
+    shared.publish(observed_bridge(7, "br0", "02:00:00:00:00:02"));
+    let second = shared
+        .cached_state()
+        .expect("second state")
+        .state
+        .interface_by_name("br0")
+        .expect("br0")
         .link_id();
     assert_eq!(first, second);
 }

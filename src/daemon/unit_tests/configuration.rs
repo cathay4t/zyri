@@ -10,9 +10,9 @@ use std::{
 };
 
 use zyri::{
-    BaseInterface, Dhcp4Route, DhcpLease4, ErrorCode, EthernetInterface,
-    Interface, InterfaceKind, InterfaceState, IpPrefix, LinkId, LinkSelector,
-    LinkState, NetworkState, WifiPhyInterface,
+    BaseInterface, Dhcp4Route, DhcpLease4, DummyInterface, ErrorCode,
+    EthernetInterface, Interface, InterfaceKind, InterfaceState, IpPrefix,
+    LinkId, LinkSelector, LinkState, NetworkState, WifiPhyInterface,
 };
 
 use crate::{
@@ -65,6 +65,20 @@ fn live_wifi(name: &str, ifindex: u32) -> Interface {
         ..BaseInterface::default()
     };
     Interface::WifiPhy(WifiPhyInterface { base, wifi: None })
+}
+
+fn live_dummy(name: &str, ifindex: u32) -> Interface {
+    let base = BaseInterface {
+        name: name.to_owned(),
+        kernel_iface_name: name.to_owned(),
+        state: InterfaceState::Up,
+        link_state: Some(LinkState::Up),
+        mtu: Some(1500),
+        ifindex,
+        carrier: true,
+        ..BaseInterface::default()
+    };
+    Interface::Dummy(DummyInterface { base })
 }
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -152,6 +166,132 @@ async fn carrier_activation_commit_does_not_rewrite_saved_configuration() {
         .expect("carrier activation commit");
     assert_eq!(service.show(), (1, Some(desired)));
     fs::remove_dir_all(path).expect("remove state directory");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explicit_apply_does_not_schedule_redundant_auto_connect_job() {
+    let observation =
+        Arc::new(ObservationService::start().await.expect("observer"));
+    let (persistence, path) = persistence();
+    let service = configuration(observation, persistence);
+    let manager = Arc::new(JobManager::new(JobManagerConfig::default()));
+    manager.start_workers().expect("start job workers");
+    let desired = crate::test_support::state(serde_json::json!({
+        "version": 1,
+        "interfaces": [{
+            "name": "qgsaved",
+            "type": "dummy",
+            "state": "up",
+            "ipv4": {
+                "enabled": true,
+                "dhcp": false,
+                "address": [{
+                    "ip": "192.0.2.20",
+                    "prefix-length": 24
+                }]
+            }
+        }]
+    }));
+
+    service
+        .commit_apply(0, &desired, None, true)
+        .expect("initial configuration commit");
+    let snapshot =
+        NetworkState::from_interfaces(vec![live_dummy("qgsaved", 2)]);
+    service
+        .reconcile_boot_activation(&manager, &snapshot)
+        .expect("boot reconciliation");
+    service
+        .reconcile_auto_connect(&manager, &snapshot)
+        .expect("auto-connect reconciliation");
+
+    assert!(
+        manager.list().is_empty(),
+        "explicit apply must not schedule redundant auto-connect work"
+    );
+    fs::remove_dir_all(path).expect("remove state directory");
+}
+
+#[test]
+fn wifi_rollback_marks_probe_only_networks_absent() {
+    let previous = crate::test_support::state(serde_json::json!({
+        "version": 1,
+        "interfaces": [
+            {
+                "name": "wlan0",
+                "profile-name": "Home",
+                "type": "wifi-phy",
+                "identifier": "mac-address",
+                "permanent-mac-address": "02:00:00:00:00:01",
+                "state": "up"
+            },
+            {
+                "name": "Home",
+                "profile-name": "Home",
+                "type": "wifi-cfg",
+                "state": "up",
+                "wifi": {
+                    "ssid": "Home",
+                    "password": "12345678",
+                    "base-iface": "Home"
+                }
+            }
+        ]
+    }));
+    let attempted = crate::test_support::state(serde_json::json!({
+        "version": 1,
+        "interfaces": [
+            {
+                "name": "wlan0",
+                "profile-name": "Home",
+                "type": "wifi-phy",
+                "identifier": "mac-address",
+                "permanent-mac-address": "02:00:00:00:00:01",
+                "state": "up"
+            },
+            {
+                "name": "Home",
+                "profile-name": "Home",
+                "type": "wifi-cfg",
+                "state": "absent",
+                "wifi": {
+                    "ssid": "Home",
+                    "password": "12345678",
+                    "base-iface": "Home"
+                }
+            },
+            {
+                "name": "Guest",
+                "profile-name": "Guest",
+                "type": "wifi-cfg",
+                "state": "up",
+                "wifi": {
+                    "ssid": "Guest",
+                    "password": "wrong-password",
+                    "base-iface": "Home"
+                }
+            }
+        ]
+    }));
+
+    let rollback =
+        super::wifi_connect_rollback_state(Some(&previous), &attempted);
+    let home = rollback
+        .interfaces
+        .wifi_profiles()
+        .find(|interface| {
+            interface.wifi().is_some_and(|wifi| wifi.ssid == "Home")
+        })
+        .expect("saved Home profile");
+    assert_eq!(home.base().state, InterfaceState::Up);
+    let guest = rollback
+        .interfaces
+        .wifi_profiles()
+        .find(|interface| {
+            interface.wifi().is_some_and(|wifi| wifi.ssid == "Guest")
+        })
+        .expect("probe Guest profile");
+    assert_eq!(guest.base().state, InterfaceState::Absent);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

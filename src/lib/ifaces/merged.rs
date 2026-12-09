@@ -552,6 +552,9 @@ fn default_interface() -> Interface {
 }
 
 fn interface_matches(desired: &Interface, candidate: &Interface) -> bool {
+    if desired.iface_type() != candidate.iface_type() {
+        return false;
+    }
     match desired.selector() {
         Ok(LinkSelector::Name(name)) => {
             candidate.name() == name
