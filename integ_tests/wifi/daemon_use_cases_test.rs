@@ -1561,6 +1561,50 @@ fn live_daemon_restart_reconnects_saved_wifi(
 }
 
 #[rstest]
+fn live_open_wifi_cfg_reconnects_after_daemon_restart(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run("live_open_wifi_cfg_reconnects_after_daemon_restart", || {
+        let hwsim = Hwsim::start(2);
+        let client = hwsim.client().name.clone();
+        let ap_handle = ApHandle::start(ApConfig {
+            control_socket: None,
+            radios: vec![ap_radio(hwsim.ap(0), 1, vec![open_bss(OPEN_SSID)])],
+        });
+        wait_for_scan_ready(&client, OPEN_SSID);
+
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let mut daemon =
+            DaemonHandle::start(&socket, &state_directory, &resolver);
+        wait_for_socket(&socket);
+        let session = Session::new(&socket);
+
+        session.apply(&wifi_cfg_state(&client, OPEN_SSID, None, "up"));
+        wait_for_wifi(&session, OPEN_SSID);
+
+        daemon.stop();
+        wait_for("Wi-Fi to disconnect on daemon stop", common::WAIT, || {
+            connected_ssid(&client).is_none()
+        });
+
+        let mut restarted =
+            DaemonHandle::start(&socket, &state_directory, &resolver);
+        wait_for_socket(&socket);
+        let session = Session::new(&socket);
+        wait_for_wifi(&session, OPEN_SSID);
+
+        session.apply(EMPTY_CONFIGURATION);
+        restarted.stop();
+        drop(ap_handle);
+        drop(hwsim);
+    });
+}
+
+#[rstest]
 fn live_priority_selection_switches_ssid(
     root: Root,
     test_directory: TestDirectory,
