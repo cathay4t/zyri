@@ -47,6 +47,7 @@ const PIN_SSID: &str = "Zyri-Pin";
 const LATE_SSID: &str = "Zyri-Later";
 const LONG_SSID: &str = "Zyri-Connect-Long-SSID-123456";
 const UNBOUND_SSID: &str = "Zyri-Unbound";
+const IGNORE_CONNECTED_SSID: &str = "Zyri-Ignore-Connected";
 const ROLLBACK_SSID: &str = "Zyri-Rollback";
 const REJECTED_SSID: &str = "Zyri-Rejected";
 const UP_DHCP_SSID: &str = "Zyri-Up-DHCP";
@@ -576,6 +577,93 @@ fn live_unbound_wifi_cfg_skips_ignored_phy(
             })
             .expect("unbound Wi-Fi status");
         assert_eq!(link.interface, usable);
+
+        session.apply(EMPTY_CONFIGURATION);
+        daemon.stop();
+        drop(ap);
+        drop(hwsim);
+    });
+}
+
+#[rstest]
+fn live_ignoring_connected_phy_disconnects_it(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run("live_ignoring_connected_phy_disconnects_it", || {
+        let hwsim = Hwsim::start(3);
+        let kept = hwsim.interfaces[0].name.clone();
+        let ignored = hwsim.interfaces[1].name.clone();
+        let ignored_mac =
+            hwsim.interfaces[1].permanent_mac.to_ascii_uppercase();
+        let ap = ApHandle::start(ApConfig {
+            control_socket: None,
+            radios: vec![ap_radio(
+                hwsim.ap(1),
+                1,
+                vec![wpa2_bss(IGNORE_CONNECTED_SSID, PSK)],
+            )],
+        });
+        wait_for_scan_ready(&kept, IGNORE_CONNECTED_SSID);
+        wait_for_scan_ready(&ignored, IGNORE_CONNECTED_SSID);
+
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let mut daemon =
+            DaemonHandle::start(&socket, &state_directory, &resolver);
+        wait_for_socket(&socket);
+        let session = Session::new(&socket);
+
+        session.apply(&wifi_cfg_on_two_phys(
+            &kept,
+            &ignored,
+            IGNORE_CONNECTED_SSID,
+            PSK,
+        ));
+        wait_for_wifi(&session, IGNORE_CONNECTED_SSID);
+        wait_for("both Wi-Fi PHYs to associate", common::WAIT, || {
+            connected_ssid(&kept).as_deref() == Some(IGNORE_CONNECTED_SSID)
+                && connected_ssid(&ignored).as_deref()
+                    == Some(IGNORE_CONNECTED_SSID)
+        });
+
+        session.apply(&ignored_phy_configuration(&ignored, &ignored_mac));
+        wait_for("the ignored PHY to disconnect", common::WAIT, || {
+            connected_ssid(&ignored).is_none()
+        });
+        assert_eq!(
+            connected_ssid(&kept).as_deref(),
+            Some(IGNORE_CONNECTED_SSID)
+        );
+
+        // A Wi-Fi off/on cycle must not re-adopt the ignored PHY.
+        match session
+            .execute(Command::WifiControl { enabled: false }, 30_000)
+            .expect("disable Wi-Fi")
+        {
+            ReplyPayload::WifiControl { enabled: false } => {}
+            reply => panic!("unexpected Wi-Fi control reply: {reply:?}"),
+        }
+        wait_for("Wi-Fi to disconnect", common::WAIT, || {
+            connected_ssid(&kept).is_none()
+        });
+        match session
+            .execute(Command::WifiControl { enabled: true }, 30_000)
+            .expect("enable Wi-Fi")
+        {
+            ReplyPayload::WifiControl { enabled: true } => {}
+            reply => panic!("unexpected Wi-Fi control reply: {reply:?}"),
+        }
+        wait_for("the managed PHY to reconnect", common::WAIT, || {
+            connected_ssid(&kept).as_deref() == Some(IGNORE_CONNECTED_SSID)
+        });
+        thread::sleep(Duration::from_secs(3));
+        assert!(
+            connected_ssid(&ignored).is_none(),
+            "the ignored PHY reconnected after Wi-Fi was enabled"
+        );
 
         session.apply(EMPTY_CONFIGURATION);
         daemon.stop();
@@ -1523,6 +1611,48 @@ interfaces:
     wifi:
       ssid: {ssid}
 {password_line}      base-iface: {interface}
+"#
+    )
+}
+
+fn wifi_cfg_on_two_phys(
+    first: &str,
+    second: &str,
+    ssid: &str,
+    password: &str,
+) -> String {
+    format!(
+        r#"---
+version: 1
+interfaces:
+  - name: {ssid}-first
+    type: wifi-cfg
+    state: up
+    wifi:
+      ssid: {ssid}
+      password: {password}
+      base-iface: {first}
+  - name: {ssid}-second
+    type: wifi-cfg
+    state: up
+    wifi:
+      ssid: {ssid}
+      password: {password}
+      base-iface: {second}
+"#
+    )
+}
+
+fn ignored_phy_configuration(name: &str, mac: &str) -> String {
+    format!(
+        r#"---
+version: 1
+interfaces:
+  - name: {name}
+    type: wifi-phy
+    identifier: mac-address
+    mac-address: {mac}
+    state: ignore
 "#
     )
 }
