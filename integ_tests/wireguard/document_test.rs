@@ -530,6 +530,84 @@ interfaces:
     );
 }
 
+#[rstest]
+fn auto_connect_wireguard_is_restored_after_daemon_restart(
+    netns: NetworkNamespace,
+    test_directory: TestDirectory,
+) {
+    netns.run(
+        "auto_connect_wireguard_is_restored_after_daemon_restart",
+        || {
+            let directory = test_directory.path();
+            let socket = directory.join("control.sock");
+            let state_directory = directory.join("state");
+            let (stop, daemon_thread) = start_daemon(&socket, &state_directory);
+            wait_for_socket(&socket);
+            let mut client = Client::connect(&socket).expect("connect");
+
+            let desired = format!(
+                r#"
+version: 1
+interfaces:
+- name: wg0
+  type: wireguard
+  state: up
+  auto-connect: true
+  ipv4:
+    enabled: true
+    dhcp: false
+    address:
+    - ip: 10.200.0.2
+      prefix-length: 24
+  ipv6:
+    enabled: false
+  wireguard:
+    private-key: {PRIVATE_KEY}
+    listen-port: 51820
+    peers:
+    - public-key: {PEER_KEY}
+      endpoint: 192.0.2.1:51820
+      persistent-keepalive: 25
+      allowed-ips:
+      - ip: 10.200.0.0
+        prefix-length: 24
+"#
+            );
+            let job = start_apply(&mut client, &desired);
+            let job = wait_for_job(&mut client, job);
+            assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+            assert_wireguard_runtime();
+
+            drop(client);
+            stop.store(true, Ordering::Release);
+            daemon_thread.join().expect("daemon lifecycle");
+
+            let status = ProcessCommand::new("ip")
+                .args(["link", "del", "dev", "wg0"])
+                .status()
+                .expect("delete wg0");
+            assert!(status.success(), "could not simulate wg0 loss");
+
+            let (stop, daemon_thread) = start_daemon(&socket, &state_directory);
+            wait_for_socket(&socket);
+            wait_for_wireguard_restore();
+            assert_wireguard_runtime();
+
+            let mut client = Client::connect(&socket).expect("reconnect");
+            let cleanup = start_apply(&mut client, CLEANUP_YAML);
+            let cleanup = wait_for_job(&mut client, cleanup);
+            assert_eq!(
+                cleanup.state,
+                JobState::Succeeded,
+                "cleanup failed: {:?}",
+                cleanup.error
+            );
+            stop.store(true, Ordering::Release);
+            daemon_thread.join().expect("daemon lifecycle");
+        },
+    );
+}
+
 fn assert_wireguard_runtime() {
     let addresses = command_output("ip", &["-4", "addr", "show", "dev", "wg0"]);
     assert!(addresses.contains("10.200.0.2/24"), "{addresses}");
@@ -559,6 +637,49 @@ fn assert_wireguard_runtime() {
         assert_eq!(allowed_ips[0].ip_addr.to_string(), "10.200.0.0");
         assert_eq!(allowed_ips[0].prefix_length, 24);
     });
+}
+
+fn wait_for_wireguard_restore() {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if ip_show("wg0") {
+            let addresses =
+                command_output("ip", &["-4", "addr", "show", "dev", "wg0"]);
+            if addresses.contains("10.200.0.2/24")
+                && wireguard_runtime_ready()
+            {
+                return;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "restarted daemon did not restore wg0 and its address"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn wireguard_runtime_ready() -> bool {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let Ok((connection, mut handle, _)) = nl_wireguard::new_connection()
+        else {
+            return false;
+        };
+        tokio::spawn(connection);
+        let Ok(config) = handle.get_by_name("wg0").await else {
+            return false;
+        };
+        config.private_key.as_deref() == Some(PRIVATE_KEY)
+            && config.listen_port == Some(51820)
+            && config.peers.as_ref().is_some_and(|peers| {
+                peers.len() == 1
+                    && peers[0].public_key.as_deref() == Some(PEER_KEY)
+            })
+    })
 }
 
 #[rstest]

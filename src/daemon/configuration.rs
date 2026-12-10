@@ -22,16 +22,18 @@ use zyri::{
     RouterAdvertisementFacts, WifiAuthType, WifiCfgInterface,
     WifiNetworkConfig,
     engine::{
-        ActivationTracker, Ipv6KernelState, MergedNetworkState,
-        NetworkOperation, Plan, ResourceLeaseKey, ResourceLeaseManager,
-        SimpleHooks, TransactionAdapter, TransactionHooks, classify_profile,
+        ActivationTracker, BootNonNicSelection, Ipv6KernelState,
+        MergedNetworkState, NetworkOperation, Plan, ResourceLeaseKey,
+        ResourceLeaseManager, SimpleHooks, TransactionAdapter,
+        TransactionHooks, boot_desired_state, classify_profile,
         dhcp4_network_key, dhcp4_session_identity, dhcp6_iaid,
         dhcp6_kernel_state, dhcp6_onlink_prefixes, dhcp6_session_identity,
         execute_plan, execute_plan_without_verify, plan_apply, plan_boot_rules,
-        plan_carrier_activation, plan_controller_phase, plan_dhcp4_lease,
-        plan_ipv6_kernel_state, plan_link_renames, plan_profile_restore,
-        plan_virtual_link_phase, plan_wireguard_phase, ra_kernel_state,
-        ra_session_identity, resolve_profile,
+        plan_boot_virtual_link_phase, plan_carrier_activation,
+        plan_controller_phase, plan_dhcp4_lease, plan_ipv6_kernel_state,
+        plan_link_renames, plan_profile_restore, plan_virtual_link_phase,
+        plan_wireguard_phase, ra_kernel_state, ra_session_identity,
+        resolve_profile, select_boot_non_nic_state,
     },
 };
 use zyri_ipc::{
@@ -66,6 +68,7 @@ const RECOVERY_AUDIT_INTERVAL: Duration = Duration::from_secs(64);
 const MIN_RECONCILE_DELAY: Duration = Duration::from_millis(10);
 const LARGE_CONFIGURATION_INTERFACE_WARNING: usize = 1000;
 const BOOT_JOB_DEADLINE_MS: u64 = 30_000;
+const BOOT_NON_NIC_RESOURCE: &str = "boot non-NIC state";
 const DHCP4_JOB_DEADLINE_MS: u64 = 20_000;
 const IPV6_RA_JOB_DEADLINE_MS: u64 = 20_000;
 const DHCP6_JOB_DEADLINE_MS: u64 = 20_000;
@@ -94,6 +97,7 @@ struct BootRuntime {
     jobs: BTreeMap<ResourceLeaseKey, JobId>,
     completed_states: BTreeMap<ResourceLeaseKey, BootActivationState>,
     errors: BTreeMap<String, Error>,
+    pending_virtuals: BTreeMap<String, BTreeSet<String>>,
     explicitly_applied_revision: Option<u64>,
 }
 
@@ -104,6 +108,15 @@ struct BootResourceMetadata {
     generation: u64,
     active_after_success: bool,
     carrier_ready: bool,
+}
+
+struct BootActivationView<'a> {
+    snapshot: &'a NetworkState,
+    revision: u64,
+    desired: &'a NetworkState,
+    boot_desired: &'a NetworkState,
+    selection: Option<&'a BootNonNicSelection>,
+    explicitly_applied: bool,
 }
 
 #[derive(Default)]
@@ -1842,6 +1855,7 @@ impl ConfigurationService {
         boot.jobs.clear();
         boot.completed_states.clear();
         boot.errors.clear();
+        boot.pending_virtuals.clear();
         boot.explicitly_applied_revision = Some(revision);
         Ok(())
     }
@@ -2330,15 +2344,132 @@ impl ConfigurationService {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear();
+            self.boot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pending_virtuals
+                .clear();
             return Ok(());
         };
-        self.synchronize_activation_monitors(&desired, snapshot, revision);
+        let boot_desired = boot_desired_state(&desired);
+        self.synchronize_activation_monitors(&boot_desired, snapshot, revision);
+        let selection = match select_boot_non_nic_state(&desired, snapshot) {
+            Ok(selection) => Some(selection),
+            Err(error) => {
+                self.record_boot_error(BOOT_NON_NIC_RESOURCE.to_owned(), error);
+                None
+            }
+        };
         let explicitly_applied = self
             .boot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .explicitly_applied_revision
             == Some(revision);
+        if !explicitly_applied
+            && let Some(selection) = selection.as_ref()
+            && let Err(error) = self.reconcile_pending_boot_virtuals(
+                manager, revision, selection, snapshot,
+            )
+        {
+            self.record_boot_error(BOOT_NON_NIC_RESOURCE.to_owned(), error);
+        }
+        self.reconcile_boot_activation_for(
+            manager,
+            BootActivationView {
+                snapshot,
+                revision,
+                desired: &desired,
+                boot_desired: &boot_desired,
+                selection: selection.as_ref(),
+                explicitly_applied,
+            },
+        )
+    }
+
+    /// Performs the one startup non-NIC apply that creates saved virtual
+    /// profiles before physical link activation begins.
+    pub(crate) fn reconcile_initial_boot_activation(
+        self: &Arc<Self>,
+        manager: &Arc<JobManager>,
+        snapshot: &NetworkState,
+    ) -> Result<(), Error> {
+        let (revision, desired) = self.reconciler_desired(snapshot);
+        let Some(desired) = desired else {
+            self.activation_monitors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            return Ok(());
+        };
+        let explicitly_applied = self
+            .boot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .explicitly_applied_revision
+            == Some(revision);
+        let mut observed = snapshot.clone();
+        if !explicitly_applied {
+            match select_boot_non_nic_state(&desired, &observed) {
+                Ok(selection) => {
+                    self.set_pending_boot_virtuals(&selection);
+                    if !selection.state.is_empty() {
+                        let hooks = SimpleHooks::new(
+                            Instant::now()
+                                + Duration::from_millis(BOOT_JOB_DEADLINE_MS),
+                        );
+                        match self.apply_boot_non_nic_state(
+                            &hooks,
+                            revision,
+                            &selection,
+                            observed.clone(),
+                        ) {
+                            Ok(fresh) => {
+                                observed = fresh;
+                                self.mark_boot_virtuals_handled(
+                                    revision, &selection, &observed,
+                                );
+                                self.boot
+                                    .lock()
+                                    .unwrap_or_else(
+                                        std::sync::PoisonError::into_inner,
+                                    )
+                                    .errors
+                                    .remove(BOOT_NON_NIC_RESOURCE);
+                            }
+                            Err(error) => {
+                                self.record_boot_error(
+                                    BOOT_NON_NIC_RESOURCE.to_owned(),
+                                    error,
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    self.record_boot_error(
+                        BOOT_NON_NIC_RESOURCE.to_owned(),
+                        error,
+                    );
+                }
+            }
+        }
+        self.reconcile_boot_activation(manager, &observed)
+    }
+
+    fn reconcile_boot_activation_for(
+        self: &Arc<Self>,
+        manager: &Arc<JobManager>,
+        view: BootActivationView<'_>,
+    ) -> Result<(), Error> {
+        let BootActivationView {
+            snapshot,
+            revision,
+            desired,
+            boot_desired,
+            selection,
+            explicitly_applied,
+        } = view;
         let mut statuses = Vec::with_capacity(desired.profiles().count());
         let mut active_rule_profiles = BTreeSet::new();
         for profile in desired.profiles() {
@@ -2364,6 +2495,7 @@ impl ConfigurationService {
                     && profile.auto_connect()
                     && (!carrier || !l3_authorized);
                 let auto_active = profile.up()
+                    && boot_desired.profile(profile.profile_id()).is_some()
                     && profile.auto_connect()
                     && carrier
                     && l3_authorized;
@@ -2377,10 +2509,13 @@ impl ConfigurationService {
                 // the later layer-3 phase so a completed link-only attempt
                 // cannot suppress the address and route restore.
                 let generation = u64::from(!waiting_wifi);
-                if !explicitly_applied && profile.up() && profile.auto_connect()
+                if !explicitly_applied
+                    && boot_desired.profile(profile.profile_id()).is_some()
+                    && profile.up()
+                    && profile.auto_connect()
                 {
                     match plan_profile_restore(
-                        &desired,
+                        boot_desired,
                         snapshot,
                         profile.profile_id(),
                     ) {
@@ -2428,8 +2563,12 @@ impl ConfigurationService {
         }
         let rules_generation = boot_rules_generation(&active_rule_profiles);
 
-        if !explicitly_applied {
-            match plan_boot_rules(&desired, snapshot, &active_rule_profiles) {
+        if !explicitly_applied && let Some(selection) = selection {
+            match plan_boot_rules(
+                &selection.state,
+                snapshot,
+                &active_rule_profiles,
+            ) {
                 Ok(plan) => {
                     if plan.resources.is_empty() {
                         self.boot
@@ -2525,6 +2664,7 @@ impl ConfigurationService {
             } else if key.is_some_and(|key| boot.active.contains(&key)) {
                 status.state = BootActivationState::Applying;
             } else if status.state == BootActivationState::Ready
+                && boot_desired.profile(&status.profile).is_some()
                 && desired
                     .profile(&status.profile)
                     .is_some_and(|profile| profile.up())
@@ -2563,6 +2703,237 @@ impl ConfigurationService {
             }
         }
         Ok(())
+    }
+
+    fn set_pending_boot_virtuals(&self, selection: &BootNonNicSelection) {
+        self.boot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending_virtuals = selection.pending_virtuals.clone();
+    }
+
+    fn apply_boot_non_nic_state<H>(
+        &self,
+        hooks: &H,
+        revision: u64,
+        selection: &BootNonNicSelection,
+        mut observed: NetworkState,
+    ) -> Result<NetworkState, Error>
+    where
+        H: TransactionHooks + ?Sized,
+    {
+        let link_plan =
+            plan_boot_virtual_link_phase(&selection.state, &observed)?;
+        if !link_plan.is_empty() {
+            self.execute_boot_plan(hooks, revision, &link_plan)?;
+            observed = self.fresh(hooks.deadline())?;
+        }
+
+        let controller_plan =
+            plan_controller_phase(&selection.state, &observed)?;
+        if !controller_plan.is_empty() {
+            self.execute_boot_plan(hooks, revision, &controller_plan)?;
+            observed = self.fresh(hooks.deadline())?;
+        }
+
+        let mut resources = Vec::new();
+        for profile_id in &selection.virtual_profiles {
+            let plan =
+                plan_profile_restore(&selection.state, &observed, profile_id)?;
+            resources.extend(plan.resources);
+        }
+        let profile_plan = Plan { resources };
+        if !profile_plan.is_empty() {
+            self.execute_boot_plan(hooks, revision, &profile_plan)?;
+            observed = self.fresh(hooks.deadline())?;
+        }
+
+        let active_profiles = selection
+            .virtual_profiles
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        let rules_plan =
+            plan_boot_rules(&selection.state, &observed, &active_profiles)?;
+        if !rules_plan.is_empty() {
+            self.execute_boot_plan(hooks, revision, &rules_plan)?;
+            observed = self.fresh(hooks.deadline())?;
+        }
+        Ok(observed)
+    }
+
+    fn execute_boot_plan<H>(
+        &self,
+        hooks: &H,
+        revision: u64,
+        plan: &Plan,
+    ) -> Result<(), Error>
+    where
+        H: TransactionHooks + ?Sized,
+    {
+        execute_plan(
+            plan,
+            &HostAdapter {
+                observation: &self.observation,
+                executor: &self.executor,
+            },
+            &self.leases,
+            hooks,
+            || self.commit_activation(revision),
+        )
+        .map(|_| ())
+    }
+
+    fn mark_boot_virtuals_handled(
+        &self,
+        revision: u64,
+        selection: &BootNonNicSelection,
+        observed: &NetworkState,
+    ) {
+        let mut boot = self
+            .boot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for profile_id in &selection.virtual_profiles {
+            let Some(profile) = selection.state.profile(profile_id) else {
+                continue;
+            };
+            if let Ok(link) = resolve_profile(profile, observed) {
+                boot.attempted.insert((
+                    ResourceLeaseKey::Link(link.id),
+                    revision,
+                    0,
+                ));
+            }
+        }
+    }
+
+    fn reconcile_pending_boot_virtuals(
+        self: &Arc<Self>,
+        manager: &Arc<JobManager>,
+        revision: u64,
+        selection: &BootNonNicSelection,
+        observed: &NetworkState,
+    ) -> Result<(), Error> {
+        let pending = self
+            .boot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending_virtuals
+            .clone();
+        let ready = selection
+            .virtual_profiles
+            .iter()
+            .filter(|profile_id| {
+                let Some(profile) = selection.state.profile(profile_id) else {
+                    return false;
+                };
+                let missing = resolve_profile(profile, observed).is_err();
+                let has_dependencies = selection
+                    .state
+                    .virtual_link(profile_id)
+                    .is_some_and(|config| !config.dependencies().is_empty());
+                pending.contains_key(*profile_id)
+                    || (missing && has_dependencies)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if ready.is_empty() {
+            return Ok(());
+        }
+        self.start_boot_virtual_job(manager, revision, selection.clone(), ready)
+    }
+
+    fn start_boot_virtual_job(
+        self: &Arc<Self>,
+        manager: &Arc<JobManager>,
+        revision: u64,
+        selection: BootNonNicSelection,
+        ready_profiles: Vec<String>,
+    ) -> Result<(), Error> {
+        let lease = ResourceLeaseKey::VirtualLinks;
+        {
+            let mut boot = self
+                .boot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if boot.active.contains(&lease) {
+                return Ok(());
+            }
+            boot.active.insert(lease);
+        }
+        let service = Arc::clone(self);
+        let result = manager.start_job(
+            BOOT_JOB_DEADLINE_MS,
+            APPLY_JOB_STAGES,
+            move |context| {
+                let result = service
+                    .restore_boot_virtuals(context, revision, &selection);
+                service.finish_boot_virtual_job(
+                    revision,
+                    &ready_profiles,
+                    result.as_ref().err().cloned(),
+                );
+                result
+            },
+        );
+        match result {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                self.boot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .active
+                    .remove(&lease);
+                Err(error)
+            }
+        }
+    }
+
+    fn restore_boot_virtuals(
+        &self,
+        context: &JobContext,
+        revision: u64,
+        selection: &BootNonNicSelection,
+    ) -> Result<(), Error> {
+        let observed = self.fresh(context.deadline())?;
+        let observed = self.apply_boot_non_nic_state(
+            &JobContextHooks { context },
+            revision,
+            selection,
+            observed,
+        )?;
+        self.mark_boot_virtuals_handled(revision, selection, &observed);
+        Ok(())
+    }
+
+    fn finish_boot_virtual_job(
+        &self,
+        revision: u64,
+        ready_profiles: &[String],
+        error: Option<Error>,
+    ) {
+        let current_revision = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .revision;
+        let mut boot = self
+            .boot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        boot.active.remove(&ResourceLeaseKey::VirtualLinks);
+        if current_revision != revision {
+            return;
+        }
+        if let Some(error) = error {
+            boot.errors.insert(BOOT_NON_NIC_RESOURCE.to_owned(), error);
+            return;
+        }
+        boot.errors.remove(BOOT_NON_NIC_RESOURCE);
+        for profile_id in ready_profiles {
+            boot.pending_virtuals.remove(profile_id);
+        }
     }
 
     fn start_boot_resource(

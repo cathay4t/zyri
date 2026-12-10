@@ -882,3 +882,44 @@ fn boot_classification_waits_for_physical_udev_readiness() {
         ProfileBootState::Ready
     );
 }
+
+#[test]
+fn boot_restore_reapplies_wireguard_device_configuration() {
+    let desired: NetworkState = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "interfaces": [{
+            "name": "cn",
+            "type": "wireguard",
+            "state": "up",
+            "auto-connect": true,
+            "wireguard": {
+                "private-key": "6LTHiAM4vgKEgi5vm30f/EBIEWFDmySkTc9EWCcIqEs=",
+                "peers": [{
+                    "public-key": "8bdQrVLqiw3ZoHCucNh1YfH0iCWuyStniRr8t7H24Fk=",
+                    "endpoint": "198.51.100.20:51820"
+                }]
+            }
+        }]
+    }))
+    .expect("desired WireGuard state");
+    let observed = running_state(vec![live_interface(
+        9,
+        "cn",
+        InterfaceKind::WireGuard,
+        true,
+    )]);
+    let plan = plan_profile_restore(&desired, &observed, "cn")
+        .expect("WireGuard boot restore plan");
+    assert!(plan.resources.iter().any(|resource| {
+        resource.operations.iter().any(|planned| {
+            matches!(
+                planned.operation,
+                NetworkOperation::SetWireguard { link, .. }
+                    if link == observed
+                        .interface_by_name("cn")
+                        .expect("cn link")
+                        .link_id()
+            )
+        })
+    }));
+}

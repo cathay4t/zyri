@@ -142,6 +142,17 @@ Saved profiles are activated according to `auto-connect`:
 - `false`: the profile is not activated by boot or link events.
 - `{wifi: SSID}` and `{wifi-not: SSID}`: Wi-Fi association controls activation.
 
+At daemon startup, Zyri first applies saved non-NIC state: virtual interfaces
+whose parents and ports already exist, plus routes and route rules whose target
+interfaces are available. This happens before physical link activation, so
+virtual links are present when the monitor starts.
+
+Profiles with `auto-connect: false`, their dependents, and routes or route rules
+targeting them remain saved-only. A virtual interface whose parent or port is
+absent is deferred and created when that dependency appears. A virtual
+interface with no dependency, such as WireGuard, is not recreated merely
+because it was deleted outside Zyri after boot.
+
 `zyri status` reports boot activation state for each saved profile, including
 interfaces that are waiting for udev, carrier, or a device to appear.
 

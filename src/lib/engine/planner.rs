@@ -751,6 +751,24 @@ pub fn plan_profile_restore(
         include_l3,
         &mut groups,
     )?;
+    // A newly created virtual link starts with no WireGuard keys or peers.
+    // Boot restoration must restore the device configuration as well as the
+    // link and its layer-3 state.
+    if let Some(config @ VirtualLinkConfig::WireGuard { .. }) =
+        profile.virtual_link()?
+        && let Some(group) = groups.get_mut(&ResourceLeaseKey::Link(link.id))
+    {
+        group.operations.push(PlannedOperation::new(
+            NetworkOperation::SetWireguard {
+                link: link.id,
+                config: config.clone(),
+            },
+            NetworkOperation::SetWireguard {
+                link: link.id,
+                config,
+            },
+        ));
+    }
     Ok(Plan {
         resources: groups
             .into_values()

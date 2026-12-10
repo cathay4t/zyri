@@ -339,13 +339,27 @@ impl Daemon {
                 );
             }
             configuration.overlay_wifi(&mut snapshot);
-            if let Err(error) = configuration
-                .reconcile_boot_activation(&self.manager, &snapshot)
+            let boot_configuration = Arc::clone(&configuration);
+            let boot_manager = Arc::clone(&self.manager);
+            match tokio::task::spawn_blocking(move || {
+                boot_configuration
+                    .reconcile_initial_boot_activation(&boot_manager, &snapshot)
+            })
+            .await
             {
-                log::warn!(
-                    target: "zyrid",
-                    "initial boot activation failed: {error}"
-                );
+                Ok(Err(error)) => {
+                    log::warn!(
+                        target: "zyrid",
+                        "initial boot activation failed: {error}"
+                    );
+                }
+                Err(error) => {
+                    log::warn!(
+                        target: "zyrid",
+                        "initial boot activation task failed: {error}"
+                    );
+                }
+                Ok(Ok(())) => {}
             }
         }
         let events = self

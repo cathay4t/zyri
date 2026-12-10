@@ -161,6 +161,12 @@ impl AutoConnect {
     pub const fn enabled(&self) -> bool {
         matches!(self, Self::Bool(true))
     }
+
+    /// Returns whether the policy requires an explicit apply to activate.
+    #[must_use]
+    pub const fn is_manual(&self) -> bool {
+        matches!(self, Self::Bool(false))
+    }
 }
 
 /// IPv4 interface configuration in nmstate form.
@@ -454,6 +460,17 @@ impl BaseInterface {
     #[must_use]
     pub fn auto_connect(&self) -> bool {
         self.auto_connect.as_ref().is_none_or(AutoConnect::enabled)
+    }
+
+    /// Returns whether the profile may participate in daemon boot
+    /// activation. Conditional Wi-Fi policies are not manual and are
+    /// therefore included in the boot view; their condition is evaluated by
+    /// link-event reconciliation.
+    #[must_use]
+    pub fn auto_connect_on_boot(&self) -> bool {
+        self.auto_connect
+            .as_ref()
+            .is_none_or(|policy| !policy.is_manual())
     }
 
     /// Returns the configured MTU in the driver-facing range.

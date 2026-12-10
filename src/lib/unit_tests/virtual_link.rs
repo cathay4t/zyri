@@ -6,11 +6,13 @@ use super::{BondMode, BondOptions, InterfaceKind, VirtualLinkConfig};
 use crate::{
     Interface, NetworkState,
     engine::{
-        NetworkOperation, plan_controller_phase, plan_virtual_link_phase,
-        virtual_link_order,
+        NetworkOperation, ResourceLeaseKey, plan_boot_virtual_link_phase,
+        plan_controller_phase, plan_virtual_link_phase, virtual_link_order,
     },
     tests::support::live_interface,
 };
+
+const PRIVATE_KEY: &str = "6LTHiAM4vgKEgi5vm30f/EBIEWFDmySkTc9EWCcIqEs=";
 
 fn state(value: serde_json::Value) -> NetworkState {
     serde_json::from_value(value).expect("valid state")
@@ -184,6 +186,50 @@ fn link_phase_creates_missing_links_and_deletes_removed_links() {
             NetworkOperation::DeleteVirtualLink(link) if link.name == "port0"
         ))
     }));
+}
+
+#[test]
+fn boot_link_phase_creates_only_up_auto_connect_virtual_links() {
+    let desired = state(json!({
+        "version": 1,
+        "interfaces": [
+            {
+                "name": "cn",
+                "type": "wireguard",
+                "state": "up",
+                "auto-connect": true,
+                "wireguard": {"private-key": PRIVATE_KEY}
+            },
+            {
+                "name": "manual",
+                "type": "wireguard",
+                "state": "up",
+                "auto-connect": false,
+                "wireguard": {"private-key": PRIVATE_KEY}
+            },
+            {
+                "name": "downlink",
+                "type": "wireguard",
+                "state": "down",
+                "auto-connect": true,
+                "wireguard": {"private-key": PRIVATE_KEY}
+            }
+        ]
+    }));
+    let plan = plan_boot_virtual_link_phase(&desired, &snapshot(Vec::new()))
+        .expect("plan boot virtual links");
+    let operations = plan
+        .resources
+        .iter()
+        .flat_map(|resource| &resource.operations)
+        .map(|planned| &planned.operation)
+        .collect::<Vec<_>>();
+    assert_eq!(operations.len(), 1);
+    assert!(matches!(
+        operations[0],
+        NetworkOperation::CreateVirtualLink(link) if link.name == "cn"
+    ));
+    assert_eq!(plan.resources[0].lease, ResourceLeaseKey::VirtualLinks);
 }
 
 #[test]

@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::{
+    InterfaceKind, NetworkState,
+    engine::{boot_desired_state, select_boot_non_nic_state},
+    tests::support::{live_interface, running_state},
+};
+
+const PRIVATE_KEY: &str = "6LTHiAM4vgKEgi5vm30f/EBIEWFDmySkTc9EWCcIqEs=";
+
+fn state(value: serde_json::Value) -> NetworkState {
+    serde_json::from_value(value).expect("valid network state")
+}
+
+#[test]
+fn boot_state_removes_manual_profiles_dependents_routes_and_rules() {
+    let desired = state(serde_json::json!({
+        "version": 1,
+        "interfaces": [
+            {
+                "name": "eth0",
+                "type": "ethernet",
+                "state": "up",
+                "auto-connect": false
+            },
+            {
+                "name": "eth0.100",
+                "type": "vlan",
+                "state": "up",
+                "vlan": {"base-iface": "eth0", "id": 100}
+            },
+            {
+                "name": "eth1",
+                "type": "ethernet",
+                "state": "up"
+            }
+        ],
+        "routes": {
+            "config": [
+                {
+                    "destination": "192.0.2.0/24",
+                    "next-hop-interface": "eth0",
+                    "next-hop-address": "192.0.2.1"
+                },
+                {
+                    "destination": "198.51.100.0/24",
+                    "next-hop-interface": "eth1",
+                    "next-hop-address": "198.51.100.1"
+                }
+            ]
+        },
+        "route-rules": {
+            "config": [
+                {"source": "203.0.113.0/24", "table-id": 500, "iif": "eth0"},
+                {"source": "198.51.100.0/24", "table-id": 500, "iif": "eth1"},
+                {"source": "192.0.2.0/24", "table-id": 500}
+            ]
+        }
+    }));
+    let boot = boot_desired_state(&desired);
+    assert!(boot.profile("eth0").is_none());
+    assert!(boot.profile("eth0.100").is_none());
+    assert!(boot.profile("eth1").is_some());
+    let routes = boot.configured_routes().expect("routes");
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0].profile, "eth1");
+    let rules = boot
+        .route_rules
+        .as_ref()
+        .and_then(|rules| rules.config.as_ref())
+        .expect("rules");
+    assert_eq!(rules.len(), 2);
+    assert!(rules.iter().all(|rule| rule.iif.as_deref() != Some("eth0")));
+}
+
+#[test]
+fn non_nic_selection_creates_ready_virtuals_and_defers_missing_parents() {
+    let desired = state(serde_json::json!({
+        "version": 1,
+        "interfaces": [
+            {"name": "eth0", "type": "ethernet", "state": "up"},
+            {"name": "eth9", "type": "ethernet", "state": "up"},
+            {
+                "name": "vlan100",
+                "type": "vlan",
+                "state": "up",
+                "vlan": {"base-iface": "eth0", "id": 100}
+            },
+            {
+                "name": "vlan200",
+                "type": "vlan",
+                "state": "up",
+                "vlan": {"base-iface": "eth9", "id": 200}
+            },
+            {
+                "name": "vlan300",
+                "type": "vlan",
+                "state": "down",
+                "vlan": {"base-iface": "eth0", "id": 300}
+            },
+            {
+                "name": "cn",
+                "type": "wireguard",
+                "state": "up",
+                "auto-connect": true,
+                "wireguard": {"private-key": PRIVATE_KEY}
+            }
+        ],
+        "routes": {
+            "config": [
+                {
+                    "destination": "10.1.0.0/24",
+                    "next-hop-interface": "vlan100",
+                    "next-hop-address": "10.1.0.1"
+                },
+                {
+                    "destination": "10.2.0.0/24",
+                    "next-hop-interface": "vlan200",
+                    "next-hop-address": "10.2.0.1"
+                },
+                {
+                    "destination": "10.3.0.0/24",
+                    "next-hop-interface": "cn",
+                    "next-hop-address": "10.3.0.1"
+                },
+                {
+                    "destination": "192.0.2.0/24",
+                    "next-hop-interface": "eth0",
+                    "next-hop-address": "192.0.2.1"
+                }
+            ]
+        },
+        "route-rules": {
+            "config": [
+                {"source": "10.1.0.0/24", "table-id": 500, "iif": "vlan100"},
+                {"source": "10.2.0.0/24", "table-id": 500, "iif": "vlan200"},
+                {"source": "10.3.0.0/24", "table-id": 500, "iif": "cn"},
+                {"source": "192.0.2.0/24", "table-id": 500}
+            ]
+        }
+    }));
+    let observed = running_state(vec![live_interface(
+        7,
+        "eth0",
+        InterfaceKind::Ethernet,
+        true,
+    )]);
+    let selection =
+        select_boot_non_nic_state(&desired, &observed).expect("boot selection");
+    assert_eq!(
+        selection.virtual_profiles,
+        vec!["cn".to_owned(), "vlan100".to_owned()]
+    );
+    assert!(selection.state.profile("cn").is_some());
+    assert!(selection.state.profile("vlan100").is_some());
+    assert!(selection.state.profile("vlan200").is_none());
+    assert!(selection.state.profile("vlan300").is_none());
+    assert!(selection.state.profile("eth0").is_some());
+    assert!(!selection.pending_virtuals.contains_key("vlan300"));
+    let routes = selection
+        .state
+        .configured_routes()
+        .expect("selected routes");
+    assert_eq!(routes.len(), 2);
+    assert!(
+        routes.iter().all(|route| {
+            route.profile == "cn" || route.profile == "vlan100"
+        })
+    );
+    let rules = selection
+        .state
+        .route_rules
+        .as_ref()
+        .and_then(|rules| rules.config.as_ref())
+        .expect("selected rules");
+    assert_eq!(rules.len(), 3);
+    assert!(rules.iter().all(|rule| {
+        rule.iif
+            .as_deref()
+            .is_none_or(|iif| iif == "cn" || iif == "vlan100")
+    }));
+    assert_eq!(
+        selection
+            .pending_virtuals
+            .get("vlan200")
+            .expect("pending vlan"),
+        &["eth9".to_owned()].into_iter().collect()
+    );
+}
+
+#[test]
+fn non_nic_selection_excludes_userspace_wifi_profiles() {
+    let desired = state(serde_json::json!({
+        "version": 1,
+        "interfaces": [
+            {"name": "wlan0", "type": "wifi-phy", "state": "up"},
+            {
+                "name": "Home",
+                "type": "wifi-cfg",
+                "state": "up",
+                "wifi": {"ssid": "Home"}
+            }
+        ]
+    }));
+    let selection = select_boot_non_nic_state(&desired, &NetworkState::empty())
+        .expect("boot selection");
+    assert!(selection.virtual_profiles.is_empty());
+    assert!(selection.state.profiles().next().is_none());
+}

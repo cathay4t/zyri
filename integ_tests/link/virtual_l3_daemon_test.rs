@@ -18,6 +18,49 @@ use zyrid::{Daemon, DaemonConfig};
 
 const PRIVATE_KEY: &str = "6LTHiAM4vgKEgi5vm30f/EBIEWFDmySkTc9EWCcIqEs=";
 const PEER_KEY: &str = "8bdQrVLqiw3ZoHCucNh1YfH0iCWuyStniRr8t7H24Fk=";
+const PARENT_LINK: &str = "vdep0";
+const PARENT_PEER: &str = "vdep1";
+const VLAN_LINK: &str = "vdep0.100";
+
+#[rstest]
+fn deleted_vlan_is_recreated_from_saved_dependencies(
+    netns: NetworkNamespace,
+    test_directory: TestDirectory,
+) {
+    netns.run(
+        "deleted_vlan_is_recreated_from_saved_dependencies",
+        || {
+            create_veth();
+            let directory = test_directory.path();
+            let socket = directory.join("control.sock");
+            let state_directory = directory.join("state");
+            let (stop, thread) = start_daemon(&socket, &state_directory);
+            wait_for_socket(&socket);
+            let mut client = Client::connect(&socket).expect("connect");
+
+            let desired = vlan_configuration();
+            let job = start_apply(&mut client, desired);
+            let job = wait_for_job(&mut client, job);
+            assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+            assert!(ip_show(VLAN_LINK), "VLAN was not created");
+
+            delete_link(VLAN_LINK);
+            wait_for_vlan();
+
+            let cleanup = start_apply(&mut client, vlan_cleanup_configuration());
+            let cleanup = wait_for_job(&mut client, cleanup);
+            assert_eq!(
+                cleanup.state,
+                JobState::Succeeded,
+                "cleanup failed: {:?}",
+                cleanup.error
+            );
+            stop.store(true, Ordering::Release);
+            thread.join().expect("join daemon");
+            delete_link(PARENT_LINK);
+        },
+    );
+}
 
 #[rstest]
 fn virtual_l3_apply_and_remove(
@@ -112,6 +155,45 @@ interfaces:
 "#
     );
     zyri_schema::from_yaml(yaml.as_bytes()).expect("parse configuration")
+}
+
+fn vlan_configuration() -> PublicNetworkState {
+    let yaml = format!(
+        r#"
+version: 1
+interfaces:
+- name: {PARENT_LINK}
+  type: veth
+  state: up
+  veth:
+    peer: {PARENT_PEER}
+- name: {VLAN_LINK}
+  type: vlan
+  state: up
+  vlan:
+    id: 100
+    base-iface: {PARENT_LINK}
+"#
+    );
+    zyri_schema::from_yaml(yaml.as_bytes()).expect("parse VLAN configuration")
+}
+
+fn vlan_cleanup_configuration() -> PublicNetworkState {
+    let yaml = format!(
+        r#"
+version: 1
+interfaces:
+- name: {VLAN_LINK}
+  type: vlan
+  state: absent
+- name: {PARENT_LINK}
+  type: veth
+  state: absent
+  veth:
+    peer: {PARENT_PEER}
+"#
+    );
+    zyri_schema::from_yaml(yaml.as_bytes()).expect("parse VLAN cleanup")
 }
 fn cleanup_configuration() -> PublicNetworkState {
     let yaml = r#"
@@ -217,4 +299,40 @@ fn wait_for_socket(path: &Path) {
         thread::sleep(Duration::from_millis(20));
     }
     panic!("control socket {} did not appear", path.display());
+}
+
+fn wait_for_vlan() {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if ip_show(VLAN_LINK) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    panic!("pending VLAN was not created after its parent appeared");
+}
+
+fn create_veth() {
+    let status = ProcessCommand::new("ip")
+        .args([
+            "link",
+            "add",
+            PARENT_LINK,
+            "type",
+            "veth",
+            "peer",
+            "name",
+            PARENT_PEER,
+        ])
+        .status()
+        .expect("create veth");
+    assert!(status.success(), "failed to create test veth");
+}
+
+fn delete_link(name: &str) {
+    let _ = ProcessCommand::new("ip")
+        .args(["link", "del", "dev", name])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }

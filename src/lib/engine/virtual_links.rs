@@ -20,6 +20,32 @@ pub fn plan_virtual_link_phase(
     previous: Option<&NetworkState>,
     observed: &NetworkState,
 ) -> Result<Plan, Error> {
+    plan_virtual_link_phase_with_filter(desired, previous, observed, |_| true)
+}
+
+/// Plans boot creation for saved virtual profiles that auto-connect.
+///
+/// A missing virtual link is not waiting for external hardware: Zyri owns its
+/// creation. Profiles with `auto-connect: false` and down profiles stay absent
+/// until an explicit apply or activation requests them.
+pub fn plan_boot_virtual_link_phase(
+    desired: &NetworkState,
+    observed: &NetworkState,
+) -> Result<Plan, Error> {
+    plan_virtual_link_phase_with_filter(desired, None, observed, |profile| {
+        profile.up() && profile.base().auto_connect_on_boot()
+    })
+}
+
+fn plan_virtual_link_phase_with_filter<F>(
+    desired: &NetworkState,
+    previous: Option<&NetworkState>,
+    observed: &NetworkState,
+    include: F,
+) -> Result<Plan, Error>
+where
+    F: Fn(&Interface) -> bool,
+{
     desired.validate()?;
     if let Some(previous) = previous {
         previous.validate()?;
@@ -85,6 +111,9 @@ pub fn plan_virtual_link_phase(
         let Some(profile) = desired.profile(&link.profile) else {
             continue;
         };
+        if !include(profile) {
+            continue;
+        }
         let Some(name) = profile_name(profile)? else {
             return Err(invalid(format!(
                 "virtual link profile {:?} must use a name selector",
@@ -355,7 +384,7 @@ fn plan_from_parts(
     if operations.is_empty() && expectations.is_empty() {
         return Plan::default();
     }
-    let lease = ResourceLeaseKey::GlobalRules;
+    let lease = ResourceLeaseKey::VirtualLinks;
     Plan {
         resources: vec![ResourcePlan {
             lease,

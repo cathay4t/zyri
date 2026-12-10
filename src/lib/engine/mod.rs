@@ -4,6 +4,7 @@
 //! Pure planning, resource leasing, activation, and transaction execution.
 
 mod activation;
+pub mod boot;
 mod contract;
 pub mod dhcp;
 pub mod ipv6;
@@ -14,6 +15,9 @@ pub mod transaction;
 pub mod virtual_links;
 
 pub use activation::{ActivationCandidate, ActivationTracker};
+pub use boot::{
+    BootNonNicSelection, boot_desired_state, select_boot_non_nic_state,
+};
 pub use contract::MODEL_CONTRACT_VERSION;
 pub use dhcp::{
     Dhcp4GenerationTracker, Dhcp4SessionIdentity, Dhcp4SessionSelection,
@@ -44,8 +48,8 @@ pub use transaction::{
     execute_plan, execute_plan_without_verify,
 };
 pub use virtual_links::{
-    plan_controller_phase, plan_virtual_link_phase, plan_wireguard_phase,
-    virtual_link_order,
+    plan_boot_virtual_link_phase, plan_controller_phase,
+    plan_virtual_link_phase, plan_wireguard_phase, virtual_link_order,
 };
 
 pub use crate::MergedNetworkState;
