@@ -323,6 +323,25 @@ impl ConfigurationService {
         (state.revision, state.desired.clone())
     }
 
+    /// Returns the desired configuration with userspace Wi-Fi layer-3
+    /// settings projected onto the PHY that will own them.
+    ///
+    /// `wifi-cfg` profiles are userspace-only and are not returned by
+    /// [`NetworkState::profiles`]. Their IP configuration must therefore be
+    /// materialized before boot activation, auto-connect, DHCP, and IPv6
+    /// reconciliation, otherwise a saved profile that keeps its address on
+    /// the `wifi-cfg` entry reconnects without L3 after a daemon restart.
+    fn reconciler_desired(
+        &self,
+        snapshot: &NetworkState,
+    ) -> (u64, Option<NetworkState>) {
+        let (revision, mut desired) = self.show();
+        if let Some(desired) = desired.as_mut() {
+            desired.materialize_wifi_profiles(Some(snapshot));
+        }
+        (revision, desired)
+    }
+
     /// Returns the durable saved configuration.
     ///
     /// Memory-only applies change the runtime desired state without updating
@@ -2305,7 +2324,7 @@ impl ConfigurationService {
         manager: &Arc<JobManager>,
         snapshot: &NetworkState,
     ) -> Result<(), Error> {
-        let (revision, desired) = self.show();
+        let (revision, desired) = self.reconciler_desired(snapshot);
         let Some(desired) = desired else {
             self.activation_monitors
                 .lock()
@@ -2676,7 +2695,7 @@ impl ConfigurationService {
         manager: &Arc<JobManager>,
         snapshot: &NetworkState,
     ) -> Result<(), Error> {
-        let (revision, desired) = self.show();
+        let (revision, desired) = self.reconciler_desired(snapshot);
         let Some(desired) = desired else {
             return Ok(());
         };
@@ -2967,7 +2986,7 @@ impl ConfigurationService {
         fence_links: &BTreeSet<LinkId>,
     ) -> Result<(), Error> {
         self.load_dhcp4_leases()?;
-        let (_, desired) = self.show();
+        let (_, desired) = self.reconciler_desired(snapshot);
         let now = unix_time_ms();
         let profiles = desired
             .as_ref()
@@ -3492,7 +3511,7 @@ impl ConfigurationService {
         snapshot: &NetworkState,
     ) -> Result<(), Error> {
         self.load_dhcp6_leases()?;
-        let (_, desired) = self.show();
+        let (_, desired) = self.reconciler_desired(snapshot);
         let profiles = desired
             .as_ref()
             .map(|desired| desired.profiles().cloned().collect::<Vec<_>>())

@@ -12,7 +12,8 @@ use std::{
 use zyri::{
     BaseInterface, Dhcp4Route, DhcpLease4, DummyInterface, ErrorCode,
     EthernetInterface, Interface, InterfaceKind, InterfaceState, IpPrefix,
-    LinkId, LinkSelector, LinkState, NetworkState, WifiPhyInterface,
+    LinkId, LinkSelector, LinkState, NetworkState, WifiNetworkConfig,
+    WifiPhyInterface, WifiState,
 };
 
 use crate::{
@@ -165,6 +166,97 @@ async fn carrier_activation_commit_does_not_rewrite_saved_configuration() {
         .commit_activation(1)
         .expect("carrier activation commit");
     assert_eq!(service.show(), (1, Some(desired)));
+    fs::remove_dir_all(path).expect("remove state directory");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconciler_materializes_wifi_cfg_l3_after_restart() {
+    use zyri::engine::{NetworkOperation, plan_profile_restore};
+
+    let observation =
+        Arc::new(ObservationService::start().await.expect("observer"));
+    let (persistence, path) = persistence();
+    let service = configuration(observation, persistence);
+    let desired = crate::test_support::state(serde_json::json!({
+        "version": 1,
+        "interfaces": [
+            {
+                "name": "wlan0",
+                "type": "wifi-phy",
+                "state": "up",
+                "auto-connect": true
+            },
+            {
+                "name": "Home",
+                "type": "wifi-cfg",
+                "state": "up",
+                "ipv4": {
+                    "enabled": true,
+                    "dhcp": false,
+                    "address": [{
+                        "ip": "192.0.2.99",
+                        "prefix-length": 24
+                    }]
+                },
+                "wifi": {"ssid": "Home"}
+            }
+        ]
+    }));
+    service
+        .commit_apply(0, &desired, None, true)
+        .expect("commit saved Wi-Fi profile");
+
+    let mut link = live_wifi("wlan0", 7);
+    if let Interface::WifiPhy(interface) = &mut link {
+        interface.wifi = Some(WifiNetworkConfig {
+            ssid: "Home".to_owned(),
+            state: Some(WifiState::Completed),
+            ..WifiNetworkConfig::default()
+        });
+    }
+    let observed = NetworkState::from_interfaces(vec![link]);
+
+    let (_, raw_desired) = service.show();
+    assert!(
+        raw_desired
+            .as_ref()
+            .expect("saved state")
+            .profile("wlan0")
+            .expect("PHY profile")
+            .addresses()
+            .is_empty(),
+        "the userspace profile owns the saved L3 configuration"
+    );
+
+    let (_, materialized) = service.reconciler_desired(&observed);
+    let materialized = materialized.expect("materialized desired state");
+    assert_eq!(
+        materialized
+            .profile("wlan0")
+            .expect("materialized PHY profile")
+            .addresses(),
+        vec![
+            IpPrefix::new("192.0.2.99".parse().expect("address"), 24)
+                .expect("prefix")
+        ]
+    );
+    let plan = plan_profile_restore(&materialized, &observed, "wlan0")
+        .expect("boot restore plan");
+    assert!(
+        plan.resources
+            .iter()
+            .flat_map(|resource| &resource.operations)
+            .any(|operation| matches!(
+                &operation.operation,
+                NetworkOperation::AddAddress(id)
+                    if id.address
+                        == "192.0.2.99"
+                            .parse::<std::net::IpAddr>()
+                            .expect("address")
+            )),
+        "boot restore must add the static address from the wifi-cfg profile"
+    );
+
     fs::remove_dir_all(path).expect("remove state directory");
 }
 

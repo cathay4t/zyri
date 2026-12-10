@@ -4,6 +4,7 @@
 //! integration suite and served by `shuli-ap` instead of `hostapd`.
 
 use std::{
+    fs,
     path::Path,
     process::{Child, Command as ProcessCommand, Stdio},
     sync::atomic::Ordering,
@@ -1862,6 +1863,56 @@ fn live_daemon_restart_reconnects_saved_wifi(
 }
 
 #[rstest]
+fn live_boot_restores_wifi_cfg_static_ipv4(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run("live_boot_restores_wifi_cfg_static_ipv4", || {
+        let hwsim = Hwsim::start(2);
+        let client = hwsim.client().name.clone();
+        let ap = ApHandle::start(ApConfig {
+            control_socket: None,
+            radios: vec![ap_radio(hwsim.ap(0), 1, vec![open_bss(OPEN_SSID)])],
+        });
+        wait_for_scan_ready(&client, OPEN_SSID);
+
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let config_directory = directory.join("config");
+        fs::create_dir_all(&config_directory).expect("create config directory");
+
+        // Seed the userspace form of the profile: the static address lives on
+        // the `wifi-cfg` entry and the `wifi-phy` entry has no L3 section.
+        // Configurations imported from nipart or written before PHY
+        // materialization can have this shape.
+        fs::write(
+            config_directory.join("applied.yml"),
+            wifi_cfg_static_without_base_iface(&client, OPEN_SSID),
+        )
+        .expect("write applied configuration");
+
+        let mut daemon = DaemonHandle::start_with_config_directory(
+            &socket,
+            &state_directory,
+            &resolver,
+            Some(&config_directory),
+        );
+        wait_for_socket(&socket);
+        let session = Session::new(&socket);
+        wait_for_wifi(&session, OPEN_SSID);
+        wait_for_address(&client, STATIC_ADDRESS);
+        session.wait_for_no_running_jobs();
+
+        session.apply(EMPTY_CONFIGURATION);
+        daemon.stop();
+        drop(ap);
+        drop(hwsim);
+    });
+}
+
+#[rstest]
 fn live_open_wifi_cfg_reconnects_after_daemon_restart(
     root: Root,
     test_directory: TestDirectory,
@@ -3142,6 +3193,30 @@ fn wait_for_address(interface: &str, address: &str) {
     );
 }
 
+fn wifi_cfg_static_without_base_iface(interface: &str, ssid: &str) -> String {
+    format!(
+        r#"---
+version: 1
+interfaces:
+  - name: {interface}
+    type: wifi-phy
+    state: up
+    auto-connect: true
+  - name: {ssid}
+    type: wifi-cfg
+    state: up
+    ipv4:
+      enabled: true
+      dhcp: false
+      address:
+        - ip: 192.0.2.99
+          prefix-length: 24
+    wifi:
+      ssid: {ssid}
+"#
+    )
+}
+
 fn static_ipv4_configuration(interface: &str) -> String {
     static_ipv4_configuration_for(interface, SSID, PSK)
 }
@@ -3204,10 +3279,25 @@ struct DaemonHandle {
 
 impl DaemonHandle {
     fn start(socket: &Path, state_directory: &Path, resolver: &Path) -> Self {
+        Self::start_with_config_directory(
+            socket,
+            state_directory,
+            resolver,
+            None,
+        )
+    }
+
+    fn start_with_config_directory(
+        socket: &Path,
+        state_directory: &Path,
+        resolver: &Path,
+        config_directory: Option<&Path>,
+    ) -> Self {
         let daemon = Daemon::bind(
             DaemonConfig {
                 socket_path: socket.to_path_buf(),
                 state_directory: state_directory.to_path_buf(),
+                config_directory: config_directory.map(Path::to_path_buf),
                 resolver_path: resolver.to_path_buf(),
                 ..DaemonConfig::default()
             },
