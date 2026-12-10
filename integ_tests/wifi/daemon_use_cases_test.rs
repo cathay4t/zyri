@@ -19,8 +19,8 @@ use zyri_integ_tests::support::{
     Binary, Root, TestDirectory, root, test_directory, wait_for_socket,
 };
 use zyri_ipc::{
-    Client, Command, Dhcp4SessionState, Dhcp6SessionState, JobDetails,
-    JobState, ReplyPayload, WifiAuthType, WifiScanResult,
+    BootActivationState, Client, Command, Dhcp4SessionState, Dhcp6SessionState,
+    JobDetails, JobState, ReplyPayload, WifiAuthType, WifiScanResult,
 };
 use zyrid::{Daemon, DaemonConfig};
 
@@ -39,6 +39,8 @@ const SSID: &str = "Zyri-WPA2";
 const PSK: &str = "correct horse battery";
 const DUMMY: &str = "zyri-wifi-dum0";
 const STATIC_ADDRESS: &str = "192.0.2.99/24";
+const BOOT_STATIC_ADDRESS: &str = "172.17.2.5/24";
+const BOOT_FALLBACK_SSID: &str = "Zyri-Boot-Fallback";
 const EMPTY_CONFIGURATION: &str = "---\nversion: 1\ninterfaces: []\n";
 const DHCP_A_SSID: &str = "Zyri-DHCP-A";
 const DHCP_B_SSID: &str = "Zyri-DHCP-B";
@@ -1913,6 +1915,164 @@ fn live_boot_restores_wifi_cfg_static_ipv4(
 }
 
 #[rstest]
+fn live_boot_restores_wifi_cfg_static_ipv4_and_route(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run("live_boot_restores_wifi_cfg_static_ipv4_and_route", || {
+        let hwsim = Hwsim::start(2);
+        let client = hwsim.client().name.clone();
+        let mac = hwsim.client().permanent_mac.clone();
+        let ap = hwsim.ap(0).name.clone();
+
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let config_directory = directory.join("config");
+        fs::create_dir_all(&config_directory).expect("create config directory");
+
+        // The userspace Wi-Fi profile owns the static address and default
+        // route while the MAC-identified PHY has no layer-3 section. Boot must
+        // project that intent onto the PHY after the Wi-Fi link associates.
+        fs::write(
+            config_directory.join("applied.yml"),
+            boot_static_wifi_configuration(&client, &mac, OPEN_SSID),
+        )
+        .expect("write applied configuration");
+
+        let mut daemon = DaemonHandle::start_with_config_directory(
+            &socket,
+            &state_directory,
+            &resolver,
+            Some(&config_directory),
+        );
+        wait_for_socket(&socket);
+        let session = Session::new(&socket);
+
+        // The AP appears only after zyri has already reconciled the saved
+        // profile once, matching an OS boot where Wi-Fi association completes
+        // long after zyrid startup.
+        wait_for("the Wi-Fi worker to start scanning", common::WAIT, || {
+            session.status().wifi.links.iter().any(|link| {
+                link.observed.is_none()
+                    && matches!(
+                        link.state,
+                        WifiLinkState::Scanning
+                            | WifiLinkState::Reconnecting
+                            | WifiLinkState::Associating
+                    )
+            })
+        });
+        add_ipv4_address(&ap, "172.17.2.1/24");
+        let ap_handle = ApHandle::start(ApConfig {
+            control_socket: None,
+            radios: vec![ap_radio(hwsim.ap(0), 1, vec![open_bss(OPEN_SSID)])],
+        });
+
+        wait_for_wifi(&session, OPEN_SSID);
+        wait_for_address(&client, BOOT_STATIC_ADDRESS);
+        wait_for(
+            "the boot-restored default route to be installed",
+            common::WAIT,
+            || interface_routes(&client).contains("default via 172.17.2.1"),
+        );
+        session.wait_for_no_running_jobs();
+
+        let status = session.status();
+        let boot = status
+            .persistence
+            .boot_activations
+            .iter()
+            .find(|activation| activation.profile == client)
+            .expect("boot activation for the Wi-Fi PHY");
+        assert_eq!(
+            boot.state,
+            BootActivationState::Active,
+            "boot restoration must apply the static address after association:              {boot:?}"
+        );
+        let attempts = status
+            .ipv6
+            .ra_sessions
+            .first()
+            .map_or(0, |session| session.attempts);
+        thread::sleep(Duration::from_secs(3));
+        let attempts_after = session
+            .status()
+            .ipv6
+            .ra_sessions
+            .first()
+            .map_or(0, |session| session.attempts);
+        assert!(
+            attempts_after <= attempts + 2,
+            "router discovery retried {attempts_after} times after boot              (was {attempts}) while no IPv6 router is available"
+        );
+
+        session.apply(EMPTY_CONFIGURATION);
+        daemon.stop();
+        drop(ap_handle);
+        drop(hwsim);
+    });
+}
+
+#[rstest]
+fn live_boot_restores_wifi_cfg_dhcpv4(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run("live_boot_restores_wifi_cfg_dhcpv4", || {
+        let hwsim = Hwsim::start(2);
+        let client = hwsim.client().name.clone();
+        let ap = hwsim.ap(0).name.clone();
+        let ap_handle = ApHandle::start(ApConfig {
+            control_socket: None,
+            radios: vec![ap_radio(hwsim.ap(0), 1, vec![open_bss(OPEN_SSID)])],
+        });
+        add_ipv4_address(&ap, "192.0.2.1/24");
+        wait_for_scan_ready(&client, OPEN_SSID);
+        let mut dnsmasq = Dnsmasq::start(&[
+            ("--interface", &ap),
+            ("--dhcp-range", "192.0.2.100,192.0.2.110,255.255.255.0,1h"),
+        ]);
+
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let config_directory = directory.join("config");
+        fs::create_dir_all(&config_directory).expect("create config directory");
+
+        // A userspace Wi-Fi profile owns the DHCP policy while the bound PHY
+        // has no layer-3 section.
+        fs::write(
+            config_directory.join("applied.yml"),
+            wifi_cfg_dhcp_without_phy_ip(&client, OPEN_SSID),
+        )
+        .expect("write applied configuration");
+
+        let mut daemon = DaemonHandle::start_with_config_directory(
+            &socket,
+            &state_directory,
+            &resolver,
+            Some(&config_directory),
+        );
+        wait_for_socket(&socket);
+        let session = Session::new(&socket);
+        wait_for_wifi(&session, OPEN_SSID);
+        let address = wait_for_address_prefix(&client, DHCP_A_PREFIX);
+        assert!(!address.is_empty());
+        wait_for_dhcp_bound(&session, &client);
+        session.wait_for_no_running_jobs();
+
+        session.apply(EMPTY_CONFIGURATION);
+        daemon.stop();
+        dnsmasq.stop();
+        drop(ap_handle);
+        drop(hwsim);
+    });
+}
+
+#[rstest]
 fn live_open_wifi_cfg_reconnects_after_daemon_restart(
     root: Root,
     test_directory: TestDirectory,
@@ -3191,6 +3351,79 @@ fn wait_for_address(interface: &str, address: &str) {
         common::WAIT,
         || interface_addresses(interface).contains(address),
     );
+}
+
+fn wifi_cfg_dhcp_without_phy_ip(interface: &str, ssid: &str) -> String {
+    format!(
+        r#"---
+version: 1
+interfaces:
+  - name: {interface}
+    type: wifi-phy
+    state: up
+    auto-connect: true
+  - name: {ssid}
+    type: wifi-cfg
+    state: up
+    auto-connect: true
+    ipv4:
+      enabled: true
+      dhcp: true
+    wifi:
+      ssid: {ssid}
+      base-iface: {interface}
+"#
+    )
+}
+
+fn boot_static_wifi_configuration(
+    interface: &str,
+    mac: &str,
+    ssid: &str,
+) -> String {
+    format!(
+        r#"---
+version: 1
+interfaces:
+  - type: wifi-phy
+    name: {interface}
+    kernel-iface-name: {interface}
+    profile-name: {interface}
+    identifier: mac-address
+    state: up
+    auto-connect: true
+    permanent-mac-address: {mac}
+  - type: wifi-cfg
+    name: {ssid}
+    state: up
+    ipv4:
+      enabled: true
+      dhcp: false
+      address:
+        - ip: 172.17.2.5
+          prefix-length: 24
+    ipv6:
+      enabled: true
+      autoconf: true
+    wifi:
+      ssid: {ssid}
+  - type: wifi-cfg
+    name: {BOOT_FALLBACK_SSID}
+    profile-name: {BOOT_FALLBACK_SSID}
+    state: up
+    auto-connect: true
+    wifi:
+      ssid: {BOOT_FALLBACK_SSID}
+      hidden: true
+routes:
+  config:
+    - destination: 0.0.0.0/0
+      next-hop-interface: {ssid}
+      next-hop-address: 172.17.2.1
+      metric: 100
+      table-id: 254
+"#
+    )
 }
 
 fn wifi_cfg_static_without_base_iface(interface: &str, ssid: &str) -> String {

@@ -1925,7 +1925,7 @@ impl ConfigurationService {
         snapshot: &NetworkState,
         recovery_audit: bool,
     ) -> Result<(), Error> {
-        let (_, desired) = self.show();
+        let (_, desired) = self.reconciler_desired(snapshot);
         let Some(desired) = desired else {
             let mut wifi = self
                 .wifi
@@ -1973,7 +1973,7 @@ impl ConfigurationService {
         let Some(snapshot) = snapshot else {
             return zyri_ipc::WifiStatus::default();
         };
-        let (_, desired) = self.show();
+        let (_, desired) = self.reconciler_desired(snapshot);
         let Some(desired) = desired else {
             return zyri_ipc::WifiStatus::default();
         };
@@ -1991,7 +1991,7 @@ impl ConfigurationService {
         enabled: bool,
         snapshot: &NetworkState,
     ) -> Result<(), Error> {
-        let (_, desired) = self.show();
+        let (_, desired) = self.reconciler_desired(snapshot);
         let desired = desired.unwrap_or_default();
         self.wifi
             .lock()
@@ -2348,13 +2348,35 @@ impl ConfigurationService {
                     .link
                     .and_then(|link| snapshot.interface_carrier(link))
                     .unwrap_or(false);
-                let auto_active =
-                    profile.up() && profile.auto_connect() && carrier;
+                let l3_authorized = readiness.link.is_none_or(|link| {
+                    snapshot.interface_by_id(link).is_none_or(|link| {
+                        link.iface_type() != InterfaceType::WifiPhy
+                            || link.wifi().and_then(|wifi| wifi.state)
+                                == Some(zyri::WifiState::Completed)
+                    })
+                });
+                // Wi-Fi layer-3 work is only authorized after shuli reports
+                // a completed association. Starting the link-only restore
+                // before that point marks the link as attempted and can leave
+                // a saved static profile waiting forever without an address.
+                let waiting_wifi = profile.iface_type()
+                    == InterfaceType::WifiPhy
+                    && profile.auto_connect()
+                    && (!carrier || !l3_authorized);
+                let auto_active = profile.up()
+                    && profile.auto_connect()
+                    && carrier
+                    && l3_authorized;
                 if auto_active {
                     active_rule_profiles
                         .insert(profile.profile_id().to_owned());
                 }
                 let active_after_success = auto_active;
+                // Link-level boot work (including MAC-address renames) must
+                // still run before association. Use a distinct generation for
+                // the later layer-3 phase so a completed link-only attempt
+                // cannot suppress the address and route restore.
+                let generation = u64::from(!waiting_wifi);
                 if !explicitly_applied && profile.up() && profile.auto_connect()
                 {
                     match plan_profile_restore(
@@ -2376,9 +2398,9 @@ impl ConfigurationService {
                                         resource_name: profile
                                             .profile_id()
                                             .to_owned(),
-                                        generation: 0,
+                                        generation,
                                         active_after_success,
-                                        carrier_ready: carrier,
+                                        carrier_ready: carrier && l3_authorized,
                                     },
                                 ) {
                                     self.record_boot_error(
@@ -2509,10 +2531,19 @@ impl ConfigurationService {
                 && desired
                     .profile(&status.profile)
                     .is_some_and(|profile| profile.auto_connect())
-                && !status
-                    .link
-                    .and_then(|link| snapshot.interface_carrier(link))
-                    .unwrap_or(false)
+                && status.link.is_none_or(|link| {
+                    !snapshot.interface_carrier(link).unwrap_or(false)
+                        || (desired.profile(&status.profile).is_some_and(
+                            |profile| {
+                                profile.iface_type() == InterfaceType::WifiPhy
+                            },
+                        ) && !snapshot.interface_by_id(link).is_some_and(
+                            |link| {
+                                link.wifi().and_then(|wifi| wifi.state)
+                                    == Some(zyri::WifiState::Completed)
+                            },
+                        ))
+                })
             {
                 status.state = BootActivationState::WaitingCarrier;
             } else if key.is_some_and(|key| boot.jobs.contains_key(&key)) {
@@ -2878,7 +2909,11 @@ impl ConfigurationService {
     /// Returns provider-neutral resolver facts from every dynamic source.
     pub(crate) fn resolver_facts(&self) -> ResolverFacts {
         let now = unix_time_ms();
-        let (_, desired) = self.show();
+        let observed = self.cached_observation_with_wifi();
+        let (_, desired) = match observed.as_ref() {
+            Some(observed) => self.reconciler_desired(observed),
+            None => self.show(),
+        };
         let dhcp4 = self
             .dhcp
             .lock()
@@ -3841,7 +3876,7 @@ impl ConfigurationService {
             ));
         }
         if request.kind == Ipv6JobKind::RaCleanup {
-            let (_, desired) = self.show();
+            let (_, desired) = self.reconciler_desired(&observed);
             let profile = desired
                 .as_ref()
                 .and_then(|desired| desired.profile(&request.identity.profile))
@@ -3862,7 +3897,7 @@ impl ConfigurationService {
             .map(|_| ())
             .map_err(|error| with_job(error, context.id()));
         }
-        let (_, desired) = self.show();
+        let (_, desired) = self.reconciler_desired(&observed);
         let profile = desired
             .as_ref()
             .and_then(|desired| desired.profile(&request.identity.profile))
@@ -4042,7 +4077,7 @@ impl ConfigurationService {
                 Retryability::Never,
             ));
         }
-        let (_, desired) = self.show();
+        let (_, desired) = self.reconciler_desired(&observed);
         let profile = desired
             .as_ref()
             .and_then(|desired| desired.profile(&request.identity.profile))
@@ -4315,7 +4350,7 @@ impl ConfigurationService {
         ) {
             return true;
         }
-        let (_, desired) = self.show();
+        let (_, desired) = self.reconciler_desired(observed);
         let Some(profile) = desired
             .as_ref()
             .and_then(|desired| desired.profile(&request.identity.profile))
@@ -4700,7 +4735,7 @@ impl ConfigurationService {
                 Retryability::Never,
             ));
         }
-        let (_, desired) = self.show();
+        let (_, desired) = self.reconciler_desired(&observed);
         let profile = desired
             .as_ref()
             .and_then(|desired| desired.profile(&request.identity.profile))
@@ -4771,7 +4806,7 @@ impl ConfigurationService {
             }
             Dhcp4JobKind::Acquire => {
                 context.stage("discover")?;
-                Some(self.exchange_dhcp4(context, request)?)
+                Some(self.exchange_dhcp4(context, request, &observed)?)
             }
             Dhcp4JobKind::Renew | Dhcp4JobKind::Rebind => {
                 context.stage(if request.kind == Dhcp4JobKind::Renew {
@@ -4779,7 +4814,7 @@ impl ConfigurationService {
                 } else {
                     "request"
                 })?;
-                Some(self.exchange_dhcp4(context, request)?)
+                Some(self.exchange_dhcp4(context, request, &observed)?)
             }
             Dhcp4JobKind::Replan => {
                 context.stage("replan")?;
@@ -4895,8 +4930,9 @@ impl ConfigurationService {
         &self,
         context: &JobContext,
         request: &Dhcp4JobRequest,
+        observed: &NetworkState,
     ) -> Result<DhcpLease4, Error> {
-        let (_, desired) = self.show();
+        let (_, desired) = self.reconciler_desired(observed);
         let profile = desired
             .as_ref()
             .and_then(|desired| desired.profile(&request.identity.profile))
@@ -4950,7 +4986,7 @@ impl ConfigurationService {
         ) {
             return true;
         }
-        let (_, desired) = self.show();
+        let (_, desired) = self.reconciler_desired(observed);
         let Some(profile) = desired
             .as_ref()
             .and_then(|desired| desired.profile(&request.identity.profile))
@@ -5211,7 +5247,7 @@ impl ConfigurationService {
                 }
                 continue;
             }
-            let (_, desired) = self.show();
+            let (_, desired) = self.reconciler_desired(&observed);
             let profile = desired
                 .as_ref()
                 .and_then(|desired| desired.profile(&lease.profile))
@@ -5345,7 +5381,7 @@ impl ConfigurationService {
             if observed.interface_by_id(kernel.link).is_none() {
                 continue;
             }
-            let (_, desired) = self.show();
+            let (_, desired) = self.reconciler_desired(&observed);
             let profile = desired
                 .as_ref()
                 .and_then(|desired| desired.profile(&kernel.profile))
@@ -5527,6 +5563,14 @@ fn reconcile_ra_session(
             cleanup_lease: None,
             restore_lease: None,
         });
+        return;
+    }
+    if session.state == RaSessionState::Failed
+        && session.next_solicit_at_unix_ms.is_none()
+    {
+        // A non-retryable router-discovery failure must not be turned into a
+        // hot loop by the next reconciliation pass. A changed identity or
+        // profile generation selects a fresh session.
         return;
     }
     if !link.base().carrier {

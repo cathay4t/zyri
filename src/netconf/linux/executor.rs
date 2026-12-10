@@ -168,12 +168,15 @@ async fn execute_with_handle(
         }
         NetworkOperation::AddRoute(route) => {
             let message = route_message(route)?;
-            handle
-                .route()
-                .add(message)
-                .execute()
-                .await
-                .map_err(netlink_error)
+            // Dynamic routes refresh their remaining lifetime on every RA or
+            // lease renewal. Use replace semantics so a still-present kernel
+            // route is updated instead of failing with EEXIST.
+            let request = if route.protocol == ManagedRouteProtocol::Static {
+                handle.route().add(message)
+            } else {
+                handle.route().replace(message)
+            };
+            request.execute().await.map_err(netlink_error)
         }
         NetworkOperation::RemoveRoute(route) => {
             let message = route_message(route)?;

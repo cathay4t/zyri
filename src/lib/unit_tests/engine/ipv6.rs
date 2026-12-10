@@ -278,6 +278,63 @@ fn gateway_change_removes_the_old_route_before_adding_the_new_one() {
 }
 
 #[test]
+fn lifetime_refresh_replaces_the_route_without_removing_it() {
+    let profile = profile();
+    let mut previous =
+        Ipv6KernelState::empty(profile.profile_id().to_owned(), link_id());
+    previous.routes.push(ManagedRoute {
+        link: link_id(),
+        link_name: "eth0".to_owned(),
+        family: crate::IpFamily::Ipv6,
+        destination: None,
+        gateway: Some(IpAddr::V6("fe80::1".parse().expect("router"))),
+        preferred_source: None,
+        table: 254,
+        metric: Some(1024),
+        protocol: ManagedRouteProtocol::Ra,
+        lifetime_seconds: Some(1800),
+    });
+    let mut next =
+        Ipv6KernelState::empty(profile.profile_id().to_owned(), link_id());
+    next.routes.push(ManagedRoute {
+        lifetime_seconds: Some(1700),
+        ..previous.routes[0].clone()
+    });
+    let mut observed = snapshot();
+    let old = &previous.routes[0];
+    observed.routes.running = Some(vec![NetworkRoute {
+        state: None,
+        destination: Some("::/0".to_owned()),
+        next_hop_interface: Some("eth0".to_owned()),
+        next_hop_address: old.gateway.map(|gateway| gateway.to_string()),
+        metric: Some(1024),
+        table_id: Some(254),
+        route_type: None,
+        source: None,
+    }]);
+    let plan = plan_ipv6_kernel_state(
+        &profile,
+        Some(&previous),
+        Some(&next),
+        &observed,
+    )
+    .expect("lifetime refresh");
+    let operations = &plan.resources[0].operations;
+    assert!(
+        !operations.iter().any(|operation| {
+            matches!(&operation.operation, NetworkOperation::RemoveRoute(_))
+        }),
+        "lifetime refresh must not remove a route that is still present"
+    );
+    assert!(
+        operations.iter().any(|operation| {
+            matches!(&operation.operation, NetworkOperation::AddRoute(_))
+        }),
+        "lifetime refresh must replace the route expiry"
+    );
+}
+
+#[test]
 fn identities_require_enabled_features() {
     let mut profile = profile();
     let link = observed_link();

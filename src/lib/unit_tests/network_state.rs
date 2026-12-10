@@ -378,6 +378,42 @@ fn wifi_cfg_ip_config_propagates_to_an_existing_phy() {
 }
 
 #[test]
+fn bound_wifi_cfg_does_not_reenable_ignored_phy() {
+    let mut state: NetworkState = serde_json::from_value(json!({
+        "version": 1,
+        "interfaces": [
+            {
+                "name": "wlan0",
+                "type": "wifi-phy",
+                "state": "ignore"
+            },
+            {
+                "name": "Home",
+                "type": "wifi-cfg",
+                "state": "up",
+                "ipv4": {
+                    "enabled": true,
+                    "dhcp": false,
+                    "address": [{
+                        "ip": "192.0.2.99",
+                        "prefix-length": 24
+                    }]
+                },
+                "wifi": {
+                    "ssid": "Home",
+                    "base-iface": "wlan0"
+                }
+            }
+        ]
+    }))
+    .expect("wifi state");
+    state.materialize_wifi_profiles(None);
+    let phy = state.profile("wlan0").expect("phy profile");
+    assert_eq!(phy.base().state, crate::InterfaceState::Ignore);
+    assert!(phy.base().ipv4.is_none());
+}
+
+#[test]
 fn absent_wifi_cfg_still_resolves_its_materialized_phy() {
     let mut state: NetworkState = serde_json::from_value(json!({
         "version": 1,

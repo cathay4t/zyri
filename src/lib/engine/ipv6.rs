@@ -517,8 +517,10 @@ pub fn plan_ipv6_kernel_state(
             route_identity_eq(old, new)
                 && old.gateway == new.gateway
                 && old.metric == new.metric
-                && old.lifetime_seconds == new.lifetime_seconds
         }) {
+            // A remaining-lifetime refresh keeps the same kernel route. The
+            // later add operation uses replace semantics to update its expiry;
+            // removing it first would race with the kernel RA installation.
             continue;
         }
         if running_routes(observed)

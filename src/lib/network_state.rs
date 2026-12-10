@@ -454,13 +454,17 @@ impl NetworkState {
                             && interface.iface_type() == InterfaceType::WifiPhy
                     })
             {
-                let base = self.interfaces.as_mut_slice()[phy_index].base_mut();
-                base.state = InterfaceState::Up;
-                if base.ipv4.is_none() {
-                    base.ipv4 = cfg_ipv4;
-                }
-                if base.ipv6.is_none() {
-                    base.ipv6 = cfg_ipv6;
+                let phy = self.interfaces.as_mut_slice()[phy_index].base_mut();
+                // An explicitly ignored PHY must not be re-adopted merely
+                // because a userspace profile still references it.
+                if phy.state != InterfaceState::Ignore {
+                    phy.state = InterfaceState::Up;
+                    if phy.ipv4.is_none() {
+                        phy.ipv4 = cfg_ipv4;
+                    }
+                    if phy.ipv6.is_none() {
+                        phy.ipv6 = cfg_ipv6;
+                    }
                 }
             }
             if let Some(interface) =
