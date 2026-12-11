@@ -552,23 +552,19 @@ async fn handle_connection(
             }
         };
 
-    if hello.protocol_version != zyri_ipc::PROTOCOL_VERSION
-        || hello.model_version != zyri_ipc::model_contract_version()
-    {
+    if hello.network_state_version != zyri::NETWORK_STATE_VERSION {
         log::warn!(
             target: "zyri.ipc",
-            "rejected incompatible client from uid {}: protocol {}, model {}",
+            "rejected incompatible client from uid {}: network state version \
+             {}",
             access.uid,
-            hello.protocol_version,
-            hello.model_version
+            hello.network_state_version
         );
         let response = ServerHello::rejected(format!(
-            "incompatible handshake: client protocol {}, model {}; daemon \
-             protocol {}, model {}",
-            hello.protocol_version,
-            hello.model_version,
-            zyri_ipc::PROTOCOL_VERSION,
-            zyri_ipc::model_contract_version()
+            "incompatible handshake: client network state version {}; daemon \
+             network state version {}",
+            hello.network_state_version,
+            zyri::NETWORK_STATE_VERSION
         ));
         let _ = write_frame_async_with_deadline(
             &mut stream,
@@ -742,8 +738,7 @@ fn process_request(context: RequestContext, request: Request) -> Reply {
     let result = match request.command {
         Command::Ping => Ok(ReplyPayload::Pong {
             daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
-            protocol_version: zyri_ipc::PROTOCOL_VERSION,
-            model_version: zyri_ipc::model_contract_version(),
+            network_state_version: zyri::NETWORK_STATE_VERSION,
         }),
         Command::Status {
             include_secrets,
@@ -786,8 +781,7 @@ fn process_request(context: RequestContext, request: Request) -> Reply {
             Ok(ReplyPayload::Status {
                 status: Box::new(Status {
                     daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
-                    protocol_version: zyri_ipc::PROTOCOL_VERSION,
-                    model_version: zyri_ipc::model_contract_version(),
+                    network_state_version: zyri::NETWORK_STATE_VERSION,
                     uptime_ms: duration_ms(received_at - epoch),
                     access: peer.access_info(),
                     configuration: configuration.summary(),
@@ -817,8 +811,7 @@ fn process_request(context: RequestContext, request: Request) -> Reply {
         }
         Command::Capabilities => Ok(ReplyPayload::Capabilities {
             capabilities: zyri_ipc::Capabilities {
-                protocol_version: zyri_ipc::PROTOCOL_VERSION,
-                model_version: zyri_ipc::model_contract_version(),
+                network_state_version: zyri::NETWORK_STATE_VERSION,
                 features: policy.features.to_vec(),
                 interface_types: crate::capabilities::interface_capabilities(
                     policy.features.as_slice(),

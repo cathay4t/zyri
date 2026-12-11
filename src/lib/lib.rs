@@ -5,7 +5,6 @@
 
 pub use zyri_derive::{DebugHideSecrets, JsonDisplay, JsonDisplayHideSecrets};
 
-mod contract_version;
 mod dhcp;
 mod dns;
 mod error;
@@ -22,7 +21,6 @@ mod wait_online;
 mod wifi;
 
 pub mod engine;
-pub use contract_version::ContractVersion;
 pub use dhcp::{
     DHCP4_DEFAULT_ROUTE_METRIC, Dhcp4Config, Dhcp4Route, DhcpLease4,
     dhcp4_route_table,

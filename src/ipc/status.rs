@@ -2,9 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 use zyri::{
-    ContractVersion, DhcpLease4, DhcpLease6, DnsCacheStatus, Error, LinkId,
-    NetworkState, ObservationHealth, ResolverFacts, ResolverStatus,
-    RouterAdvertisementFacts, WifiLinkState, WifiObserved, WifiRfkillState,
+    DhcpLease4, DhcpLease6, DnsCacheStatus, Error, LinkId, NetworkState,
+    ObservationHealth, ResolverFacts, ResolverStatus, RouterAdvertisementFacts,
+    WifiLinkState, WifiObserved, WifiRfkillState,
 };
 
 use crate::{request::JobId, secret::SecretValue};
@@ -307,8 +307,7 @@ pub struct ActivationMonitorStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
     pub daemon_version: String,
-    pub protocol_version: u16,
-    pub model_version: ContractVersion,
+    pub network_state_version: u32,
     pub uptime_ms: u64,
     pub access: AccessInfo,
     pub configuration: String,
@@ -341,8 +340,7 @@ pub struct Status {
 /// Commands and compiled capability groups reported by the daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
-    pub protocol_version: u16,
-    pub model_version: ContractVersion,
+    pub network_state_version: u32,
     pub features: Vec<String>,
     /// Interface types that can be configured by this daemon build.
     #[serde(default)]

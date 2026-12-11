@@ -1327,10 +1327,9 @@ fn cli_version() -> &'static str {
     static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     VERSION.get_or_init(|| {
         format!(
-            "{} (protocol {}, model {})",
+            "{} (network state {})",
             env!("CARGO_PKG_VERSION"),
-            zyri_ipc::PROTOCOL_VERSION,
-            zyri_ipc::model_contract_version()
+            zyri::NETWORK_STATE_VERSION
         )
     })
 }

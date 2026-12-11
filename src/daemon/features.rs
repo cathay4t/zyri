@@ -20,9 +20,8 @@ pub fn enabled_features() -> Vec<String> {
 pub fn version_summary() -> String {
     let enabled = enabled_features().join(",");
     format!(
-        "zyrid {} (protocol {}, model {}; {enabled})",
+        "zyrid {} (network state {}; {enabled})",
         env!("CARGO_PKG_VERSION"),
-        zyri_ipc::PROTOCOL_VERSION,
-        zyri_ipc::model_contract_version()
+        zyri::NETWORK_STATE_VERSION
     )
 }

@@ -8,7 +8,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use zyri::{ContractVersion, Error, ErrorCode, ErrorContext, Retryability};
+use zyri::{
+    Error, ErrorCode, ErrorContext, NETWORK_STATE_VERSION, Retryability,
+};
 
 use crate::{
     ClientHello, Command, FRAME_READ_POLL_INTERVAL_MS, FrameError,
@@ -69,15 +71,12 @@ impl Client {
             )?;
         match response {
             ServerHello::Accepted {
-                protocol_version,
-                model_version,
+                network_state_version,
             } => {
-                if protocol_version != crate::PROTOCOL_VERSION
-                    || model_version != ContractVersion::CURRENT
-                {
+                if network_state_version != NETWORK_STATE_VERSION {
                     return Err(protocol_error(format!(
-                        "daemon accepted with incompatible versions: protocol \
-                         {protocol_version}, model {model_version}"
+                        "daemon accepted with incompatible network state \
+                         version {network_state_version}"
                     )));
                 }
                 log::debug!(
@@ -87,16 +86,15 @@ impl Client {
                 );
             }
             ServerHello::Rejected {
-                protocol_version,
-                model_version,
+                network_state_version,
                 error,
             } => {
                 return Err((*error).with_context(
                     ErrorContext::default()
                         .with_operation("protocol_handshake")
                         .with_resource_id(format!(
-                            "daemon protocol {protocol_version}, model \
-                             {model_version}"
+                            "daemon network state version \
+                             {network_state_version}"
                         )),
                 ));
             }

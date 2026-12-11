@@ -3,14 +3,12 @@
 #![deny(unsafe_code)]
 //! Linux host integration boundary.
 
-mod contract;
 mod dhcp;
 mod dns_probe;
 mod executor;
 mod ipv6;
 mod observer;
 
-pub use contract::MODEL_CONTRACT_VERSION;
 pub use dhcp::{Dhcp4Client, Dhcp4ExchangeRequest};
 pub use dns_probe::lookup_route_path;
 pub use executor::NetworkExecutor;

@@ -1,55 +1,47 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use serde::{Deserialize, Serialize};
-use zyri::{ContractVersion, Error};
+use zyri::{Error, NETWORK_STATE_VERSION};
 
-use crate::{
-    constants::{PROTOCOL_VERSION, model_contract_version},
-    error::protocol_error,
-};
+use crate::error::protocol_error;
 
 /// Client opening message sent exactly once per connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientHello {
-    pub protocol_version: u16,
-    pub model_version: ContractVersion,
+    pub network_state_version: u32,
 }
 
 impl ClientHello {
-    /// Constructs the hello for the protocol implemented by this crate.
+    /// Constructs the hello for the schema implemented by this crate.
     pub const fn current() -> Self {
         Self {
-            protocol_version: PROTOCOL_VERSION,
-            model_version: model_contract_version(),
+            network_state_version: NETWORK_STATE_VERSION,
         }
     }
 }
 
-/// Server handshake result. Rejections still identify the daemon's versions.
+/// Server handshake result. Rejections still identify the daemon's version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ServerHello {
     Accepted {
-        protocol_version: u16,
-        model_version: ContractVersion,
+        network_state_version: u32,
     },
     Rejected {
-        protocol_version: u16,
-        model_version: ContractVersion,
+        network_state_version: u32,
         error: Box<Error>,
     },
 }
 
 impl ServerHello {
-    /// Builds an acceptance for the current protocol.
+    /// Builds an acceptance for the current network-state schema.
     pub const fn accepted() -> Self {
         Self::Accepted {
-            protocol_version: PROTOCOL_VERSION,
-            model_version: model_contract_version(),
+            network_state_version: NETWORK_STATE_VERSION,
         }
     }
 
-    /// Builds a version-incompatibility rejection.
+    /// Builds a schema-incompatibility rejection.
     pub fn rejected(message: impl Into<String>) -> Self {
         Self::rejected_with(protocol_error(message))
     }
@@ -57,8 +49,7 @@ impl ServerHello {
     /// Builds a rejection carrying an existing typed error.
     pub fn rejected_with(error: Error) -> Self {
         Self::Rejected {
-            protocol_version: PROTOCOL_VERSION,
-            model_version: model_contract_version(),
+            network_state_version: NETWORK_STATE_VERSION,
             error: Box::new(error),
         }
     }

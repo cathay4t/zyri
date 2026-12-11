@@ -52,9 +52,9 @@ zyri capabilities
 ```
 
 `zyri ping` checks only the control connection. `zyri status` reports daemon
-version, protocol version, uptime, configuration revision, queue health, jobs,
-persistence state, DHCP and IPv6 sessions, Wi-Fi state, resolver state, DNS
-cache state, and observation health.
+version, network state version, uptime, configuration revision, queue health,
+jobs, persistence state, DHCP and IPv6 sessions, Wi-Fi state, resolver state,
+DNS cache state, and observation health.
 
 `zyri status --fresh` queries the kernel instead of using only the cached
 observation. `zyri capabilities` reports the compiled feature groups, interface

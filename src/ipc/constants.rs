@@ -1,10 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use zyri::ContractVersion;
-
-/// Version of the wire protocol. It is independent of the model version.
-pub const PROTOCOL_VERSION: u16 = 2;
-
 /// Default control socket used by both binaries.
 pub const DEFAULT_SOCKET_PATH: &str = "/run/zyri/zyri.sock";
 
@@ -31,8 +26,3 @@ pub const EVENT_QUEUE_CAPACITY: usize = 1024;
 
 /// Text substituted for secret values that are not authorized for exposure.
 pub const REDACTED_SECRET: &str = "[redacted]";
-
-/// Returns the model contract used by this protocol version.
-pub const fn model_contract_version() -> ContractVersion {
-    ContractVersion::CURRENT
-}

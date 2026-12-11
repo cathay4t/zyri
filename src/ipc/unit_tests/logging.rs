@@ -88,8 +88,7 @@ fn status_reply_trace_redacts_revealed_secret_material() {
         ReplyPayload::Status {
             status: Box::new(Status {
                 daemon_version: "0.1.0".to_owned(),
-                protocol_version: 2,
-                model_version: zyri::ContractVersion::CURRENT,
+                network_state_version: zyri::NETWORK_STATE_VERSION,
                 uptime_ms: 1,
                 access: AccessInfo {
                     pid: 1,

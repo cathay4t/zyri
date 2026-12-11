@@ -388,8 +388,8 @@ Rules:
 
 - `zyri-ipc` accepts and returns UTF-8 YAML strings without parsing them.
 - YAML parse errors are reported by the schema layer, not by IPC framing.
-- IPC still enforces frame-size, protocol-version, deadline, and authorization
-  limits.
+- IPC still enforces frame-size, network-state version, deadline, and
+  authorization limits.
 - Redaction happens before the daemon creates the YAML string.
 - The CLI may parse YAML for early validation or multi-file merge, using the
   schema layer, not the IPC layer.

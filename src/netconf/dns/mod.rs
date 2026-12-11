@@ -8,12 +8,10 @@
 //! this module converts the desired-state policy into `mudz::MudzConfig`
 //! and reports route-path status.
 
-mod contract;
 mod resolver;
 mod route;
 mod server;
 
-pub use contract::MODEL_CONTRACT_VERSION;
 pub use resolver::{RESOLVER_MARKER, ResolverFile, ResolverSnapshot};
 pub use route::{DnsEnvironment, RoutePath};
 pub use server::{DnsServer, DnsServerOptions};

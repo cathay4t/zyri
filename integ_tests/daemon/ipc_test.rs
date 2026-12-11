@@ -11,7 +11,7 @@ use std::{
 };
 
 use rstest::rstest;
-use zyri::{ContractVersion, ErrorCode};
+use zyri::ErrorCode;
 use zyri_integ_tests::support::{Binary, TestDirectory, test_directory};
 use zyri_ipc::{
     Client, ClientHello, Command, ConnectionFailure, JobState, MAX_FRAME_BYTES,
@@ -174,15 +174,14 @@ fn client_commands_and_non_root_redaction_work(test_directory: TestDirectory) {
 }
 
 #[rstest]
-fn protocol_version_mismatch_is_typed_and_connection_is_closed(
+fn network_state_version_mismatch_is_typed_and_connection_is_closed(
     test_directory: TestDirectory,
 ) {
     let daemon = start_daemon(test_directory);
     let error = Client::connect_with_hello(
         &daemon.socket,
         ClientHello {
-            protocol_version: zyri_ipc::PROTOCOL_VERSION + 1,
-            model_version: ContractVersion::CURRENT,
+            network_state_version: zyri::NETWORK_STATE_VERSION + 1,
         },
     )
     .expect_err("incompatible client must be rejected");

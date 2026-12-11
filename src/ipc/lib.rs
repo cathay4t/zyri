@@ -20,8 +20,7 @@ pub use client::Client;
 pub use constants::{
     DEFAULT_REQUEST_DEADLINE_MS, DEFAULT_SOCKET_PATH, EVENT_QUEUE_CAPACITY,
     FRAME_READ_POLL_INTERVAL_MS, HANDSHAKE_TIMEOUT_MS, JOB_QUEUE_CAPACITY,
-    MAX_FRAME_BYTES, MAX_REQUEST_DEADLINE_MS, PROTOCOL_VERSION,
-    REDACTED_SECRET, model_contract_version,
+    MAX_FRAME_BYTES, MAX_REQUEST_DEADLINE_MS, REDACTED_SECRET,
 };
 pub use encoding::to_json_pretty;
 pub use error::{ConnectionFailure, protocol_error};

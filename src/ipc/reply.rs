@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use serde::{Deserialize, Serialize};
-use zyri::{ContractVersion, Error};
+use zyri::Error;
 
 use crate::{
     request::RequestId,
@@ -50,8 +50,7 @@ pub enum ReplyResult {
 pub enum ReplyPayload {
     Pong {
         daemon_version: String,
-        protocol_version: u16,
-        model_version: ContractVersion,
+        network_state_version: u32,
     },
     Status {
         status: Box<Status>,

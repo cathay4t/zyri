@@ -5,7 +5,6 @@
 
 mod activation;
 pub mod boot;
-mod contract;
 pub mod dhcp;
 pub mod ipv6;
 pub mod leases;
@@ -18,7 +17,6 @@ pub use activation::{ActivationCandidate, ActivationTracker};
 pub use boot::{
     BootNonNicSelection, boot_desired_state, select_boot_non_nic_state,
 };
-pub use contract::MODEL_CONTRACT_VERSION;
 pub use dhcp::{
     Dhcp4GenerationTracker, Dhcp4SessionIdentity, Dhcp4SessionSelection,
     dhcp4_network_key, dhcp4_profile_generation, dhcp4_session_identity,
