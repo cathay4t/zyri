@@ -22,14 +22,7 @@ impl ContractVersion {
     /// The model contract implemented by this crate.
     pub const CURRENT: Self = Self(1);
 
-    /// Constructs a contract version from its wire value.
-    #[must_use]
-    pub const fn new(value: u16) -> Self {
-        Self(value)
-    }
-
     /// Returns the wire value.
-    #[must_use]
     pub const fn get(self) -> u16 {
         self.0
     }

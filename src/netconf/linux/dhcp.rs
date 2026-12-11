@@ -35,7 +35,6 @@ pub struct Dhcp4Client;
 
 impl Dhcp4Client {
     /// Creates a stateless DHCPv4 client.
-    #[must_use]
     pub const fn new() -> Self {
         Self
     }

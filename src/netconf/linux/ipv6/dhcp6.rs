@@ -72,7 +72,6 @@ pub struct Dhcp6Client;
 
 impl Dhcp6Client {
     /// Creates a stateless DHCPv6 client.
-    #[must_use]
     pub const fn new() -> Self {
         Self
     }

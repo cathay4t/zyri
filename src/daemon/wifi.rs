@@ -369,7 +369,6 @@ fn should_retry(facts: &WifiLinkFacts) -> bool {
 }
 
 /// Builds one Wi-Fi worker config per desired Wi-Fi interface profile.
-#[must_use]
 pub(crate) fn configs_from_network_state(
     desired: &NetworkState,
     snapshot: &NetworkState,

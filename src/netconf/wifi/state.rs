@@ -22,7 +22,6 @@ pub struct WifiInterfaceConfig {
 
 impl WifiInterfaceConfig {
     /// Returns whether this interface should be managed by shuli.
-    #[must_use]
     pub fn active(&self) -> bool {
         self.enabled && !self.networks.is_empty()
     }
@@ -47,7 +46,6 @@ pub struct WifiLinkFacts {
 
 impl WifiLinkFacts {
     /// Builds the placeholder facts used before a shuli handle exists.
-    #[must_use]
     pub fn for_config(config: &WifiInterfaceConfig) -> Self {
         Self {
             interface: config.interface.clone(),

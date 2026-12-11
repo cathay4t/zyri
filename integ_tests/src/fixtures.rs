@@ -21,7 +21,6 @@ pub struct TestDirectory {
 }
 
 impl TestDirectory {
-    #[must_use]
     pub fn new(prefix: &str) -> Self {
         let sequence = DIRECTORY_COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = env::temp_dir().join(format!(
@@ -35,17 +34,14 @@ impl TestDirectory {
         Self { path }
     }
 
-    #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    #[must_use]
     pub fn join(&self, path: impl AsRef<Path>) -> PathBuf {
         self.path.join(path)
     }
 
-    #[must_use]
     pub fn socket(&self) -> PathBuf {
         self.join("zyri.sock")
     }
@@ -72,14 +68,12 @@ pub struct NetworkNamespace {
 }
 
 impl NetworkNamespace {
-    #[must_use]
     pub fn new() -> Self {
         Self {
             child: env::var_os("ZYRI_INTEG_NETNS_CHILD").is_some(),
         }
     }
 
-    #[must_use]
     pub fn is_child(&self) -> bool {
         self.child
     }
@@ -141,7 +135,6 @@ pub struct TestRuntime {
 }
 
 impl TestRuntime {
-    #[must_use]
     pub fn new() -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
@@ -214,7 +207,6 @@ pub struct Root {
 }
 
 impl Root {
-    #[must_use]
     pub fn new() -> Self {
         Self {
             child: env::var_os("ZYRI_INTEG_ROOT_CHILD").is_some(),
@@ -269,7 +261,6 @@ pub struct ChildGuard {
 }
 
 impl ChildGuard {
-    #[must_use]
     pub fn new(child: std::process::Child) -> Self {
         Self { child: Some(child) }
     }
@@ -281,7 +272,6 @@ impl ChildGuard {
         }
     }
 
-    #[must_use]
     pub fn child_mut(&mut self) -> &mut std::process::Child {
         self.child.as_mut().expect("child already stopped")
     }
@@ -299,7 +289,6 @@ pub struct NamespaceGuard {
 }
 
 impl NamespaceGuard {
-    #[must_use]
     pub fn create(name: &str) -> Self {
         run_ip(&["netns", "add", name]);
         Self {
@@ -322,7 +311,6 @@ pub struct VethPair {
 }
 
 impl VethPair {
-    #[must_use]
     pub fn setup(first: &str, second: &str) -> Self {
         let _ = Command::new("ip").args(["link", "del", first]).output();
         run_ip(&["link", "add", first, "type", "veth", "peer", "name", second]);
@@ -348,7 +336,6 @@ pub struct DummyLink {
 }
 
 impl DummyLink {
-    #[must_use]
     pub fn create(name: &str) -> Self {
         let _ = Command::new("ip").args(["link", "del", name]).output();
         run_ip(&["link", "add", name, "type", "dummy"]);
@@ -357,7 +344,6 @@ impl DummyLink {
         }
     }
 
-    #[must_use]
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -378,7 +364,6 @@ pub enum Binary {
 }
 
 impl Binary {
-    #[must_use]
     pub fn path(self) -> PathBuf {
         let name = match self {
             Self::Zyri => "zyri",
@@ -406,7 +391,6 @@ impl Binary {
     }
 }
 
-#[must_use]
 pub fn effective_uid() -> u32 {
     nix::unistd::geteuid().as_raw()
 }
@@ -419,7 +403,6 @@ pub fn run_ip(arguments: &[&str]) {
     assert!(status.success(), "ip {arguments:?} failed with {status}");
 }
 
-#[must_use]
 pub fn command_output(program: &str, arguments: &[&str]) -> String {
     let output = Command::new(program)
         .args(arguments)
@@ -433,7 +416,6 @@ pub fn command_output(program: &str, arguments: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
-#[must_use]
 pub fn ifindex(name: &str) -> u32 {
     let output = command_output("ip", &["-o", "link", "show", "dev", name]);
     output

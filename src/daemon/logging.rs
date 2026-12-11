@@ -37,7 +37,6 @@ fn emit(level: log::Level, name: &str, fields: &[(&str, &str)]) {
 ///
 /// Values are quoted and escaped so untrusted interface names or error
 /// messages cannot inject additional log records.
-#[must_use]
 pub fn format_event(name: &str, fields: &[(&str, &str)]) -> String {
     let mut line = format!("zyrid event={}", quote(name));
     for (key, value) in fields {

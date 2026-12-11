@@ -77,7 +77,6 @@ impl NetworkState {
     pub const HIDE_SECRET_STR: &'static str = crate::HIDE_SECRET_STR;
 
     /// Creates an empty current-version network state.
-    #[must_use]
     pub const fn empty() -> Self {
         Self {
             version: NETWORK_STATE_VERSION,
@@ -94,7 +93,6 @@ impl NetworkState {
     }
 
     /// Returns one running interface by kernel ifindex identity.
-    #[must_use]
     pub fn interface_by_id(&self, id: LinkId) -> Option<&Interface> {
         self.interfaces
             .iter()
@@ -102,7 +100,6 @@ impl NetworkState {
     }
 
     /// Returns one running interface by kernel interface name.
-    #[must_use]
     pub fn interface_by_name(&self, name: &str) -> Option<&Interface> {
         self.interfaces
             .iter()
@@ -110,7 +107,6 @@ impl NetworkState {
     }
 
     /// Returns whether one running interface owns an address.
-    #[must_use]
     pub fn interface_has_address(
         &self,
         id: LinkId,
@@ -137,14 +133,12 @@ impl NetworkState {
     }
 
     /// Returns carrier state for one running interface.
-    #[must_use]
     pub fn interface_carrier(&self, id: LinkId) -> Option<bool> {
         self.interface_by_id(id)
             .map(|interface| interface.base().carrier)
     }
 
     /// Returns the configured profile with the requested stable ID.
-    #[must_use]
     pub fn profile(&self, id: &str) -> Option<&Interface> {
         self.interfaces.get(id)
     }
@@ -155,7 +149,6 @@ impl NetworkState {
     }
 
     /// Creates a state from an ordered interface list.
-    #[must_use]
     pub fn from_interfaces(interfaces: Vec<Interface>) -> Self {
         Self {
             interfaces: Interfaces::from_vec(interfaces),
@@ -228,7 +221,6 @@ impl NetworkState {
     }
 
     /// Returns whether the state has no configured resources.
-    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.interfaces.is_empty()
             && self.wait_online.is_none()
@@ -245,7 +237,6 @@ impl NetworkState {
     }
 
     /// Returns whether this document contains no desired or running changes.
-    #[must_use]
     pub fn is_diff_empty(&self) -> bool {
         self.interfaces.is_empty()
             && self.description.is_none()
@@ -262,7 +253,6 @@ impl NetworkState {
 
     /// Returns a list of virtual-link configurations derived from concrete
     /// interfaces and rewritten to profile identifiers.
-    #[must_use]
     pub fn virtual_links(&self) -> Vec<VirtualLinkDesired> {
         let aliases = self.profile_aliases();
         let mut links = Vec::new();
@@ -280,7 +270,6 @@ impl NetworkState {
     }
 
     /// Returns one virtual-link configuration by profile.
-    #[must_use]
     pub fn virtual_link(&self, profile: &str) -> Option<VirtualLinkConfig> {
         let mut config = self.profile(profile)?.virtual_link().ok()??;
         remap_parent(&mut config, &self.profile_aliases());
@@ -661,7 +650,6 @@ impl NetworkState {
     }
 
     /// Returns Wi-Fi policy grouped by managed Wi-Fi interface profile.
-    #[must_use]
     pub fn wifi(&self) -> Vec<WifiDesired> {
         let first_phy = self
             .interfaces
@@ -728,7 +716,6 @@ impl NetworkState {
     }
 
     /// Returns the Wi-Fi policy for one profile.
-    #[must_use]
     pub fn wifi_for_profile(&self, profile: &str) -> Option<WifiDesired> {
         self.wifi().into_iter().find(|wifi| wifi.profile == profile)
     }
@@ -891,7 +878,6 @@ impl NetworkState {
     }
 
     /// Returns resolver-file ownership policy.
-    #[must_use]
     pub fn resolver(&self) -> Option<ResolverDesired> {
         self.dns_resolver
             .as_ref()
@@ -913,7 +899,6 @@ impl NetworkState {
     }
 
     /// Returns a redacted copy with all secret material replaced.
-    #[must_use]
     pub fn redacted(&self) -> Self {
         let mut state = self.clone();
         state.hide_secrets();
@@ -925,7 +910,6 @@ impl NetworkState {
     /// Added or changed interfaces, routes, and route rules are emitted in
     /// full. Resources present only in `previous` are emitted with
     /// `state: absent`. Callers must redact the result before display.
-    #[must_use]
     pub fn diff(&self, previous: &Self) -> Self {
         if self == previous {
             return Self::empty();
@@ -1128,7 +1112,6 @@ impl NetworkState {
     }
 
     /// Returns the durable state after removing profiles marked absent.
-    #[must_use]
     pub fn without_absent_profiles(&self) -> Self {
         let absent = self
             .interfaces
@@ -2301,7 +2284,6 @@ pub enum NetworkRouteRuleAction {
 }
 
 /// Returns the shared signal percentage for one dBm value.
-#[must_use]
 pub fn wifi_signal_percent(dbm: i16) -> u8 {
     let dbm = dbm.clamp(-100, -50);
     (100.0 * f64::from(-100 - dbm) / 50.0) as u8

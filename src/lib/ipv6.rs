@@ -126,7 +126,6 @@ pub enum RaPreference {
 
 impl RaPreference {
     /// Returns the preference encoded in router advertisement header bits.
-    #[must_use]
     pub const fn from_bits(bits: u8) -> Self {
         match bits & 0x18 {
             0x08 => Self::High,
@@ -137,7 +136,6 @@ impl RaPreference {
 
     /// Returns a deterministic metric offset where a stronger preference
     /// sorts first.
-    #[must_use]
     pub const fn metric_offset(self) -> u32 {
         match self {
             Self::High => 0,
@@ -238,7 +236,6 @@ pub struct RouterAdvertisementFacts {
 
 impl RouterAdvertisementFacts {
     /// Creates empty facts for one session identity.
-    #[must_use]
     pub fn empty(
         profile: impl Into<String>,
         link: LinkId,
@@ -457,7 +454,6 @@ impl RouterAdvertisementFacts {
     }
 
     /// Returns whether at least one router remains valid.
-    #[must_use]
     pub fn has_active_router(&self, now_unix_ms: u64) -> bool {
         self.routers
             .iter()
@@ -467,7 +463,6 @@ impl RouterAdvertisementFacts {
     /// Returns the best default router at one timestamp.
     ///
     /// Preference dominates, then remaining lifetime, then address order.
-    #[must_use]
     pub fn selected_router(&self, now_unix_ms: u64) -> Option<&RaRouter> {
         self.routers
             .iter()
@@ -688,19 +683,16 @@ impl DhcpLease6 {
     }
 
     /// Returns whether the lease is expired at one wall-clock timestamp.
-    #[must_use]
     pub const fn is_expired_at(&self, now_unix_ms: u64) -> bool {
         now_unix_ms >= self.expires_at_unix_ms
     }
 
     /// Returns whether renewal should begin at one wall-clock timestamp.
-    #[must_use]
     pub const fn needs_renewal_at(&self, now_unix_ms: u64) -> bool {
         now_unix_ms >= self.renew_at_unix_ms
     }
 
     /// Rebinds the saved facts to a live link incarnation after daemon restart.
-    #[must_use]
     pub fn with_link(&self, link: LinkId) -> Self {
         let mut lease = self.clone();
         lease.link = link;
@@ -709,7 +701,6 @@ impl DhcpLease6 {
 }
 
 /// Returns the route table used by IPv6 autoconfiguration routes.
-#[must_use]
 pub const fn ipv6_route_table() -> u32 {
     MAIN_ROUTE_TABLE
 }

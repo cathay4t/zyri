@@ -250,7 +250,6 @@ impl Dhcp4Runtime {
 }
 
 /// Bounded retry delay for failed DHCP discovery or renewal.
-#[must_use]
 pub(crate) fn retry_delay_ms(attempts: u32) -> u64 {
     let exponent = attempts.min(6);
     1_000_u64.saturating_mul(1_u64 << exponent).min(60_000)

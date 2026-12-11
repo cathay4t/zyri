@@ -10,7 +10,6 @@ pub struct Ipv6Host;
 
 impl Ipv6Host {
     /// Creates a stateless host helper.
-    #[must_use]
     pub const fn new() -> Self {
         Self
     }

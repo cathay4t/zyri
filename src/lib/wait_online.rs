@@ -43,7 +43,6 @@ fn default_conditions() -> Vec<WaitOnlineCondition> {
 
 impl WaitOnline {
     /// Returns whether every configured condition is met.
-    #[must_use]
     pub fn is_met(&self, state: &NetworkState) -> bool {
         self.conditions
             .iter()
@@ -77,7 +76,6 @@ pub enum WaitOnlineCondition {
 
 impl WaitOnlineCondition {
     /// Returns whether this condition is met by the running state.
-    #[must_use]
     pub fn is_met(&self, state: &NetworkState) -> bool {
         let Some(routes) = state.routes.running.as_deref() else {
             return false;

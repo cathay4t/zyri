@@ -12,13 +12,11 @@ const CAPABILITY_GROUPS: &[&str] = &[
 ];
 
 /// Returns the capability groups compiled into this daemon.
-#[must_use]
 pub fn enabled_features() -> Vec<String> {
     CAPABILITY_GROUPS.iter().map(ToString::to_string).collect()
 }
 
 /// Returns the stable daemon version line used by packaging checks.
-#[must_use]
 pub fn version_summary() -> String {
     let enabled = enabled_features().join(",");
     format!(

@@ -49,7 +49,6 @@ impl<I> Default for SessionGenerationTracker<I> {
 
 impl<I: SessionIdentity> SessionGenerationTracker<I> {
     /// Creates an empty generation tracker.
-    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
@@ -89,7 +88,6 @@ impl<I: SessionIdentity> SessionGenerationTracker<I> {
     }
 
     /// Returns whether a worker result still belongs to the selected session.
-    #[must_use]
     pub fn accepts(&self, identity: &I, generation: u64) -> bool {
         self.selected.get(identity.profile()).is_some_and(
             |(selected, selected_generation)| {
@@ -110,12 +108,6 @@ impl<I: SessionIdentity> SessionGenerationTracker<I> {
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
         *generation = self.next_generation;
         Some(*generation)
-    }
-
-    /// Returns the selected identity for one profile.
-    #[must_use]
-    pub fn selected(&self, profile: &str) -> Option<&I> {
-        self.selected.get(profile).map(|(identity, _)| identity)
     }
 }
 

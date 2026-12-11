@@ -251,19 +251,16 @@ impl DhcpLease4 {
     }
 
     /// Returns whether the lease is expired at one wall-clock timestamp.
-    #[must_use]
     pub const fn is_expired_at(&self, now_unix_ms: u64) -> bool {
         now_unix_ms >= self.expires_at_unix_ms
     }
 
     /// Returns whether renewal should begin at one wall-clock timestamp.
-    #[must_use]
     pub const fn needs_renewal_at(&self, now_unix_ms: u64) -> bool {
         now_unix_ms >= self.renew_at_unix_ms
     }
 
     /// Rebinds the saved facts to a live link incarnation after daemon restart.
-    #[must_use]
     pub fn with_link(&self, link: LinkId) -> Self {
         let mut lease = self.clone();
         lease.link = link;
@@ -313,7 +310,6 @@ fn invalid(message: impl Into<String>) -> Error {
 }
 
 /// Returns the route table used by DHCPv4 routes.
-#[must_use]
 pub const fn dhcp4_route_table() -> u32 {
     MAIN_ROUTE_TABLE
 }

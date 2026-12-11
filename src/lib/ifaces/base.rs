@@ -50,7 +50,6 @@ pub enum InterfaceType {
 
 impl InterfaceType {
     /// Returns the nmstate YAML type name.
-    #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Loopback => "loopback",
@@ -74,7 +73,6 @@ impl InterfaceType {
     }
 
     /// Returns whether this interface type represents a physical link.
-    #[must_use]
     pub const fn is_physical(self) -> bool {
         matches!(self, Self::Ethernet | Self::WifiPhy)
     }
@@ -97,19 +95,16 @@ pub enum InterfaceState {
 
 impl InterfaceState {
     /// Returns whether the desired state brings the interface up.
-    #[must_use]
     pub const fn is_up(self) -> bool {
         matches!(self, Self::Up)
     }
 
     /// Returns whether the interface is absent.
-    #[must_use]
     pub const fn is_absent(self) -> bool {
         matches!(self, Self::Absent)
     }
 
     /// Returns whether this state is persisted but not applied.
-    #[must_use]
     pub const fn is_save_only(self) -> bool {
         matches!(self, Self::Ignore | Self::UpIgnore | Self::DownIgnore)
     }
@@ -151,13 +146,11 @@ pub enum AutoConnect {
 
 impl AutoConnect {
     /// Returns the current boolean activation policy.
-    #[must_use]
     pub const fn enabled(&self) -> bool {
         matches!(self, Self::Bool(true))
     }
 
     /// Returns whether the policy requires an explicit apply to activate.
-    #[must_use]
     pub const fn is_manual(&self) -> bool {
         matches!(self, Self::Bool(false))
     }
@@ -209,7 +202,6 @@ impl Default for Ipv4 {
 
 impl Ipv4 {
     /// Returns the DHCPv4 client policy represented by this section.
-    #[must_use]
     pub fn dhcp4(&self) -> Option<Dhcp4Config> {
         if self.enabled == Some(false) || self.dhcp != Some(true) {
             return None;
@@ -281,7 +273,6 @@ impl Default for Ipv6 {
 
 impl Ipv6 {
     /// Returns the IPv6 autoconfiguration policy represented by this section.
-    #[must_use]
     pub fn ipv6_config(&self) -> Option<Ipv6Config> {
         if self.enabled == Some(false) {
             return None;
@@ -369,7 +360,6 @@ impl IpAddrConfig {
 
     /// Returns whether this address is persistent Zyri-managed state rather
     /// than a dynamic lifetime-derived observation.
-    #[must_use]
     pub fn is_static(&self) -> bool {
         self.valid_life_time
             .as_deref()
@@ -433,7 +423,6 @@ pub struct BaseInterface {
 
 impl BaseInterface {
     /// Stable profile identifier. It defaults to the interface name.
-    #[must_use]
     pub fn profile_id(&self) -> &str {
         self.profile_name
             .as_deref()
@@ -442,7 +431,6 @@ impl BaseInterface {
     }
 
     /// Returns whether the interface should be administratively up.
-    #[must_use]
     pub fn up(&self) -> bool {
         self.state.is_up()
     }
@@ -451,7 +439,6 @@ impl BaseInterface {
     ///
     /// An omitted policy defaults to `true`, matching the nmstate and nipart
     /// schema.
-    #[must_use]
     pub fn auto_connect(&self) -> bool {
         self.auto_connect.as_ref().is_none_or(AutoConnect::enabled)
     }
@@ -460,7 +447,6 @@ impl BaseInterface {
     /// activation. Conditional Wi-Fi policies are not manual and are
     /// therefore included in the boot view; their condition is evaluated by
     /// link-event reconciliation.
-    #[must_use]
     pub fn auto_connect_on_boot(&self) -> bool {
         self.auto_connect
             .as_ref()
@@ -508,7 +494,6 @@ impl BaseInterface {
     }
 
     /// Returns the static addresses represented by this interface.
-    #[must_use]
     pub fn addresses(&self) -> Vec<IpPrefix> {
         self.ipv4
             .as_ref()
@@ -529,13 +514,11 @@ impl BaseInterface {
     }
 
     /// Returns the DHCPv4 client policy.
-    #[must_use]
     pub fn dhcp4(&self) -> Option<Dhcp4Config> {
         self.ipv4.as_ref().and_then(Ipv4::dhcp4)
     }
 
     /// Returns the IPv6 autoconfiguration policy.
-    #[must_use]
     pub fn ipv6_config(&self) -> Option<Ipv6Config> {
         self.ipv6.as_ref().and_then(Ipv6::ipv6_config)
     }

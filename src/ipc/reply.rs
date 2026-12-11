@@ -18,7 +18,6 @@ pub struct Reply {
 
 impl Reply {
     /// Creates a successful typed reply.
-    #[must_use]
     pub fn success(request_id: RequestId, payload: ReplyPayload) -> Self {
         Self {
             request_id,
@@ -29,7 +28,6 @@ impl Reply {
     }
 
     /// Creates a typed error reply.
-    #[must_use]
     pub const fn error(request_id: RequestId, error: Error) -> Self {
         Self {
             request_id,

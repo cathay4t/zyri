@@ -203,7 +203,6 @@ impl Client {
     }
 
     /// Returns the configured default socket as a path.
-    #[must_use]
     pub fn default_socket_path() -> PathBuf {
         std::env::var_os("ZYRI_SOCKET")
             .map(PathBuf::from)

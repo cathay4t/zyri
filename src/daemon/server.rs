@@ -62,7 +62,6 @@ impl StopHandle {
     }
 
     /// Loads the shutdown flag.
-    #[must_use]
     pub fn load(&self, ordering: Ordering) -> bool {
         self.stop.load(ordering)
     }
@@ -244,14 +243,7 @@ impl Daemon {
         })
     }
 
-    /// Returns the bound socket path.
-    #[must_use]
-    pub fn socket_path(&self) -> &Path {
-        &self.config.socket_path
-    }
-
     /// Returns a stop handle for tests or embedded lifecycle control.
-    #[must_use]
     pub fn stop_handle(&self) -> StopHandle {
         StopHandle {
             stop: Arc::clone(&self.stop),
@@ -260,7 +252,6 @@ impl Daemon {
     }
 
     /// Returns the daemon job manager for lifecycle integration tests.
-    #[must_use]
     pub fn jobs(&self) -> &Arc<JobManager> {
         &self.manager
     }

@@ -39,7 +39,6 @@ pub struct BootNonNicSelection {
 /// Profiles with `auto-connect: false`, their dependents, and routes or route
 /// rules targeting them stay saved-only for an explicit apply or `up`
 /// request.
-#[must_use]
 pub fn boot_desired_state(desired: &NetworkState) -> NetworkState {
     let aliases = profile_aliases(desired);
     let excluded = excluded_profile_ids(desired, &aliases);

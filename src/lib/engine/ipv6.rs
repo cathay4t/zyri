@@ -124,7 +124,6 @@ pub fn ipv6_network_key(link: &Interface) -> Result<String, Error> {
 }
 
 /// Returns a stable fingerprint for IPv6-relevant profile fields.
-#[must_use]
 pub fn ipv6_profile_generation(profile: &Interface) -> u64 {
     let mut hash = FNV_OFFSET;
     feed(&mut hash, profile.profile_id().as_bytes());
@@ -209,7 +208,6 @@ pub struct Ipv6KernelState {
 
 impl Ipv6KernelState {
     /// Creates an empty kernel footprint.
-    #[must_use]
     pub const fn empty(profile: String, link: crate::LinkId) -> Self {
         Self {
             profile,
@@ -222,7 +220,6 @@ impl Ipv6KernelState {
 }
 
 /// Derives the kernel state owned by router discovery.
-#[must_use]
 pub fn ra_kernel_state(
     profile: &Interface,
     link: &Interface,
@@ -330,7 +327,6 @@ pub fn ra_kernel_state(
 }
 
 /// Derives the kernel state owned by one DHCPv6 lease.
-#[must_use]
 pub fn dhcp6_kernel_state(
     profile: &Interface,
     lease: &DhcpLease6,
@@ -357,7 +353,6 @@ pub fn dhcp6_kernel_state(
 
 /// Returns the on-link prefixes a DHCPv6 client may use to size IA_NA
 /// addresses.
-#[must_use]
 pub fn dhcp6_onlink_prefixes(
     facts: Option<&RouterAdvertisementFacts>,
     now_unix_ms: u64,
@@ -373,7 +368,6 @@ pub fn dhcp6_onlink_prefixes(
 }
 
 /// Selects the interface identifier and prefix length for a DHCPv6 address.
-#[must_use]
 pub fn dhcp6_address_prefix(
     address: Ipv6Addr,
     onlink_prefixes: &[IpPrefix],
@@ -842,7 +836,6 @@ fn remaining_seconds(until_unix_ms: u64, now_unix_ms: u64) -> u32 {
 }
 
 /// Derives the RFC 7217 stable interface identifier for a SLAAC prefix.
-#[must_use]
 pub fn slaac_address(
     prefix: Ipv6Addr,
     profile: &str,
@@ -879,7 +872,6 @@ pub fn slaac_address(
 }
 
 /// Returns a deterministic DHCPv6 IAID that changes after a DAD failure.
-#[must_use]
 pub fn dhcp6_iaid(profile: &str, network_key: &str, dad_retry: u32) -> u32 {
     let mut hash = FNV_OFFSET;
     feed(&mut hash, b"zyri-dhcp6-iaid-v1");

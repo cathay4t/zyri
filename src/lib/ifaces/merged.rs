@@ -8,7 +8,7 @@ use super::{Interface, Interfaces};
 use crate::{
     Error, LinkSelector, MergedDnsResolver, MergedRouteRules, MergedRoutes,
     NetworkState,
-    engine::planner::{Plan, plan_merged, verify_plan},
+    engine::planner::{Plan, plan_merged},
 };
 
 /// One interface together with all apply-time views.
@@ -84,13 +84,11 @@ impl MergedInterface {
     }
 
     /// Returns whether this interface has kernel work.
-    #[must_use]
     pub fn is_changed(&self) -> bool {
         self.for_apply.is_some()
     }
 
     /// Returns whether the interface should be removed.
-    #[must_use]
     pub fn is_absent(&self) -> bool {
         self.for_apply
             .as_ref()
@@ -179,7 +177,6 @@ impl MergedInterfaces {
     }
 
     /// Returns one merged interface by profile identifier.
-    #[must_use]
     pub fn get(&self, profile: &str) -> Option<&MergedInterface> {
         self.entries.iter().find(|entry| {
             entry
@@ -192,7 +189,6 @@ impl MergedInterfaces {
     }
 
     /// Generates the interfaces that should be sent to workers.
-    #[must_use]
     pub fn gen_state_for_apply(&self) -> Interfaces {
         Interfaces::from_vec(
             self.entries
@@ -203,7 +199,6 @@ impl MergedInterfaces {
     }
 
     /// Generates the expected post-apply interfaces.
-    #[must_use]
     pub fn gen_state_for_verify(&self) -> Interfaces {
         Interfaces::from_vec(
             self.entries
@@ -214,7 +209,6 @@ impl MergedInterfaces {
     }
 
     /// Generates the durable interface configuration.
-    #[must_use]
     pub fn gen_state_for_save(&self) -> Interfaces {
         Interfaces::from_vec(
             self.entries
@@ -238,7 +232,6 @@ impl ApplyDelta {
     }
 
     /// Returns one changed interface by profile identifier.
-    #[must_use]
     pub fn profile(&self, profile: &str) -> Option<&Interface> {
         self.state.profile(profile)
     }
@@ -322,11 +315,6 @@ impl MergedNetworkState {
         plan_merged(self)
     }
 
-    /// Verifies a plan against a fresh observation.
-    pub fn verify(&self, observed: &NetworkState) -> Result<(), Error> {
-        verify_plan(&self.plan()?, observed)
-    }
-
     /// Generates the scoped states used by virtual-link, controller, and
     /// WireGuard auxiliary phases.
     ///
@@ -337,7 +325,6 @@ impl MergedNetworkState {
     /// `desired` is the complete effective configuration for those profiles
     /// and is suitable for validation. `apply` is the partial delta and may
     /// omit unchanged type-specific sections.
-    #[must_use]
     pub fn gen_aux_state(&self) -> AuxiliaryApplyState {
         let apply = self.gen_state_for_apply().without_absent_profiles();
         let committed = self.gen_state_for_save().without_absent_profiles();
@@ -391,7 +378,6 @@ impl MergedNetworkState {
     }
 
     /// Returns whether an affected interface uses MACsec.
-    #[must_use]
     pub fn aux_touches_macsec(&self) -> bool {
         self.gen_aux_state()
             .desired
@@ -414,7 +400,6 @@ impl MergedNetworkState {
     }
 
     /// Generates one full state containing only the changes to apply.
-    #[must_use]
     pub fn gen_state_for_apply(&self) -> NetworkState {
         NetworkState {
             version: self.desired.version,
@@ -428,7 +413,6 @@ impl MergedNetworkState {
     }
 
     /// Generates one full state used for post-apply verification.
-    #[must_use]
     pub fn gen_state_for_verify(&self) -> NetworkState {
         NetworkState {
             version: self.desired.version,
@@ -442,7 +426,6 @@ impl MergedNetworkState {
     }
 
     /// Generates the durable state to save after a successful apply.
-    #[must_use]
     pub fn gen_state_for_save(&self) -> NetworkState {
         NetworkState {
             version: self.desired.version,
@@ -464,7 +447,6 @@ impl MergedNetworkState {
     }
 
     /// Returns the generated diff.
-    #[must_use]
     pub fn gen_diff(&self) -> NetworkState {
         self.gen_state_for_apply()
     }

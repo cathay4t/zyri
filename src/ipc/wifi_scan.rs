@@ -41,7 +41,6 @@ pub struct WifiAuthTypeDetailed {
 
 impl WifiAuthTypeDetailed {
     /// Creates one detailed authentication entry.
-    #[must_use]
     pub const fn new(
         auth_type: WifiAuthType,
         akm: Vec<String>,
@@ -79,7 +78,6 @@ pub struct WifiScanResult {
 impl WifiScanResult {
     /// Creates one scan result.
     #[allow(clippy::too_many_arguments)]
-    #[must_use]
     pub fn new(
         ssid: String,
         base_iface: Option<String>,
@@ -117,7 +115,6 @@ pub fn wifi_scan_results_to_yaml(
 }
 
 /// Render an `nmcli device wifi list`-style table from scan results.
-#[must_use]
 pub fn format_wifi_scan_table(
     results: &[WifiScanResult],
     active_ssids: &[String],
@@ -189,7 +186,6 @@ pub fn format_wifi_scan_table(
 }
 
 /// Returns nipart's signal percentage for one dBm value.
-#[must_use]
 pub fn signal_dbm_to_percent(dbm: i16) -> u8 {
     let dbm = dbm.clamp(NOISE_FLOOR_DBM, SIGNAL_MAX_DBM);
     (100.0 * f64::from(NOISE_FLOOR_DBM - dbm)

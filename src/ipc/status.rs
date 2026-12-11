@@ -33,7 +33,6 @@ pub enum RestorePolicy {
 
 impl RestorePolicy {
     /// Returns the stable command-line representation.
-    #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Degraded => "degraded",
@@ -390,7 +389,6 @@ pub enum JobState {
 
 impl JobState {
     /// Returns whether no future transition is expected.
-    #[must_use]
     pub const fn is_terminal(self) -> bool {
         matches!(
             self,

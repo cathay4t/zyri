@@ -26,7 +26,6 @@ impl std::fmt::Debug for SecretValue {
 
 impl SecretValue {
     /// Stores secret material but serializes only the redaction marker.
-    #[must_use]
     pub fn redacted(value: impl Into<String>) -> Self {
         Self {
             value: value.into(),
@@ -35,7 +34,6 @@ impl SecretValue {
     }
 
     /// Marks secret material for exposure. Callers must enforce root access.
-    #[must_use]
     pub fn revealed(value: impl Into<String>) -> Self {
         Self {
             value: value.into(),
@@ -44,13 +42,11 @@ impl SecretValue {
     }
 
     /// Returns whether serialization exposes the underlying value.
-    #[must_use]
     pub const fn is_revealed(&self) -> bool {
         self.revealed
     }
 
     /// Returns the serialized representation.
-    #[must_use]
     pub fn serialized(&self) -> &str {
         if self.revealed {
             &self.value

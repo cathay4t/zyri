@@ -191,14 +191,12 @@ impl DnsServer {
     }
 
     /// Returns the bound UDP and TCP listener addresses.
-    #[must_use]
     pub fn bound_addresses(&self) -> (SocketAddr, SocketAddr) {
         let running = self.running.as_ref().expect("started DNS server");
         (running.udp_bind, running.tcp_bind)
     }
 
     /// Returns cache listener addresses suitable for `resolv.conf`.
-    #[must_use]
     pub fn resolver_bind_addresses(&self) -> Vec<IpAddr> {
         self.running
             .as_ref()
@@ -207,7 +205,6 @@ impl DnsServer {
     }
 
     /// Returns non-secret cache status.
-    #[must_use]
     pub fn status(&self) -> DnsCacheStatus {
         let active = self
             .running

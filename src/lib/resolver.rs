@@ -78,7 +78,6 @@ pub struct ResolverFacts {
 
 impl ResolverFacts {
     /// Aggregates DHCPv4, DHCPv6, and router-advertisement facts.
-    #[must_use]
     pub fn aggregate(
         dhcp4: &[DhcpLease4],
         dhcp6: &[DhcpLease6],
@@ -267,7 +266,6 @@ fn insert_domain(
 }
 
 /// Convenience conversion from a DNS server address to a canonical string.
-#[must_use]
 pub fn ipv6_resolver_address(value: Ipv6Addr) -> IpAddr {
     IpAddr::V6(value)
 }

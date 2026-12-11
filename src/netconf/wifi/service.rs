@@ -131,13 +131,11 @@ impl WifiService {
     }
 
     /// Returns current status, including a one-shot rfkill query.
-    #[must_use]
     pub fn status(&self) -> WifiSnapshot {
         self.query(true)
     }
 
     /// Returns one interface's current facts without querying rfkill.
-    #[must_use]
     pub fn link(&self, interface: &str) -> Option<WifiLinkFacts> {
         let (config, handle, error) = {
             let shared = self
@@ -542,7 +540,6 @@ fn map_security(security: SecurityType) -> WifiSecurity {
 }
 
 /// Maps a shuli error into a stable Zyri error without secret material.
-#[must_use]
 pub fn map_shuli_error(interface: &str, error: WifiError) -> Error {
     let (code, retryability, message) = match error.kind {
         ErrorKind::WrongPassword => (

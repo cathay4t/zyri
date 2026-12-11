@@ -33,7 +33,6 @@ pub const EVENT_QUEUE_CAPACITY: usize = 1024;
 pub const REDACTED_SECRET: &str = "[redacted]";
 
 /// Returns the model contract used by this protocol version.
-#[must_use]
 pub const fn model_contract_version() -> ContractVersion {
     ContractVersion::CURRENT
 }

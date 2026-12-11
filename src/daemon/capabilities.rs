@@ -16,7 +16,6 @@ pub struct InterfaceCapability {
 }
 
 /// Interface capabilities available for the supplied capability groups.
-#[must_use]
 pub fn interface_capabilities(features: &[String]) -> Vec<InterfaceCapability> {
     if !features.iter().any(|feature| feature == "core-network") {
         return Vec::new();
@@ -97,7 +96,6 @@ pub fn interface_capabilities(features: &[String]) -> Vec<InterfaceCapability> {
 }
 
 /// Commands exposed for the supplied capability groups and authorization role.
-#[must_use]
 pub fn command_capabilities(
     features: &[String],
     privileged: bool,

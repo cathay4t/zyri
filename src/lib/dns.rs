@@ -222,7 +222,6 @@ impl DnsCacheDesired {
     }
 
     /// Returns the effective TCP listener address.
-    #[must_use]
     pub fn effective_tcp_bind(&self) -> SocketAddr {
         self.tcp_bind.unwrap_or(self.udp_bind)
     }

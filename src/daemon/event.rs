@@ -271,20 +271,17 @@ impl EventSender {
     }
 
     /// Returns a snapshot of ingress admission counters.
-    #[must_use]
     pub(crate) fn status(&self) -> EventIngressStatus {
         self.counters.snapshot()
     }
 
     /// Returns the number of coalesced notifications.
-    #[must_use]
     #[cfg(test)]
     pub(crate) fn coalesced(&self) -> u64 {
         self.counters.coalesced.load(Ordering::Relaxed)
     }
 
     /// Returns the number of control events rejected as busy.
-    #[must_use]
     #[cfg(test)]
     pub(crate) fn busy(&self) -> u64 {
         self.counters.busy.load(Ordering::Relaxed)
@@ -330,7 +327,6 @@ impl EventReceiver {
     }
 
     /// Returns the number of received and coalesced notifications.
-    #[must_use]
     #[cfg(test)]
     pub(crate) fn counters(&self) -> (u64, u64) {
         (

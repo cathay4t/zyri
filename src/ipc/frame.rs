@@ -22,7 +22,6 @@ pub enum FrameError {
 
 impl FrameError {
     /// Maps framing failures to stable public errors.
-    #[must_use]
     pub fn into_error(self, operation: impl Into<String>) -> Error {
         match self {
             Self::Io(error) => Error::from_io(operation, &error),

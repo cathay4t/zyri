@@ -12,13 +12,11 @@ pub struct EventId(u64);
 
 impl EventId {
     /// Constructs an event identifier.
-    #[must_use]
     pub const fn new(value: u64) -> Self {
         Self(value)
     }
 
     /// Returns the opaque identifier value.
-    #[must_use]
     pub const fn get(self) -> u64 {
         self.0
     }
@@ -36,13 +34,11 @@ pub struct RootEventId(u64);
 
 impl RootEventId {
     /// Constructs a root event identifier.
-    #[must_use]
     pub const fn new(value: u64) -> Self {
         Self(value)
     }
 
     /// Returns the opaque identifier value.
-    #[must_use]
     pub const fn get(self) -> u64 {
         self.0
     }
@@ -88,7 +84,6 @@ pub enum AdmissionPolicy {
 
 impl EventClass {
     /// Returns the admission behavior for this event class.
-    #[must_use]
     pub const fn admission_policy(self) -> AdmissionPolicy {
         match self {
             Self::Control => AdmissionPolicy::TrySendThenBusy,
@@ -126,7 +121,6 @@ pub struct EventMetadata {
 
 impl EventMetadata {
     /// Creates a root event and makes its event ID the root ID.
-    #[must_use]
     pub fn root(
         event_id: EventId,
         resource: EventResource,
@@ -144,7 +138,6 @@ impl EventMetadata {
     }
 
     /// Creates a derived event in the same causal chain as `self`.
-    #[must_use]
     pub fn derived_from(
         &self,
         event_id: EventId,
@@ -163,7 +156,6 @@ impl EventMetadata {
     }
 
     /// Returns whether this event is current for `resource` and `generation`.
-    #[must_use]
     pub fn is_current_for(
         &self,
         resource: &EventResource,
@@ -181,7 +173,6 @@ pub struct ChangeNotify(Option<Arc<NotifyCallback>>);
 
 impl ChangeNotify {
     /// Creates a notification callback.
-    #[must_use]
     pub fn new<F>(callback: F) -> Self
     where
         F: Fn(u64) + Send + Sync + 'static,
@@ -197,7 +188,6 @@ impl ChangeNotify {
     }
 
     /// Returns whether a callback is installed.
-    #[must_use]
     pub fn is_configured(&self) -> bool {
         self.0.is_some()
     }

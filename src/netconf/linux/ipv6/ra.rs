@@ -52,7 +52,6 @@ pub struct RaClient;
 
 impl RaClient {
     /// Creates a stateless router-discovery client.
-    #[must_use]
     pub const fn new() -> Self {
         Self
     }

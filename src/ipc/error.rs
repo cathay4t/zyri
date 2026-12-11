@@ -11,7 +11,6 @@ pub struct ConnectionFailure {
 }
 
 /// Creates a stable protocol error.
-#[must_use]
 pub fn protocol_error(message: impl Into<String>) -> Error {
     Error::new(
         ErrorCode::Protocol,

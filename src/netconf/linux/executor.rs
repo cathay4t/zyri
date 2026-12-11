@@ -35,7 +35,6 @@ pub struct NetworkExecutor;
 
 impl NetworkExecutor {
     /// Creates a stateless rtnetlink executor.
-    #[must_use]
     pub const fn new() -> Self {
         Self
     }

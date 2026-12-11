@@ -283,7 +283,6 @@ pub fn parse_mac_address(value: &str) -> Result<[u8; 6], Error> {
 }
 
 /// Formats a MAC address in canonical colon-separated lower-case form.
-#[must_use]
 pub fn format_mac_address(octets: [u8; 6]) -> String {
     format!(
         "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",

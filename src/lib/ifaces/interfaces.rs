@@ -28,19 +28,16 @@ impl Interfaces {
     }
 
     /// Creates an empty collection.
-    #[must_use]
     pub const fn new() -> Self {
         Self(Vec::new())
     }
 
     /// Builds a collection from an ordered interface list.
-    #[must_use]
     pub fn from_vec(interfaces: Vec<Interface>) -> Self {
         Self(interfaces)
     }
 
     /// Returns the ordered interface slice.
-    #[must_use]
     pub fn as_slice(&self) -> &[Interface] {
         &self.0
     }
@@ -61,13 +58,11 @@ impl Interfaces {
     }
 
     /// Returns the number of interfaces.
-    #[must_use]
     pub fn len(&self) -> usize {
         self.0.len()
     }
 
     /// Returns whether the collection is empty.
-    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -83,13 +78,11 @@ impl Interfaces {
     }
 
     /// Removes and returns all interfaces.
-    #[must_use]
     pub fn into_vec(self) -> Vec<Interface> {
         self.0
     }
 
     /// Returns an interface by stable profile identifier.
-    #[must_use]
     pub fn get(&self, profile: &str) -> Option<&Interface> {
         self.0.iter().find(|interface| {
             !interface.is_userspace() && interface.profile_id() == profile
@@ -104,7 +97,6 @@ impl Interfaces {
     }
 
     /// Returns a Wi-Fi config interface by profile identifier.
-    #[must_use]
     pub fn wifi_cfg(&self, profile: &str) -> Option<&Interface> {
         self.0.iter().find(|interface| {
             interface.iface_type() == InterfaceType::WifiCfg

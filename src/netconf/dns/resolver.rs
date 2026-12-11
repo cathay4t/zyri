@@ -42,7 +42,6 @@ impl ResolverSnapshot {
     /// When `cache_bind` is non-empty it replaces upstream servers so that
     /// clients use the local cache. Search domains and options still merge
     /// static and dynamic sources.
-    #[must_use]
     pub fn build(
         desired: &ResolverDesired,
         facts: &ResolverFacts,
@@ -89,7 +88,6 @@ impl ResolverSnapshot {
     }
 
     /// Renders the exact resolver-file contents.
-    #[must_use]
     pub fn render(&self) -> String {
         let mut output = String::new();
         output.push_str(RESOLVER_MARKER);
@@ -196,7 +194,6 @@ impl std::fmt::Debug for ResolverFile {
 
 impl ResolverFile {
     /// Creates a resolver owner for one path and private state directory.
-    #[must_use]
     pub fn new(path: PathBuf, state_directory: &Path) -> Self {
         Self {
             path,
@@ -206,13 +203,11 @@ impl ResolverFile {
     }
 
     /// Returns the managed resolver path.
-    #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
 
     /// Returns whether this process currently owns the resolver file.
-    #[must_use]
     pub fn is_managed(&self) -> bool {
         self.state
             .lock()
@@ -221,7 +216,6 @@ impl ResolverFile {
     }
 
     /// Returns whether a pre-takeover resolver state has been saved.
-    #[must_use]
     pub fn has_saved_original(&self) -> bool {
         self.backup_path.exists()
     }

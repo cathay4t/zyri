@@ -50,7 +50,6 @@ impl Default for ResourceLeaseManager {
 
 impl ResourceLeaseManager {
     /// Creates an empty lease table.
-    #[must_use]
     pub fn new() -> Self {
         Self {
             state: Arc::new(Mutex::new(LeaseState {
@@ -81,7 +80,6 @@ impl ResourceLeaseManager {
     }
 
     /// Returns whether a resource currently has an active lease.
-    #[must_use]
     pub fn is_leased(&self, key: ResourceLeaseKey) -> bool {
         self.lock().owners.contains_key(&key)
     }
@@ -102,7 +100,6 @@ pub struct ResourceLease {
 
 impl ResourceLease {
     /// Returns the leased resource.
-    #[must_use]
     pub fn key(&self) -> Option<ResourceLeaseKey> {
         self.key
     }

@@ -95,7 +95,6 @@ impl fmt::Debug for WifiProfile {
 
 impl WifiProfile {
     /// Removes the secret passphrase while preserving the network metadata.
-    #[must_use]
     pub fn redacted(&self) -> Self {
         let mut profile = self.clone();
         profile.password = profile
@@ -109,7 +108,6 @@ impl WifiProfile {
     ///
     /// BSSID and signal data are deliberately excluded so a same-SSID roam
     /// keeps the DHCP and IPv6 address epoch.
-    #[must_use]
     pub fn address_network_key(&self) -> String {
         wifi_network_key(&self.ssid)
     }
@@ -296,7 +294,6 @@ pub enum WifiLinkState {
 }
 
 /// Returns the stable address-network key for an associated SSID.
-#[must_use]
 pub fn wifi_network_key(ssid: &str) -> String {
     let mut key = String::with_capacity(5 + ssid.len() * 2);
     key.push_str("ssid:");

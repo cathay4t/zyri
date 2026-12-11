@@ -23,14 +23,12 @@ pub struct ActivationTracker {
 
 impl ActivationTracker {
     /// Creates empty activation history.
-    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Returns eligible carrier-up profiles that have not already been
     /// attempted for the current link incarnation and configuration revision.
-    #[must_use]
     pub fn pending(
         &self,
         desired: &NetworkState,
@@ -78,13 +76,11 @@ impl ActivationTracker {
     }
 
     /// Returns the number of link incarnations with activation history.
-    #[must_use]
     pub fn len(&self) -> usize {
         self.attempted.len()
     }
 
     /// Returns whether no activation has been attempted.
-    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.attempted.is_empty()
     }

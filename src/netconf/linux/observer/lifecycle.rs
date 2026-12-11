@@ -244,7 +244,6 @@ impl ObserverHandle {
     }
 
     /// Returns current observer health and coalescing counters.
-    #[must_use]
     pub fn health(&self) -> ObservationHealth {
         self.shared.health()
     }

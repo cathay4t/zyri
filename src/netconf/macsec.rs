@@ -159,7 +159,6 @@ impl MacsecService {
     }
 
     /// Returns worker state without secret material.
-    #[must_use]
     pub fn status(&self) -> Vec<MacsecRuntimeStatus> {
         let mut status = self
             .workers

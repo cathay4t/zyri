@@ -124,19 +124,16 @@ impl MacsecSecret {
     }
 
     /// Returns the normalized hexadecimal CAK material.
-    #[must_use]
     pub fn expose(&self) -> &str {
         &self.0
     }
 
     /// Returns the redaction marker.
-    #[must_use]
     pub fn redacted() -> Self {
         Self(crate::REDACTED_WIFI_SECRET.to_owned())
     }
 
     /// Returns whether this value is redacted.
-    #[must_use]
     pub fn is_redacted(&self) -> bool {
         self.0 == crate::REDACTED_WIFI_SECRET
     }
@@ -164,19 +161,16 @@ impl MacsecCkn {
     }
 
     /// Returns the normalized hexadecimal CKN material.
-    #[must_use]
     pub fn expose(&self) -> &str {
         &self.0
     }
 
     /// Returns the redaction marker.
-    #[must_use]
     pub fn redacted() -> Self {
         Self(crate::REDACTED_WIFI_SECRET.to_owned())
     }
 
     /// Returns whether this value is redacted.
-    #[must_use]
     pub fn is_redacted(&self) -> bool {
         self.0 == crate::REDACTED_WIFI_SECRET
     }
@@ -299,7 +293,6 @@ impl WireguardSecret {
     }
 
     /// Returns the redaction marker used in non-root queries.
-    #[must_use]
     pub fn redacted() -> Self {
         Self(crate::REDACTED_WIREGUARD_SECRET.to_owned())
     }
@@ -307,13 +300,11 @@ impl WireguardSecret {
     /// Returns the serialized key material.
     ///
     /// Callers must enforce root-only access before exposing this value.
-    #[must_use]
     pub fn expose(&self) -> &str {
         &self.0
     }
 
     /// Returns whether this key has been replaced by the redaction marker.
-    #[must_use]
     pub fn is_redacted(&self) -> bool {
         self.0 == crate::REDACTED_WIREGUARD_SECRET
             || self.0 == crate::REDACTED_WIFI_SECRET
@@ -370,7 +361,6 @@ impl WireguardPeer {
 
 impl VirtualLinkConfig {
     /// Returns the required profile kind.
-    #[must_use]
     pub const fn kind(&self) -> InterfaceKind {
         match self {
             Self::Dummy => InterfaceKind::Dummy,
@@ -388,7 +378,6 @@ impl VirtualLinkConfig {
     }
 
     /// Returns the profile that must exist before this link can be created.
-    #[must_use]
     pub fn parent(&self) -> Option<&str> {
         match self {
             Self::Vlan { parent, .. }
@@ -406,7 +395,6 @@ impl VirtualLinkConfig {
     }
 
     /// Returns a copy with WireGuard secret material redacted.
-    #[must_use]
     pub fn redacted(&self) -> Self {
         match self {
             Self::WireGuard {
@@ -448,7 +436,6 @@ impl VirtualLinkConfig {
     }
 
     /// Returns the controller ports, if this type is a controller.
-    #[must_use]
     pub fn ports(&self) -> &[String] {
         match self {
             Self::Bridge { ports, .. } | Self::Bond { ports, .. } => ports,
@@ -465,7 +452,6 @@ impl VirtualLinkConfig {
     }
 
     /// Returns profiles that must exist before this link can be created.
-    #[must_use]
     pub fn dependencies(&self) -> Vec<&str> {
         let mut dependencies = Vec::new();
         if let Some(parent) = self.parent() {
@@ -491,7 +477,6 @@ impl VirtualLinkConfig {
     }
 
     /// Returns whether the configuration must be recreated to change.
-    #[must_use]
     pub fn requires_recreate(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Dummy, Self::Dummy) => false,
@@ -540,14 +525,12 @@ impl VirtualLinkConfig {
     }
 
     /// Returns whether this is a WireGuard configuration.
-    #[must_use]
     pub const fn is_wireguard(&self) -> bool {
         matches!(self, Self::WireGuard { .. })
     }
 
     /// Returns whether this is a MACsec configuration handled by a wired
     /// authentication worker rather than a plain rtnetlink link.
-    #[must_use]
     pub const fn is_macsec(&self) -> bool {
         matches!(self, Self::Macsec { .. })
     }
@@ -565,7 +548,6 @@ pub struct VirtualLinkDesired {
 
 impl VirtualLinkDesired {
     /// Returns the owning profile kind.
-    #[must_use]
     pub const fn kind(&self) -> InterfaceKind {
         self.config.kind()
     }

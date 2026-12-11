@@ -21,13 +21,11 @@ pub struct RequestId(u64);
 impl RequestId {
     /// Constructs a request identifier. Zero is reserved and rejected by the
     /// daemon.
-    #[must_use]
     pub const fn new(value: u64) -> Self {
         Self(value)
     }
 
     /// Returns the wire value.
-    #[must_use]
     pub const fn get(self) -> u64 {
         self.0
     }
@@ -51,13 +49,11 @@ pub struct JobId(u64);
 
 impl JobId {
     /// Constructs a job identifier.
-    #[must_use]
     pub const fn new(value: u64) -> Self {
         Self(value)
     }
 
     /// Returns the wire value.
-    #[must_use]
     pub const fn get(self) -> u64 {
         self.0
     }
@@ -87,7 +83,6 @@ pub struct Request {
 
 impl Request {
     /// Returns whether this command exposes secret material or changes state.
-    #[must_use]
     pub const fn requires_root(&self) -> bool {
         self.command.requires_root()
     }
@@ -188,7 +183,6 @@ pub struct ApplyOptions {
 
 impl Command {
     /// Returns whether this command requires root privileges.
-    #[must_use]
     pub const fn requires_root(&self) -> bool {
         matches!(
             self,
@@ -209,7 +203,6 @@ impl Command {
     }
 
     /// Returns the stable operation name used in typed error context.
-    #[must_use]
     pub const fn operation_name(&self) -> &'static str {
         match self {
             Self::Ping => "ping",

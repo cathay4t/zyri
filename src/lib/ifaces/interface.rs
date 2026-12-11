@@ -47,7 +47,6 @@ pub enum Interface {
 
 impl Interface {
     /// Returns the shared base fields.
-    #[must_use]
     pub fn base(&self) -> &BaseInterface {
         match self {
             Self::Loopback(iface) => &iface.base,
@@ -92,7 +91,6 @@ impl Interface {
     }
 
     /// Returns the interface type.
-    #[must_use]
     pub const fn iface_type(&self) -> super::InterfaceType {
         match self {
             Self::Loopback(_) => super::InterfaceType::Loopback,
@@ -149,7 +147,6 @@ impl Interface {
     }
 
     /// Returns the running kernel identity for this interface.
-    #[must_use]
     pub fn link_id(&self) -> crate::LinkId {
         crate::LinkId::with_incarnation(
             self.base().ifindex,
@@ -158,31 +155,26 @@ impl Interface {
     }
 
     /// Returns the interface name.
-    #[must_use]
     pub fn name(&self) -> &str {
         &self.base().name
     }
 
     /// Returns the stable profile identifier.
-    #[must_use]
     pub fn profile_id(&self) -> &str {
         self.base().profile_id()
     }
 
     /// Returns whether this is a userspace-only interface.
-    #[must_use]
     pub const fn is_userspace(&self) -> bool {
         matches!(self.iface_type(), super::InterfaceType::WifiCfg)
     }
 
     /// Returns whether the interface should be administratively up.
-    #[must_use]
     pub fn up(&self) -> bool {
         self.base().up()
     }
 
     /// Returns whether auto-connect is enabled.
-    #[must_use]
     pub fn auto_connect(&self) -> bool {
         self.base().auto_connect()
     }
@@ -198,31 +190,26 @@ impl Interface {
     }
 
     /// Returns the configured MAC address.
-    #[must_use]
     pub fn mac_address(&self) -> Option<&str> {
         self.base().mac_address.as_deref()
     }
 
     /// Returns static addresses.
-    #[must_use]
     pub fn addresses(&self) -> Vec<crate::IpPrefix> {
         self.base().addresses()
     }
 
     /// Returns DHCPv4 policy.
-    #[must_use]
     pub fn dhcp4(&self) -> Option<crate::Dhcp4Config> {
         self.base().dhcp4()
     }
 
     /// Returns IPv6 autoconfiguration policy.
-    #[must_use]
     pub fn ipv6_config(&self) -> Option<crate::Ipv6Config> {
         self.base().ipv6_config()
     }
 
     /// Returns the Wi-Fi network policy of a Wi-Fi interface.
-    #[must_use]
     pub fn wifi(&self) -> Option<&super::WifiNetworkConfig> {
         match self {
             Self::WifiPhy(iface) => iface.wifi.as_ref(),
@@ -668,7 +655,6 @@ pub fn normalize_mac(value: &str) -> Result<String, Error> {
 }
 
 /// Convenience constructor for a veth interface.
-#[must_use]
 pub fn veth_interface(
     base: BaseInterface,
     peer: impl Into<String>,
@@ -680,19 +666,16 @@ pub fn veth_interface(
 }
 
 /// Convenience constructor for a dummy interface.
-#[must_use]
 pub fn dummy_interface(base: BaseInterface) -> Interface {
     Interface::Dummy(DummyInterface { base })
 }
 
 /// Convenience constructor for a loopback interface.
-#[must_use]
 pub fn loopback_interface(base: BaseInterface) -> Interface {
     Interface::Loopback(LoopbackInterface { base })
 }
 
 /// Convenience constructor for an Ethernet interface.
-#[must_use]
 pub fn ethernet_interface(base: BaseInterface) -> Interface {
     Interface::Ethernet(EthernetInterface { base })
 }

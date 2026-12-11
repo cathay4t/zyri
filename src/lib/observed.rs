@@ -16,7 +16,6 @@ pub struct LinkId {
 impl LinkId {
     /// Constructs a link identity from a kernel ifindex without an observed
     /// incarnation, primarily for requests and test fixtures.
-    #[must_use]
     pub const fn new(ifindex: u32) -> Self {
         Self {
             ifindex,
@@ -25,18 +24,11 @@ impl LinkId {
     }
 
     /// Adds the daemon-assigned incarnation for a live link.
-    #[must_use]
     pub const fn with_incarnation(ifindex: u32, incarnation: u64) -> Self {
         Self {
             ifindex,
             incarnation,
         }
-    }
-
-    /// Returns the daemon-assigned incarnation, or zero for synthetic IDs.
-    #[must_use]
-    pub const fn incarnation(self) -> u64 {
-        self.incarnation
     }
 }
 
@@ -85,7 +77,6 @@ pub enum IpFamily {
 
 impl IpFamily {
     /// Returns the family for an IP address.
-    #[must_use]
     pub const fn of(address: IpAddr) -> Self {
         match address {
             IpAddr::V4(_) => Self::Ipv4,
@@ -121,7 +112,6 @@ impl IpPrefix {
     }
 
     /// Returns the address family.
-    #[must_use]
     pub const fn family(self) -> IpFamily {
         IpFamily::of(self.address)
     }
@@ -153,7 +143,6 @@ pub enum LinkSelector {
 
 impl LinkSelector {
     /// Returns whether this selector matches one running interface.
-    #[must_use]
     pub fn matches(&self, interface: &Interface) -> bool {
         let base = interface.base();
         match self {
@@ -254,13 +243,11 @@ pub struct LinkTransition {
 
 impl LinkTransition {
     /// Returns whether the link is currently carrier-up.
-    #[must_use]
     pub fn is_up(self) -> bool {
         self.carrier == Some(true)
     }
 
     /// Returns whether the link is absent or carrier-down.
-    #[must_use]
     pub const fn is_down(self) -> bool {
         !matches!(self.carrier, Some(true))
     }

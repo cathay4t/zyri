@@ -17,7 +17,6 @@ pub struct ClientHello {
 
 impl ClientHello {
     /// Constructs the hello for the protocol implemented by this crate.
-    #[must_use]
     pub const fn current() -> Self {
         Self {
             protocol_version: PROTOCOL_VERSION,
@@ -43,7 +42,6 @@ pub enum ServerHello {
 
 impl ServerHello {
     /// Builds an acceptance for the current protocol.
-    #[must_use]
     pub const fn accepted() -> Self {
         Self::Accepted {
             protocol_version: PROTOCOL_VERSION,
@@ -52,13 +50,11 @@ impl ServerHello {
     }
 
     /// Builds a version-incompatibility rejection.
-    #[must_use]
     pub fn rejected(message: impl Into<String>) -> Self {
         Self::rejected_with(protocol_error(message))
     }
 
     /// Builds a rejection carrying an existing typed error.
-    #[must_use]
     pub fn rejected_with(error: Error) -> Self {
         Self::Rejected {
             protocol_version: PROTOCOL_VERSION,

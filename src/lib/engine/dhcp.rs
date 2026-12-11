@@ -107,7 +107,6 @@ fn link_l3_authorized(link: &Interface) -> bool {
 }
 
 /// Returns a stable fingerprint for DHCP-relevant profile fields.
-#[must_use]
 pub fn dhcp4_profile_generation(profile: &Interface) -> u64 {
     let mut hash = FNV_OFFSET;
     feed(&mut hash, profile.profile_id().as_bytes());

@@ -215,7 +215,6 @@ pub struct JobManager {
 
 impl JobManager {
     /// Creates a manager with bounded job and event channels.
-    #[must_use]
     pub fn new(config: JobManagerConfig) -> Self {
         Self::try_new(config).expect("valid bounded job manager configuration")
     }
@@ -339,7 +338,6 @@ impl JobManager {
     }
 
     /// Returns configured queue and event capacities.
-    #[must_use]
     pub const fn config(&self) -> JobManagerConfig {
         self.config
     }
@@ -723,13 +721,11 @@ pub struct JobContext {
 
 impl JobContext {
     /// Returns the job identifier.
-    #[must_use]
     pub const fn id(&self) -> JobId {
         self.id
     }
 
     /// Returns the absolute job deadline.
-    #[must_use]
     pub const fn deadline(&self) -> Instant {
         self.deadline
     }
@@ -766,7 +762,6 @@ impl JobContext {
     }
 
     /// Returns whether cancellation was requested.
-    #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.cancel.load(Ordering::Acquire)
             || self.shared.shutting_down.load(Ordering::Acquire)

@@ -62,7 +62,6 @@ pub struct SimpleHooks {
 
 impl SimpleHooks {
     /// Creates hooks with no cancellation and one absolute deadline.
-    #[must_use]
     pub fn new(deadline: Instant) -> Self {
         Self {
             deadline,
@@ -74,15 +73,6 @@ impl SimpleHooks {
     /// Cancels an active transaction.
     pub fn cancel(&mut self) {
         self.cancelled = true;
-    }
-
-    /// Returns the stages observed by this hook instance.
-    #[must_use]
-    pub fn stages(&self) -> Vec<String> {
-        self.stages
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
     }
 }
 

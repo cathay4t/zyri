@@ -48,7 +48,6 @@ pub enum ErrorCode {
 
 impl ErrorCode {
     /// Returns the stable lower-case wire representation.
-    #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::InvalidRequest => "invalid_request",
@@ -111,35 +110,30 @@ pub struct ErrorContext {
 
 impl ErrorContext {
     /// Adds the failing operation.
-    #[must_use]
     pub fn with_operation(mut self, operation: impl Into<String>) -> Self {
         self.operation = Some(operation.into());
         self
     }
 
     /// Adds the affected interface.
-    #[must_use]
     pub fn with_interface(mut self, interface: impl Into<String>) -> Self {
         self.interface = Some(interface.into());
         self
     }
 
     /// Adds the affected profile.
-    #[must_use]
     pub fn with_profile(mut self, profile: impl Into<String>) -> Self {
         self.profile = Some(profile.into());
         self
     }
 
     /// Adds the affected resource identifier.
-    #[must_use]
     pub fn with_resource_id(mut self, resource_id: impl Into<String>) -> Self {
         self.resource_id = Some(resource_id.into());
         self
     }
 
     /// Adds the transaction identifier.
-    #[must_use]
     pub fn with_transaction_id(
         mut self,
         transaction_id: impl Into<String>,
@@ -149,50 +143,37 @@ impl ErrorContext {
     }
 
     /// Adds the job identifier.
-    #[must_use]
     pub fn with_job_id(mut self, job_id: impl Into<String>) -> Self {
         self.job_id = Some(job_id.into());
         self
     }
 
     /// Returns the failing operation, if known.
-    #[must_use]
     pub fn operation(&self) -> Option<&str> {
         self.operation.as_deref()
     }
 
     /// Returns the affected interface, if known.
-    #[must_use]
     pub fn interface(&self) -> Option<&str> {
         self.interface.as_deref()
     }
 
     /// Returns the affected profile, if known.
-    #[must_use]
     pub fn profile(&self) -> Option<&str> {
         self.profile.as_deref()
     }
 
     /// Returns the affected resource identifier, if known.
-    #[must_use]
     pub fn resource_id(&self) -> Option<&str> {
         self.resource_id.as_deref()
     }
 
     /// Returns the transaction identifier, if known.
-    #[must_use]
     pub fn transaction_id(&self) -> Option<&str> {
         self.transaction_id.as_deref()
     }
 
-    /// Returns the job identifier, if known.
-    #[must_use]
-    pub fn job_id(&self) -> Option<&str> {
-        self.job_id.as_deref()
-    }
-
     /// Returns whether no context fields are present.
-    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.operation.is_none()
             && self.interface.is_none()
@@ -213,7 +194,6 @@ pub struct ErrorCause {
 
 impl ErrorCause {
     /// Creates a cause with a human-readable message.
-    #[must_use]
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             code: None,
@@ -222,20 +202,17 @@ impl ErrorCause {
     }
 
     /// Adds a stable machine-readable cause classification.
-    #[must_use]
     pub fn with_code(mut self, code: impl Into<String>) -> Self {
         self.code = Some(code.into());
         self
     }
 
     /// Returns the cause classification, if known.
-    #[must_use]
     pub fn code(&self) -> Option<&str> {
         self.code.as_deref()
     }
 
     /// Returns the human-readable cause message.
-    #[must_use]
     pub fn message(&self) -> &str {
         &self.message
     }
@@ -263,7 +240,6 @@ pub struct Error {
 
 impl Error {
     /// Creates an error without operation context or an underlying cause.
-    #[must_use]
     pub fn new(
         code: ErrorCode,
         message: impl Into<String>,
@@ -279,14 +255,12 @@ impl Error {
     }
 
     /// Attaches typed operation context.
-    #[must_use]
     pub fn with_context(mut self, context: ErrorContext) -> Self {
         self.context = Box::new(context);
         self
     }
 
     /// Attaches an underlying cause.
-    #[must_use]
     pub fn with_cause(mut self, cause: ErrorCause) -> Self {
         self.cause = Some(Box::new(cause));
         self
@@ -296,7 +270,6 @@ impl Error {
     ///
     /// Programming failures use [`ErrorCode::Internal`]; I/O failures keep
     /// their own classification and retry advice.
-    #[must_use]
     pub fn from_io(operation: impl Into<String>, source: &io::Error) -> Self {
         let (code, retryability, cause_code) =
             io_error_classification(source.kind());
@@ -310,31 +283,26 @@ impl Error {
     }
 
     /// Returns the stable machine-readable error code.
-    #[must_use]
     pub fn code(&self) -> ErrorCode {
         self.code
     }
 
     /// Returns the human-readable top-level message.
-    #[must_use]
     pub fn message(&self) -> &str {
         &self.message
     }
 
     /// Returns typed operation context.
-    #[must_use]
     pub fn context(&self) -> &ErrorContext {
         self.context.as_ref()
     }
 
     /// Returns retry advice.
-    #[must_use]
     pub fn retryability(&self) -> Retryability {
         self.retryability
     }
 
     /// Returns the underlying cause, if present.
-    #[must_use]
     pub fn cause(&self) -> Option<&ErrorCause> {
         self.cause.as_deref()
     }

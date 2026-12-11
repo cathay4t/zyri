@@ -334,7 +334,6 @@ pub enum NetworkOperation {
 
 impl NetworkOperation {
     /// Returns the live link identity targeted by this operation, if any.
-    #[must_use]
     pub fn link(&self) -> Option<LinkId> {
         match self {
             Self::SetAdminState { link, .. }
@@ -485,7 +484,6 @@ pub struct Plan {
 
 impl Plan {
     /// Returns whether the plan contains no kernel mutations.
-    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.resources
             .iter()
@@ -493,7 +491,6 @@ impl Plan {
     }
 
     /// Returns the inverse operations in safe reverse execution order.
-    #[must_use]
     pub fn inverse(&self) -> Vec<NetworkOperation> {
         self.resources
             .iter()
@@ -1107,7 +1104,6 @@ pub struct ProfileBootObservation {
 }
 
 /// Classifies one profile without failing unrelated profiles.
-#[must_use]
 pub fn classify_profile(
     profile: &Interface,
     observed: &NetworkState,
@@ -1748,7 +1744,6 @@ pub struct VerificationFailure {
 }
 
 /// Returns every post-apply expectation that does not match `observed`.
-#[must_use]
 pub fn verify_plan_details(
     plan: &Plan,
     observed: &NetworkState,

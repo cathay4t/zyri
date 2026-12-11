@@ -42,7 +42,6 @@ pub struct Hwsim {
 
 impl Hwsim {
     /// Reloads the kernel module with exactly `radios` simulated radios.
-    #[must_use]
     pub fn start(radios: usize) -> Self {
         assert_root();
         let _ = ProcessCommand::new("modprobe")
@@ -61,13 +60,11 @@ impl Hwsim {
     }
 
     /// The client station radio.
-    #[must_use]
     pub fn client(&self) -> &HwsimInterface {
         &self.interfaces[0]
     }
 
     /// The `index`-th access point radio.
-    #[must_use]
     pub fn ap(&self, index: usize) -> &HwsimInterface {
         &self.interfaces[index + 1]
     }
@@ -89,7 +86,6 @@ pub struct ApHandle {
 
 impl ApHandle {
     /// Starts an AP daemon and waits until its control socket answers.
-    #[must_use]
     pub fn start(mut config: ApConfig) -> Self {
         let socket = unique_socket_path();
         config.control_socket = Some(socket.clone());
@@ -163,7 +159,6 @@ pub struct Hostapd {
 
 impl Hostapd {
     /// Starts hostapd on `interface`.
-    #[must_use]
     pub fn start(
         interface: &str,
         ssid: &str,
@@ -245,14 +240,12 @@ impl Drop for Hostapd {
 
 impl Hostapd {
     /// Returns the AP interface name.
-    #[must_use]
     pub fn interface(&self) -> &str {
         &self.interface
     }
 }
 
 /// Builds one AP radio configuration for a simulated interface.
-#[must_use]
 pub fn ap_radio(
     interface: &HwsimInterface,
     channel: u32,
@@ -269,7 +262,6 @@ pub fn ap_radio(
 }
 
 /// Builds a WPA2-PSK BSS.
-#[must_use]
 pub fn wpa2_bss(ssid: &str, password: &str) -> BssConfig {
     let mut bss = BssConfig::new(ssid);
     bss.security = SecurityConfig::wpa2_psk(password);
@@ -277,13 +269,11 @@ pub fn wpa2_bss(ssid: &str, password: &str) -> BssConfig {
 }
 
 /// Builds an open BSS.
-#[must_use]
 pub fn open_bss(ssid: &str) -> BssConfig {
     BssConfig::new(ssid)
 }
 
 /// Builds a WPA3-SAE BSS.
-#[must_use]
 pub fn sae_bss(ssid: &str, password: &str) -> BssConfig {
     let mut bss = BssConfig::new(ssid);
     bss.security = SecurityConfig::sae(password);
@@ -291,7 +281,6 @@ pub fn sae_bss(ssid: &str, password: &str) -> BssConfig {
 }
 
 /// Builds a hidden WPA2-PSK BSS.
-#[must_use]
 pub fn hidden_wpa2_bss(ssid: &str, password: &str) -> BssConfig {
     let mut bss = wpa2_bss(ssid, password);
     bss.hidden = true;
@@ -305,7 +294,6 @@ pub struct TestNamespace {
 
 impl TestNamespace {
     /// Creates an empty, uniquely named network namespace.
-    #[must_use]
     pub fn create(prefix: &str) -> Self {
         let name = format!("{prefix}-{}", std::process::id());
         let status = ProcessCommand::new("ip")
@@ -317,7 +305,6 @@ impl TestNamespace {
     }
 
     /// Returns the namespace name.
-    #[must_use]
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -359,7 +346,6 @@ pub fn wait_for_interface(name: &str) {
 }
 
 /// Returns the SSID currently associated on `interface`, if any.
-#[must_use]
 pub fn connected_ssid(interface: &str) -> Option<String> {
     let output = ProcessCommand::new("iw")
         .args(["dev", interface, "link"])
@@ -377,7 +363,6 @@ pub fn connected_ssid(interface: &str) -> Option<String> {
 }
 
 /// Returns the BSSID currently associated on `interface`, if any.
-#[must_use]
 pub fn connected_bssid(interface: &str) -> Option<String> {
     let output = ProcessCommand::new("iw")
         .args(["dev", interface, "link"])
@@ -445,7 +430,6 @@ where
 }
 
 /// Returns the addresses currently assigned to `interface` in CIDR form.
-#[must_use]
 pub fn interface_addresses(interface: &str) -> BTreeSet<String> {
     let output = ProcessCommand::new("ip")
         .args(["-o", "addr", "show", "dev", interface])
@@ -484,7 +468,6 @@ pub fn add_ipv4_address(interface: &str, address: &str) {
 
 /// Returns the IPv6 addresses currently assigned to `interface` in CIDR
 /// form.
-#[must_use]
 pub fn interface_ipv6_addresses(interface: &str) -> BTreeSet<String> {
     let output = ProcessCommand::new("ip")
         .args(["-6", "-o", "addr", "show", "dev", interface])

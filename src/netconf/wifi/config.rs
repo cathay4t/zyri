@@ -13,7 +13,6 @@ use crate::wifi::WifiInterfaceConfig;
 /// the highest configured priority group is marked preferred so shuli chooses
 /// it ahead of lower-priority SSIDs while still selecting the strongest BSS
 /// within that group.
-#[must_use]
 pub fn shuli_config(config: &WifiInterfaceConfig) -> Option<WifiConfig> {
     if !config.active() {
         return None;
@@ -48,7 +47,6 @@ pub fn shuli_config(config: &WifiInterfaceConfig) -> Option<WifiConfig> {
 }
 
 /// Returns the highest-priority network for diagnostics and status.
-#[must_use]
 pub fn highest_priority_network(
     networks: &[WifiProfile],
 ) -> Option<&WifiProfile> {

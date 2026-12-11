@@ -17,25 +17,21 @@ pub struct PeerIdentity {
 
 impl PeerIdentity {
     /// Constructs an identity, primarily for policy unit tests.
-    #[must_use]
     pub const fn new(pid: i32, uid: u32, gid: u32) -> Self {
         Self { pid, uid, gid }
     }
 
     /// Returns the peer effective UID.
-    #[must_use]
     pub const fn uid(self) -> u32 {
         self.uid
     }
 
     /// Only effective UID 0 is privileged.
-    #[must_use]
     pub const fn is_root(self) -> bool {
         self.uid == 0
     }
 
     /// Returns the public access description included in status.
-    #[must_use]
     pub const fn access_info(self) -> AccessInfo {
         AccessInfo {
             pid: self.pid,

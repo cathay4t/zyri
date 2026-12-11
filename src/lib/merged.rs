@@ -40,7 +40,6 @@ pub struct MergedRoutes {
 
 impl MergedRoutes {
     /// Merges route configuration using additive partial-edit semantics.
-    #[must_use]
     pub fn new(
         desired: &NetworkRoutes,
         current: &NetworkState,
@@ -162,7 +161,6 @@ impl MergedRoutes {
     }
 
     /// Returns whether the apply contains route work.
-    #[must_use]
     pub fn is_changed(&self) -> bool {
         self.for_apply
             .as_ref()
@@ -175,13 +173,11 @@ impl MergedRoutes {
     }
 
     /// Returns the effective route configuration used by the planner.
-    #[must_use]
     pub fn gen_state_for_plan(&self) -> NetworkRoutes {
         self.for_save.clone()
     }
 
     /// Returns the previous route configuration used for removal planning.
-    #[must_use]
     pub fn gen_state_for_previous(&self) -> NetworkRoutes {
         let mut config = self.saved.config.clone().unwrap_or_default();
         for route in &self.removed_current {
@@ -197,7 +193,6 @@ impl MergedRoutes {
     }
 
     /// Returns the minimal route section for an apply diff.
-    #[must_use]
     pub fn gen_state_for_apply(&self) -> NetworkRoutes {
         NetworkRoutes {
             running: None,
@@ -206,7 +201,6 @@ impl MergedRoutes {
     }
 
     /// Returns the desired routes used for post-apply verification.
-    #[must_use]
     pub fn gen_state_for_verify(&self) -> NetworkRoutes {
         NetworkRoutes {
             running: None,
@@ -228,7 +222,6 @@ pub struct MergedRouteRules {
 
 impl MergedRouteRules {
     /// Merges route-rule configuration using additive partial-edit semantics.
-    #[must_use]
     pub fn new(
         desired: &Option<NetworkRouteRules>,
         current: &NetworkState,
@@ -340,7 +333,6 @@ impl MergedRouteRules {
     }
 
     /// Returns whether the apply contains route-rule work.
-    #[must_use]
     pub fn is_changed(&self) -> bool {
         self.for_apply
             .as_ref()
@@ -348,13 +340,11 @@ impl MergedRouteRules {
     }
 
     /// Returns the effective route-rule configuration used by the planner.
-    #[must_use]
     pub fn gen_state_for_plan(&self) -> Option<NetworkRouteRules> {
         self.for_save.clone()
     }
 
     /// Returns the previous route rules used for removal planning.
-    #[must_use]
     pub fn gen_state_for_previous(&self) -> Option<NetworkRouteRules> {
         let mut config = self
             .saved
@@ -374,7 +364,6 @@ impl MergedRouteRules {
     }
 
     /// Returns the minimal route-rule section for an apply diff.
-    #[must_use]
     pub fn gen_state_for_apply(&self) -> Option<NetworkRouteRules> {
         self.for_apply.clone().map(|config| NetworkRouteRules {
             running: None,
@@ -383,7 +372,6 @@ impl MergedRouteRules {
     }
 
     /// Returns the desired route rules used for post-apply verification.
-    #[must_use]
     pub fn gen_state_for_verify(&self) -> Option<NetworkRouteRules> {
         self.for_verify.clone().map(|config| NetworkRouteRules {
             running: None,
@@ -406,7 +394,6 @@ impl MergedDnsResolver {
     ///
     /// An omitted `dns-resolver` section preserves the saved configuration.
     /// An explicit empty `dns-resolver` object disables resolver ownership.
-    #[must_use]
     pub fn new(
         desired: Option<&NetworkDnsResolver>,
         saved: Option<&NetworkState>,
@@ -469,19 +456,16 @@ impl MergedDnsResolver {
     }
 
     /// Returns whether this apply changes DNS configuration.
-    #[must_use]
     pub fn is_changed(&self) -> bool {
         self.for_apply.is_some()
     }
 
     /// Returns the effective resolver configuration used for apply.
-    #[must_use]
     pub fn gen_state_for_apply(&self) -> Option<NetworkDnsResolver> {
         self.for_apply.clone()
     }
 
     /// Returns the effective durable resolver configuration.
-    #[must_use]
     pub fn gen_state_for_save(&self) -> Option<NetworkDnsResolver> {
         self.for_save.clone()
     }
