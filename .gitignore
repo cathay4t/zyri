@@ -4,3 +4,4 @@ __pycache__/
 Cargo.lock
 integ_tests/target/
 /docs/book/
+AGENTS.md
