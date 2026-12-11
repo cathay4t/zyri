@@ -20,15 +20,15 @@ pub struct VxlanInterface {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct VxlanConfig {
-    pub id: u32,
+    pub(crate) id: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_iface: Option<String>,
+    pub(crate) base_iface: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local: Option<IpAddr>,
+    pub(crate) local: Option<IpAddr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remote: Option<IpAddr>,
+    pub(crate) remote: Option<IpAddr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dstport: Option<u16>,
+    pub(crate) dstport: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub learning: Option<bool>,
+    pub(crate) learning: Option<bool>,
 }

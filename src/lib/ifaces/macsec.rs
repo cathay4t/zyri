@@ -22,20 +22,20 @@ const fn default_encrypt() -> bool {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct MacsecConfig {
-    pub cak: String,
-    pub ckn: String,
+    pub(crate) cak: String,
+    pub(crate) ckn: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key_server_priority: Option<u8>,
+    pub(crate) key_server_priority: Option<u8>,
     #[serde(default)]
-    pub can_be_key_server: bool,
+    pub(crate) can_be_key_server: bool,
     #[serde(default)]
-    pub replay_window: u32,
+    pub(crate) replay_window: u32,
     #[serde(default = "default_encrypt")]
-    pub encrypt: bool,
+    pub(crate) encrypt: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub macsec_iface: Option<String>,
+    pub(crate) macsec_iface: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_iface: Option<String>,
+    pub(crate) base_iface: Option<String>,
 }
 
 impl std::fmt::Debug for MacsecConfig {

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::{LinkState, NetworkRoute, NetworkState};
 
 /// Default maximum time to wait for the network to become online.
-pub const DEFAULT_WAIT_ONLINE_TIMEOUT_SEC: u32 = 30;
+pub(crate) const DEFAULT_WAIT_ONLINE_TIMEOUT_SEC: u32 = 30;
 
 const GATEWAY4: &str = "0.0.0.0/0";
 const GATEWAY6: &str = "::/0";
@@ -76,7 +76,7 @@ pub enum WaitOnlineCondition {
 
 impl WaitOnlineCondition {
     /// Returns whether this condition is met by the running state.
-    pub fn is_met(&self, state: &NetworkState) -> bool {
+    pub(crate) fn is_met(&self, state: &NetworkState) -> bool {
         let Some(routes) = state.routes.running.as_deref() else {
             return false;
         };

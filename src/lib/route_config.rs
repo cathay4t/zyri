@@ -64,22 +64,22 @@ pub enum InterfaceKind {
 #[serde(deny_unknown_fields)]
 pub struct StaticRoute {
     /// Logical output interface profile.
-    pub profile: String,
+    pub(crate) profile: String,
     /// Destination prefix. `None` denotes the default route.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub destination: Option<IpPrefix>,
+    pub(crate) destination: Option<IpPrefix>,
     /// Optional gateway in the destination address family.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gateway: Option<IpAddr>,
+    pub(crate) gateway: Option<IpAddr>,
     /// Optional preferred source address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preferred_source: Option<IpAddr>,
+    pub(crate) preferred_source: Option<IpAddr>,
     /// Routing table number.
     #[serde(default = "main_table")]
-    pub table: u32,
+    pub(crate) table: u32,
     /// Optional route metric.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metric: Option<u32>,
+    pub(crate) metric: Option<u32>,
 }
 
 impl StaticRoute {
@@ -87,7 +87,7 @@ impl StaticRoute {
     ///
     /// A default route has an explicit family through its gateway or preferred
     /// source. Routes without either address must set a destination prefix.
-    pub fn family(&self) -> Result<IpFamily, Error> {
+    pub(crate) fn family(&self) -> Result<IpFamily, Error> {
         let destination = self.destination.map(|prefix| prefix.family());
         let gateway = self.gateway.map(IpFamily::of);
         let source = self.preferred_source.map(IpFamily::of);
@@ -166,25 +166,25 @@ impl StaticRoute {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StaticRule {
-    pub family: IpFamily,
+    pub(crate) family: IpFamily,
     /// Rule priority. This must be present so the configured rule has a
     /// stable verifiable identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub priority: Option<u32>,
+    pub(crate) priority: Option<u32>,
     #[serde(default = "main_table")]
-    pub table: u32,
+    pub(crate) table: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<IpPrefix>,
+    pub(crate) source: Option<IpPrefix>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub destination: Option<IpPrefix>,
+    pub(crate) destination: Option<IpPrefix>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub iifname: Option<String>,
+    pub(crate) iifname: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub oifname: Option<String>,
+    pub(crate) oifname: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fwmark: Option<u32>,
+    pub(crate) fwmark: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fwmask: Option<u32>,
+    pub(crate) fwmask: Option<u32>,
 }
 
 impl StaticRule {

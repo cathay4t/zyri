@@ -62,7 +62,8 @@ fn live_service_connects_when_phy_appears_later(root: Root) {
                 bssid: None,
                 hidden: false,
                 roaming: true,
-                roaming_threshold_dbm: zyri::WIFI_DEFAULT_ROAM_THRESHOLD_DBM,
+                // Must match WifiProfile's documented roaming default.
+                roaming_threshold_dbm: -70,
             }],
         };
         let mut service =

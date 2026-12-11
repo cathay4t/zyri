@@ -3,8 +3,6 @@
 #![forbid(unsafe_code)]
 //! Shared network state, errors, and pure planning for Zyri.
 
-pub use zyri_derive::{DebugHideSecrets, JsonDisplay, JsonDisplayHideSecrets};
-
 mod dhcp;
 mod dns;
 mod error;
@@ -21,25 +19,22 @@ mod wait_online;
 mod wifi;
 
 pub mod engine;
-pub use dhcp::{
-    DHCP4_DEFAULT_ROUTE_METRIC, Dhcp4Config, Dhcp4Route, DhcpLease4,
-    dhcp4_route_table,
+pub(crate) use dhcp::{DHCP4_DEFAULT_ROUTE_METRIC, dhcp4_route_table};
+pub use dhcp::{Dhcp4Config, Dhcp4Route, DhcpLease4};
+pub(crate) use dns::{
+    DNS_DEFAULT_BIND, DNS_DEFAULT_CACHE_ENTRIES, DNS_DEFAULT_PORT,
 };
 pub use dns::{
-    DNS_DEFAULT_BIND, DNS_DEFAULT_CACHE_ENTRIES, DNS_DEFAULT_PORT,
-    DNS_MAX_CACHE_ENTRIES, DNS_MAX_DOMAINS_PER_GROUP, DNS_MAX_GROUPS,
-    DNS_MAX_UPSTREAMS_PER_GROUP, DnsCacheDesired, DnsCacheStatus,
-    DnsGroupDesired, DnsGroupStatus, DnsUpstreamDesired, DnsUpstreamStatus,
-    RESOLVER_MAX_OPTIONS, RESOLVER_MAX_SEARCH_BYTES,
-    RESOLVER_MAX_SEARCH_DOMAINS, RESOLVER_MAX_SERVERS,
-    RESOLVER_MAX_STATIC_DOMAINS, ResolverDesired, RoutePathStatus,
+    DnsCacheDesired, DnsCacheStatus, DnsGroupDesired, DnsGroupStatus,
+    DnsUpstreamDesired, DnsUpstreamStatus, RESOLVER_MAX_SEARCH_BYTES,
+    RESOLVER_MAX_SEARCH_DOMAINS, ResolverDesired, RoutePathStatus,
     canonical_dns_name,
 };
 pub use error::{Error, ErrorCause, ErrorCode, ErrorContext, Retryability};
 pub use event::{
-    AdmissionPolicy, ChangeNotify, EventClass, EventId, EventMetadata,
-    EventResource, RootEventId,
+    ChangeNotify, EventClass, EventId, EventMetadata, EventResource,
 };
+pub(crate) use ifaces::REDACTED_WIREGUARD_SECRET;
 pub use ifaces::{
     ApplyDelta, AutoConnect, AuxiliaryApplyState, BaseInterface, BondConfig,
     BondInterface, BondPort, BridgeConfig, BridgePort, BridgeStpOptions,
@@ -47,20 +42,19 @@ pub use ifaces::{
     InterfaceState, InterfaceType, Interfaces, IpAddrConfig, IpVlanConfig,
     IpVlanInterface, Ipv4, Ipv6, LinkState, LinuxBridgeInterface,
     LoopbackInterface, MacsecConfig, MacsecInterface, MergedInterface,
-    MergedInterfaces, MergedNetworkState, OvsBridgeInterface,
-    REDACTED_WIREGUARD_SECRET, UnknownInterface, VethConfig, VethInterface,
-    VlanConfig, VlanInterface, VrfConfig, VrfInterface, VrfPort, VxlanConfig,
-    VxlanInterface, WifiAuthType, WifiCfgInterface, WifiNetworkConfig,
-    WifiPhyInterface, WifiState, WireguardConfig, WireguardInterface,
-    WireguardIpAddress,
+    MergedInterfaces, MergedNetworkState, OvsBridgeInterface, UnknownInterface,
+    VethConfig, VethInterface, VlanConfig, VlanInterface, VrfConfig,
+    VrfInterface, VrfPort, VxlanConfig, VxlanInterface, WifiAuthType,
+    WifiCfgInterface, WifiNetworkConfig, WifiPhyInterface, WifiState,
+    WireguardConfig, WireguardInterface, WireguardIpAddress,
 };
 pub use ipv6::{
-    Dhcp6Address, Dhcp6DelegatedPrefix, Dhcp6Mode, DhcpLease6,
-    IPV6_RA_DEFAULT_ROUTE_METRIC, Ipv6Config, RaDnsServer, RaMtu, RaPreference,
-    RaPrefix, RaRoute, RaRouter, RaSearchDomain, RouterAdvertisementFacts,
-    ipv6_route_table,
+    Dhcp6Address, Dhcp6DelegatedPrefix, Dhcp6Mode, DhcpLease6, Ipv6Config,
+    RaDnsServer, RaMtu, RaPreference, RaPrefix, RaRoute, RaRouter,
+    RaSearchDomain, RouterAdvertisementFacts,
 };
-pub use merged::{MergedDnsResolver, MergedRouteRules, MergedRoutes};
+pub(crate) use ipv6::{IPV6_RA_DEFAULT_ROUTE_METRIC, ipv6_route_table};
+pub(crate) use merged::{MergedDnsResolver, MergedRouteRules, MergedRoutes};
 pub use network_state::{
     NETWORK_STATE_VERSION, NetworkAddressFamily, NetworkDnsCache,
     NetworkDnsClient, NetworkDnsDoh, NetworkDnsFallback, NetworkDnsGroup,
@@ -75,7 +69,7 @@ pub use observed::{
 };
 pub use resolver::{
     ResolverFacts, ResolverProfileFacts, ResolverSearchDomain, ResolverServer,
-    ResolverSource, ResolverStatus, ipv6_resolver_address,
+    ResolverSource, ResolverStatus,
 };
 pub use route_config::{
     InterfaceKind, MAIN_ROUTE_TABLE, StaticRoute, StaticRule,
@@ -86,13 +80,11 @@ pub use virtual_link::{
     OvsBond, OvsPort, OvsVlan, OvsVlanMode, VirtualLinkConfig,
     VirtualLinkDesired, WireguardPeer, WireguardSecret,
 };
-pub use wait_online::{
-    DEFAULT_WAIT_ONLINE_TIMEOUT_SEC, WaitOnline, WaitOnlineCondition,
-};
+pub use wait_online::{WaitOnline, WaitOnlineCondition};
+pub(crate) use wifi::WIFI_DEFAULT_ROAM_THRESHOLD_DBM;
 pub use wifi::{
-    REDACTED_WIFI_SECRET, WIFI_DEFAULT_ROAM_THRESHOLD_DBM, WifiDesired,
-    WifiLinkState, WifiObserved, WifiProfile, WifiRfkillState, WifiSecurity,
-    wifi_network_key,
+    REDACTED_WIFI_SECRET, WifiDesired, WifiLinkState, WifiObserved,
+    WifiProfile, WifiRfkillState, WifiSecurity, wifi_network_key,
 };
 
 /// Marker used in public output in place of secret material.

@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{
-    collections::BTreeMap,
-    net::{IpAddr, Ipv6Addr},
-};
+use std::{collections::BTreeMap, net::IpAddr};
 
 use serde::{Deserialize, Serialize};
 
@@ -72,7 +69,7 @@ pub struct ResolverProfileFacts {
 /// entries are removed at `generated_at_unix_ms`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolverFacts {
-    pub generated_at_unix_ms: u64,
+    pub(crate) generated_at_unix_ms: u64,
     pub profiles: Vec<ResolverProfileFacts>,
 }
 
@@ -263,11 +260,6 @@ fn insert_domain(
             expires_at_unix_ms,
         });
     }
-}
-
-/// Convenience conversion from a DNS server address to a canonical string.
-pub fn ipv6_resolver_address(value: Ipv6Addr) -> IpAddr {
-    IpAddr::V6(value)
 }
 
 /// Non-secret resolver-file ownership status.

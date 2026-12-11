@@ -15,7 +15,7 @@ use crate::{
     BridgeOptions as InternalBridgeOptions, Error, ErrorCode, InterfaceKind,
     IpVlanMode as InternalIpVlanMode, LinkSelector, MacsecCkn, MacsecSecret,
     OvsBond, OvsPort, OvsVlan, OvsVlanMode, Retryability, VirtualLinkConfig,
-    WireguardPeer, WireguardSecret, format_mac_address, parse_mac_address,
+    WireguardPeer, WireguardSecret,
 };
 
 /// One kernel or userspace network interface.
@@ -165,7 +165,7 @@ impl Interface {
     }
 
     /// Returns whether this is a userspace-only interface.
-    pub const fn is_userspace(&self) -> bool {
+    pub(crate) const fn is_userspace(&self) -> bool {
         matches!(self.iface_type(), super::InterfaceType::WifiCfg)
     }
 
@@ -190,7 +190,7 @@ impl Interface {
     }
 
     /// Returns the configured MAC address.
-    pub fn mac_address(&self) -> Option<&str> {
+    pub(crate) fn mac_address(&self) -> Option<&str> {
         self.base().mac_address.as_deref()
     }
 
@@ -446,7 +446,7 @@ impl Interface {
     }
 
     /// Validates the interface and its type-specific configuration.
-    pub fn validate(&self) -> Result<(), Error> {
+    pub(crate) fn validate(&self) -> Result<(), Error> {
         self.base().validate()?;
         if self.base().state.is_absent() {
             return Ok(());
@@ -526,7 +526,7 @@ impl Interface {
     }
 
     /// Replaces all secret material with the public redaction marker.
-    pub fn hide_secrets(&mut self) {
+    pub(crate) fn hide_secrets(&mut self) {
         match self {
             Self::WifiPhy(iface) => redact_wifi(&mut iface.wifi),
             Self::WifiCfg(iface) => redact_wifi(&mut iface.wifi),
@@ -649,11 +649,6 @@ const fn internal_bond_mode(mode: super::BondMode) -> InternalBondMode {
     }
 }
 
-/// Normalizes a configured MAC address.
-pub fn normalize_mac(value: &str) -> Result<String, Error> {
-    parse_mac_address(value).map(format_mac_address)
-}
-
 /// Convenience constructor for a veth interface.
 pub fn veth_interface(
     base: BaseInterface,
@@ -663,16 +658,6 @@ pub fn veth_interface(
         base,
         veth: Some(VethConfig { peer: peer.into() }),
     })
-}
-
-/// Convenience constructor for a dummy interface.
-pub fn dummy_interface(base: BaseInterface) -> Interface {
-    Interface::Dummy(DummyInterface { base })
-}
-
-/// Convenience constructor for a loopback interface.
-pub fn loopback_interface(base: BaseInterface) -> Interface {
-    Interface::Loopback(LoopbackInterface { base })
 }
 
 /// Convenience constructor for an Ethernet interface.

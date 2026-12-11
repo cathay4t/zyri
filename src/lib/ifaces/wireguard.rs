@@ -8,7 +8,7 @@ use zyri_derive::{DebugHideSecrets, JsonDisplayHideSecrets};
 use super::BaseInterface;
 
 /// Redaction marker used for WireGuard secret values.
-pub const REDACTED_WIREGUARD_SECRET: &str = crate::HIDE_SECRET_STR;
+pub(crate) const REDACTED_WIREGUARD_SECRET: &str = crate::HIDE_SECRET_STR;
 
 /// WireGuard interface.
 #[derive(
@@ -113,7 +113,7 @@ impl WireguardConfig {
     }
 
     /// Removes query-only properties before applying or saving the state.
-    pub fn clear_query_values(&mut self) {
+    pub(crate) fn clear_query_values(&mut self) {
         self.public_key = None;
         if let Some(peers) = self.peers.as_mut() {
             for peer in peers {
@@ -128,7 +128,7 @@ impl WireguardConfig {
 
 impl WireguardPeer {
     /// Replaces the preshared key with the public redaction marker.
-    pub fn hide_secrets(&mut self) {
+    pub(crate) fn hide_secrets(&mut self) {
         if self.preshared_key.is_some() {
             self.preshared_key = Some(crate::HIDE_SECRET_STR.to_owned());
         }
@@ -137,7 +137,7 @@ impl WireguardPeer {
 
 impl WireguardInterface {
     /// Replaces WireGuard secret material with the public redaction marker.
-    pub fn hide_secrets(&mut self) {
+    pub(crate) fn hide_secrets(&mut self) {
         if let Some(config) = self.wireguard.as_mut() {
             config.hide_secrets();
         }

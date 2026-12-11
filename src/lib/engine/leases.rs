@@ -59,7 +59,7 @@ impl ResourceLeaseManager {
     }
 
     /// Attempts to acquire one resource lease without waiting.
-    pub fn try_acquire(
+    pub(crate) fn try_acquire(
         &self,
         key: ResourceLeaseKey,
         owner: u64,
@@ -80,7 +80,8 @@ impl ResourceLeaseManager {
     }
 
     /// Returns whether a resource currently has an active lease.
-    pub fn is_leased(&self, key: ResourceLeaseKey) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_leased(&self, key: ResourceLeaseKey) -> bool {
         self.lock().owners.contains_key(&key)
     }
 
@@ -93,14 +94,15 @@ impl ResourceLeaseManager {
 
 /// RAII guard that releases its resource lease when the operation finishes.
 #[derive(Debug)]
-pub struct ResourceLease {
+pub(crate) struct ResourceLease {
     manager: Arc<Mutex<LeaseState>>,
     key: Option<ResourceLeaseKey>,
 }
 
 impl ResourceLease {
     /// Returns the leased resource.
-    pub fn key(&self) -> Option<ResourceLeaseKey> {
+    #[cfg(test)]
+    pub(crate) fn key(&self) -> Option<ResourceLeaseKey> {
         self.key
     }
 }

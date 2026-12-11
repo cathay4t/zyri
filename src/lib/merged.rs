@@ -25,22 +25,22 @@ const DEFAULT_RULE_PRIORITY: i64 = 30_000;
 
 /// Merged static-route view.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct MergedRoutes {
-    pub desired: NetworkRoutes,
-    pub saved: NetworkRoutes,
+pub(crate) struct MergedRoutes {
+    pub(crate) desired: NetworkRoutes,
+    pub(crate) saved: NetworkRoutes,
     /// Minimal route changes requested by this apply.
-    pub for_apply: Option<Vec<NetworkRoute>>,
+    pub(crate) for_apply: Option<Vec<NetworkRoute>>,
     /// Routes expected after this apply.
-    pub for_verify: Option<Vec<NetworkRoute>>,
+    pub(crate) for_verify: Option<Vec<NetworkRoute>>,
     /// Effective durable route configuration.
-    pub for_save: NetworkRoutes,
+    pub(crate) for_save: NetworkRoutes,
     changed_profiles: BTreeSet<String>,
     removed_current: Vec<NetworkRoute>,
 }
 
 impl MergedRoutes {
     /// Merges route configuration using additive partial-edit semantics.
-    pub fn new(
+    pub(crate) fn new(
         desired: &NetworkRoutes,
         current: &NetworkState,
         saved: Option<&NetworkState>,
@@ -161,24 +161,24 @@ impl MergedRoutes {
     }
 
     /// Returns whether the apply contains route work.
-    pub fn is_changed(&self) -> bool {
+    pub(crate) fn is_changed(&self) -> bool {
         self.for_apply
             .as_ref()
             .is_some_and(|routes| !routes.is_empty())
     }
 
     /// Returns the profiles whose route resources are affected.
-    pub fn changed_profiles(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn changed_profiles(&self) -> impl Iterator<Item = &str> {
         self.changed_profiles.iter().map(String::as_str)
     }
 
     /// Returns the effective route configuration used by the planner.
-    pub fn gen_state_for_plan(&self) -> NetworkRoutes {
+    pub(crate) fn gen_state_for_plan(&self) -> NetworkRoutes {
         self.for_save.clone()
     }
 
     /// Returns the previous route configuration used for removal planning.
-    pub fn gen_state_for_previous(&self) -> NetworkRoutes {
+    pub(crate) fn gen_state_for_previous(&self) -> NetworkRoutes {
         let mut config = self.saved.config.clone().unwrap_or_default();
         for route in &self.removed_current {
             if !config.iter().any(|item| route_equivalent(item, route)) {
@@ -193,36 +193,28 @@ impl MergedRoutes {
     }
 
     /// Returns the minimal route section for an apply diff.
-    pub fn gen_state_for_apply(&self) -> NetworkRoutes {
+    pub(crate) fn gen_state_for_apply(&self) -> NetworkRoutes {
         NetworkRoutes {
             running: None,
             config: self.for_apply.clone(),
-        }
-    }
-
-    /// Returns the desired routes used for post-apply verification.
-    pub fn gen_state_for_verify(&self) -> NetworkRoutes {
-        NetworkRoutes {
-            running: None,
-            config: self.for_verify.clone(),
         }
     }
 }
 
 /// Merged route-rule view.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct MergedRouteRules {
-    pub desired: Option<NetworkRouteRules>,
-    pub saved: Option<NetworkRouteRules>,
-    pub for_apply: Option<Vec<NetworkRouteRule>>,
-    pub for_verify: Option<Vec<NetworkRouteRule>>,
-    pub for_save: Option<NetworkRouteRules>,
+pub(crate) struct MergedRouteRules {
+    pub(crate) desired: Option<NetworkRouteRules>,
+    pub(crate) saved: Option<NetworkRouteRules>,
+    pub(crate) for_apply: Option<Vec<NetworkRouteRule>>,
+    pub(crate) for_verify: Option<Vec<NetworkRouteRule>>,
+    pub(crate) for_save: Option<NetworkRouteRules>,
     removed_current: Vec<NetworkRouteRule>,
 }
 
 impl MergedRouteRules {
     /// Merges route-rule configuration using additive partial-edit semantics.
-    pub fn new(
+    pub(crate) fn new(
         desired: &Option<NetworkRouteRules>,
         current: &NetworkState,
         saved: Option<&NetworkState>,
@@ -333,19 +325,19 @@ impl MergedRouteRules {
     }
 
     /// Returns whether the apply contains route-rule work.
-    pub fn is_changed(&self) -> bool {
+    pub(crate) fn is_changed(&self) -> bool {
         self.for_apply
             .as_ref()
             .is_some_and(|rules| !rules.is_empty())
     }
 
     /// Returns the effective route-rule configuration used by the planner.
-    pub fn gen_state_for_plan(&self) -> Option<NetworkRouteRules> {
+    pub(crate) fn gen_state_for_plan(&self) -> Option<NetworkRouteRules> {
         self.for_save.clone()
     }
 
     /// Returns the previous route rules used for removal planning.
-    pub fn gen_state_for_previous(&self) -> Option<NetworkRouteRules> {
+    pub(crate) fn gen_state_for_previous(&self) -> Option<NetworkRouteRules> {
         let mut config = self
             .saved
             .as_ref()
@@ -364,16 +356,8 @@ impl MergedRouteRules {
     }
 
     /// Returns the minimal route-rule section for an apply diff.
-    pub fn gen_state_for_apply(&self) -> Option<NetworkRouteRules> {
+    pub(crate) fn gen_state_for_apply(&self) -> Option<NetworkRouteRules> {
         self.for_apply.clone().map(|config| NetworkRouteRules {
-            running: None,
-            config: Some(config),
-        })
-    }
-
-    /// Returns the desired route rules used for post-apply verification.
-    pub fn gen_state_for_verify(&self) -> Option<NetworkRouteRules> {
-        self.for_verify.clone().map(|config| NetworkRouteRules {
             running: None,
             config: Some(config),
         })
@@ -382,11 +366,11 @@ impl MergedRouteRules {
 
 /// Merged DNS resolver and cache view.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct MergedDnsResolver {
-    pub desired: Option<NetworkDnsResolver>,
-    pub saved: Option<NetworkDnsResolver>,
-    pub for_apply: Option<NetworkDnsResolver>,
-    pub for_save: Option<NetworkDnsResolver>,
+pub(crate) struct MergedDnsResolver {
+    pub(crate) desired: Option<NetworkDnsResolver>,
+    pub(crate) saved: Option<NetworkDnsResolver>,
+    pub(crate) for_apply: Option<NetworkDnsResolver>,
+    pub(crate) for_save: Option<NetworkDnsResolver>,
 }
 
 impl MergedDnsResolver {
@@ -394,7 +378,7 @@ impl MergedDnsResolver {
     ///
     /// An omitted `dns-resolver` section preserves the saved configuration.
     /// An explicit empty `dns-resolver` object disables resolver ownership.
-    pub fn new(
+    pub(crate) fn new(
         desired: Option<&NetworkDnsResolver>,
         saved: Option<&NetworkState>,
     ) -> Self {
@@ -456,17 +440,18 @@ impl MergedDnsResolver {
     }
 
     /// Returns whether this apply changes DNS configuration.
-    pub fn is_changed(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_changed(&self) -> bool {
         self.for_apply.is_some()
     }
 
     /// Returns the effective resolver configuration used for apply.
-    pub fn gen_state_for_apply(&self) -> Option<NetworkDnsResolver> {
+    pub(crate) fn gen_state_for_apply(&self) -> Option<NetworkDnsResolver> {
         self.for_apply.clone()
     }
 
     /// Returns the effective durable resolver configuration.
-    pub fn gen_state_for_save(&self) -> Option<NetworkDnsResolver> {
+    pub(crate) fn gen_state_for_save(&self) -> Option<NetworkDnsResolver> {
         self.for_save.clone()
     }
 }

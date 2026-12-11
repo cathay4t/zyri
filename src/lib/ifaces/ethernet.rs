@@ -26,5 +26,5 @@ pub struct VethInterface {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct VethConfig {
-    pub peer: String,
+    pub(crate) peer: String,
 }

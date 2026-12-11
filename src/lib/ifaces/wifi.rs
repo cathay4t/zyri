@@ -114,7 +114,7 @@ pub struct WifiNetworkConfig {
 
 impl WifiNetworkConfig {
     /// Replaces the configured passphrase with the public redaction marker.
-    pub fn hide_secrets(&mut self) {
+    pub(crate) fn hide_secrets(&mut self) {
         if self.password.is_some() {
             self.password = Some(crate::HIDE_SECRET_STR.to_owned());
         }
@@ -123,7 +123,7 @@ impl WifiNetworkConfig {
 
 impl WifiPhyInterface {
     /// Replaces the configured passphrase with the public redaction marker.
-    pub fn hide_secrets(&mut self) {
+    pub(crate) fn hide_secrets(&mut self) {
         if let Some(wifi) = self.wifi.as_mut() {
             wifi.hide_secrets();
         }
@@ -132,7 +132,7 @@ impl WifiPhyInterface {
 
 impl WifiCfgInterface {
     /// Replaces the configured passphrase with the public redaction marker.
-    pub fn hide_secrets(&mut self) {
+    pub(crate) fn hide_secrets(&mut self) {
         if let Some(wifi) = self.wifi.as_mut() {
             wifi.hide_secrets();
         }

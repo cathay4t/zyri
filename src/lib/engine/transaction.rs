@@ -69,11 +69,6 @@ impl SimpleHooks {
             stages: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
-
-    /// Cancels an active transaction.
-    pub fn cancel(&mut self) {
-        self.cancelled = true;
-    }
 }
 
 impl TransactionHooks for SimpleHooks {
@@ -97,8 +92,8 @@ impl TransactionHooks for SimpleHooks {
 /// Successful transaction summary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransactionOutcome {
-    pub operation_count: usize,
-    pub resource_count: usize,
+    pub(crate) operation_count: usize,
+    pub(crate) resource_count: usize,
 }
 
 /// Executes, verifies, and commits a plan, rolling back every applied

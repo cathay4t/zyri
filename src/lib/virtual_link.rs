@@ -115,7 +115,7 @@ impl fmt::Debug for MacsecSecret {
 
 impl MacsecSecret {
     /// Validates a hexadecimal 16- or 32-byte CAK.
-    pub fn new(value: impl Into<String>) -> Result<Self, Error> {
+    pub(crate) fn new(value: impl Into<String>) -> Result<Self, Error> {
         let value = normalize_hex(value.into(), "MACsec CAK")?;
         if value.len() != 32 && value.len() != 64 {
             return Err(invalid("MACsec CAK must contain 16 or 32 octets"));
@@ -128,13 +128,8 @@ impl MacsecSecret {
         &self.0
     }
 
-    /// Returns the redaction marker.
-    pub fn redacted() -> Self {
-        Self(crate::REDACTED_WIFI_SECRET.to_owned())
-    }
-
     /// Returns whether this value is redacted.
-    pub fn is_redacted(&self) -> bool {
+    pub(crate) fn is_redacted(&self) -> bool {
         self.0 == crate::REDACTED_WIFI_SECRET
     }
 }
@@ -152,7 +147,7 @@ impl fmt::Debug for MacsecCkn {
 
 impl MacsecCkn {
     /// Validates a hexadecimal 1- to 32-byte CKN.
-    pub fn new(value: impl Into<String>) -> Result<Self, Error> {
+    pub(crate) fn new(value: impl Into<String>) -> Result<Self, Error> {
         let value = normalize_hex(value.into(), "MACsec CKN")?;
         if value.is_empty() || value.len() > 64 {
             return Err(invalid("MACsec CKN must contain 1 to 32 octets"));
@@ -165,13 +160,8 @@ impl MacsecCkn {
         &self.0
     }
 
-    /// Returns the redaction marker.
-    pub fn redacted() -> Self {
-        Self(crate::REDACTED_WIFI_SECRET.to_owned())
-    }
-
     /// Returns whether this value is redacted.
-    pub fn is_redacted(&self) -> bool {
+    pub(crate) fn is_redacted(&self) -> bool {
         self.0 == crate::REDACTED_WIFI_SECRET
     }
 }
@@ -286,15 +276,10 @@ impl fmt::Debug for WireguardSecret {
 
 impl WireguardSecret {
     /// Validates and stores a base64-encoded 32-byte WireGuard key.
-    pub fn new(value: impl Into<String>) -> Result<Self, Error> {
+    pub(crate) fn new(value: impl Into<String>) -> Result<Self, Error> {
         let value = value.into();
         validate_wireguard_key(&value)?;
         Ok(Self(value))
-    }
-
-    /// Returns the redaction marker used in non-root queries.
-    pub fn redacted() -> Self {
-        Self(crate::REDACTED_WIREGUARD_SECRET.to_owned())
     }
 
     /// Returns the serialized key material.
@@ -348,20 +333,11 @@ impl WireguardPeer {
         }
         Ok(())
     }
-
-    fn redacted(&self) -> Self {
-        let mut peer = self.clone();
-        peer.preshared_key = peer
-            .preshared_key
-            .as_ref()
-            .map(|_| WireguardSecret::redacted());
-        peer
-    }
 }
 
 impl VirtualLinkConfig {
     /// Returns the required profile kind.
-    pub const fn kind(&self) -> InterfaceKind {
+    pub(crate) const fn kind(&self) -> InterfaceKind {
         match self {
             Self::Dummy => InterfaceKind::Dummy,
             Self::Veth { .. } => InterfaceKind::Veth,
@@ -378,7 +354,7 @@ impl VirtualLinkConfig {
     }
 
     /// Returns the profile that must exist before this link can be created.
-    pub fn parent(&self) -> Option<&str> {
+    pub(crate) fn parent(&self) -> Option<&str> {
         match self {
             Self::Vlan { parent, .. }
             | Self::IpVlan { parent, .. }
@@ -391,47 +367,6 @@ impl VirtualLinkConfig {
             | Self::Vrf { .. }
             | Self::WireGuard { .. }
             | Self::OvsBridge { .. } => None,
-        }
-    }
-
-    /// Returns a copy with WireGuard secret material redacted.
-    pub fn redacted(&self) -> Self {
-        match self {
-            Self::WireGuard {
-                private_key,
-                listen_port,
-                fwmark,
-                peers,
-            } => Self::WireGuard {
-                private_key: private_key
-                    .as_ref()
-                    .map(|_| WireguardSecret::redacted()),
-                listen_port: *listen_port,
-                fwmark: *fwmark,
-                peers: peers.as_ref().map(|peers| {
-                    peers.iter().map(WireguardPeer::redacted).collect()
-                }),
-            },
-            Self::Macsec {
-                parent,
-                cak: _,
-                ckn: _,
-                key_server_priority,
-                can_be_key_server,
-                replay_window,
-                encrypt,
-                macsec_iface,
-            } => Self::Macsec {
-                parent: parent.clone(),
-                cak: MacsecSecret::redacted(),
-                ckn: MacsecCkn::redacted(),
-                key_server_priority: *key_server_priority,
-                can_be_key_server: *can_be_key_server,
-                replay_window: *replay_window,
-                encrypt: *encrypt,
-                macsec_iface: macsec_iface.clone(),
-            },
-            other => other.clone(),
         }
     }
 
@@ -477,7 +412,7 @@ impl VirtualLinkConfig {
     }
 
     /// Returns whether the configuration must be recreated to change.
-    pub fn requires_recreate(&self, other: &Self) -> bool {
+    pub(crate) fn requires_recreate(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Dummy, Self::Dummy) => false,
             (Self::Veth { peer: left }, Self::Veth { peer: right }) => {
@@ -525,13 +460,13 @@ impl VirtualLinkConfig {
     }
 
     /// Returns whether this is a WireGuard configuration.
-    pub const fn is_wireguard(&self) -> bool {
+    pub(crate) const fn is_wireguard(&self) -> bool {
         matches!(self, Self::WireGuard { .. })
     }
 
     /// Returns whether this is a MACsec configuration handled by a wired
     /// authentication worker rather than a plain rtnetlink link.
-    pub const fn is_macsec(&self) -> bool {
+    pub(crate) const fn is_macsec(&self) -> bool {
         matches!(self, Self::Macsec { .. })
     }
 }
@@ -548,7 +483,7 @@ pub struct VirtualLinkDesired {
 
 impl VirtualLinkDesired {
     /// Returns the owning profile kind.
-    pub const fn kind(&self) -> InterfaceKind {
+    pub(crate) const fn kind(&self) -> InterfaceKind {
         self.config.kind()
     }
 

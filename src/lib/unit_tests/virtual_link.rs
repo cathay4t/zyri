@@ -7,7 +7,8 @@ use crate::{
     Interface, NetworkState,
     engine::{
         NetworkOperation, ResourceLeaseKey, plan_boot_virtual_link_phase,
-        plan_controller_phase, plan_virtual_link_phase, virtual_link_order,
+        plan_controller_phase, plan_virtual_link_phase,
+        virtual_links::virtual_link_order,
     },
     tests::support::live_interface,
 };

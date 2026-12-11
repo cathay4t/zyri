@@ -15,12 +15,11 @@ use crate::{
 pub struct LiveLink<'a> {
     pub interface: &'a Interface,
     pub id: LinkId,
-    pub name: &'a str,
-    pub kind: Option<&'a str>,
-    pub admin_up: bool,
+    pub(crate) name: &'a str,
+    pub(crate) admin_up: bool,
     pub carrier: bool,
-    pub mtu: Option<u32>,
-    pub wifi_phy: bool,
+    pub(crate) mtu: Option<u32>,
+    pub(crate) wifi_phy: bool,
 }
 
 impl<'a> LiveLink<'a> {
@@ -30,7 +29,6 @@ impl<'a> LiveLink<'a> {
             interface,
             id: interface.link_id(),
             name: interface.name(),
-            kind: Some(interface.iface_type().as_str()),
             admin_up: base.state.is_up(),
             carrier: base.carrier,
             mtu: base.mtu.and_then(|value| u32::try_from(value).ok()),
@@ -396,7 +394,7 @@ impl NetworkOperation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedOperation {
     pub operation: NetworkOperation,
-    pub inverse: NetworkOperation,
+    pub(crate) inverse: NetworkOperation,
 }
 
 impl PlannedOperation {
@@ -457,9 +455,9 @@ pub enum NetworkExpectation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourcePlan {
     pub lease: ResourceLeaseKey,
-    pub profile: Option<String>,
+    pub(crate) profile: Option<String>,
     pub operations: Vec<PlannedOperation>,
-    pub expectations: Vec<NetworkExpectation>,
+    pub(crate) expectations: Vec<NetworkExpectation>,
 }
 
 impl ResourcePlan {
@@ -792,26 +790,6 @@ pub fn plan_boot_rules(
         None,
         observed,
         &active_profiles,
-        true,
-        &mut groups,
-    )?;
-    Ok(Plan {
-        resources: groups.into_values().collect(),
-    })
-}
-
-/// Plans global routing rules that are independent of any link readiness.
-pub fn plan_global_rules(
-    desired: &NetworkState,
-    observed: &NetworkState,
-) -> Result<Plan, Error> {
-    desired.validate()?;
-    let mut groups = BTreeMap::new();
-    plan_rule_changes(
-        desired,
-        None,
-        observed,
-        &BTreeSet::new(),
         true,
         &mut groups,
     )?;
@@ -1737,14 +1715,14 @@ fn invalid(message: impl Into<String>) -> Error {
 
 /// One post-apply expectation that did not match the observed state.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VerificationFailure {
-    pub lease: ResourceLeaseKey,
-    pub profile: Option<String>,
-    pub expectation: NetworkExpectation,
+pub(crate) struct VerificationFailure {
+    pub(crate) lease: ResourceLeaseKey,
+    pub(crate) profile: Option<String>,
+    pub(crate) expectation: NetworkExpectation,
 }
 
 /// Returns every post-apply expectation that does not match `observed`.
-pub fn verify_plan_details(
+pub(crate) fn verify_plan_details(
     plan: &Plan,
     observed: &NetworkState,
 ) -> Vec<VerificationFailure> {
@@ -1793,7 +1771,11 @@ pub(crate) fn verification_error(failures: &[VerificationFailure]) -> Error {
 }
 
 /// Verifies every expectation against one post-apply observed snapshot.
-pub fn verify_plan(plan: &Plan, observed: &NetworkState) -> Result<(), Error> {
+#[cfg(test)]
+pub(crate) fn verify_plan(
+    plan: &Plan,
+    observed: &NetworkState,
+) -> Result<(), Error> {
     let failures = verify_plan_details(plan, observed);
     if failures.is_empty() {
         Ok(())
@@ -1860,7 +1842,7 @@ fn expectation_matches(
 }
 
 /// Returns whether one operation's target state is present in an observation.
-pub fn operation_is_satisfied(
+pub(crate) fn operation_is_satisfied(
     operation: &NetworkOperation,
     observed: &NetworkState,
 ) -> bool {
@@ -1939,7 +1921,9 @@ mod tests;
 /// document. Saved profiles that were not mentioned are deliberately kept out
 /// of the planning scope so an unplugged or otherwise unavailable unrelated
 /// profile cannot fail this apply.
-pub fn plan_merged(merged: &crate::MergedNetworkState) -> Result<Plan, Error> {
+pub(crate) fn plan_merged(
+    merged: &crate::MergedNetworkState,
+) -> Result<Plan, Error> {
     let routes_changed = merged.routes.is_changed();
     let rules_changed = merged.route_rules.is_changed();
     let interface_changes = merged

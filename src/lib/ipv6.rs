@@ -12,7 +12,7 @@ use crate::{
 };
 
 /// Default metric for router-advertised IPv6 default routes.
-pub const IPV6_RA_DEFAULT_ROUTE_METRIC: u32 = 1024;
+pub(crate) const IPV6_RA_DEFAULT_ROUTE_METRIC: u32 = 1024;
 
 const MAX_RA_ROUTERS: usize = 32;
 const MAX_RA_PREFIXES: usize = 128;
@@ -68,7 +68,7 @@ pub struct Ipv6Config {
     pub request_prefix_delegation: bool,
     /// Metric used for router-advertised default and information routes.
     #[serde(default = "default_ipv6_route_metric")]
-    pub route_metric: u32,
+    pub(crate) route_metric: u32,
 }
 
 impl Default for Ipv6Config {
@@ -136,7 +136,7 @@ impl RaPreference {
 
     /// Returns a deterministic metric offset where a stronger preference
     /// sorts first.
-    pub const fn metric_offset(self) -> u32 {
+    pub(crate) const fn metric_offset(self) -> u32 {
         match self {
             Self::High => 0,
             Self::Medium => 100,
@@ -215,11 +215,11 @@ pub struct RaMtu {
 #[serde(deny_unknown_fields)]
 pub struct RouterAdvertisementFacts {
     pub profile: String,
-    pub link: LinkId,
-    pub network_key: String,
-    pub profile_generation: u64,
+    pub(crate) link: LinkId,
+    pub(crate) network_key: String,
+    pub(crate) profile_generation: u64,
     /// Wall-clock time at which the latest advertisement was received.
-    pub observed_at_unix_ms: u64,
+    pub(crate) observed_at_unix_ms: u64,
     #[serde(default)]
     pub routers: Vec<RaRouter>,
     #[serde(default)]
@@ -463,7 +463,10 @@ impl RouterAdvertisementFacts {
     /// Returns the best default router at one timestamp.
     ///
     /// Preference dominates, then remaining lifetime, then address order.
-    pub fn selected_router(&self, now_unix_ms: u64) -> Option<&RaRouter> {
+    pub(crate) fn selected_router(
+        &self,
+        now_unix_ms: u64,
+    ) -> Option<&RaRouter> {
         self.routers
             .iter()
             .filter(|router| router.expires_at_unix_ms > now_unix_ms)
@@ -688,7 +691,8 @@ impl DhcpLease6 {
     }
 
     /// Returns whether renewal should begin at one wall-clock timestamp.
-    pub const fn needs_renewal_at(&self, now_unix_ms: u64) -> bool {
+    #[cfg(test)]
+    pub(crate) const fn needs_renewal_at(&self, now_unix_ms: u64) -> bool {
         now_unix_ms >= self.renew_at_unix_ms
     }
 
@@ -701,7 +705,7 @@ impl DhcpLease6 {
 }
 
 /// Returns the route table used by IPv6 autoconfiguration routes.
-pub const fn ipv6_route_table() -> u32 {
+pub(crate) const fn ipv6_route_table() -> u32 {
     MAIN_ROUTE_TABLE
 }
 

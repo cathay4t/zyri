@@ -174,7 +174,7 @@ impl ErrorContext {
     }
 
     /// Returns whether no context fields are present.
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.operation.is_none()
             && self.interface.is_none()
             && self.profile.is_none()
@@ -210,11 +210,6 @@ impl ErrorCause {
     /// Returns the cause classification, if known.
     pub fn code(&self) -> Option<&str> {
         self.code.as_deref()
-    }
-
-    /// Returns the human-readable cause message.
-    pub fn message(&self) -> &str {
-        &self.message
     }
 }
 

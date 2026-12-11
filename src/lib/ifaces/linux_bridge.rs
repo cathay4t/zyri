@@ -23,13 +23,13 @@ pub struct BridgeConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ports: Option<Vec<BridgePort>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub options: Option<BridgeOptions>,
+    pub(crate) options: Option<BridgeOptions>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub external_ids: Option<BTreeMap<String, String>>,
+    pub(crate) external_ids: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fail_mode: Option<String>,
+    pub(crate) fail_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub datapath_type: Option<String>,
+    pub(crate) datapath_type: Option<String>,
 }
 
 /// Bridge port entry.
@@ -50,11 +50,11 @@ pub struct BridgePort {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct OvsVlan {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tag: Option<u16>,
+    pub(crate) tag: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mode: Option<String>,
+    pub(crate) mode: Option<String>,
     #[serde(default)]
-    pub trunks: Vec<u16>,
+    pub(crate) trunks: Vec<u16>,
 }
 
 /// OVS port bond policy.
@@ -62,13 +62,13 @@ pub struct OvsVlan {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct OvsBond {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mode: Option<String>,
+    pub(crate) mode: Option<String>,
     #[serde(default)]
-    pub ports: Vec<BridgePort>,
+    pub(crate) ports: Vec<BridgePort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updelay: Option<u32>,
+    pub(crate) updelay: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub downdelay: Option<u32>,
+    pub(crate) downdelay: Option<u32>,
 }
 
 /// Bridge options used by Zyri.
@@ -76,13 +76,13 @@ pub struct OvsBond {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct BridgeOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stp: Option<BridgeStpOptions>,
+    pub(crate) stp: Option<BridgeStpOptions>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vlan_filtering: Option<bool>,
+    pub(crate) vlan_filtering: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vlan_default_pvid: Option<u16>,
+    pub(crate) vlan_default_pvid: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub multicast_snooping: Option<bool>,
+    pub(crate) multicast_snooping: Option<bool>,
 }
 
 /// Bridge STP options used by Zyri.
@@ -90,13 +90,13 @@ pub struct BridgeOptions {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct BridgeStpOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enabled: Option<bool>,
+    pub(crate) enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub forward_delay: Option<u32>,
+    pub(crate) forward_delay: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hello_time: Option<u32>,
+    pub(crate) hello_time: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_age: Option<u32>,
+    pub(crate) max_age: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub priority: Option<u16>,
+    pub(crate) priority: Option<u16>,
 }

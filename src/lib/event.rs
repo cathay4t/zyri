@@ -37,11 +37,6 @@ impl RootEventId {
     pub const fn new(value: u64) -> Self {
         Self(value)
     }
-
-    /// Returns the opaque identifier value.
-    pub const fn get(self) -> u64 {
-        self.0
-    }
 }
 
 impl fmt::Display for RootEventId {
@@ -68,8 +63,9 @@ pub enum EventClass {
 }
 
 /// Admission behavior when the shared event ingress is full.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AdmissionPolicy {
+pub(crate) enum AdmissionPolicy {
     /// Try to enqueue and return a retryable busy error when full.
     TrySendThenBusy,
     /// Mark the resource dirty and discard the raw event.
@@ -84,7 +80,8 @@ pub enum AdmissionPolicy {
 
 impl EventClass {
     /// Returns the admission behavior for this event class.
-    pub const fn admission_policy(self) -> AdmissionPolicy {
+    #[cfg(test)]
+    pub(crate) const fn admission_policy(self) -> AdmissionPolicy {
         match self {
             Self::Control => AdmissionPolicy::TrySendThenBusy,
             Self::Observation => AdmissionPolicy::MarkDirtyAndDrop,
@@ -112,11 +109,11 @@ pub enum EventResource {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventMetadata {
     pub event_id: EventId,
-    pub root_event_id: RootEventId,
-    pub resource: EventResource,
-    pub generation: u64,
-    pub source_sequence: Option<u64>,
-    pub observed_at: Instant,
+    pub(crate) root_event_id: RootEventId,
+    pub(crate) resource: EventResource,
+    pub(crate) generation: u64,
+    pub(crate) source_sequence: Option<u64>,
+    pub(crate) observed_at: Instant,
 }
 
 impl EventMetadata {
@@ -138,7 +135,8 @@ impl EventMetadata {
     }
 
     /// Creates a derived event in the same causal chain as `self`.
-    pub fn derived_from(
+    #[cfg(test)]
+    pub(crate) fn derived_from(
         &self,
         event_id: EventId,
         resource: EventResource,
@@ -156,7 +154,8 @@ impl EventMetadata {
     }
 
     /// Returns whether this event is current for `resource` and `generation`.
-    pub fn is_current_for(
+    #[cfg(test)]
+    pub(crate) fn is_current_for(
         &self,
         resource: &EventResource,
         generation: u64,
@@ -188,7 +187,7 @@ impl ChangeNotify {
     }
 
     /// Returns whether a callback is installed.
-    pub fn is_configured(&self) -> bool {
+    pub(crate) fn is_configured(&self) -> bool {
         self.0.is_some()
     }
 }

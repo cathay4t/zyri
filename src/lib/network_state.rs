@@ -73,9 +73,6 @@ impl Default for NetworkState {
 }
 
 impl NetworkState {
-    /// Marker used in public output in place of secret material.
-    pub const HIDE_SECRET_STR: &'static str = crate::HIDE_SECRET_STR;
-
     /// Creates an empty current-version network state.
     pub const fn empty() -> Self {
         Self {
@@ -157,7 +154,8 @@ impl NetworkState {
     }
 
     /// Replaces the configured route list.
-    pub fn set_configured_routes(
+    #[cfg(test)]
+    pub(crate) fn set_configured_routes(
         &mut self,
         routes: Vec<StaticRoute>,
     ) -> Result<(), Error> {
@@ -192,7 +190,8 @@ impl NetworkState {
     }
 
     /// Replaces the configured route-rule list.
-    pub fn set_configured_rules(&mut self, rules: Vec<StaticRule>) {
+    #[cfg(test)]
+    pub(crate) fn set_configured_rules(&mut self, rules: Vec<StaticRule>) {
         let rules = rules
             .into_iter()
             .map(|rule| NetworkRouteRule {
@@ -350,7 +349,8 @@ impl NetworkState {
     /// use [`Self::bind_wifi_profiles`] and
     /// [`Self::project_connected_wifi_profiles`] instead so a PHY never stores
     /// another profile's layer-3 intent.
-    pub fn materialize_wifi_profiles(
+    #[cfg(test)]
+    pub(crate) fn materialize_wifi_profiles(
         &mut self,
         observed: Option<&NetworkState>,
     ) {
@@ -1530,21 +1530,21 @@ pub struct NetworkDnsResolver {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkDnsCache {
     #[serde(default)]
-    pub enabled: bool,
+    pub(crate) enabled: bool,
     #[serde(default = "default_dns_bind")]
-    pub bind: String,
+    pub(crate) bind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_cache_size: Option<u32>,
+    pub(crate) max_cache_size: Option<u32>,
     #[serde(default)]
-    pub load_etc_hosts: bool,
+    pub(crate) load_etc_hosts: bool,
     #[serde(default)]
-    pub auto_dns: bool,
+    pub(crate) auto_dns: bool,
     #[serde(default)]
-    pub fallback: NetworkDnsFallback,
+    pub(crate) fallback: NetworkDnsFallback,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub doh: Option<NetworkDnsDoh>,
+    pub(crate) doh: Option<NetworkDnsDoh>,
     #[serde(default)]
-    pub groups: Vec<NetworkDnsGroup>,
+    pub(crate) groups: Vec<NetworkDnsGroup>,
 }
 
 fn default_dns_bind() -> String {
@@ -1571,29 +1571,29 @@ impl Default for NetworkDnsCache {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkDnsFallback {
     #[serde(default)]
-    pub nameservers: Vec<String>,
+    pub(crate) nameservers: Vec<String>,
 }
 
 /// DNS-over-HTTPS bootstrap configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkDnsDoh {
-    pub url: String,
+    pub(crate) url: String,
 }
 
 /// Split-DNS group.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkDnsGroup {
-    pub name: String,
+    pub(crate) name: String,
     #[serde(default)]
-    pub domains: Vec<String>,
+    pub(crate) domains: Vec<String>,
     #[serde(default)]
-    pub nameservers: Vec<String>,
+    pub(crate) nameservers: Vec<String>,
     #[serde(default)]
-    pub disable_ipv6: bool,
+    pub(crate) disable_ipv6: bool,
     #[serde(default)]
-    pub from_dhcp: bool,
+    pub(crate) from_dhcp: bool,
 }
 
 /// Resolver-file client configuration.

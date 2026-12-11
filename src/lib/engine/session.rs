@@ -19,7 +19,7 @@ pub trait SessionIdentity: Clone + PartialEq {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSelection<I> {
     /// Session replaced by this selection, if the address network changed.
-    pub previous: Option<I>,
+    pub(crate) previous: Option<I>,
     /// Generation assigned to the selected identity.
     pub generation: u64,
     /// Whether the currently selected identity is new or changed.
@@ -49,7 +49,8 @@ impl<I> Default for SessionGenerationTracker<I> {
 
 impl<I: SessionIdentity> SessionGenerationTracker<I> {
     /// Creates an empty generation tracker.
-    pub fn new() -> Self {
+    #[cfg(test)]
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 

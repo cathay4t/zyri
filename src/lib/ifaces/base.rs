@@ -50,7 +50,7 @@ pub enum InterfaceType {
 
 impl InterfaceType {
     /// Returns the nmstate YAML type name.
-    pub const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Loopback => "loopback",
             Self::Ethernet => "ethernet",
@@ -100,12 +100,12 @@ impl InterfaceState {
     }
 
     /// Returns whether the interface is absent.
-    pub const fn is_absent(self) -> bool {
+    pub(crate) const fn is_absent(self) -> bool {
         matches!(self, Self::Absent)
     }
 
     /// Returns whether this state is persisted but not applied.
-    pub const fn is_save_only(self) -> bool {
+    pub(crate) const fn is_save_only(self) -> bool {
         matches!(self, Self::Ignore | Self::UpIgnore | Self::DownIgnore)
     }
 }
@@ -146,12 +146,12 @@ pub enum AutoConnect {
 
 impl AutoConnect {
     /// Returns the current boolean activation policy.
-    pub const fn enabled(&self) -> bool {
+    pub(crate) const fn enabled(&self) -> bool {
         matches!(self, Self::Bool(true))
     }
 
     /// Returns whether the policy requires an explicit apply to activate.
-    pub const fn is_manual(&self) -> bool {
+    pub(crate) const fn is_manual(&self) -> bool {
         matches!(self, Self::Bool(false))
     }
 }
@@ -171,17 +171,17 @@ pub struct Ipv4 {
     )]
     pub addresses: Option<Vec<IpAddrConfig>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auto_gateway: Option<bool>,
+    pub(crate) auto_gateway: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auto_dns: Option<bool>,
+    pub(crate) auto_dns: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auto_dns_priority: Option<u32>,
+    pub(crate) auto_dns_priority: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auto_route_metric: Option<i64>,
+    pub(crate) auto_route_metric: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dhcp_client_id: Option<String>,
+    pub(crate) dhcp_client_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dhcp_hostname: Option<String>,
+    pub(crate) dhcp_hostname: Option<String>,
 }
 
 impl Default for Ipv4 {
@@ -202,7 +202,7 @@ impl Default for Ipv4 {
 
 impl Ipv4 {
     /// Returns the DHCPv4 client policy represented by this section.
-    pub fn dhcp4(&self) -> Option<Dhcp4Config> {
+    pub(crate) fn dhcp4(&self) -> Option<Dhcp4Config> {
         if self.enabled == Some(false) || self.dhcp != Some(true) {
             return None;
         }
@@ -253,9 +253,9 @@ pub struct Ipv6 {
     )]
     pub addresses: Option<Vec<IpAddrConfig>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auto_route_metric: Option<i64>,
+    pub(crate) auto_route_metric: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dhcp_request_prefix_delegation: Option<bool>,
+    pub(crate) dhcp_request_prefix_delegation: Option<bool>,
 }
 
 impl Default for Ipv6 {
@@ -273,7 +273,7 @@ impl Default for Ipv6 {
 
 impl Ipv6 {
     /// Returns the IPv6 autoconfiguration policy represented by this section.
-    pub fn ipv6_config(&self) -> Option<Ipv6Config> {
+    pub(crate) fn ipv6_config(&self) -> Option<Ipv6Config> {
         if self.enabled == Some(false) {
             return None;
         }
@@ -360,7 +360,7 @@ impl IpAddrConfig {
 
     /// Returns whether this address is persistent Zyri-managed state rather
     /// than a dynamic lifetime-derived observation.
-    pub fn is_static(&self) -> bool {
+    pub(crate) fn is_static(&self) -> bool {
         self.valid_life_time
             .as_deref()
             .is_none_or(|value| value.is_empty() || value == "forever")
@@ -377,7 +377,7 @@ pub struct BaseInterface {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
+    pub(crate) description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identifier: Option<InterfaceIdentifier>,
     #[serde(default)]
@@ -431,7 +431,7 @@ impl BaseInterface {
     }
 
     /// Returns whether the interface should be administratively up.
-    pub fn up(&self) -> bool {
+    pub(crate) fn up(&self) -> bool {
         self.state.is_up()
     }
 
@@ -439,7 +439,7 @@ impl BaseInterface {
     ///
     /// An omitted policy defaults to `true`, matching the nmstate and nipart
     /// schema.
-    pub fn auto_connect(&self) -> bool {
+    pub(crate) fn auto_connect(&self) -> bool {
         self.auto_connect.as_ref().is_none_or(AutoConnect::enabled)
     }
 
@@ -447,14 +447,14 @@ impl BaseInterface {
     /// activation. Conditional Wi-Fi policies are not manual and are
     /// therefore included in the boot view; their condition is evaluated by
     /// link-event reconciliation.
-    pub fn auto_connect_on_boot(&self) -> bool {
+    pub(crate) fn auto_connect_on_boot(&self) -> bool {
         self.auto_connect
             .as_ref()
             .is_none_or(|policy| !policy.is_manual())
     }
 
     /// Returns the configured MTU in the driver-facing range.
-    pub fn mtu_value(&self) -> Result<Option<u32>, Error> {
+    pub(crate) fn mtu_value(&self) -> Result<Option<u32>, Error> {
         self.mtu
             .map(|value| {
                 u32::try_from(value).map_err(|_| {
@@ -465,7 +465,7 @@ impl BaseInterface {
     }
 
     /// Resolves the durable selector used to find the live link.
-    pub fn selector(&self) -> Result<LinkSelector, Error> {
+    pub(crate) fn selector(&self) -> Result<LinkSelector, Error> {
         match self.identifier {
             Some(InterfaceIdentifier::MacAddress) => {
                 let address = self
@@ -494,7 +494,7 @@ impl BaseInterface {
     }
 
     /// Returns the static addresses represented by this interface.
-    pub fn addresses(&self) -> Vec<IpPrefix> {
+    pub(crate) fn addresses(&self) -> Vec<IpPrefix> {
         self.ipv4
             .as_ref()
             .and_then(|ipv4| ipv4.addresses.as_deref())
@@ -519,12 +519,12 @@ impl BaseInterface {
     }
 
     /// Returns the IPv6 autoconfiguration policy.
-    pub fn ipv6_config(&self) -> Option<Ipv6Config> {
+    pub(crate) fn ipv6_config(&self) -> Option<Ipv6Config> {
         self.ipv6.as_ref().and_then(Ipv6::ipv6_config)
     }
 
     /// Validates common identity and address configuration.
-    pub fn validate(&self) -> Result<(), Error> {
+    pub(crate) fn validate(&self) -> Result<(), Error> {
         if self.name.is_empty()
             || self.name.len() > 15
             || self.name.chars().any(char::is_control)

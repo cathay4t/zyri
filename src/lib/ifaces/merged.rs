@@ -14,17 +14,17 @@ use crate::{
 /// One interface together with all apply-time views.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergedInterface {
-    pub desired: Option<Interface>,
-    pub current: Option<Interface>,
-    pub merged: Interface,
-    pub for_apply: Option<Interface>,
-    pub for_verify: Option<Interface>,
-    pub for_save: Option<Interface>,
+    pub(crate) desired: Option<Interface>,
+    pub(crate) current: Option<Interface>,
+    pub(crate) merged: Interface,
+    pub(crate) for_apply: Option<Interface>,
+    pub(crate) for_verify: Option<Interface>,
+    pub(crate) for_save: Option<Interface>,
 }
 
 impl MergedInterface {
     /// Builds all per-resource views without mutating the kernel.
-    pub fn new(
+    pub(crate) fn new(
         desired: Option<Interface>,
         current: Option<Interface>,
         saved: Option<Interface>,
@@ -84,12 +84,12 @@ impl MergedInterface {
     }
 
     /// Returns whether this interface has kernel work.
-    pub fn is_changed(&self) -> bool {
+    pub(crate) fn is_changed(&self) -> bool {
         self.for_apply.is_some()
     }
 
     /// Returns whether the interface should be removed.
-    pub fn is_absent(&self) -> bool {
+    pub(crate) fn is_absent(&self) -> bool {
         self.for_apply
             .as_ref()
             .is_some_and(|interface| interface.base().state.is_absent())
@@ -104,7 +104,7 @@ pub struct MergedInterfaces {
 
 impl MergedInterfaces {
     /// Merges desired, current, and saved interfaces.
-    pub fn new(
+    pub(crate) fn new(
         desired: &NetworkState,
         current: &NetworkState,
         saved: Option<&NetworkState>,
@@ -167,17 +167,12 @@ impl MergedInterfaces {
     }
 
     /// Iterates over merged interfaces.
-    pub fn iter(&self) -> impl Iterator<Item = &MergedInterface> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &MergedInterface> {
         self.entries.iter()
     }
 
-    /// Iterates mutably over merged interfaces.
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut MergedInterface> {
-        self.entries.iter_mut()
-    }
-
     /// Returns one merged interface by profile identifier.
-    pub fn get(&self, profile: &str) -> Option<&MergedInterface> {
+    pub(crate) fn get(&self, profile: &str) -> Option<&MergedInterface> {
         self.entries.iter().find(|entry| {
             entry
                 .desired
@@ -189,7 +184,7 @@ impl MergedInterfaces {
     }
 
     /// Generates the interfaces that should be sent to workers.
-    pub fn gen_state_for_apply(&self) -> Interfaces {
+    pub(crate) fn gen_state_for_apply(&self) -> Interfaces {
         Interfaces::from_vec(
             self.entries
                 .iter()
@@ -198,18 +193,8 @@ impl MergedInterfaces {
         )
     }
 
-    /// Generates the expected post-apply interfaces.
-    pub fn gen_state_for_verify(&self) -> Interfaces {
-        Interfaces::from_vec(
-            self.entries
-                .iter()
-                .filter_map(|entry| entry.for_verify.clone())
-                .collect(),
-        )
-    }
-
     /// Generates the durable interface configuration.
-    pub fn gen_state_for_save(&self) -> Interfaces {
+    pub(crate) fn gen_state_for_save(&self) -> Interfaces {
         Interfaces::from_vec(
             self.entries
                 .iter()
@@ -232,7 +217,7 @@ impl ApplyDelta {
     }
 
     /// Returns one changed interface by profile identifier.
-    pub fn profile(&self, profile: &str) -> Option<&Interface> {
+    pub(crate) fn profile(&self, profile: &str) -> Option<&Interface> {
         self.state.profile(profile)
     }
 }
@@ -252,13 +237,13 @@ pub struct AuxiliaryApplyState {
 /// Apply context for one network-state transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergedNetworkState {
-    pub desired: NetworkState,
-    pub current: NetworkState,
-    pub saved: Option<NetworkState>,
-    pub ifaces: MergedInterfaces,
-    pub routes: MergedRoutes,
-    pub route_rules: MergedRouteRules,
-    pub dns_resolver: MergedDnsResolver,
+    pub(crate) desired: NetworkState,
+    pub(crate) current: NetworkState,
+    pub(crate) saved: Option<NetworkState>,
+    pub(crate) ifaces: MergedInterfaces,
+    pub(crate) routes: MergedRoutes,
+    pub(crate) route_rules: MergedRouteRules,
+    pub(crate) dns_resolver: MergedDnsResolver,
 }
 
 impl MergedNetworkState {
@@ -412,19 +397,6 @@ impl MergedNetworkState {
         }
     }
 
-    /// Generates one full state used for post-apply verification.
-    pub fn gen_state_for_verify(&self) -> NetworkState {
-        NetworkState {
-            version: self.desired.version,
-            description: None,
-            wait_online: None,
-            routes: self.routes.gen_state_for_verify(),
-            route_rules: self.route_rules.gen_state_for_verify(),
-            dns_resolver: self.dns_resolver.desired.clone(),
-            interfaces: self.ifaces.gen_state_for_verify(),
-        }
-    }
-
     /// Generates the durable state to save after a successful apply.
     pub fn gen_state_for_save(&self) -> NetworkState {
         NetworkState {
@@ -447,7 +419,8 @@ impl MergedNetworkState {
     }
 
     /// Returns the generated diff.
-    pub fn gen_diff(&self) -> NetworkState {
+    #[cfg(test)]
+    pub(crate) fn gen_diff(&self) -> NetworkState {
         self.gen_state_for_apply()
     }
 }

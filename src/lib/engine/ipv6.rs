@@ -119,12 +119,12 @@ fn ipv6_session_identity(
 }
 
 /// Derives a durable address-network key that excludes volatile BSSID data.
-pub fn ipv6_network_key(link: &Interface) -> Result<String, Error> {
+pub(crate) fn ipv6_network_key(link: &Interface) -> Result<String, Error> {
     crate::engine::dhcp::dhcp4_network_key(link)
 }
 
 /// Returns a stable fingerprint for IPv6-relevant profile fields.
-pub fn ipv6_profile_generation(profile: &Interface) -> u64 {
+pub(crate) fn ipv6_profile_generation(profile: &Interface) -> u64 {
     let mut hash = FNV_OFFSET;
     feed(&mut hash, profile.profile_id().as_bytes());
     match profile
@@ -185,15 +185,15 @@ pub fn ipv6_profile_generation(profile: &Interface) -> u64 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ipv6ManagedAddress {
     pub id: crate::AddressId,
-    pub preferred_until_unix_ms: u64,
-    pub valid_until_unix_ms: u64,
+    pub(crate) preferred_until_unix_ms: u64,
+    pub(crate) valid_until_unix_ms: u64,
 }
 
 /// One MTU managed by IPv6 autoconfiguration.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Ipv6MtuState {
-    pub mtu: u32,
-    pub original_mtu: Option<u32>,
+pub(crate) struct Ipv6MtuState {
+    pub(crate) mtu: u32,
+    pub(crate) original_mtu: Option<u32>,
 }
 
 /// Complete kernel footprint owned by one IPv6 dynamic source.
@@ -202,13 +202,13 @@ pub struct Ipv6KernelState {
     pub profile: String,
     pub link: crate::LinkId,
     pub addresses: Vec<Ipv6ManagedAddress>,
-    pub routes: Vec<ManagedRoute>,
-    pub mtu: Option<Ipv6MtuState>,
+    pub(crate) routes: Vec<ManagedRoute>,
+    pub(crate) mtu: Option<Ipv6MtuState>,
 }
 
 impl Ipv6KernelState {
     /// Creates an empty kernel footprint.
-    pub const fn empty(profile: String, link: crate::LinkId) -> Self {
+    pub(crate) const fn empty(profile: String, link: crate::LinkId) -> Self {
         Self {
             profile,
             link,
@@ -836,7 +836,7 @@ fn remaining_seconds(until_unix_ms: u64, now_unix_ms: u64) -> u32 {
 }
 
 /// Derives the RFC 7217 stable interface identifier for a SLAAC prefix.
-pub fn slaac_address(
+pub(crate) fn slaac_address(
     prefix: Ipv6Addr,
     profile: &str,
     network_key: &str,

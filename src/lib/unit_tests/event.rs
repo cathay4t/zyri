@@ -3,8 +3,8 @@
 use std::sync::{Arc, Mutex};
 
 use crate::{
-    AdmissionPolicy, ChangeNotify, EventClass, EventId, EventMetadata,
-    EventResource, RootEventId,
+    ChangeNotify, EventClass, EventId, EventMetadata, EventResource,
+    event::{AdmissionPolicy, RootEventId},
 };
 
 #[test]

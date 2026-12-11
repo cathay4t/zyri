@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::{Error, ErrorCode, Retryability, parse_mac_address};
 
 /// Default signal threshold at which shuli scans for a roaming BSS.
-pub const WIFI_DEFAULT_ROAM_THRESHOLD_DBM: i32 = -70;
+pub(crate) const WIFI_DEFAULT_ROAM_THRESHOLD_DBM: i32 = -70;
 
 /// Marker used when a Wi-Fi credential is intentionally omitted from a reply.
 pub const REDACTED_WIFI_SECRET: &str = crate::HIDE_SECRET_STR;
@@ -95,7 +95,8 @@ impl fmt::Debug for WifiProfile {
 
 impl WifiProfile {
     /// Removes the secret passphrase while preserving the network metadata.
-    pub fn redacted(&self) -> Self {
+    #[cfg(test)]
+    pub(crate) fn redacted(&self) -> Self {
         let mut profile = self.clone();
         profile.password = profile
             .password
@@ -108,7 +109,8 @@ impl WifiProfile {
     ///
     /// BSSID and signal data are deliberately excluded so a same-SSID roam
     /// keeps the DHCP and IPv6 address epoch.
-    pub fn address_network_key(&self) -> String {
+    #[cfg(test)]
+    pub(crate) fn address_network_key(&self) -> String {
         wifi_network_key(&self.ssid)
     }
 

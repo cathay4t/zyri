@@ -21,6 +21,7 @@ mod vxlan;
 mod wifi;
 mod wireguard;
 
+pub(crate) use self::wireguard::REDACTED_WIREGUARD_SECRET;
 pub use self::{
     base::{
         AutoConnect, BaseInterface, InterfaceIdentifier, InterfaceState,
@@ -29,10 +30,7 @@ pub use self::{
     bond::{BondConfig, BondInterface, BondMode, BondOptions, BondPort},
     dummy::DummyInterface,
     ethernet::{EthernetInterface, VethConfig, VethInterface},
-    interface::{
-        Interface, dummy_interface, ethernet_interface, loopback_interface,
-        normalize_mac, veth_interface,
-    },
+    interface::{Interface, ethernet_interface, veth_interface},
     interfaces::Interfaces,
     ipvlan::{IpVlanConfig, IpVlanInterface, IpVlanMode},
     linux_bridge::{
@@ -55,7 +53,6 @@ pub use self::{
         WifiState,
     },
     wireguard::{
-        REDACTED_WIREGUARD_SECRET, WireguardConfig, WireguardInterface,
-        WireguardIpAddress, WireguardPeer,
+        WireguardConfig, WireguardInterface, WireguardIpAddress, WireguardPeer,
     },
 };

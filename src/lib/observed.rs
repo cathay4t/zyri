@@ -24,7 +24,10 @@ impl LinkId {
     }
 
     /// Adds the daemon-assigned incarnation for a live link.
-    pub const fn with_incarnation(ifindex: u32, incarnation: u64) -> Self {
+    pub(crate) const fn with_incarnation(
+        ifindex: u32,
+        incarnation: u64,
+    ) -> Self {
         Self {
             ifindex,
             incarnation,
@@ -112,7 +115,7 @@ impl IpPrefix {
     }
 
     /// Returns the address family.
-    pub const fn family(self) -> IpFamily {
+    pub(crate) const fn family(self) -> IpFamily {
         IpFamily::of(self.address)
     }
 }

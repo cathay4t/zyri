@@ -280,7 +280,7 @@ pub fn plan_controller_phase(
 }
 
 /// Returns virtual links in dependency order: ports before controllers.
-pub fn virtual_link_order(
+pub(crate) fn virtual_link_order(
     state: &NetworkState,
 ) -> Result<Vec<VirtualLinkDesired>, Error> {
     let links = state.virtual_links();

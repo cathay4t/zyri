@@ -8,8 +8,8 @@ use crate::{LinkId, NetworkState, engine::planner::resolve_profile};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivationCandidate {
     pub link: LinkId,
-    pub profile: String,
-    pub config_revision: u64,
+    pub(crate) profile: String,
+    pub(crate) config_revision: u64,
 }
 
 /// In-memory activation history keyed by link incarnation.
@@ -73,16 +73,6 @@ impl ActivationTracker {
         if self.attempted.get(&link).copied() == Some(config_revision) {
             self.attempted.remove(&link);
         }
-    }
-
-    /// Returns the number of link incarnations with activation history.
-    pub fn len(&self) -> usize {
-        self.attempted.len()
-    }
-
-    /// Returns whether no activation has been attempted.
-    pub fn is_empty(&self) -> bool {
-        self.attempted.is_empty()
     }
 }
 

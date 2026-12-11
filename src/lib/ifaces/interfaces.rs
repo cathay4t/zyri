@@ -21,14 +21,14 @@ pub struct Interfaces(Vec<Interface>);
 
 impl Interfaces {
     /// Replaces all secret material with the public redaction marker.
-    pub fn hide_secrets(&mut self) {
+    pub(crate) fn hide_secrets(&mut self) {
         for interface in self.iter_mut() {
             interface.hide_secrets();
         }
     }
 
     /// Creates an empty collection.
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self(Vec::new())
     }
 
@@ -38,7 +38,7 @@ impl Interfaces {
     }
 
     /// Returns the ordered interface slice.
-    pub fn as_slice(&self) -> &[Interface] {
+    pub(crate) fn as_slice(&self) -> &[Interface] {
         &self.0
     }
 
@@ -72,11 +72,6 @@ impl Interfaces {
         self.0.push(interface);
     }
 
-    /// Removes all interfaces.
-    pub fn clear(&mut self) {
-        self.0.clear();
-    }
-
     /// Removes and returns all interfaces.
     pub fn into_vec(self) -> Vec<Interface> {
         self.0
@@ -106,7 +101,7 @@ impl Interfaces {
 
     /// Returns interfaces usable as managed profiles, excluding userspace
     /// profiles.
-    pub fn profiles(&self) -> impl Iterator<Item = &Interface> {
+    pub(crate) fn profiles(&self) -> impl Iterator<Item = &Interface> {
         self.0.iter().filter(|interface| !interface.is_userspace())
     }
 
@@ -118,7 +113,8 @@ impl Interfaces {
     }
 
     /// Removes one interface by stable profile identifier.
-    pub fn remove(&mut self, profile: &str) -> Option<Interface> {
+    #[cfg(test)]
+    pub(crate) fn remove(&mut self, profile: &str) -> Option<Interface> {
         let index = self.0.iter().position(|interface| {
             !interface.is_userspace() && interface.profile_id() == profile
         })?;

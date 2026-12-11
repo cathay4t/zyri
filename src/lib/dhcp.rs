@@ -12,7 +12,7 @@ use crate::{
 };
 
 /// Default metric for routes learned through DHCPv4.
-pub const DHCP4_DEFAULT_ROUTE_METRIC: u32 = 100;
+pub(crate) const DHCP4_DEFAULT_ROUTE_METRIC: u32 = 100;
 
 const MAX_DHCP_ROUTES: usize = 256;
 const MAX_DHCP_DNS_SERVERS: usize = 16;
@@ -255,11 +255,6 @@ impl DhcpLease4 {
         now_unix_ms >= self.expires_at_unix_ms
     }
 
-    /// Returns whether renewal should begin at one wall-clock timestamp.
-    pub const fn needs_renewal_at(&self, now_unix_ms: u64) -> bool {
-        now_unix_ms >= self.renew_at_unix_ms
-    }
-
     /// Rebinds the saved facts to a live link incarnation after daemon restart.
     pub fn with_link(&self, link: LinkId) -> Self {
         let mut lease = self.clone();
@@ -310,7 +305,7 @@ fn invalid(message: impl Into<String>) -> Error {
 }
 
 /// Returns the route table used by DHCPv4 routes.
-pub const fn dhcp4_route_table() -> u32 {
+pub(crate) const fn dhcp4_route_table() -> u32 {
     MAIN_ROUTE_TABLE
 }
 

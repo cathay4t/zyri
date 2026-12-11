@@ -10,30 +10,30 @@ use serde::{Deserialize, Serialize};
 use crate::{Error, ErrorCode, IpFamily, LinkId, Retryability};
 
 /// Maximum DNS groups accepted in one desired-state document.
-pub const DNS_MAX_GROUPS: usize = 32;
+pub(crate) const DNS_MAX_GROUPS: usize = 32;
 /// Maximum domain suffixes attached to one DNS group.
-pub const DNS_MAX_DOMAINS_PER_GROUP: usize = 64;
+pub(crate) const DNS_MAX_DOMAINS_PER_GROUP: usize = 64;
 /// Maximum upstream nameservers attached to one DNS group.
-pub const DNS_MAX_UPSTREAMS_PER_GROUP: usize = 8;
+pub(crate) const DNS_MAX_UPSTREAMS_PER_GROUP: usize = 8;
 /// Maximum retained DNS cache entries.
-pub const DNS_MAX_CACHE_ENTRIES: usize = 1_000_000;
+pub(crate) const DNS_MAX_CACHE_ENTRIES: usize = 1_000_000;
 /// Default DNS cache entry budget.
-pub const DNS_DEFAULT_CACHE_ENTRIES: usize = 4096;
+pub(crate) const DNS_DEFAULT_CACHE_ENTRIES: usize = 4096;
 /// Default local DNS cache listener.
-pub const DNS_DEFAULT_BIND: SocketAddr =
+pub(crate) const DNS_DEFAULT_BIND: SocketAddr =
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53);
 /// Default upstream DNS port.
-pub const DNS_DEFAULT_PORT: u16 = 53;
+pub(crate) const DNS_DEFAULT_PORT: u16 = 53;
 /// Maximum resolver search domains written to `resolv.conf`.
 pub const RESOLVER_MAX_SEARCH_DOMAINS: usize = 6;
 /// Maximum total bytes used by the resolver search line.
 pub const RESOLVER_MAX_SEARCH_BYTES: usize = 256;
 /// Maximum options accepted in one resolver configuration.
-pub const RESOLVER_MAX_OPTIONS: usize = 32;
+pub(crate) const RESOLVER_MAX_OPTIONS: usize = 32;
 /// Maximum static resolver servers accepted in one configuration.
-pub const RESOLVER_MAX_SERVERS: usize = 16;
+pub(crate) const RESOLVER_MAX_SERVERS: usize = 16;
 /// Maximum static search domains accepted in one configuration.
-pub const RESOLVER_MAX_STATIC_DOMAINS: usize = 32;
+pub(crate) const RESOLVER_MAX_STATIC_DOMAINS: usize = 32;
 
 const MAX_DNS_GROUP_ID_BYTES: usize = 64;
 const MAX_DNS_NAME_BYTES: usize = 253;
@@ -60,7 +60,7 @@ pub struct ResolverDesired {
 
 impl ResolverDesired {
     /// Validates static resolver content.
-    pub fn validate(&self) -> Result<(), Error> {
+    pub(crate) fn validate(&self) -> Result<(), Error> {
         if self.servers.len() > RESOLVER_MAX_SERVERS {
             return Err(invalid(format!(
                 "resolver contains {} servers; maximum is \
@@ -132,7 +132,7 @@ pub struct DnsCacheDesired {
     pub udp_bind: SocketAddr,
     /// Local TCP listener address. Defaults to `udp_bind` when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tcp_bind: Option<SocketAddr>,
+    pub(crate) tcp_bind: Option<SocketAddr>,
     /// Maximum retained cache entries. Zero disables caching but keeps
     /// forwarding active.
     #[serde(default = "default_cache_entries")]
@@ -201,7 +201,7 @@ impl DnsCacheDesired {
     }
 
     /// Validates that every referenced interface profile exists.
-    pub fn validate_references(
+    pub(crate) fn validate_references(
         &self,
         profiles: &HashSet<&str>,
     ) -> Result<(), Error> {
