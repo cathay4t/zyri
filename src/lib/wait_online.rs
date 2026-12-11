@@ -42,9 +42,6 @@ fn default_conditions() -> Vec<WaitOnlineCondition> {
 }
 
 impl WaitOnline {
-    /// Default maximum time to wait for online state.
-    pub const DEFAULT_TIMEOUT_SEC: u32 = DEFAULT_WAIT_ONLINE_TIMEOUT_SEC;
-
     /// Returns whether every configured condition is met.
     #[must_use]
     pub fn is_met(&self, state: &NetworkState) -> bool {

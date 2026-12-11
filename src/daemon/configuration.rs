@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    hash::{DefaultHasher, Hash, Hasher},
     net::{IpAddr, Ipv6Addr},
     path::{Path, PathBuf},
     sync::{
@@ -87,6 +88,12 @@ struct CommittedState {
     desired: Option<NetworkState>,
     saved_revision: u64,
     saved: Option<NetworkState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WifiL3Attempt {
+    ssid: String,
+    signature: u64,
 }
 
 #[derive(Debug, Default)]
@@ -257,6 +264,7 @@ pub(crate) struct ConfigurationService {
     dhcp: Mutex<Dhcp4Runtime>,
     ipv6: Mutex<Ipv6Runtime>,
     wifi: Mutex<WifiManager>,
+    wifi_l3: Mutex<BTreeMap<LinkId, WifiL3Attempt>>,
     macsec: Mutex<MacsecService>,
     resolver: ResolverFile,
     resolver_lock: Mutex<()>,
@@ -301,6 +309,7 @@ impl ConfigurationService {
             dhcp: Mutex::new(Dhcp4Runtime::default()),
             ipv6: Mutex::new(Ipv6Runtime::default()),
             wifi: Mutex::new(WifiManager::new()),
+            wifi_l3: Mutex::new(BTreeMap::new()),
             macsec: Mutex::new(
                 MacsecService::start(Vec::new())
                     .expect("empty MACsec service starts without workers"),
@@ -349,8 +358,13 @@ impl ConfigurationService {
         snapshot: &NetworkState,
     ) -> (u64, Option<NetworkState>) {
         let (revision, mut desired) = self.show();
+        let (_, saved) = self.show_saved();
         if let Some(desired) = desired.as_mut() {
-            desired.materialize_wifi_profiles(Some(snapshot));
+            if let Some(saved) = saved.as_ref() {
+                desired.retain_saved_wifi_phys(saved);
+            }
+            desired.bind_wifi_profiles(Some(snapshot));
+            desired.project_connected_wifi_profiles(snapshot);
         }
         (revision, desired)
     }
@@ -816,11 +830,11 @@ impl ConfigurationService {
                 name,
             ));
         };
-        // Saved Wi-Fi documents from older releases may only carry a
-        // `wifi-cfg` profile. Resolve it against the current PHY inventory so
-        // the partial apply can validate instead of referencing a missing
-        // physical profile.
-        saved.materialize_wifi_profiles(Some(snapshot));
+        // Saved Wi-Fi documents may only carry a `wifi-cfg` profile. Resolve
+        // it against the current PHY inventory so the partial apply can
+        // validate instead of referencing a missing physical profile. The
+        // layer-3 intent is projected after association by the event path.
+        saved.bind_wifi_profiles(Some(snapshot));
         let profile = find_saved_profile(&saved, name).ok_or_else(|| {
             up_error(
                 ErrorCode::NotFound,
@@ -885,7 +899,7 @@ impl ConfigurationService {
                 name,
             ));
         };
-        saved.materialize_wifi_profiles(Some(snapshot));
+        saved.bind_wifi_profiles(Some(snapshot));
         let profile = find_saved_profile(&saved, name).ok_or_else(|| {
             down_error(
                 ErrorCode::NotFound,
@@ -1080,6 +1094,15 @@ impl ConfigurationService {
                     }
                     service.overlay_wifi(snapshot);
                     if let Err(error) =
+                        service.reconcile_wifi_l3(&manager, snapshot)
+                    {
+                        log::warn!(
+                            target: "zyrid",
+                            "Wi-Fi layer-3 event reconciliation failed: \
+                             {error}"
+                        );
+                    }
+                    if let Err(error) =
                         service.reconcile_boot_activation(&manager, snapshot)
                     {
                         log::warn!(
@@ -1259,14 +1282,19 @@ impl ConfigurationService {
             .fresh(context.deadline())
             .map_err(|error| with_job(error, context.id()))?;
         let (base_revision, previous) = self.show();
+        let (_, saved_previous) = self.show_saved();
         let mut resolved_desired = desired.clone();
         resolved_desired.clear_wireguard_query_values();
-        if let Some(previous) = previous.as_ref() {
+        if let Some(previous) = saved_previous.as_ref().or(previous.as_ref()) {
             resolved_desired.inherit_wireguard_saved_values(previous);
         }
+        // Keep the durable desired state exactly as the user expressed it.
+        // Wi-Fi `wifi-cfg` layer-3 intent is projected onto the associated PHY
+        // by the event path instead of being written back into the saved
+        // document.
         let preliminary_merged = match MergedNetworkState::from_observed(
             resolved_desired.clone(),
-            previous.clone(),
+            saved_previous.clone(),
             observed.clone(),
         ) {
             Ok(merged) => merged,
@@ -1277,9 +1305,12 @@ impl ConfigurationService {
         let committed_desired = preliminary_merged
             .gen_state_for_save()
             .without_absent_profiles();
-        let aux_desired = preliminary_merged.gen_aux_state();
-        let aux_previous = preliminary_merged.gen_aux_previous();
-        let desired = &aux_desired;
+        let mut runtime_desired = resolved_desired.clone();
+        runtime_desired.bind_wifi_profiles(Some(&observed));
+        let aux_state = preliminary_merged.gen_aux_state();
+        let desired = &aux_state.desired;
+        let aux_apply = &aux_state.apply;
+        let aux_previous = aux_state.previous.as_ref();
         let committed_desired = &committed_desired;
         let job_id = context.id().to_string();
         let base_revision_text = base_revision.to_string();
@@ -1288,7 +1319,8 @@ impl ConfigurationService {
             &[("job_id", &job_id), ("revision", &base_revision_text)],
         );
         let transaction_id = context.id().get();
-        let journal_transaction = previous.as_ref() != Some(committed_desired)
+        let journal_transaction = saved_previous.as_ref()
+            != Some(committed_desired)
             && !options.memory_only;
         if journal_transaction {
             self.persistence
@@ -1341,26 +1373,23 @@ impl ConfigurationService {
                 }
             };
         }
-        let link_plan = match plan_virtual_link_phase(
-            desired,
-            aux_previous.as_ref(),
-            &observed,
-        ) {
-            Ok(plan) => plan,
-            Err(error) => {
-                warn_on_error(
-                    "apply compensation",
-                    self.compensate_plans(context, &compensation),
-                );
-                if journal_transaction {
+        let link_plan =
+            match plan_virtual_link_phase(desired, aux_previous, &observed) {
+                Ok(plan) => plan,
+                Err(error) => {
                     warn_on_error(
-                        "finish apply transaction",
-                        self.persistence.finish_transaction(transaction_id),
+                        "apply compensation",
+                        self.compensate_plans(context, &compensation),
                     );
+                    if journal_transaction {
+                        warn_on_error(
+                            "finish apply transaction",
+                            self.persistence.finish_transaction(transaction_id),
+                        );
+                    }
+                    return Err(with_job(error, context.id()));
                 }
-                return Err(with_job(error, context.id()));
-            }
-        };
+            };
         if !link_plan.is_empty() {
             if let Err(error) = self.execute_aux_plan(context, &link_plan) {
                 if journal_transaction {
@@ -1440,7 +1469,8 @@ impl ConfigurationService {
         }
         let wireguard_plan = match plan_wireguard_phase(
             desired,
-            aux_previous.as_ref(),
+            aux_apply,
+            aux_previous,
             &observed,
         ) {
             Ok(plan) => plan,
@@ -1517,7 +1547,7 @@ impl ConfigurationService {
             }
         }
         let merged = match MergedNetworkState::from_observed(
-            resolved_desired.clone(),
+            runtime_desired,
             previous.clone(),
             observed.clone(),
         ) {
@@ -1638,9 +1668,12 @@ impl ConfigurationService {
             ),
         }
         if result.is_ok() {
+            let mut wifi_desired = committed_desired.clone();
+            wifi_desired.bind_wifi_profiles(Some(&observed));
+            wifi_desired.project_connected_wifi_profiles(&observed);
             warn_on_error(
                 "reconcile Wi-Fi after apply",
-                self.reconcile_wifi_desired(committed_desired, &observed),
+                self.reconcile_wifi_desired(&wifi_desired, &observed),
             );
         }
         result
@@ -2152,6 +2185,217 @@ impl ConfigurationService {
             }
             thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    /// Applies the saved `wifi-cfg` layer-3 intent after the Wi-Fi link
+    /// associates.
+    ///
+    /// The saved document keeps the address on the userspace profile. The
+    /// event path finds the saved profile matching the connected SSID and
+    /// applies a memory-only state carrying that intent on the observed
+    /// `wifi-phy`. This is the counterpart of nipart's link-up event flow.
+    fn reconcile_wifi_l3(
+        self: &Arc<Self>,
+        manager: &Arc<JobManager>,
+        snapshot: &NetworkState,
+    ) -> Result<(), Error> {
+        let (revision, runtime_desired) = self.show();
+        let (_, saved) = self.show_saved();
+        let Some(saved) = saved else {
+            self.wifi_l3
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            return Ok(());
+        };
+
+        let mut source = saved.clone();
+        for cfg in saved.interfaces.wifi_profiles() {
+            if !cfg.up() {
+                continue;
+            }
+            if runtime_desired
+                .as_ref()
+                .and_then(|desired| {
+                    desired.interfaces.wifi_cfg(cfg.profile_id())
+                })
+                .is_some_and(|runtime| !runtime.up())
+            {
+                continue;
+            }
+            let Some(link) = connected_wifi_link(cfg, snapshot) else {
+                continue;
+            };
+            let Some(source_cfg) =
+                source.interfaces.wifi_cfg(cfg.profile_id()).cloned()
+            else {
+                continue;
+            };
+            let mut source_cfg = source_cfg;
+            if let Interface::WifiCfg(cfg) = &mut source_cfg
+                && let Some(wifi) = cfg.wifi.as_mut()
+            {
+                wifi.base_iface = Some(link.profile_id().to_owned());
+            }
+            let index = source
+                .interfaces
+                .iter()
+                .position(|interface| {
+                    interface.iface_type() == InterfaceType::WifiCfg
+                        && interface.profile_id() == cfg.profile_id()
+                })
+                .expect("saved wifi-cfg profile");
+            source.interfaces.as_mut_slice()[index] = source_cfg;
+        }
+        source.bind_wifi_profiles(Some(snapshot));
+        source.project_connected_wifi_profiles(snapshot);
+
+        let mut state = NetworkState::empty();
+        state.version = source.version;
+        state.description.clone_from(&source.description);
+        let mut selected_profiles = BTreeSet::new();
+        let mut current = Vec::new();
+        for cfg in source.interfaces.wifi_profiles() {
+            if !cfg.up() {
+                continue;
+            }
+            let Some(wifi) = cfg.wifi() else {
+                continue;
+            };
+            let Some(link) = connected_wifi_link(cfg, snapshot) else {
+                continue;
+            };
+            let Some(base) = wifi.base_iface.as_deref() else {
+                continue;
+            };
+            let Some(phy) = source.profile(base) else {
+                continue;
+            };
+            let routes = source
+                .routes
+                .config
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .filter(|route| route_targets_wifi_cfg(route, cfg))
+                .cloned()
+                .collect::<Vec<_>>();
+            let rules = source
+                .route_rules
+                .as_ref()
+                .and_then(|rules| rules.config.as_deref())
+                .unwrap_or_default()
+                .iter()
+                .filter(|rule| rule_targets_wifi_cfg(rule, cfg))
+                .cloned()
+                .collect::<Vec<_>>();
+            if cfg.base().ipv4.is_none()
+                && cfg.base().ipv6.is_none()
+                && routes.is_empty()
+                && rules.is_empty()
+            {
+                continue;
+            }
+            current.push((
+                link.link_id(),
+                wifi.ssid.clone(),
+                wifi_l3_signature(cfg, &routes, &rules),
+            ));
+            if selected_profiles.insert(cfg.profile_id().to_owned()) {
+                state.interfaces.push(cfg.clone());
+            }
+            if selected_profiles.insert(phy.profile_id().to_owned()) {
+                state.interfaces.push(phy.clone());
+            }
+            if !routes.is_empty() {
+                state.routes.config.get_or_insert_default().extend(routes);
+            }
+            if !rules.is_empty() {
+                let section = state.route_rules.get_or_insert_with(|| {
+                    NetworkRouteRules {
+                        running: None,
+                        config: None,
+                    }
+                });
+                section.config.get_or_insert_default().extend(rules);
+            }
+        }
+
+        let pending = {
+            let mut attempts = self
+                .wifi_l3
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            attempts.retain(|link, attempt| {
+                current.iter().any(|(current_link, ssid, signature)| {
+                    current_link == link
+                        && ssid == &attempt.ssid
+                        && *signature == attempt.signature
+                })
+            });
+            current
+                .iter()
+                .filter(|(link, ssid, signature)| {
+                    !attempts.get(link).is_some_and(|attempt| {
+                        attempt.ssid == *ssid && attempt.signature == *signature
+                    })
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let explicitly_applied = self
+            .boot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .explicitly_applied_revision
+            == Some(revision);
+        if pending.is_empty() || !explicitly_applied {
+            return Ok(());
+        }
+        {
+            let mut attempts = self
+                .wifi_l3
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (link, ssid, signature) in &pending {
+                attempts.insert(
+                    *link,
+                    WifiL3Attempt {
+                        ssid: ssid.clone(),
+                        signature: *signature,
+                    },
+                );
+            }
+        }
+        let service = Arc::clone(self);
+        let keys = current;
+        manager
+            .start_job(30_000, APPLY_JOB_STAGES, move |context| {
+                let result = service.apply(
+                    context,
+                    &state,
+                    ApplyOptions {
+                        memory_only: true,
+                        ..ApplyOptions::default()
+                    },
+                );
+                let mut attempts = service
+                    .wifi_l3
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for (link, ssid, signature) in keys {
+                    if result.is_ok() {
+                        attempts
+                            .insert(link, WifiL3Attempt { ssid, signature });
+                    } else if attempts.get(&link).is_some_and(|attempt| {
+                        attempt.ssid == ssid && attempt.signature == signature
+                    }) {
+                        attempts.remove(&link);
+                    }
+                }
+                result
+            })
+            .map(|_| ())
     }
 
     fn reconcile_wifi_desired(
@@ -6688,6 +6932,83 @@ fn down_error(
             .with_operation("down")
             .with_resource_id(name),
     )
+}
+
+fn wifi_phy_matches_saved_base(phy: &Interface, base: &str) -> bool {
+    phy.name() == base
+        || phy.profile_id() == base
+        || phy.base().kernel_iface_name == base
+        || phy.base().profile_name.as_deref() == Some(base)
+        || phy
+            .base()
+            .permanent_mac_address
+            .as_deref()
+            .is_some_and(|mac| mac.eq_ignore_ascii_case(base))
+        || phy
+            .base()
+            .mac_address
+            .as_deref()
+            .is_some_and(|mac| mac.eq_ignore_ascii_case(base))
+}
+
+fn connected_wifi_link<'a>(
+    cfg: &Interface,
+    snapshot: &'a NetworkState,
+) -> Option<&'a Interface> {
+    let wifi = cfg.wifi()?;
+    if wifi.ssid.is_empty() {
+        return None;
+    }
+    snapshot.interfaces.iter().find(|link| {
+        link.iface_type() == InterfaceType::WifiPhy
+            && link.wifi().is_some_and(|observed| {
+                observed.ssid == wifi.ssid
+                    && observed.state == Some(zyri::WifiState::Completed)
+            })
+            && wifi
+                .base_iface
+                .as_deref()
+                .filter(|base| !base.is_empty())
+                .is_none_or(|base| wifi_phy_matches_saved_base(link, base))
+    })
+}
+
+fn wifi_cfg_matches_route_name(cfg: &Interface, name: &str) -> bool {
+    cfg.name() == name
+        || cfg.profile_id() == name
+        || cfg.base().profile_name.as_deref() == Some(name)
+        || cfg.wifi().is_some_and(|wifi| wifi.ssid == name)
+}
+
+fn route_targets_wifi_cfg(route: &zyri::NetworkRoute, cfg: &Interface) -> bool {
+    route
+        .next_hop_interface
+        .as_deref()
+        .is_some_and(|target| wifi_cfg_matches_route_name(cfg, target))
+}
+
+fn rule_targets_wifi_cfg(
+    rule: &zyri::NetworkRouteRule,
+    cfg: &Interface,
+) -> bool {
+    rule.iif
+        .as_deref()
+        .is_some_and(|target| wifi_cfg_matches_route_name(cfg, target))
+}
+
+fn wifi_l3_signature(
+    cfg: &Interface,
+    routes: &[zyri::NetworkRoute],
+    rules: &[zyri::NetworkRouteRule],
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    format!(
+        "{:?}{:?}{routes:?}{rules:?}",
+        cfg.base().ipv4,
+        cfg.base().ipv6
+    )
+    .hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Finds a saved profile by profile ID, interface name, kernel name, or SSID.

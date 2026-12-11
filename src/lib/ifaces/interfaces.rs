@@ -140,16 +140,6 @@ impl Interfaces {
     {
         self.0.retain(|interface| f(interface));
     }
-
-    /// Sorts interfaces by name while keeping userspace profiles stable after
-    /// their physical interfaces.
-    pub fn sort_by_name(&mut self) {
-        self.0.sort_by(|left, right| {
-            left.name().cmp(right.name()).then_with(|| {
-                left.iface_type().as_str().cmp(right.iface_type().as_str())
-            })
-        });
-    }
 }
 
 impl<'a> IntoIterator for &'a Interfaces {

@@ -448,10 +448,10 @@ fn unbound_wifi_cfg_aux_state_includes_its_current_phy() {
         .expect("merged wifi state");
     let aux = merged.gen_aux_state();
     assert!(
-        aux.profile("wlan0").is_some(),
+        aux.desired.profile("wlan0").is_some(),
         "aux state is missing wlan0: {aux:#?}"
     );
-    aux.validate().expect("aux state must validate");
+    aux.desired.validate().expect("aux state must validate");
 }
 
 fn wireguard_desired(mtu: u64) -> crate::Interface {
@@ -568,7 +568,13 @@ fn matching_wireguard_runtime_has_no_apply_state() {
         interface.for_apply
     );
     assert!(merged.gen_state_for_apply().is_empty());
-    assert!(merged.gen_aux_state().profile("wg-manual").is_none());
+    assert!(
+        merged
+            .gen_aux_state()
+            .desired
+            .profile("wg-manual")
+            .is_none()
+    );
 }
 
 #[test]
@@ -594,7 +600,10 @@ fn stale_wireguard_runtime_produces_apply_state() {
     );
 
     let aux = merged.gen_aux_state();
-    let aux = aux.profile("wg-manual").expect("aux WireGuard profile");
+    let aux = aux
+        .desired
+        .profile("wg-manual")
+        .expect("aux WireGuard profile");
     assert!(aux.virtual_link().expect("virtual link").is_some());
 }
 
@@ -618,12 +627,134 @@ fn unchanged_wireguard_section_is_omitted_from_unrelated_apply_state() {
         "unchanged WireGuard config entered for_apply"
     );
     let aux = merged.gen_aux_state();
-    let aux = aux.profile("wg-manual").expect("aux WireGuard profile");
-    let crate::Interface::Wireguard(aux) = aux else {
-        panic!("aux profile is not WireGuard");
+    let apply = aux
+        .apply
+        .profile("wg-manual")
+        .expect("aux apply WireGuard profile");
+    let crate::Interface::Wireguard(apply) = apply else {
+        panic!("aux apply profile is not WireGuard");
     };
-    assert!(aux.wireguard.is_none());
-    assert!(merged.gen_aux_state().virtual_links().is_empty());
+    assert!(apply.wireguard.is_none());
+    let desired = aux
+        .desired
+        .profile("wg-manual")
+        .expect("aux desired WireGuard profile");
+    let crate::Interface::Wireguard(desired) = desired else {
+        panic!("aux desired profile is not WireGuard");
+    };
+    assert!(desired.wireguard.is_some());
+    assert!(!aux.desired.virtual_links().is_empty());
+}
+
+#[test]
+fn unchanged_wireguard_section_allows_unrelated_aux_planning() {
+    let merged = merged_wireguard(
+        wireguard_desired(1500),
+        wireguard_observed(1400, 51820, true),
+    );
+    let observed = merged.current.clone();
+    let aux = merged.gen_aux_state();
+
+    let link_plan = crate::engine::plan_virtual_link_phase(
+        &aux.desired,
+        aux.previous.as_ref(),
+        &observed,
+    )
+    .expect("plan virtual links");
+    assert!(link_plan.is_empty(), "{link_plan:#?}");
+    assert!(
+        crate::engine::plan_controller_phase(&aux.desired, &observed)
+            .expect("plan controllers")
+            .is_empty()
+    );
+    assert!(
+        crate::engine::plan_wireguard_phase(
+            &aux.desired,
+            &aux.apply,
+            aux.previous.as_ref(),
+            &observed,
+        )
+        .expect("plan WireGuard")
+        .is_empty()
+    );
+}
+
+#[test]
+fn existing_vlan_and_vxlan_allow_unrelated_aux_planning() {
+    let desired: NetworkState = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "interfaces": [{
+            "name": "eth0",
+            "type": "ethernet",
+            "state": "up",
+            "mtu": 1500
+        }, {
+            "name": "vlan0",
+            "type": "vlan",
+            "state": "up",
+            "mtu": 1500,
+            "vlan": {
+                "id": 10,
+                "base-iface": "eth0"
+            }
+        }, {
+            "name": "vxlan0",
+            "type": "vxlan",
+            "state": "up",
+            "mtu": 1500,
+            "vxlan": {
+                "id": 100,
+                "base-iface": "eth0",
+                "local": "192.0.2.10",
+                "remote": "198.51.100.20"
+            }
+        }]
+    }))
+    .expect("desired virtual links");
+    let mut current = desired.clone();
+    for interface in current.interfaces.iter_mut() {
+        let base = interface.base_mut();
+        base.mtu = Some(1400);
+        base.carrier = true;
+        base.ifindex = 10;
+        base.link_state = Some(crate::LinkState::Up);
+    }
+    let merged = MergedNetworkState::new(
+        desired,
+        current.clone(),
+        Some(current.clone()),
+    )
+    .expect("merged virtual links");
+    let aux = merged.gen_aux_state();
+    aux.desired.validate().expect("full auxiliary state");
+
+    let crate::Interface::Vlan(vlan) =
+        aux.apply.profile("vlan0").expect("VLAN apply delta")
+    else {
+        panic!("VLAN apply delta has the wrong type");
+    };
+    assert!(vlan.vlan.is_none());
+    let crate::Interface::Vxlan(vxlan) =
+        aux.apply.profile("vxlan0").expect("VXLAN apply delta")
+    else {
+        panic!("VXLAN apply delta has the wrong type");
+    };
+    assert!(vxlan.vxlan.is_none());
+
+    assert!(
+        crate::engine::plan_virtual_link_phase(
+            &aux.desired,
+            aux.previous.as_ref(),
+            &current,
+        )
+        .expect("plan virtual links")
+        .is_empty()
+    );
+    assert!(
+        crate::engine::plan_controller_phase(&aux.desired, &current)
+            .expect("plan controllers")
+            .is_empty()
+    );
 }
 
 #[test]
@@ -645,6 +776,10 @@ fn absent_wireguard_cleanup_ignores_hidden_runtime_key() {
         Some(saved),
     )
     .expect("merged absent WireGuard state");
-    merged.gen_aux_state().validate().expect("aux state");
+    merged
+        .gen_aux_state()
+        .desired
+        .validate()
+        .expect("aux state");
     merged.plan().expect("WireGuard cleanup plan");
 }

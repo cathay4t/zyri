@@ -82,10 +82,20 @@ impl ObservationService {
     }
 }
 
-fn link_interest(desired: Option<&NetworkState>) -> Vec<LinkSelector> {
+fn link_interest(desired: Option<&NetworkState>) -> Option<Vec<LinkSelector>> {
     let Some(desired) = desired else {
-        return Vec::new();
+        return Some(Vec::new());
     };
+    // An unbound `wifi-cfg` has no kernel name to request. Observe every link
+    // so the daemon can discover the Wi-Fi PHYs and resolve the profile
+    // against the PHY that actually associates.
+    if desired.interfaces.wifi_profiles().any(|interface| {
+        interface.wifi().is_some_and(|wifi| {
+            wifi.base_iface.as_deref().is_none_or(str::is_empty)
+        })
+    }) {
+        return None;
+    }
     let mut selectors = Vec::new();
     for profile in desired.profiles() {
         if let Ok(selector) = profile.selector() {
@@ -133,7 +143,16 @@ fn link_interest(desired: Option<&NetworkState>) -> Vec<LinkSelector> {
             push_name(&mut selectors, interface);
         }
     }
-    selectors
+    for interface in desired.interfaces.wifi_profiles() {
+        if let Some(base) = interface
+            .wifi()
+            .and_then(|wifi| wifi.base_iface.as_deref())
+            .filter(|base| !base.is_empty())
+        {
+            push_name(&mut selectors, base);
+        }
+    }
+    Some(selectors)
 }
 
 fn push_name(selectors: &mut Vec<LinkSelector>, name: &str) {
@@ -182,7 +201,8 @@ mod tests {
             },
             ..NetworkState::default()
         };
-        let interest = link_interest(Some(&desired));
+        let interest =
+            link_interest(Some(&desired)).expect("filtered link interest");
         for name in ["veth0", "veth1", "eth2"] {
             assert!(
                 interest.contains(&zyri::LinkSelector::Name(name.to_owned())),

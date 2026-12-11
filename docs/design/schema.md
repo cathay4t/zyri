@@ -59,7 +59,7 @@ This created three problems:
 - Preserve field names, semantics, and defaults from the established schema.
 - Use one public `NetworkState` type across parsing, apply, verify, and save.
 - Model apply-time differences explicitly with `for_apply`, `for_verify`,
-  `for_save`, `for_revert`, and generated diffs.
+  `for_save`, and generated diffs.
 - Keep the IPC layer independent of the YAML schema.
 - Keep the no-plugin runtime design.
 - Reject unsupported features with clear typed errors.
@@ -283,7 +283,6 @@ Each merged interface keeps the views needed by the transaction:
 - `for_apply`: minimal changes sent to workers.
 - `for_verify`: expected state after apply.
 - `for_save`: durable desired state.
-- `for_revert`: state used to restore the previous configuration.
 
 Interface types live in `src/lib/ifaces/` as concrete `XxxInterface` types
 (`EthernetInterface`, `BondInterface`, `VlanInterface`, and so on) behind the
@@ -296,11 +295,10 @@ Generated full documents:
 - `gen_state_for_verify()`
 - `gen_diff()`
 - `gen_state_for_save()`
-- `generate_revert()`
 
 A diff is generated, not stored as another long-lived field. The per-resource
-views are the source of truth for generating the apply, verify, diff, save,
-and revert documents. Routes and route rules are additive; DNS configuration
+views are the source of truth for generating the apply, verify, diff, and
+save documents. Routes and route rules are additive; DNS configuration
 merges field by field.
 
 Important invariants:
@@ -311,11 +309,10 @@ Important invariants:
   context such as `ipv4` or `bond` is retained when another property changed.
 - `for_verify` must not contain save-only properties such as `description`.
 - `for_save` must include previously saved settings that remain desired.
-- `for_revert` must be generated before the kernel is changed.
 - Deletions must be ordered before creations.
 - Controllers must be ordered before their ports.
-- Ignored resources must appear in `for_save` but not in `for_apply`,
-  `for_verify`, or `for_revert`.
+- Ignored resources must appear in `for_save` but not in `for_apply` or
+  `for_verify`.
 
 The apply context exposes field-level views for interfaces, routes, route
 rules, and DNS. The observer produces a running `NetworkState` directly. The
@@ -420,7 +417,8 @@ Apply flow:
 10. Otherwise the daemon plans and applies the transaction.
 11. The daemon verifies with `for_verify`.
 12. On success, the daemon saves `gen_state_for_save()`.
-13. On failure, the daemon rolls back with `generate_revert()`.
+13. On failure, the daemon rolls back by executing the planned inverse
+    operations in reverse order.
 
 Show flow:
 
@@ -436,7 +434,7 @@ Recommended names:
 
 - Public schema: `NetworkState`.
 - Apply context: `MergedNetworkState`.
-- Per-resource views: `for_apply`, `for_verify`, `for_save`, `for_revert`.
+- Per-resource views: `for_apply`, `for_verify`, and `for_save`.
 - Generated diff: `gen_diff()`.
 - Running kernel state: `NetworkState`.
 
@@ -501,7 +499,6 @@ Required test groups:
 - Verify `for_apply` excludes unchanged properties.
 - Verify `for_verify` excludes save-only properties.
 - Verify `for_save` preserves previously saved settings.
-- Verify `for_revert` restores the pre-apply state.
 - Verify deletion and controller ordering.
 
 Compatibility tests should use realistic external schema examples instead of

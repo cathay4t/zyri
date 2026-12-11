@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::{
-    Error, ErrorCode, Interface, InterfaceKind, NetworkState, Retryability,
-    VirtualLinkConfig, VirtualLinkDesired,
+    ApplyDelta, Error, ErrorCode, Interface, InterfaceKind, NetworkState,
+    Retryability, VirtualLinkConfig, VirtualLinkDesired,
     engine::{
         ResourceLeaseKey,
         planner::{
@@ -400,17 +400,33 @@ fn invalid(message: impl Into<String>) -> Error {
 }
 
 /// Plans WireGuard device and peer configuration after the link exists.
+///
+/// `desired` supplies the complete configuration while `changes` selects the
+/// interfaces whose WireGuard section actually changed.
 pub fn plan_wireguard_phase(
     desired: &NetworkState,
+    changes: &ApplyDelta,
     previous: Option<&NetworkState>,
     observed: &NetworkState,
 ) -> Result<Plan, Error> {
+    desired.validate()?;
+    if let Some(previous) = previous {
+        previous.validate()?;
+    }
     let mut operations = Vec::new();
     let previous_virtual_links = previous
         .map(NetworkState::virtual_links)
         .unwrap_or_default();
     for link in desired.virtual_links() {
         if !link.config.is_wireguard() {
+            continue;
+        }
+        let Some(Interface::Wireguard(changed)) =
+            changes.profile(&link.profile)
+        else {
+            continue;
+        };
+        if changed.wireguard.is_none() {
             continue;
         }
         let observed_link = resolve_observed(desired, &link.profile, observed)?;

@@ -567,11 +567,6 @@ impl Interface {
             _ => {}
         }
     }
-
-    /// Replaces secret material with the redaction marker.
-    pub fn redact(&mut self) {
-        self.hide_secrets();
-    }
 }
 
 fn redact_wifi(config: &mut Option<super::WifiNetworkConfig>) {

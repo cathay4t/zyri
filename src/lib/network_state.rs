@@ -15,8 +15,8 @@ use crate::{
     ErrorCode, Interface, InterfaceIdentifier, InterfaceState, InterfaceType,
     Interfaces, IpFamily, IpPrefix, LinkId, ResolverDesired, Retryability,
     StaticRoute, StaticRule, UnknownInterface, VirtualLinkConfig,
-    VirtualLinkDesired, WaitOnline, WifiDesired, WifiLinkState,
-    WifiNetworkConfig, WifiObserved, WifiProfile, WifiSecurity, WifiState,
+    VirtualLinkDesired, WaitOnline, WifiDesired, WifiNetworkConfig,
+    WifiProfile, WifiSecurity, WifiState,
 };
 
 /// Network-state schema version emitted and accepted by Zyri.
@@ -27,14 +27,6 @@ const MAX_ROUTES: usize = 2048;
 const MAX_RULES: usize = 512;
 const MAX_WIFI_PROFILES: usize = 64;
 const MAX_PROFILE_ID_BYTES: usize = 128;
-
-/// Minimal Wi-Fi observation used when rendering the running state.
-#[derive(Debug, Clone, Copy)]
-pub struct WifiLinkView<'a> {
-    pub interface: &'a str,
-    pub state: WifiLinkState,
-    pub observed: Option<&'a WifiObserved>,
-}
 
 /// Public version 1 network-state document.
 #[derive(
@@ -359,18 +351,62 @@ impl NetworkState {
     }
 
     /// Materializes implicit Wi-Fi physical profiles referenced by `wifi-cfg`
-    /// documents.
+    /// documents and copies their layer-3 configuration onto the bound PHY.
     ///
     /// A `wifi-cfg` interface may pin itself to a PHY with `base-iface` even
     /// when that PHY is not otherwise declared in the desired document. An
     /// unbound `wifi-cfg` uses the first declared or observed Wi-Fi PHY.
+    ///
+    /// This is the explicit-activation form. Persistent desired state should
+    /// use [`Self::bind_wifi_profiles`] and
+    /// [`Self::project_connected_wifi_profiles`] instead so a PHY never stores
+    /// another profile's layer-3 intent.
     pub fn materialize_wifi_profiles(
         &mut self,
         observed: Option<&NetworkState>,
     ) {
+        for (index, profile_id) in self.bind_wifi_profiles(observed) {
+            let Some(cfg) = self.interfaces.as_slice().get(index) else {
+                continue;
+            };
+            if !cfg.up() {
+                continue;
+            }
+            let cfg_ipv4 = cfg.base().ipv4.clone();
+            let cfg_ipv6 = cfg.base().ipv6.clone();
+            let Some(phy_index) = self.wifi_phy_index(&profile_id) else {
+                continue;
+            };
+            let phy = self.interfaces.as_mut_slice()[phy_index].base_mut();
+            // An explicitly ignored PHY must not be re-adopted merely
+            // because a userspace profile still references it.
+            if phy.state != InterfaceState::Ignore {
+                phy.state = InterfaceState::Up;
+                if phy.ipv4.is_none() {
+                    phy.ipv4 = cfg_ipv4;
+                }
+                if phy.ipv6.is_none() {
+                    phy.ipv6 = cfg_ipv6;
+                }
+            }
+        }
+    }
+
+    /// Creates the physical profiles a `wifi-cfg` needs for Wi-Fi policy.
+    ///
+    /// The created `wifi-phy` carries the kernel identity and the target PHY
+    /// state, but no layer-3 configuration. Bind every `wifi-cfg` before
+    /// handing the state to the Wi-Fi worker; layer-3 intent is projected only
+    /// onto the PHY that is currently associated with the matching SSID.
+    ///
+    /// Returns the `(cfg index, target profile ID)` pairs that were bound.
+    pub fn bind_wifi_profiles(
+        &mut self,
+        observed: Option<&NetworkState>,
+    ) -> Vec<(usize, String)> {
         let first_phy = self.unbound_wifi_phy(observed);
         let mut aliases = self.profile_aliases();
-        let mut cfg_indices = self
+        let cfg_indices = self
             .interfaces
             .iter()
             .enumerate()
@@ -379,17 +415,14 @@ impl NetworkState {
                     .then_some(index)
             })
             .collect::<Vec<_>>();
-        let mut created = Vec::new();
-        for index in cfg_indices.drain(..) {
+        let mut bindings = Vec::with_capacity(cfg_indices.len());
+        for index in cfg_indices {
             let Some(interface) = self.interfaces.as_slice().get(index) else {
                 continue;
             };
             let Some(wifi) = interface.wifi().cloned() else {
                 continue;
             };
-            let propagate_l3 = interface.up();
-            let cfg_ipv4 = interface.base().ipv4.clone();
-            let cfg_ipv6 = interface.base().ipv6.clone();
             let requested = wifi
                 .base_iface
                 .clone()
@@ -399,82 +432,232 @@ impl NetworkState {
                 .get(&requested)
                 .cloned()
                 .unwrap_or_else(|| requested.clone());
-            if self.profile(&profile_id).is_none()
-                && !created.iter().any(|created| created == &profile_id)
-            {
+            if self.profile(&profile_id).is_none() {
                 let observed_link = observed.and_then(|state| {
                     state.interfaces.iter().find(|interface| {
                         interface.iface_type() == InterfaceType::WifiPhy
                             && (interface.name() == requested
-                                || interface.name() == profile_id)
+                                || interface.name() == profile_id
+                                || interface.profile_id() == profile_id)
                     })
                 });
-                let name = observed_link.map_or_else(
-                    || profile_id.chars().take(15).collect::<String>(),
-                    |interface| interface.name().to_owned(),
-                );
-                let permanent_mac = observed_link.and_then(|interface| {
-                    interface
-                        .base()
-                        .permanent_mac_address
-                        .as_deref()
-                        .or(interface.base().mac_address.as_deref())
-                        .filter(|value| !value.is_empty())
-                        .map(str::to_owned)
-                });
-                let identifier = permanent_mac
-                    .as_ref()
-                    .map(|_| InterfaceIdentifier::MacAddress);
-                let base = BaseInterface {
-                    name,
-                    kernel_iface_name: observed_link
-                        .map(|interface| interface.name().to_owned())
-                        .unwrap_or_default(),
-                    profile_name: Some(profile_id.clone()),
-                    identifier,
-                    state: interface.base().state,
-                    auto_connect: interface.base().auto_connect.clone(),
-                    mtu: interface.base().mtu,
-                    permanent_mac_address: permanent_mac,
-                    ipv4: interface.base().ipv4.clone(),
-                    ipv6: interface.base().ipv6.clone(),
-                    ..BaseInterface::default()
-                };
-                created.push(profile_id.clone());
+                self.create_wifi_phy_profile(&profile_id, index, observed_link);
                 aliases.insert(requested.clone(), profile_id.clone());
                 aliases.insert(profile_id.clone(), profile_id.clone());
-                self.interfaces.push(Interface::WifiPhy(
-                    crate::WifiPhyInterface { base, wifi: None },
-                ));
-            }
-            if propagate_l3
-                && let Some(phy_index) =
-                    self.interfaces.iter().position(|interface| {
-                        interface.profile_id() == profile_id
-                            && interface.iface_type() == InterfaceType::WifiPhy
-                    })
-            {
-                let phy = self.interfaces.as_mut_slice()[phy_index].base_mut();
-                // An explicitly ignored PHY must not be re-adopted merely
-                // because a userspace profile still references it.
-                if phy.state != InterfaceState::Ignore {
-                    phy.state = InterfaceState::Up;
-                    if phy.ipv4.is_none() {
-                        phy.ipv4 = cfg_ipv4;
-                    }
-                    if phy.ipv6.is_none() {
-                        phy.ipv6 = cfg_ipv6;
-                    }
-                }
             }
             if let Some(interface) =
                 self.interfaces.as_mut_slice().get_mut(index)
                 && let Interface::WifiCfg(cfg) = interface
                 && let Some(wifi) = cfg.wifi.as_mut()
             {
-                wifi.base_iface = Some(profile_id);
+                wifi.base_iface = Some(profile_id.clone());
+            }
+            bindings.push((index, profile_id));
+        }
+        bindings
+    }
+
+    /// Removes runtime-only `wifi-phy` profiles that are not backed by the
+    /// durable saved document.
+    ///
+    /// The event path applies a synthetic PHY carrying the associated
+    /// `wifi-cfg` layer-3 configuration in memory. Those profiles must not be
+    /// retained in the reconciler's desired view after the association goes
+    /// away; they are recreated on the next connection event.
+    pub fn retain_saved_wifi_phys(&mut self, saved: &NetworkState) {
+        let saved_phys = saved
+            .interfaces
+            .iter()
+            .filter(|interface| {
+                interface.iface_type() == InterfaceType::WifiPhy
+            })
+            .collect::<Vec<_>>();
+        self.interfaces.retain(|interface| {
+            if interface.iface_type() != InterfaceType::WifiPhy {
+                return true;
+            }
+            saved_phys.iter().any(|saved| {
+                saved.profile_id() == interface.profile_id()
+                    || saved.name() == interface.name()
+                    || (!saved.base().kernel_iface_name.is_empty()
+                        && saved.base().kernel_iface_name
+                            == interface.base().kernel_iface_name)
+                    || saved
+                        .selector()
+                        .is_ok_and(|selector| selector.matches(interface))
+            })
+        });
+    }
+
+    /// Projects the layer-3 configuration of a `wifi-cfg` onto the Wi-Fi PHY
+    /// that is currently associated with its SSID.
+    ///
+    /// This is the event-driven memory-only state: only the network that is
+    /// actually connected owns the PHY's address and DHCP policy. A
+    /// `wifi-phy` with its own `wifi` section keeps its configured layer-3
+    /// state untouched.
+    pub fn project_connected_wifi_profiles(&mut self, observed: &NetworkState) {
+        let cfg_indices = self
+            .interfaces
+            .iter()
+            .enumerate()
+            .filter_map(|(index, interface)| {
+                (interface.iface_type() == InterfaceType::WifiCfg)
+                    .then_some(index)
+            })
+            .collect::<Vec<_>>();
+        for index in cfg_indices {
+            let Some(cfg) = self.interfaces.as_slice().get(index).cloned()
+            else {
+                continue;
+            };
+            if !cfg.up() {
+                continue;
+            }
+            let Some(connected) = observed
+                .interfaces
+                .iter()
+                .find(|link| wifi_cfg_targets_connected_phy(&cfg, link))
+            else {
+                continue;
+            };
+            let Some(profile_id) =
+                self.ensure_observed_wifi_phy(connected, &cfg)
+            else {
+                continue;
+            };
+            let cfg_ipv4 = cfg.base().ipv4.clone();
+            let cfg_ipv6 = cfg.base().ipv6.clone();
+            if let Some(interface) =
+                self.interfaces.as_mut_slice().get_mut(index)
+                && let Interface::WifiCfg(cfg) = interface
+                && let Some(wifi) = cfg.wifi.as_mut()
+            {
+                wifi.base_iface = Some(profile_id.clone());
+            }
+            if cfg_ipv4.is_none() && cfg_ipv6.is_none() {
+                continue;
+            }
+            let Some(phy_index) = self.wifi_phy_index(&profile_id) else {
+                continue;
+            };
+            let phy = &mut self.interfaces.as_mut_slice()[phy_index];
+            // A PHY that owns its own `wifi` login information also owns its
+            // layer-3 configuration.
+            if phy.wifi().is_some() {
+                continue;
+            }
+            let phy = phy.base_mut();
+            if phy.state != InterfaceState::Ignore {
+                phy.state = InterfaceState::Up;
+                phy.ipv4 = cfg_ipv4;
+                phy.ipv6 = cfg_ipv6;
             }
         }
+    }
+
+    fn wifi_phy_index(&self, profile_id: &str) -> Option<usize> {
+        self.interfaces.iter().position(|interface| {
+            interface.iface_type() == InterfaceType::WifiPhy
+                && interface.profile_id() == profile_id
+        })
+    }
+
+    fn create_wifi_phy_profile(
+        &mut self,
+        profile_id: &str,
+        cfg_index: usize,
+        observed_link: Option<&crate::Interface>,
+    ) {
+        let Some(cfg) = self.interfaces.as_slice().get(cfg_index) else {
+            return;
+        };
+        let name = observed_link.map_or_else(
+            || profile_id.chars().take(15).collect::<String>(),
+            |interface| interface.name().to_owned(),
+        );
+        let permanent_mac = observed_link.and_then(|interface| {
+            interface
+                .base()
+                .permanent_mac_address
+                .as_deref()
+                .or(interface.base().mac_address.as_deref())
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        });
+        let identifier = permanent_mac
+            .as_ref()
+            .map(|_| InterfaceIdentifier::MacAddress);
+        let base = BaseInterface {
+            name,
+            kernel_iface_name: observed_link
+                .map(|interface| interface.name().to_owned())
+                .unwrap_or_default(),
+            profile_name: Some(profile_id.to_owned()),
+            identifier,
+            state: cfg.base().state,
+            auto_connect: cfg.base().auto_connect.clone(),
+            mtu: cfg.base().mtu,
+            permanent_mac_address: permanent_mac,
+            ..BaseInterface::default()
+        };
+        self.interfaces
+            .push(Interface::WifiPhy(crate::WifiPhyInterface {
+                base,
+                wifi: None,
+            }));
+    }
+
+    fn ensure_observed_wifi_phy(
+        &mut self,
+        observed: &crate::Interface,
+        cfg: &crate::Interface,
+    ) -> Option<String> {
+        if let Some(existing) = self.interfaces.profiles().find(|interface| {
+            interface.iface_type() == InterfaceType::WifiPhy
+                && (interface.profile_id() == observed.profile_id()
+                    || interface.name() == observed.name()
+                    || (!observed.base().kernel_iface_name.is_empty()
+                        && interface.base().kernel_iface_name
+                            == observed.base().kernel_iface_name))
+        }) {
+            return Some(existing.profile_id().to_owned());
+        }
+        let profile_id = observed.profile_id().to_owned();
+        if profile_id.is_empty() || self.profile(&profile_id).is_some() {
+            return None;
+        }
+        let permanent_mac = observed
+            .base()
+            .permanent_mac_address
+            .as_deref()
+            .or(observed.base().mac_address.as_deref())
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let identifier = permanent_mac
+            .as_ref()
+            .map(|_| InterfaceIdentifier::MacAddress);
+        let base = BaseInterface {
+            name: observed.name().to_owned(),
+            kernel_iface_name: if observed.base().kernel_iface_name.is_empty() {
+                observed.name().to_owned()
+            } else {
+                observed.base().kernel_iface_name.clone()
+            },
+            profile_name: Some(profile_id.clone()),
+            identifier,
+            state: InterfaceState::Up,
+            auto_connect: cfg.base().auto_connect.clone(),
+            mtu: cfg.base().mtu,
+            permanent_mac_address: permanent_mac,
+            ..BaseInterface::default()
+        };
+        self.interfaces
+            .push(Interface::WifiPhy(crate::WifiPhyInterface {
+                base,
+                wifi: None,
+            }));
+        Some(profile_id)
     }
 
     /// Returns Wi-Fi policy grouped by managed Wi-Fi interface profile.
@@ -1061,6 +1244,12 @@ impl NetworkState {
         for wifi in self.wifi() {
             wifi.validate()?;
             let Some(profile) = self.profile(&wifi.profile) else {
+                // An unbound userspace `wifi-cfg` has no kernel profile until
+                // the daemon resolves it against the observed Wi-Fi PHYs.
+                // The userspace profile itself was validated above.
+                if self.interfaces.wifi_cfg(&wifi.profile).is_some() {
+                    continue;
+                }
                 return Err(invalid(format!(
                     "Wi-Fi desired state references unknown profile {:?}",
                     wifi.profile
@@ -1114,12 +1303,22 @@ impl NetworkState {
             .map(Interface::profile_id)
             .collect::<HashSet<_>>();
         for route in self.configured_routes()? {
-            if !profiles.contains(route.profile.as_str()) {
-                return Err(invalid(format!(
-                    "static route references unknown profile {:?}",
-                    route.profile
-                )));
+            if profiles.contains(route.profile.as_str()) {
+                continue;
             }
+            // Routes may target a userspace `wifi-cfg` by name or SSID. The
+            // target resolves to the connected PHY at apply time.
+            if self
+                .interfaces
+                .wifi_profiles()
+                .any(|profile| wifi_cfg_matches_name(profile, &route.profile))
+            {
+                continue;
+            }
+            return Err(invalid(format!(
+                "static route references unknown profile {:?}",
+                route.profile
+            )));
         }
         if let Some(cache) = self.cache()? {
             cache.validate_references(&profiles)?;
@@ -1216,6 +1415,55 @@ impl NetworkState {
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::new(ErrorCode::InvalidRequest, message, Retryability::Never)
+}
+
+fn wifi_phy_matches_base(phy: &crate::Interface, base: &str) -> bool {
+    phy.name() == base
+        || phy.profile_id() == base
+        || phy.base().kernel_iface_name == base
+        || phy.base().profile_name.as_deref() == Some(base)
+        || phy
+            .base()
+            .permanent_mac_address
+            .as_deref()
+            .is_some_and(|mac| mac.eq_ignore_ascii_case(base))
+        || phy
+            .base()
+            .mac_address
+            .as_deref()
+            .is_some_and(|mac| mac.eq_ignore_ascii_case(base))
+}
+
+fn wifi_cfg_matches_name(profile: &crate::Interface, name: &str) -> bool {
+    profile.name() == name
+        || profile.profile_id() == name
+        || profile.base().profile_name.as_deref() == Some(name)
+        || profile.wifi().is_some_and(|wifi| wifi.ssid == name)
+}
+
+fn wifi_cfg_targets_connected_phy(
+    cfg: &crate::Interface,
+    phy: &crate::Interface,
+) -> bool {
+    if phy.iface_type() != InterfaceType::WifiPhy {
+        return false;
+    }
+    let Some(wifi) = cfg.wifi() else {
+        return false;
+    };
+    let Some(phy_wifi) = phy.wifi() else {
+        return false;
+    };
+    if wifi.ssid.is_empty()
+        || phy_wifi.ssid != wifi.ssid
+        || phy_wifi.state != Some(crate::WifiState::Completed)
+    {
+        return false;
+    }
+    match wifi.base_iface.as_deref().filter(|base| !base.is_empty()) {
+        Some(base) => wifi_phy_matches_base(phy, base),
+        None => true,
+    }
 }
 
 fn add_wifi_network(desired: &mut WifiDesired, wifi: &WifiNetworkConfig) {

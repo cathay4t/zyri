@@ -266,7 +266,7 @@ fn filtered_reconciliation_view_keeps_only_managed_links() {
             ..BaseInterface::default()
         }),
     ]));
-    shared.set_link_interest(vec![LinkSelector::Name("eth1".to_owned())]);
+    shared.set_link_interest(Some(vec![LinkSelector::Name("eth1".to_owned())]));
     let full = shared.cached_state().expect("full state");
     let filtered = shared.filtered_state().expect("filtered state");
     assert_eq!(full.state.interfaces.len(), 2);

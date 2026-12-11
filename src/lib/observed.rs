@@ -253,18 +253,6 @@ pub struct LinkTransition {
 }
 
 impl LinkTransition {
-    /// Returns whether the link appeared in the newer snapshot.
-    #[must_use]
-    pub const fn is_added(self) -> bool {
-        self.previous_carrier.is_none() && self.carrier.is_some()
-    }
-
-    /// Returns whether the link disappeared from the newer snapshot.
-    #[must_use]
-    pub const fn is_removed(self) -> bool {
-        self.previous_carrier.is_some() && self.carrier.is_none()
-    }
-
     /// Returns whether the link is currently carrier-up.
     #[must_use]
     pub fn is_up(self) -> bool {

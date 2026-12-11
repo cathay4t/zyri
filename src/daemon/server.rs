@@ -892,7 +892,7 @@ fn process_request(context: RequestContext, request: Request) -> Reply {
                 )
                 .with_context(ErrorContext::default().with_operation("apply")))
             } else {
-                let mut network_state: NetworkState =
+                let network_state: NetworkState =
                     match from_yaml(configuration_yaml.as_bytes()) {
                         Ok(configuration) => configuration,
                         Err(error) => {
@@ -918,7 +918,6 @@ fn process_request(context: RequestContext, request: Request) -> Reply {
                     }
                 };
                 configuration.overlay_wifi(&mut observed);
-                network_state.materialize_wifi_profiles(Some(&observed));
                 configuration
                     .start_apply(
                         &manager,

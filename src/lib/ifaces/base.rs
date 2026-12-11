@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     DHCP4_DEFAULT_ROUTE_METRIC, Dhcp4Config, Dhcp6Mode, Error, ErrorCode,
-    IPV6_RA_DEFAULT_ROUTE_METRIC, IpFamily, IpPrefix, Ipv6Config, LinkSelector,
+    IPV6_RA_DEFAULT_ROUTE_METRIC, IpPrefix, Ipv6Config, LinkSelector,
     Retryability, format_mac_address, parse_mac_address,
 };
 
@@ -106,12 +106,6 @@ impl InterfaceState {
     #[must_use]
     pub const fn is_absent(self) -> bool {
         matches!(self, Self::Absent)
-    }
-
-    /// Returns whether the interface is explicitly unmanaged.
-    #[must_use]
-    pub const fn is_ignore(self) -> bool {
-        matches!(self, Self::Ignore | Self::UpIgnore | Self::DownIgnore)
     }
 
     /// Returns whether this state is persisted but not applied.
@@ -546,18 +540,6 @@ impl BaseInterface {
         self.ipv6.as_ref().and_then(Ipv6::ipv6_config)
     }
 
-    /// Returns whether the IPv4 addresses differ from another base.
-    #[must_use]
-    pub fn ipv4_changed(&self, other: &Self) -> bool {
-        self.ipv4 != other.ipv4
-    }
-
-    /// Returns whether the IPv6 addresses differ from another base.
-    #[must_use]
-    pub fn ipv6_changed(&self, other: &Self) -> bool {
-        self.ipv6 != other.ipv6
-    }
-
     /// Validates common identity and address configuration.
     pub fn validate(&self) -> Result<(), Error> {
         if self.name.is_empty()
@@ -601,15 +583,6 @@ impl BaseInterface {
         }
         self.selector()?;
         Ok(())
-    }
-
-    /// Returns addresses that match one address family.
-    #[must_use]
-    pub fn addresses_for_family(&self, family: IpFamily) -> Vec<IpPrefix> {
-        self.addresses()
-            .into_iter()
-            .filter(|prefix| prefix.family() == family)
-            .collect()
     }
 }
 

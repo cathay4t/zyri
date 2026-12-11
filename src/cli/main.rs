@@ -19,9 +19,9 @@ use zyri_ipc::{
     JobState, MAX_FRAME_BYTES, MAX_REQUEST_DEADLINE_MS, ReplyPayload,
 };
 use zyri_schema::{
-    NetworkInterface, NetworkRoute, NetworkRouteRule, NetworkRouteRules,
-    NetworkState, NetworkStateSection, WaitOnline, from_yaml,
-    merge_network_states, network_state_section_to_yaml, network_state_to_yaml,
+    Interface, NetworkRoute, NetworkRouteRule, NetworkRouteRules, NetworkState,
+    NetworkStateSection, WaitOnline, from_yaml, merge_network_states,
+    network_state_section_to_yaml, network_state_to_yaml,
 };
 
 const DEFAULT_JOB_DEADLINE_MS: u64 = 30_000;
@@ -1150,13 +1150,15 @@ fn filter_edit_state(
 
     let wifi_phys = interfaces
         .iter()
-        .filter(|interface| matches!(interface, NetworkInterface::WifiPhy(_)))
+        .filter(|interface| matches!(interface, Interface::WifiPhy(_)))
         .cloned()
         .collect::<Vec<_>>();
     if !wifi_phys.is_empty() {
-        for wifi_cfg in state.interfaces.iter().filter(|interface| {
-            matches!(interface, NetworkInterface::WifiCfg(_))
-        }) {
+        for wifi_cfg in state
+            .interfaces
+            .iter()
+            .filter(|interface| matches!(interface, Interface::WifiCfg(_)))
+        {
             if wifi_phys
                 .iter()
                 .any(|phy| wifi_cfg_applies_to_iface(wifi_cfg, phy))
@@ -1170,8 +1172,8 @@ fn filter_edit_state(
     Ok(filter_state_with_interfaces(state, interfaces, &[name]))
 }
 
-fn wifi_cfg_base_iface(interface: &NetworkInterface) -> Option<&str> {
-    let NetworkInterface::WifiCfg(wifi_cfg) = interface else {
+fn wifi_cfg_base_iface(interface: &Interface) -> Option<&str> {
+    let Interface::WifiCfg(wifi_cfg) = interface else {
         return None;
     };
     wifi_cfg
@@ -1182,11 +1184,11 @@ fn wifi_cfg_base_iface(interface: &NetworkInterface) -> Option<&str> {
 }
 
 fn wifi_cfg_applies_to_iface(
-    wifi_cfg: &NetworkInterface,
-    phy_iface: &NetworkInterface,
+    wifi_cfg: &Interface,
+    phy_iface: &Interface,
 ) -> bool {
     let Some(base_iface) = wifi_cfg_base_iface(wifi_cfg) else {
-        return matches!(wifi_cfg, NetworkInterface::WifiCfg(_));
+        return matches!(wifi_cfg, Interface::WifiCfg(_));
     };
     base_iface == phy_iface.name()
         || base_iface == phy_iface.base().kernel_iface_name
@@ -1430,7 +1432,7 @@ fn filter_state(state: &NetworkState, name: &str) -> NetworkState {
 
 fn filter_state_with_interfaces(
     state: &NetworkState,
-    interfaces: Vec<NetworkInterface>,
+    interfaces: Vec<Interface>,
     extra_names: &[&str],
 ) -> NetworkState {
     let names = interfaces
@@ -1501,7 +1503,7 @@ fn filter_rules(
     (!rules.is_empty()).then_some(rules)
 }
 
-fn interface_matches(interface: &NetworkInterface, name: &str) -> bool {
+fn interface_matches(interface: &Interface, name: &str) -> bool {
     interface.name() == name
         || interface.base().kernel_iface_name == name
         || interface.base().profile_name.as_deref() == Some(name)
@@ -1524,7 +1526,7 @@ fn brief_state(saved: &NetworkState, running: &NetworkState) -> NetworkState {
     state
 }
 
-fn same_interface(left: &NetworkInterface, right: &NetworkInterface) -> bool {
+fn same_interface(left: &Interface, right: &Interface) -> bool {
     left.name() == right.name()
         || (!left.base().kernel_iface_name.is_empty()
             && left.base().kernel_iface_name == right.name())
@@ -1542,10 +1544,7 @@ fn same_interface(left: &NetworkInterface, right: &NetworkInterface) -> bool {
             .is_some_and(|profile| profile == left.name())
 }
 
-fn merge_running_interface(
-    interface: &mut NetworkInterface,
-    running: &NetworkInterface,
-) {
+fn merge_running_interface(interface: &mut Interface, running: &Interface) {
     interface.base_mut().state = running.base().state;
     if running.base().link_state.is_some() {
         interface.base_mut().link_state = running.base().link_state;
@@ -1567,30 +1566,24 @@ fn merge_running_interface(
         interface.base_mut().ipv6 = running.base().ipv6.clone();
     }
     match (interface, running) {
-        (
-            NetworkInterface::WifiPhy(target),
-            NetworkInterface::WifiPhy(source),
-        ) if source.wifi.is_some() => {
+        (Interface::WifiPhy(target), Interface::WifiPhy(source))
+            if source.wifi.is_some() =>
+        {
             target.wifi = source.wifi.clone();
         }
-        (
-            NetworkInterface::WifiCfg(target),
-            NetworkInterface::WifiCfg(source),
-        ) => {
+        (Interface::WifiCfg(target), Interface::WifiCfg(source)) => {
             if source.wifi.is_some() {
                 target.wifi = source.wifi.clone();
             }
         }
-        (
-            NetworkInterface::WifiPhy(target),
-            NetworkInterface::WifiCfg(source),
-        ) if source.wifi.is_some() => {
+        (Interface::WifiPhy(target), Interface::WifiCfg(source))
+            if source.wifi.is_some() =>
+        {
             target.wifi = source.wifi.clone();
         }
-        (
-            NetworkInterface::WifiCfg(target),
-            NetworkInterface::WifiPhy(source),
-        ) if source.wifi.is_some() => {
+        (Interface::WifiCfg(target), Interface::WifiPhy(source))
+            if source.wifi.is_some() =>
+        {
             target.wifi = source.wifi.clone();
         }
         _ => {}

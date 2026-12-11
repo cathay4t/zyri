@@ -7,7 +7,7 @@ use serde_json::Value;
 use super::{Interface, Interfaces};
 use crate::{
     Error, LinkSelector, MergedDnsResolver, MergedRouteRules, MergedRoutes,
-    NetworkRoutes, NetworkState,
+    NetworkState,
     engine::planner::{Plan, plan_merged, verify_plan},
 };
 
@@ -20,7 +20,6 @@ pub struct MergedInterface {
     pub for_apply: Option<Interface>,
     pub for_verify: Option<Interface>,
     pub for_save: Option<Interface>,
-    pub for_revert: Option<Interface>,
 }
 
 impl MergedInterface {
@@ -63,7 +62,6 @@ impl MergedInterface {
                 (None, _, Some(desired)) => Some(desired.clone()),
             }
         };
-        let for_revert = for_apply.as_ref().and_then(|_| comparison.cloned());
         if save_only {
             for_verify = None;
         }
@@ -82,7 +80,6 @@ impl MergedInterface {
             for_apply,
             for_verify,
             for_save,
-            for_revert,
         })
     }
 
@@ -226,17 +223,37 @@ impl MergedInterfaces {
                 .collect(),
         )
     }
+}
 
-    /// Generates the interfaces used to restore the previous configuration.
-    #[must_use]
-    pub fn gen_state_for_revert(&self) -> Interfaces {
-        Interfaces::from_vec(
-            self.entries
-                .iter()
-                .filter_map(|entry| entry.for_revert.clone())
-                .collect(),
-        )
+/// Partial apply delta. This is intentionally not a full [`NetworkState`] and
+/// must not be validated as one: unchanged type-specific sections are omitted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplyDelta {
+    state: NetworkState,
+}
+
+impl ApplyDelta {
+    pub(crate) fn new(state: NetworkState) -> Self {
+        Self { state }
     }
+
+    /// Returns one changed interface by profile identifier.
+    #[must_use]
+    pub fn profile(&self, profile: &str) -> Option<&Interface> {
+        self.state.profile(profile)
+    }
+}
+
+/// Full and partial views used by the auxiliary apply phases.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuxiliaryApplyState {
+    /// Full effective desired configuration for changed profiles and their
+    /// dependencies.
+    pub desired: NetworkState,
+    /// Partial apply delta. Unchanged type-specific sections may be omitted.
+    pub apply: ApplyDelta,
+    /// Full previous configuration for profiles affected by this apply.
+    pub previous: Option<NetworkState>,
 }
 
 /// Apply context for one network-state transaction.
@@ -310,22 +327,19 @@ impl MergedNetworkState {
         verify_plan(&self.plan()?, observed)
     }
 
-    /// Generates the scoped state used by virtual-link, controller, and
+    /// Generates the scoped states used by virtual-link, controller, and
     /// WireGuard auxiliary phases.
     ///
     /// Only interfaces changed by this apply and their dependency profiles are
     /// included. Saved profiles that merely happen to reference a missing link
     /// must not be created by an unrelated partial apply.
+    ///
+    /// `desired` is the complete effective configuration for those profiles
+    /// and is suitable for validation. `apply` is the partial delta and may
+    /// omit unchanged type-specific sections.
     #[must_use]
-    pub fn gen_aux_state(&self) -> NetworkState {
-        // Auxiliary phases consume the per-interface apply view so an
-        // unchanged section is never sent to a worker just because another
-        // property on the same interface changed.
+    pub fn gen_aux_state(&self) -> AuxiliaryApplyState {
         let apply = self.gen_state_for_apply().without_absent_profiles();
-        let mut state =
-            NetworkState::from_interfaces(apply.interfaces.into_vec());
-        state.version = self.desired.version;
-        state.description.clone_from(&self.desired.description);
         let committed = self.gen_state_for_save().without_absent_profiles();
         let mut resolution = committed.clone();
         for interface in self.current.interfaces.iter() {
@@ -335,40 +349,52 @@ impl MergedNetworkState {
                 resolution.interfaces.push(interface.clone());
             }
         }
-        let mut profiles = self.aux_changed_profiles();
-        extend_aux_dependencies(&resolution, &mut profiles);
-        for profile in profiles {
+        let changed_profiles = self.aux_changed_profiles();
+        let mut desired_profiles = changed_profiles.clone();
+        extend_aux_dependencies(&resolution, &mut desired_profiles);
+
+        let mut desired = NetworkState::empty();
+        desired.version = self.desired.version;
+        desired.description.clone_from(&self.desired.description);
+        for profile in &desired_profiles {
             if self
                 .ifaces
-                .get(&profile)
+                .get(profile)
                 .is_some_and(MergedInterface::is_absent)
             {
                 continue;
             }
-            if profile_by_any_name(&state, &profile).is_some() {
-                continue;
-            }
-            if let Some(interface) = profile_by_any_name(&resolution, &profile)
-            {
-                state.interfaces.push(interface.clone());
+            if let Some(interface) = profile_by_any_name(&resolution, profile) {
+                desired.interfaces.push(interface.clone());
             }
         }
-        state
-    }
 
-    /// Generates the scoped previous state for auxiliary phases.
-    #[must_use]
-    pub fn gen_aux_previous(&self) -> Option<NetworkState> {
-        let saved = self.saved.as_ref()?;
-        let mut profiles = self.aux_changed_profiles();
-        extend_aux_dependencies(saved, &mut profiles);
-        Some(scope_interfaces(saved, &profiles))
+        let mut scoped_apply = NetworkState::empty();
+        scoped_apply.version = apply.version;
+        for profile in &desired_profiles {
+            if let Some(interface) = profile_by_any_name(&apply, profile) {
+                scoped_apply.interfaces.push(interface.clone());
+            }
+        }
+
+        let previous = self.saved.as_ref().map(|saved| {
+            let mut previous_profiles = changed_profiles;
+            extend_aux_dependencies(saved, &mut previous_profiles);
+            scope_interfaces(saved, &previous_profiles)
+        });
+
+        AuxiliaryApplyState {
+            desired,
+            apply: ApplyDelta::new(scoped_apply),
+            previous,
+        }
     }
 
     /// Returns whether an affected interface uses MACsec.
     #[must_use]
     pub fn aux_touches_macsec(&self) -> bool {
         self.gen_aux_state()
+            .desired
             .profiles()
             .any(|profile| profile.iface_type() == crate::InterfaceType::Macsec)
     }
@@ -441,37 +467,6 @@ impl MergedNetworkState {
     #[must_use]
     pub fn gen_diff(&self) -> NetworkState {
         self.gen_state_for_apply()
-    }
-
-    /// Generates the state used to restore the previous configuration.
-    #[must_use]
-    pub fn generate_revert(&self) -> NetworkState {
-        NetworkState {
-            version: self.desired.version,
-            description: self
-                .saved
-                .as_ref()
-                .and_then(|saved| saved.description.clone()),
-            wait_online: self
-                .saved
-                .as_ref()
-                .and_then(|saved| saved.wait_online.clone()),
-            routes: self
-                .saved
-                .as_ref()
-                .map_or_else(NetworkRoutes::default, |saved| {
-                    saved.routes.clone()
-                }),
-            route_rules: self
-                .saved
-                .as_ref()
-                .and_then(|saved| saved.route_rules.clone()),
-            dns_resolver: self
-                .saved
-                .as_ref()
-                .and_then(|saved| saved.dns_resolver.clone()),
-            interfaces: self.ifaces.gen_state_for_revert(),
-        }
     }
 }
 
@@ -752,20 +747,11 @@ fn diff_interface(
         if ignored_field || (key == "mac-address" && mac_is_identity) {
             continue;
         }
-        let always_include = matches!(
-            key.as_str(),
-            "ipv4"
-                | "ipv6"
-                | "veth"
-                | "bridge"
-                | "bond"
-                | "vlan"
-                | "ipvlan"
-                | "vrf"
-                | "vxlan"
-                | "macsec"
-                | "wifi"
-        );
+        // IP configuration is included as a whole so changing one field does
+        // not discard the rest of the address list. Other type-specific
+        // sections are omitted when unchanged; auxiliary planners consume the
+        // full desired state for context and `ApplyDelta` for change triggers.
+        let always_include = matches!(key.as_str(), "ipv4" | "ipv6");
         let matches_current = current
             .get(key)
             .is_some_and(|current| json_values_match(value, current));

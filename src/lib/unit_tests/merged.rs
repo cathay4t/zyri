@@ -538,8 +538,8 @@ fn omitted_saved_profiles_are_not_in_auxiliary_phases() {
     let merged = MergedNetworkState::new(desired, snapshot(), Some(saved))
         .expect("merged");
     let aux = merged.gen_aux_state();
-    assert!(aux.profile("ghost0").is_none());
-    let previous = merged.gen_aux_previous().expect("aux previous");
+    assert!(aux.desired.profile("ghost0").is_none());
+    let previous = aux.previous.expect("aux previous");
     assert!(previous.profile("ghost0").is_none());
 }
 

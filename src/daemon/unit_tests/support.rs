@@ -2,17 +2,11 @@
 
 //! Shared fixtures for daemon unit tests.
 
-#![allow(dead_code)]
-
 use serde_json::{Value, json};
 use zyri::NetworkState;
 
 pub(crate) fn state(value: Value) -> NetworkState {
     serde_json::from_value(value).expect("valid network state")
-}
-
-pub(crate) fn empty() -> NetworkState {
-    NetworkState::empty()
 }
 
 #[allow(clippy::too_many_arguments)]

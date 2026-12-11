@@ -367,6 +367,29 @@ interfaces:
             let job = wait_for_job(&mut client, job);
             assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
 
+            let mtu_only = format!(
+                r#"
+version: 1
+interfaces:
+- name: wg0
+  type: wireguard
+  state: up
+  mtu: 1280
+  wireguard:
+    private-key: {PRIVATE_KEY}
+    listen-port: 51820
+    peers:
+    - public-key: {PEER_KEY}
+      endpoint: 198.51.100.20:51820
+      allowed-ips:
+      - ip: 10.200.0.0
+        prefix-length: 24
+"#
+            );
+            let job = start_apply(&mut client, &mtu_only);
+            let job = wait_for_job(&mut client, job);
+            assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+
             let changed = format!(
                 r#"
 version: 1
@@ -645,8 +668,7 @@ fn wait_for_wireguard_restore() {
         if ip_show("wg0") {
             let addresses =
                 command_output("ip", &["-4", "addr", "show", "dev", "wg0"]);
-            if addresses.contains("10.200.0.2/24")
-                && wireguard_runtime_ready()
+            if addresses.contains("10.200.0.2/24") && wireguard_runtime_ready()
             {
                 return;
             }

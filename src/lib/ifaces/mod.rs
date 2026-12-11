@@ -41,7 +41,10 @@ pub use self::{
     },
     loopback::LoopbackInterface,
     macsec::{MacsecConfig, MacsecInterface},
-    merged::{MergedInterface, MergedInterfaces, MergedNetworkState},
+    merged::{
+        ApplyDelta, AuxiliaryApplyState, MergedInterface, MergedInterfaces,
+        MergedNetworkState,
+    },
     ovs_bridge::OvsBridgeInterface,
     unknown::UnknownInterface,
     vlan::{VlanConfig, VlanInterface},

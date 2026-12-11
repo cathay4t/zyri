@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
-        Arc, Condvar, Mutex, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
         mpsc::{self, SyncSender},
     },
@@ -130,7 +130,7 @@ pub struct ObserverHandle {
 
 impl ObserverHandle {
     /// Sets the managed link selectors used to filter the reconciliation view.
-    pub fn set_link_interest(&self, selectors: Vec<LinkSelector>) {
+    pub fn set_link_interest(&self, selectors: Option<Vec<LinkSelector>>) {
         self.shared.set_link_interest(selectors);
     }
 
@@ -348,43 +348,6 @@ impl ObserverHandle {
         }
     }
 
-    /// Waits until a snapshot newer than `generation` is published or the
-    /// timeout expires.
-    pub fn wait_for_change(
-        &self,
-        generation: u64,
-        timeout: Duration,
-    ) -> Result<NetworkState, Error> {
-        let deadline = Instant::now() + timeout;
-        let mut published = self
-            .shared
-            .published_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        loop {
-            if let Some(cached) = self.shared.cached_state()
-                && cached.generation > generation
-            {
-                return Ok(cached.state);
-            }
-            let now = Instant::now();
-            if now >= deadline || self.shared.stop_requested() {
-                return Err(Error::new(
-                    ErrorCode::Timeout,
-                    "no newer observed snapshot was published",
-                    Retryability::AfterDelay,
-                ));
-            }
-            let remaining = deadline.saturating_duration_since(now);
-            let (next, _) = self
-                .shared
-                .published
-                .wait_timeout(published, remaining)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            published = next;
-        }
-    }
-
     #[cfg(test)]
     fn force_monitor_disconnect(&self) {
         self.shared.force_disconnect.notify_one();
@@ -466,8 +429,6 @@ pub(crate) struct Shared {
     transition_overflow: AtomicBool,
     observation_phase: AtomicU8,
     pub(super) dirty: Notify,
-    published: Condvar,
-    published_lock: Mutex<()>,
     pub(super) shutdown: Notify,
     pub(super) force_disconnect: Notify,
 }
@@ -496,8 +457,6 @@ impl Shared {
             transition_overflow: AtomicBool::new(false),
             observation_phase: AtomicU8::new(ObservationPhase::Idle as u8),
             dirty: Notify::new(),
-            published: Condvar::new(),
-            published_lock: Mutex::new(()),
             shutdown: Notify::new(),
             force_disconnect: Notify::new(),
         }
@@ -627,12 +586,6 @@ impl Shared {
     }
 
     fn publish_change(&self, generation: u64) {
-        let _published = self
-            .published_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.published.notify_all();
-        drop(_published);
         self.config.change.notify(generation);
     }
 
@@ -644,11 +597,11 @@ impl Shared {
         filter_state(state, interest.as_deref())
     }
 
-    fn set_link_interest(&self, selectors: Vec<LinkSelector>) {
+    fn set_link_interest(&self, selectors: Option<Vec<LinkSelector>>) {
         *self
             .link_interest
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(selectors);
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = selectors;
         let Some(full) = self.cached_state() else {
             return;
         };

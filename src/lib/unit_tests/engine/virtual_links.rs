@@ -2,7 +2,7 @@
 
 use super::plan_wireguard_phase;
 use crate::{
-    InterfaceKind, NetworkState,
+    ApplyDelta, InterfaceKind, NetworkState,
     engine::NetworkOperation,
     tests::support::{live_interface, running_state},
 };
@@ -40,8 +40,13 @@ fn wireguard_phase_applies_every_received_configuration() {
         true,
     )]);
 
-    let plan = plan_wireguard_phase(&desired, Some(&desired), &observed)
-        .expect("plan WireGuard phase");
+    let plan = plan_wireguard_phase(
+        &desired,
+        &ApplyDelta::new(desired.clone()),
+        Some(&desired),
+        &observed,
+    )
+    .expect("plan WireGuard phase");
     let operations = plan
         .resources
         .iter()

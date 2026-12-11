@@ -66,6 +66,10 @@ const DHCPV6_PREFIX: &str = "2001:db8:5::";
 
 const MAC_RESTART_SSID: &str = "Zyri-MAC-Restart";
 
+const SWEAT_SSID: &str = "SweatHome5G";
+const SWEAT_PSK: &str = "foobar123";
+const SWEAT_STATIC_ADDRESS: &str = "172.17.2.5/24";
+
 #[rstest]
 fn live_mac_identified_wifi_reconnects_after_daemon_restart(
     root: Root,
@@ -1865,6 +1869,74 @@ fn live_daemon_restart_reconnects_saved_wifi(
 }
 
 #[rstest]
+fn live_wifi_cfg_static_ip_is_not_persisted_as_materialized_phy(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run(
+        "live_wifi_cfg_static_ip_is_not_persisted_as_materialized_phy",
+        || {
+            let hwsim = Hwsim::start(2);
+            let client = hwsim.client().name.clone();
+            let ap = ApHandle::start(ApConfig {
+                control_socket: None,
+                radios: vec![ap_radio(
+                    hwsim.ap(0),
+                    1,
+                    vec![wpa2_bss(SWEAT_SSID, SWEAT_PSK)],
+                )],
+            });
+            wait_for_scan_ready(&client, SWEAT_SSID);
+
+            let directory = test_directory.path();
+            let socket = directory.join("control.sock");
+            let state_directory = directory.join("state");
+            let resolver = directory.join("resolv.conf");
+            let mut daemon =
+                DaemonHandle::start(&socket, &state_directory, &resolver);
+            wait_for_socket(&socket);
+            let session = Session::new(&socket);
+
+            session.apply(&sweat_home_configuration());
+            wait_for_wifi(&session, SWEAT_SSID);
+            wait_for_address(&client, SWEAT_STATIC_ADDRESS);
+            session.wait_for_no_running_jobs();
+
+            let saved = session.show_config();
+            let saved_state: zyri::NetworkState =
+                zyri_schema::from_yaml(saved.as_bytes())
+                    .expect("saved configuration is valid YAML");
+            let wifi_cfg = saved_state
+                .interfaces
+                .wifi_profiles()
+                .next()
+                .expect("saved wifi-cfg profile");
+            assert_eq!(
+                wifi_cfg.wifi().and_then(|wifi| wifi.base_iface.as_deref()),
+                None,
+                "the unbound wifi-cfg must stay unbound: {saved}"
+            );
+            assert!(
+                saved_state.profiles().next().is_none(),
+                "no synthetic wifi-phy may be persisted: {saved}"
+            );
+            assert!(
+                wifi_cfg
+                    .addresses()
+                    .iter()
+                    .any(|address| address.to_string() == SWEAT_STATIC_ADDRESS),
+                "the static address must stay on the wifi-cfg profile: {saved}"
+            );
+
+            session.apply(EMPTY_CONFIGURATION);
+            daemon.stop();
+            drop(ap);
+            drop(hwsim);
+        },
+    );
+}
+
+#[rstest]
 fn live_boot_restores_wifi_cfg_static_ipv4(
     root: Root,
     test_directory: TestDirectory,
@@ -3446,6 +3518,30 @@ interfaces:
           prefix-length: 24
     wifi:
       ssid: {ssid}
+"#
+    )
+}
+
+fn sweat_home_configuration() -> String {
+    format!(
+        r#"---
+version: 1
+interfaces:
+  - type: wifi-cfg
+    name: {SWEAT_SSID}
+    state: up
+    ipv4:
+      enabled: true
+      dhcp: false
+      address:
+        - ip: 172.17.2.5
+          prefix-length: 24
+    ipv6:
+      enabled: true
+      autoconf: true
+    wifi:
+      ssid: {SWEAT_SSID}
+      password: {SWEAT_PSK}
 "#
     )
 }

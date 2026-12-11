@@ -460,6 +460,133 @@ fn wifi_link(name: &str, mac: &str, index: u32) -> Interface {
 }
 
 #[test]
+fn unbound_wifi_cfg_validates_without_a_declared_phy() {
+    let state: NetworkState = serde_json::from_value(json!({
+        "version": 1,
+        "interfaces": [{
+            "name": "SweatHome5G",
+            "type": "wifi-cfg",
+            "state": "up",
+            "ipv4": {
+                "enabled": true,
+                "dhcp": false,
+                "address": [{
+                    "ip": "172.17.2.5",
+                    "prefix-length": 24
+                }]
+            },
+            "wifi": {
+                "ssid": "SweatHome5G",
+                "password": "foobar123"
+            }
+        }]
+    }))
+    .expect("userspace Wi-Fi state");
+    state.validate().expect("unbound wifi-cfg validates");
+}
+
+#[test]
+fn binding_wifi_cfg_does_not_copy_l3_onto_the_phy() {
+    let mut state: NetworkState = serde_json::from_value(json!({
+        "version": 1,
+        "interfaces": [{
+            "name": "Home",
+            "type": "wifi-cfg",
+            "state": "up",
+            "ipv4": {
+                "enabled": true,
+                "dhcp": false,
+                "address": [{
+                    "ip": "192.0.2.99",
+                    "prefix-length": 24
+                }]
+            },
+            "wifi": {"ssid": "Home"}
+        }]
+    }))
+    .expect("userspace Wi-Fi state");
+    state.bind_wifi_profiles(Some(&snapshot_with_wifi("wlan0")));
+    state.validate().expect("bound state");
+    let phy = state.profile("wlan0").expect("bound PHY profile");
+    assert!(
+        phy.base().ipv4.is_none(),
+        "binding must not copy wifi-cfg L3 onto the PHY"
+    );
+    assert_eq!(
+        state
+            .interfaces
+            .wifi_cfg("Home")
+            .and_then(Interface::wifi)
+            .and_then(|wifi| wifi.base_iface.as_deref()),
+        Some("wlan0")
+    );
+}
+
+#[test]
+fn connected_projection_only_copies_the_associated_ssid_l3() {
+    let mut state: NetworkState = serde_json::from_value(json!({
+        "version": 1,
+        "interfaces": [
+            {
+                "name": "Home",
+                "type": "wifi-cfg",
+                "state": "up",
+                "ipv4": {
+                    "enabled": true,
+                    "dhcp": false,
+                    "address": [{
+                        "ip": "192.0.2.99",
+                        "prefix-length": 24
+                    }]
+                },
+                "wifi": {"ssid": "Home"}
+            },
+            {
+                "name": "Guest",
+                "type": "wifi-cfg",
+                "state": "up",
+                "ipv4": {
+                    "enabled": true,
+                    "dhcp": false,
+                    "address": [{
+                        "ip": "198.51.100.99",
+                        "prefix-length": 24
+                    }]
+                },
+                "wifi": {"ssid": "Guest"}
+            }
+        ]
+    }))
+    .expect("userspace Wi-Fi state");
+    let mut observed = snapshot_with_wifi("wlan0");
+    if let Some(Interface::WifiPhy(phy)) =
+        observed.interfaces.as_mut_slice().first_mut()
+    {
+        phy.wifi = Some(crate::WifiNetworkConfig {
+            ssid: "Home".to_owned(),
+            state: Some(crate::WifiState::Completed),
+            ..crate::WifiNetworkConfig::default()
+        });
+    }
+    state.bind_wifi_profiles(Some(&observed));
+    state.project_connected_wifi_profiles(&observed);
+    let phy = state.profile("wlan0").expect("bound PHY profile");
+    assert_eq!(
+        phy.addresses()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        vec!["192.0.2.99/24".to_owned()]
+    );
+    assert!(
+        !phy.addresses()
+            .iter()
+            .any(|address| address.to_string() == "198.51.100.99/24"),
+        "an unconnected SSID must not overwrite the PHY address"
+    );
+}
+
+#[test]
 fn unbound_wifi_cfg_skips_ignored_phy() {
     let mut state: NetworkState = serde_json::from_value(json!({
         "version": 1,

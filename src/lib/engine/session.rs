@@ -31,22 +31,6 @@ pub struct SessionSelection<I> {
     pub release_previous: bool,
 }
 
-impl<I> SessionSelection<I> {
-    /// Maps the previous identity while retaining all generation facts.
-    #[must_use]
-    pub fn map_previous<J>(
-        self,
-        map: impl FnOnce(I) -> J,
-    ) -> SessionSelection<J> {
-        SessionSelection {
-            previous: self.previous.map(map),
-            generation: self.generation,
-            changed: self.changed,
-            release_previous: self.release_previous,
-        }
-    }
-}
-
 /// Monotonic generation assignment for session results.
 #[derive(Debug)]
 pub struct SessionGenerationTracker<I> {

@@ -2,10 +2,6 @@
 
 //! Shared constructors for unit tests that exercise the public state model.
 
-#![allow(dead_code)]
-
-use std::net::IpAddr;
-
 use crate::{
     AutoConnect, BaseInterface, Dhcp4Config, EthernetInterface, Interface,
     InterfaceIdentifier, InterfaceKind, InterfaceState, IpPrefix, Ipv4, Ipv6,
@@ -271,9 +267,4 @@ pub(crate) fn state(
     state.set_configured_routes(routes).expect("routes");
     state.set_configured_rules(rules);
     state
-}
-
-/// Returns one address as an `IpAddr` for fixtures.
-pub(crate) fn ip(value: &str) -> IpAddr {
-    value.parse().expect("test IP address")
 }

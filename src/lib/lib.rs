@@ -43,17 +43,18 @@ pub use event::{
     EventResource, RootEventId,
 };
 pub use ifaces::{
-    AutoConnect, BaseInterface, BondConfig, BondInterface, BondPort,
-    BridgeConfig, BridgePort, BridgeStpOptions, DummyInterface,
-    EthernetInterface, Interface, InterfaceIdentifier, InterfaceState,
-    InterfaceType, Interfaces, IpAddrConfig, IpVlanConfig, IpVlanInterface,
-    Ipv4, Ipv6, LinkState, LinuxBridgeInterface, LoopbackInterface,
-    MacsecConfig, MacsecInterface, MergedInterface, MergedInterfaces,
-    MergedNetworkState, OvsBridgeInterface, REDACTED_WIREGUARD_SECRET,
-    UnknownInterface, VethConfig, VethInterface, VlanConfig, VlanInterface,
-    VrfConfig, VrfInterface, VrfPort, VxlanConfig, VxlanInterface,
-    WifiAuthType, WifiCfgInterface, WifiNetworkConfig, WifiPhyInterface,
-    WifiState, WireguardConfig, WireguardInterface, WireguardIpAddress,
+    ApplyDelta, AutoConnect, AuxiliaryApplyState, BaseInterface, BondConfig,
+    BondInterface, BondPort, BridgeConfig, BridgePort, BridgeStpOptions,
+    DummyInterface, EthernetInterface, Interface, InterfaceIdentifier,
+    InterfaceState, InterfaceType, Interfaces, IpAddrConfig, IpVlanConfig,
+    IpVlanInterface, Ipv4, Ipv6, LinkState, LinuxBridgeInterface,
+    LoopbackInterface, MacsecConfig, MacsecInterface, MergedInterface,
+    MergedInterfaces, MergedNetworkState, OvsBridgeInterface,
+    REDACTED_WIREGUARD_SECRET, UnknownInterface, VethConfig, VethInterface,
+    VlanConfig, VlanInterface, VrfConfig, VrfInterface, VrfPort, VxlanConfig,
+    VxlanInterface, WifiAuthType, WifiCfgInterface, WifiNetworkConfig,
+    WifiPhyInterface, WifiState, WireguardConfig, WireguardInterface,
+    WireguardIpAddress,
 };
 pub use ipv6::{
     Dhcp6Address, Dhcp6DelegatedPrefix, Dhcp6Mode, DhcpLease6,
@@ -67,7 +68,7 @@ pub use network_state::{
     NetworkDnsClient, NetworkDnsDoh, NetworkDnsFallback, NetworkDnsGroup,
     NetworkDnsResolver, NetworkRoute, NetworkRouteRule, NetworkRouteRuleAction,
     NetworkRouteRules, NetworkRouteState, NetworkRouteType, NetworkRoutes,
-    NetworkState, NetworkStateSection, WifiLinkView, merge_network_states,
+    NetworkState, NetworkStateSection, merge_network_states,
     network_state_section_to_yaml, network_state_to_yaml, wifi_signal_percent,
 };
 pub use observed::{

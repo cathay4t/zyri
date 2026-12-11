@@ -42,14 +42,6 @@ pub enum WifiSecurity {
     Wpa3Psk,
 }
 
-impl WifiSecurity {
-    /// Returns whether this mode requires a pre-shared passphrase.
-    #[must_use]
-    pub const fn requires_password(self) -> bool {
-        matches!(self, Self::Wpa2Psk | Self::Wpa3Psk)
-    }
-}
-
 /// One configured Wi-Fi network profile.
 ///
 /// The passphrase is secret material. Its `Debug` representation is always

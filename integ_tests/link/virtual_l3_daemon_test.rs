@@ -27,39 +27,36 @@ fn deleted_vlan_is_recreated_from_saved_dependencies(
     netns: NetworkNamespace,
     test_directory: TestDirectory,
 ) {
-    netns.run(
-        "deleted_vlan_is_recreated_from_saved_dependencies",
-        || {
-            create_veth();
-            let directory = test_directory.path();
-            let socket = directory.join("control.sock");
-            let state_directory = directory.join("state");
-            let (stop, thread) = start_daemon(&socket, &state_directory);
-            wait_for_socket(&socket);
-            let mut client = Client::connect(&socket).expect("connect");
+    netns.run("deleted_vlan_is_recreated_from_saved_dependencies", || {
+        create_veth();
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let (stop, thread) = start_daemon(&socket, &state_directory);
+        wait_for_socket(&socket);
+        let mut client = Client::connect(&socket).expect("connect");
 
-            let desired = vlan_configuration();
-            let job = start_apply(&mut client, desired);
-            let job = wait_for_job(&mut client, job);
-            assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
-            assert!(ip_show(VLAN_LINK), "VLAN was not created");
+        let desired = vlan_configuration();
+        let job = start_apply(&mut client, desired);
+        let job = wait_for_job(&mut client, job);
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        assert!(ip_show(VLAN_LINK), "VLAN was not created");
 
-            delete_link(VLAN_LINK);
-            wait_for_vlan();
+        delete_link(VLAN_LINK);
+        wait_for_vlan();
 
-            let cleanup = start_apply(&mut client, vlan_cleanup_configuration());
-            let cleanup = wait_for_job(&mut client, cleanup);
-            assert_eq!(
-                cleanup.state,
-                JobState::Succeeded,
-                "cleanup failed: {:?}",
-                cleanup.error
-            );
-            stop.store(true, Ordering::Release);
-            thread.join().expect("join daemon");
-            delete_link(PARENT_LINK);
-        },
-    );
+        let cleanup = start_apply(&mut client, vlan_cleanup_configuration());
+        let cleanup = wait_for_job(&mut client, cleanup);
+        assert_eq!(
+            cleanup.state,
+            JobState::Succeeded,
+            "cleanup failed: {:?}",
+            cleanup.error
+        );
+        stop.store(true, Ordering::Release);
+        thread.join().expect("join daemon");
+        delete_link(PARENT_LINK);
+    });
 }
 
 #[rstest]
