@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use zyri::{
+    Dhcp4Config, Interface, InterfaceIpv4, InterfaceKind, LinkSelector,
+    WifiConfig, WifiState,
+};
+
 use super::{
     Dhcp4GenerationTracker, Dhcp4SessionIdentity, dhcp4_network_key,
     dhcp4_profile_generation, dhcp4_session_identity,
 };
-use crate::{
-    Dhcp4Config, Interface, InterfaceKind, LinkSelector, WifiConfig, WifiState,
-    tests::support::{interface, live_interface},
-};
+use crate::test_support::{interface, live_interface};
 
 fn link(name: &str, _incarnation: u64) -> Interface {
     let mut link = live_interface(7, name, InterfaceKind::Wifi, true);
@@ -25,7 +27,7 @@ fn link(name: &str, _incarnation: u64) -> Interface {
     link
 }
 
-fn profile() -> crate::Interface {
+fn profile() -> Interface {
     interface(
         "wifi",
         LinkSelector::Name("wlan0".to_owned()),
@@ -111,11 +113,11 @@ fn wired_key_survives_incarnation_and_profile_generation_tracks_config() {
     assert_eq!(dhcp4_network_key(&observed).expect("same key"), first);
 
     let mut changed = profile();
-    changed.base_mut().ipv4 = Some(crate::InterfaceIpv4 {
+    changed.base_mut().ipv4 = Some(InterfaceIpv4 {
         enabled: Some(true),
         dhcp: Some(true),
         auto_route_metric: Some(42),
-        ..crate::InterfaceIpv4::default()
+        ..InterfaceIpv4::default()
     });
     assert_ne!(
         dhcp4_profile_generation(&profile()),

@@ -115,7 +115,7 @@ impl IpPrefix {
     }
 
     /// Returns the address family.
-    pub(crate) const fn family(self) -> IpFamily {
+    pub const fn family(self) -> IpFamily {
         IpFamily::of(self.address)
     }
 }

@@ -2,22 +2,19 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use zyri::{
+    Dhcp6Address, Dhcp6Mode, DhcpLease6, Interface, InterfaceKind, IpFamily,
+    IpPrefix, Ipv6Config, LinkId, LinkSelector, ManagedRoute,
+    ManagedRouteProtocol, NetworkExpectation, NetworkOperation, NetworkState,
+    RaDnsServer, RaMtu, RaPreference, RaPrefix, RaRouter, RaSearchDomain,
+    RouteEntry, RouterAdvertisementFacts, dhcp6_address_prefix,
+};
+
 use super::{
-    Ipv6KernelState, dhcp6_address_prefix, dhcp6_kernel_state,
-    plan_ipv6_kernel_state, ra_kernel_state, ra_session_identity, sha256,
-    slaac_address,
+    Ipv6KernelState, dhcp6_kernel_state, plan_ipv6_kernel_state,
+    ra_kernel_state, ra_session_identity, sha256, slaac_address,
 };
-use crate::{
-    Dhcp6Address, Dhcp6Mode, DhcpLease6, Interface, InterfaceKind, IpPrefix,
-    Ipv6Config, LinkId, LinkSelector, NetworkState, RaDnsServer, RaMtu,
-    RaPreference, RaPrefix, RaRouter, RaSearchDomain, RouteEntry,
-    RouterAdvertisementFacts,
-    engine::planner::{
-        ManagedRoute, ManagedRouteProtocol, NetworkExpectation,
-        NetworkOperation,
-    },
-    tests::support::{interface, live_interface, running_state},
-};
+use crate::test_support::{interface, live_interface, running_state};
 
 fn link_id() -> LinkId {
     LinkId::new(7)
@@ -27,7 +24,7 @@ fn observed_link() -> Interface {
     live_interface(7, "eth0", InterfaceKind::Ethernet, true)
 }
 
-fn profile() -> crate::Interface {
+fn profile() -> Interface {
     interface(
         "lan",
         LinkSelector::Name("eth0".to_owned()),
@@ -146,7 +143,7 @@ fn router_state_selects_the_best_default_router_and_applies_mtu() {
     assert!(plan.resources[0].operations.iter().any(|operation| {
         matches!(operation.operation, NetworkOperation::AddRoute(_))
     }));
-    assert!(plan.resources[0].expectations.iter().any(|expectation| {
+    assert!(plan.resources[0].expectations().iter().any(|expectation| {
         matches!(expectation, NetworkExpectation::LinkMtu { mtu: 1400, .. })
     }));
 }
@@ -205,7 +202,7 @@ fn dhcp6_state_uses_onlink_prefixes_and_removal_is_planned() {
     .expect("withdraw");
     assert!(
         withdraw.resources[0]
-            .expectations
+            .expectations()
             .iter()
             .any(|expectation| {
                 matches!(
@@ -224,7 +221,7 @@ fn gateway_change_removes_the_old_route_before_adding_the_new_one() {
     previous.routes.push(ManagedRoute {
         link: link_id(),
         link_name: "eth0".to_owned(),
-        family: crate::IpFamily::Ipv6,
+        family: IpFamily::Ipv6,
         destination: None,
         gateway: Some(IpAddr::V6("fe80::1".parse().expect("router"))),
         preferred_source: None,
@@ -285,7 +282,7 @@ fn lifetime_refresh_replaces_the_route_without_removing_it() {
     previous.routes.push(ManagedRoute {
         link: link_id(),
         link_name: "eth0".to_owned(),
-        family: crate::IpFamily::Ipv6,
+        family: IpFamily::Ipv6,
         destination: None,
         gateway: Some(IpAddr::V6("fe80::1".parse().expect("router"))),
         preferred_source: None,

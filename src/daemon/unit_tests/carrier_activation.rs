@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use zyri::{
+    Interface, InterfaceAutoConnect, InterfaceKind, InterfaceState, IpPrefix,
+    LinkSelector, NetworkState, WifiConfig, WifiDesired, WifiProfile,
+    WifiSecurity, WifiState,
+};
+
 use super::ActivationTracker;
-use crate::{
-    Interface, InterfaceAutoConnect, InterfaceKind, IpPrefix, LinkSelector,
-    NetworkState, WifiConfig, WifiDesired, WifiProfile, WifiSecurity,
-    WifiState,
-    tests::support::{interface, live_interface, running_state, state},
+use crate::test_support::{
+    configured_state, interface, live_interface, running_state,
 };
 
 fn link(_incarnation: u64, carrier: bool) -> Interface {
@@ -17,7 +20,7 @@ fn state_for(
     auto_connect: bool,
     wifi: Vec<WifiDesired>,
 ) -> NetworkState {
-    state(
+    configured_state(
         vec![interface(
             "lan",
             LinkSelector::Name("eth0".to_owned()),
@@ -167,7 +170,7 @@ fn down_profiles_are_never_carrier_activated() {
         .get_mut("lan")
         .expect("lan")
         .base_mut()
-        .state = crate::InterfaceState::Down;
+        .state = InterfaceState::Down;
     let tracker = ActivationTracker::new();
     assert!(
         tracker

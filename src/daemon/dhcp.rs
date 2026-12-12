@@ -2,11 +2,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use zyri::{
-    Dhcp4GenerationTracker, Dhcp4SessionIdentity, Dhcp4SessionSelection,
-    DhcpLease4, Error, Interface, LinkId,
-};
+use zyri::{DhcpLease4, Error, Interface, LinkId};
 use zyri_ipc::{Dhcp4SessionState, Dhcp4SessionStatus, Dhcp4Status, JobId};
+
+use crate::dhcp_session::{
+    Dhcp4GenerationTracker, Dhcp4SessionIdentity, Dhcp4SessionSelection,
+};
 
 /// Work requested from one detached DHCPv4 job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

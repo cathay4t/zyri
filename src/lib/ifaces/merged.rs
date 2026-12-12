@@ -8,7 +8,7 @@ use super::{Interface, Interfaces};
 use crate::{
     Error, LinkSelector, MergedDnsResolver, MergedRouteRules, MergedRoutes,
     NetworkState,
-    engine::planner::{Plan, plan_merged},
+    planner::{Plan, plan_merged},
 };
 
 /// One interface together with all apply-time views.
@@ -212,12 +212,12 @@ pub struct ApplyDelta {
 }
 
 impl ApplyDelta {
-    pub(crate) fn new(state: NetworkState) -> Self {
+    pub fn new(state: NetworkState) -> Self {
         Self { state }
     }
 
     /// Returns one changed interface by profile identifier.
-    pub(crate) fn profile(&self, profile: &str) -> Option<&Interface> {
+    pub fn profile(&self, profile: &str) -> Option<&Interface> {
         self.state.profile(profile)
     }
 }

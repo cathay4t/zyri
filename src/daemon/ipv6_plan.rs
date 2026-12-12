@@ -5,29 +5,25 @@ use std::{
     net::{IpAddr, Ipv6Addr},
 };
 
+use zyri::{
+    AddressId, Dhcp6Mode, DhcpLease6, Error, ErrorCode, ErrorContext,
+    Interface, InterfaceIpAddr, InterfaceType, IpFamily, IpPrefix, LinkId,
+    LinkSelector, ManagedAddress, ManagedRoute, ManagedRouteProtocol,
+    NetworkExpectation, NetworkOperation, NetworkState, Plan, PlannedOperation,
+    ResourceLeaseKey, ResourcePlan, Retryability, RouteEntry,
+    RouterAdvertisementFacts, WifiState, ipv6_route_table,
+};
+
 use crate::{
-    Dhcp6Mode, DhcpLease6, Error, ErrorCode, ErrorContext, Interface,
-    InterfaceType, IpFamily, IpPrefix, LinkId, LinkSelector, NetworkState,
-    Retryability, RouteEntry, RouterAdvertisementFacts, WifiState,
-    engine::{
-        leases::ResourceLeaseKey,
-        planner::{
-            ManagedAddress, ManagedRoute, ManagedRouteProtocol,
-            NetworkExpectation, NetworkOperation, Plan, PlannedOperation,
-            ResourcePlan,
-        },
-        session::{
-            SessionGenerationTracker, SessionIdentity, SessionSelection,
-        },
-    },
-    ipv6_route_table,
+    dhcp_session::dhcp4_network_key,
+    session::{SessionGenerationTracker, SessionIdentity, SessionSelection},
 };
 
 /// Stable identity shared by router-discovery and DHCPv6 sessions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ipv6SessionIdentity {
     pub profile: String,
-    pub link: crate::LinkId,
+    pub link: LinkId,
     pub network_key: String,
     pub profile_generation: u64,
 }
@@ -120,7 +116,7 @@ fn ipv6_session_identity(
 
 /// Derives a durable address-network key that excludes volatile BSSID data.
 pub(crate) fn ipv6_network_key(link: &Interface) -> Result<String, Error> {
-    crate::engine::dhcp::dhcp4_network_key(link)
+    dhcp4_network_key(link)
 }
 
 /// Returns a stable fingerprint for IPv6-relevant profile fields.
@@ -184,7 +180,7 @@ pub(crate) fn ipv6_profile_generation(profile: &Interface) -> u64 {
 /// One IPv6 address with absolute preferred and valid lifetimes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ipv6ManagedAddress {
-    pub id: crate::AddressId,
+    pub id: AddressId,
     pub(crate) preferred_until_unix_ms: u64,
     pub(crate) valid_until_unix_ms: u64,
 }
@@ -200,7 +196,7 @@ pub(crate) struct Ipv6MtuState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ipv6KernelState {
     pub profile: String,
-    pub link: crate::LinkId,
+    pub link: LinkId,
     pub addresses: Vec<Ipv6ManagedAddress>,
     pub(crate) routes: Vec<ManagedRoute>,
     pub(crate) mtu: Option<Ipv6MtuState>,
@@ -208,7 +204,7 @@ pub struct Ipv6KernelState {
 
 impl Ipv6KernelState {
     /// Creates an empty kernel footprint.
-    pub(crate) const fn empty(profile: String, link: crate::LinkId) -> Self {
+    pub(crate) const fn empty(profile: String, link: LinkId) -> Self {
         Self {
             profile,
             link,
@@ -259,7 +255,7 @@ pub fn ra_kernel_state(
             continue;
         }
         state.addresses.push(Ipv6ManagedAddress {
-            id: crate::AddressId {
+            id: AddressId {
                 link: link.link_id(),
                 address: IpAddr::V6(address),
                 prefix_len: 64,
@@ -339,7 +335,7 @@ pub fn dhcp6_kernel_state(
             continue;
         }
         state.addresses.push(Ipv6ManagedAddress {
-            id: crate::AddressId {
+            id: AddressId {
                 link: lease.link,
                 address: address.address.address,
                 prefix_len: address.address.prefix_len,
@@ -365,30 +361,6 @@ pub fn dhcp6_onlink_prefixes(
         })
         .map(|prefix| prefix.prefix)
         .collect()
-}
-
-/// Selects the interface identifier and prefix length for a DHCPv6 address.
-pub fn dhcp6_address_prefix(
-    address: Ipv6Addr,
-    onlink_prefixes: &[IpPrefix],
-) -> IpPrefix {
-    let IpAddr::V6(address_ip) = IpAddr::V6(address) else {
-        unreachable!()
-    };
-    let matching = onlink_prefixes
-        .iter()
-        .filter_map(|prefix| {
-            let IpAddr::V6(prefix_address) = prefix.address else {
-                return None;
-            };
-            prefix_contains(prefix_address, prefix.prefix_len, address_ip)
-                .then_some(prefix.prefix_len)
-        })
-        .max();
-    IpPrefix {
-        address: IpAddr::V6(address_ip),
-        prefix_len: matching.unwrap_or(128),
-    }
 }
 
 /// Plans one IPv6 dynamic kernel-state transition.
@@ -437,7 +409,7 @@ pub fn plan_ipv6_kernel_state(
                 NetworkOperation::AddAddress(old.id.clone()),
             ));
         }
-        group.expectations.push(NetworkExpectation::Address {
+        group.push_expectation(NetworkExpectation::Address {
             id: old.id.clone(),
             present: false,
         });
@@ -494,7 +466,7 @@ pub fn plan_ipv6_kernel_state(
                 inverse,
             ));
         }
-        group.expectations.push(NetworkExpectation::Address {
+        group.push_expectation(NetworkExpectation::Address {
             id: new.id.clone(),
             present: true,
         });
@@ -526,7 +498,7 @@ pub fn plan_ipv6_kernel_state(
                 NetworkOperation::AddRoute(old.clone()),
             ));
         }
-        group.expectations.push(NetworkExpectation::Route {
+        group.push_expectation(NetworkExpectation::Route {
             route: old.clone(),
             present: false,
         });
@@ -617,7 +589,7 @@ pub fn plan_ipv6_kernel_state(
                 NetworkOperation::RemoveRoute(new.clone()),
             ));
         }
-        group.expectations.push(NetworkExpectation::Route {
+        group.push_expectation(NetworkExpectation::Route {
             route: new.clone(),
             present: true,
         });
@@ -651,7 +623,7 @@ pub fn plan_ipv6_kernel_state(
             },
             NetworkOperation::SetMtu { link, mtu: old_mtu },
         ));
-        group.expectations.push(NetworkExpectation::LinkMtu {
+        group.push_expectation(NetworkExpectation::LinkMtu {
             link,
             mtu: new_mtu.mtu,
         });
@@ -670,7 +642,7 @@ pub fn plan_ipv6_kernel_state(
                 mtu: old_mtu.mtu,
             },
         ));
-        group.expectations.push(NetworkExpectation::LinkMtu {
+        group.push_expectation(NetworkExpectation::LinkMtu {
             link,
             mtu: original,
         });
@@ -678,7 +650,7 @@ pub fn plan_ipv6_kernel_state(
 
     Ok(Plan {
         resources: if group.operations.is_empty()
-            && group.expectations.is_empty()
+            && group.expectations().is_empty()
         {
             Vec::new()
         } else {
@@ -729,12 +701,12 @@ fn route_identity_eq(left: &ManagedRoute, right: &ManagedRoute) -> bool {
         && left.metric == right.metric
 }
 
-fn address_exists(observed: &NetworkState, id: &crate::AddressId) -> bool {
+fn address_exists(observed: &NetworkState, id: &AddressId) -> bool {
     interface_address(observed, id).is_some()
 }
 
 fn managed_route_from_observed(
-    link: crate::LinkId,
+    link: LinkId,
     link_name: &str,
     route: &RouteEntry,
 ) -> ManagedRoute {
@@ -767,14 +739,14 @@ fn managed_route_from_observed(
     }
 }
 
-fn address_present(observed: &NetworkState, id: &crate::AddressId) -> bool {
+fn address_present(observed: &NetworkState, id: &AddressId) -> bool {
     interface_address(observed, id).is_some()
 }
 
 fn interface_address<'a>(
     observed: &'a NetworkState,
-    id: &crate::AddressId,
-) -> Option<&'a crate::InterfaceIpAddr> {
+    id: &AddressId,
+) -> Option<&'a InterfaceIpAddr> {
     let interface = observed
         .interfaces
         .iter()
@@ -812,22 +784,6 @@ fn running_routes(observed: &NetworkState) -> &[RouteEntry] {
 fn parse_network_prefix(value: &str) -> Option<IpPrefix> {
     let (address, prefix_len) = value.split_once('/')?;
     IpPrefix::new(address.parse().ok()?, prefix_len.parse().ok()?).ok()
-}
-
-fn prefix_contains(
-    prefix: Ipv6Addr,
-    prefix_len: u8,
-    address: Ipv6Addr,
-) -> bool {
-    if prefix_len > 128 {
-        return false;
-    }
-    let mask = if prefix_len == 0 {
-        0
-    } else {
-        u128::MAX << (128 - u32::from(prefix_len))
-    };
-    u128::from(prefix) & mask == u128::from(address) & mask
 }
 
 fn remaining_seconds(until_unix_ms: u64, now_unix_ms: u64) -> u32 {
@@ -1020,5 +976,5 @@ fn sha256(input: &[u8]) -> [u8; 32] {
 }
 
 #[cfg(test)]
-#[path = "../unit_tests/engine/ipv6.rs"]
+#[path = "unit_tests/ipv6_plan.rs"]
 mod tests;

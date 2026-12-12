@@ -151,7 +151,7 @@ impl InterfaceAutoConnect {
     }
 
     /// Returns whether the policy requires an explicit apply to activate.
-    pub(crate) const fn is_manual(&self) -> bool {
+    pub const fn is_manual(&self) -> bool {
         matches!(self, Self::Bool(false))
     }
 }
@@ -449,7 +449,7 @@ impl BaseInterface {
     /// activation. Conditional Wi-Fi policies are not manual and are
     /// therefore included in the boot view; their condition is evaluated by
     /// link-event reconciliation.
-    pub(crate) fn auto_connect_on_boot(&self) -> bool {
+    pub fn auto_connect_on_boot(&self) -> bool {
         self.auto_connect
             .as_ref()
             .is_none_or(|policy| !policy.is_manual())

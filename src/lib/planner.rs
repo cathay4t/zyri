@@ -7,15 +7,35 @@ use crate::{
     Interface, InterfaceKind, InterfaceType, IpFamily, IpPrefix, LinkId,
     NetworkState, Retryability, RouteEntry, RouteRuleEntry, Routes,
     StaticRoute, StaticRule, VirtualLinkConfig, dhcp4_route_table,
-    engine::leases::ResourceLeaseKey,
 };
+
+/// Resource identity guarded by an in-memory operation lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ResourceLeaseKey {
+    /// One live link and every link-scoped resource below it.
+    Link(LinkId),
+    /// Virtual-link namespace operations that have no live link yet.
+    VirtualLinks,
+    /// Global policy-routing rules.
+    GlobalRules,
+}
+
+impl std::fmt::Display for ResourceLeaseKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Link(link) => write!(formatter, "link {link}"),
+            Self::VirtualLinks => formatter.write_str("virtual links"),
+            Self::GlobalRules => formatter.write_str("global rules"),
+        }
+    }
+}
 
 /// Borrowed planner view of one running interface.
 #[derive(Clone, Copy)]
 pub struct LiveLink<'a> {
     pub interface: &'a Interface,
     pub id: LinkId,
-    pub(crate) name: &'a str,
+    pub name: &'a str,
     pub(crate) admin_up: bool,
     pub carrier: bool,
     pub(crate) mtu: Option<u32>,
@@ -46,7 +66,7 @@ impl<'a> LiveLink<'a> {
     }
 }
 
-pub(crate) fn live_links(
+pub fn live_links(
     observed: &NetworkState,
 ) -> impl Iterator<Item = LiveLink<'_>> {
     observed.interfaces.iter().map(LiveLink::new)
@@ -201,7 +221,7 @@ impl ManagedRoute {
         self
     }
 
-    pub(crate) fn matches(&self, observed: &RouteEntry) -> bool {
+    pub fn matches(&self, observed: &RouteEntry) -> bool {
         let destination =
             observed.destination.as_deref().and_then(parse_prefix);
         let family = destination
@@ -353,7 +373,7 @@ impl NetworkOperation {
         }
     }
 
-    pub(crate) fn resource_id(&self) -> String {
+    pub fn resource_id(&self) -> String {
         match self {
             Self::SetAdminState { link, .. }
             | Self::SetMtu { link, .. }
@@ -398,11 +418,13 @@ pub struct PlannedOperation {
 }
 
 impl PlannedOperation {
-    pub(crate) fn new(
-        operation: NetworkOperation,
-        inverse: NetworkOperation,
-    ) -> Self {
+    pub fn new(operation: NetworkOperation, inverse: NetworkOperation) -> Self {
         Self { operation, inverse }
+    }
+
+    /// Returns the operation that reverses this one.
+    pub fn inverse(&self) -> &NetworkOperation {
+        &self.inverse
     }
 }
 
@@ -461,16 +483,28 @@ pub struct ResourcePlan {
 }
 
 impl ResourcePlan {
-    pub(crate) fn new(
-        lease: ResourceLeaseKey,
-        profile: Option<String>,
-    ) -> Self {
+    pub fn new(lease: ResourceLeaseKey, profile: Option<String>) -> Self {
         Self {
             lease,
             profile,
             operations: Vec::new(),
             expectations: Vec::new(),
         }
+    }
+
+    /// Returns the profile owning this resource set, if any.
+    pub fn profile(&self) -> Option<&str> {
+        self.profile.as_deref()
+    }
+
+    /// Adds one post-apply expectation.
+    pub fn push_expectation(&mut self, expectation: NetworkExpectation) {
+        self.expectations.push(expectation);
+    }
+
+    /// Returns the post-apply expectations for this resource set.
+    pub fn expectations(&self) -> &[NetworkExpectation] {
+        &self.expectations
     }
 }
 
@@ -1715,14 +1749,14 @@ fn invalid(message: impl Into<String>) -> Error {
 
 /// One post-apply expectation that did not match the observed state.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct VerificationFailure {
+pub struct VerificationFailure {
     pub(crate) lease: ResourceLeaseKey,
     pub(crate) profile: Option<String>,
     pub(crate) expectation: NetworkExpectation,
 }
 
 /// Returns every post-apply expectation that does not match `observed`.
-pub(crate) fn verify_plan_details(
+pub fn verify_plan_details(
     plan: &Plan,
     observed: &NetworkState,
 ) -> Vec<VerificationFailure> {
@@ -1745,7 +1779,7 @@ pub(crate) fn verify_plan_details(
 }
 
 /// Builds one typed error containing every failed verification expectation.
-pub(crate) fn verification_error(failures: &[VerificationFailure]) -> Error {
+pub fn verification_error(failures: &[VerificationFailure]) -> Error {
     let first = failures
         .first()
         .expect("verification failures are non-empty");
@@ -1842,7 +1876,7 @@ fn expectation_matches(
 }
 
 /// Returns whether one operation's target state is present in an observation.
-pub(crate) fn operation_is_satisfied(
+pub fn operation_is_satisfied(
     operation: &NetworkOperation,
     observed: &NetworkState,
 ) -> bool {
@@ -1912,7 +1946,7 @@ pub(crate) fn mac_equal(left: &str, right: &str) -> bool {
 }
 
 #[cfg(test)]
-#[path = "../unit_tests/engine/planner.rs"]
+#[path = "unit_tests/planner.rs"]
 mod tests;
 
 /// Plans one merged network state using its per-resource apply views.

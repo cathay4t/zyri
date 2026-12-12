@@ -5,16 +5,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{
-    Error, ErrorCause, ErrorCode, ErrorContext, NetworkState, Retryability,
-    engine::{
-        leases::ResourceLeaseManager,
-        planner::{
-            NetworkOperation, Plan, operation_is_satisfied, verification_error,
-            verify_plan_details,
-        },
-    },
+use zyri::{
+    Error, ErrorCause, ErrorCode, ErrorContext, NetworkOperation, NetworkState,
+    Plan, Retryability, operation_is_satisfied, verification_error,
+    verify_plan_details,
 };
+
+use crate::leases::ResourceLeaseManager;
 
 const ROLLBACK_TIMEOUT: Duration = Duration::from_secs(5);
 const VERIFICATION_INTERVAL: Duration = Duration::from_secs(1);
@@ -52,7 +49,7 @@ pub trait TransactionHooks {
     }
 }
 
-/// Hooks for direct engine use and tests.
+/// Hooks for direct transaction execution and tests.
 #[derive(Debug, Clone)]
 pub struct SimpleHooks {
     deadline: Instant,
@@ -159,7 +156,7 @@ where
                     adapter,
                     hooks,
                     &mut applied,
-                    profile_error(resource.profile.as_deref(), error),
+                    profile_error(resource.profile(), error),
                 );
             }
         };
@@ -187,15 +184,15 @@ where
                             &observed,
                         ) =>
                     {
-                        applied.push(planned.inverse.clone());
+                        applied.push(planned.inverse().clone());
                         operation_error(
-                            resource.profile.as_deref(),
+                            resource.profile(),
                             &planned.operation,
                             error,
                         )
                     }
                     Ok(_) => operation_error(
-                        resource.profile.as_deref(),
+                        resource.profile(),
                         &planned.operation,
                         error,
                     ),
@@ -208,10 +205,7 @@ where
                         ErrorContext::default()
                             .with_operation("rollback")
                             .with_profile(
-                                resource
-                                    .profile
-                                    .as_deref()
-                                    .unwrap_or("namespace"),
+                                resource.profile().unwrap_or("namespace"),
                             )
                             .with_resource_id(planned.operation.resource_id()),
                     )
@@ -228,7 +222,7 @@ where
                 );
             }
             operation_count += 1;
-            applied.push(planned.inverse.clone());
+            applied.push(planned.inverse().clone());
         }
     }
 
@@ -315,9 +309,9 @@ where
                             .execute(&planned.operation, hooks.deadline())?;
                         if !applied
                             .iter()
-                            .any(|inverse| inverse == &planned.inverse)
+                            .any(|inverse| inverse == planned.inverse())
                         {
-                            applied.push(planned.inverse.clone());
+                            applied.push(planned.inverse().clone());
                         }
                     }
                 }
@@ -433,5 +427,5 @@ fn profile_error(profile: Option<&str>, error: Error) -> Error {
 }
 
 #[cfg(test)]
-#[path = "../unit_tests/engine/transaction.rs"]
+#[path = "unit_tests/transaction.rs"]
 mod tests;

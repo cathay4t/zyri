@@ -113,8 +113,7 @@ impl Interfaces {
     }
 
     /// Removes one interface by stable profile identifier.
-    #[cfg(test)]
-    pub(crate) fn remove(&mut self, profile: &str) -> Option<Interface> {
+    pub fn remove(&mut self, profile: &str) -> Option<Interface> {
         let index = self.0.iter().position(|interface| {
             !interface.is_userspace() && interface.profile_id() == profile
         })?;

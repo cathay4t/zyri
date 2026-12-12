@@ -154,8 +154,7 @@ impl NetworkState {
     }
 
     /// Replaces the configured route list.
-    #[cfg(test)]
-    pub(crate) fn set_configured_routes(
+    pub fn set_configured_routes(
         &mut self,
         routes: Vec<StaticRoute>,
     ) -> Result<(), Error> {
@@ -190,8 +189,7 @@ impl NetworkState {
     }
 
     /// Replaces the configured route-rule list.
-    #[cfg(test)]
-    pub(crate) fn set_configured_rules(&mut self, rules: Vec<StaticRule>) {
+    pub fn set_configured_rules(&mut self, rules: Vec<StaticRule>) {
         let rules = rules
             .into_iter()
             .map(|rule| RouteRuleEntry {

@@ -2,14 +2,15 @@
 
 use std::collections::BTreeMap;
 
-use zyri::{
-    Dhcp6GenerationTracker, DhcpLease6, Error, Interface, Ipv6KernelState,
-    Ipv6SessionIdentity, Ipv6SessionSelection, RaGenerationTracker,
-    RouterAdvertisementFacts,
-};
+use zyri::{DhcpLease6, Error, Interface, RouterAdvertisementFacts};
 use zyri_ipc::{
     Dhcp6SessionState, Dhcp6SessionStatus, Ipv6Status, JobId, RaSessionState,
     RaSessionStatus,
+};
+
+use crate::ipv6_plan::{
+    Dhcp6GenerationTracker, Ipv6KernelState, Ipv6SessionIdentity,
+    Ipv6SessionSelection, RaGenerationTracker,
 };
 
 /// Work requested from one detached IPv6 job.

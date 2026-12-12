@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use zyri::{InterfaceKind, NetworkState};
+
 use crate::{
-    InterfaceKind, NetworkState,
-    engine::{boot_desired_state, select_boot_non_nic_state},
-    tests::support::{live_interface, running_state},
+    boot::{boot_desired_state, select_boot_non_nic_state},
+    test_support::{live_interface, running_state},
 };
 
 const PRIVATE_KEY: &str = "6LTHiAM4vgKEgi5vm30f/EBIEWFDmySkTc9EWCcIqEs=";

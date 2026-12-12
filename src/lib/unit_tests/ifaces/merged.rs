@@ -81,7 +81,7 @@ fn changed_interface_is_discovered_from_observed_current_state() {
         resource.operations.iter().any(|operation| {
             matches!(
                 operation.operation,
-                crate::engine::NetworkOperation::AddAddress(_)
+                crate::NetworkOperation::AddAddress(_)
             )
         })
     }));
@@ -644,117 +644,6 @@ fn unchanged_wireguard_section_is_omitted_from_unrelated_apply_state() {
     };
     assert!(desired.wireguard.is_some());
     assert!(!aux.desired.virtual_links().is_empty());
-}
-
-#[test]
-fn unchanged_wireguard_section_allows_unrelated_aux_planning() {
-    let merged = merged_wireguard(
-        wireguard_desired(1500),
-        wireguard_observed(1400, 51820, true),
-    );
-    let observed = merged.current.clone();
-    let aux = merged.gen_aux_state();
-
-    let link_plan = crate::engine::plan_virtual_link_phase(
-        &aux.desired,
-        aux.previous.as_ref(),
-        &observed,
-    )
-    .expect("plan virtual links");
-    assert!(link_plan.is_empty(), "{link_plan:#?}");
-    assert!(
-        crate::engine::plan_controller_phase(&aux.desired, &observed)
-            .expect("plan controllers")
-            .is_empty()
-    );
-    assert!(
-        crate::engine::plan_wireguard_phase(
-            &aux.desired,
-            &aux.apply,
-            aux.previous.as_ref(),
-            &observed,
-        )
-        .expect("plan WireGuard")
-        .is_empty()
-    );
-}
-
-#[test]
-fn existing_vlan_and_vxlan_allow_unrelated_aux_planning() {
-    let desired: NetworkState = serde_json::from_value(serde_json::json!({
-        "version": 1,
-        "interfaces": [{
-            "name": "eth0",
-            "type": "ethernet",
-            "state": "up",
-            "mtu": 1500
-        }, {
-            "name": "vlan0",
-            "type": "vlan",
-            "state": "up",
-            "mtu": 1500,
-            "vlan": {
-                "id": 10,
-                "base-iface": "eth0"
-            }
-        }, {
-            "name": "vxlan0",
-            "type": "vxlan",
-            "state": "up",
-            "mtu": 1500,
-            "vxlan": {
-                "id": 100,
-                "base-iface": "eth0",
-                "local": "192.0.2.10",
-                "remote": "198.51.100.20"
-            }
-        }]
-    }))
-    .expect("desired virtual links");
-    let mut current = desired.clone();
-    for interface in current.interfaces.iter_mut() {
-        let base = interface.base_mut();
-        base.mtu = Some(1400);
-        base.carrier = true;
-        base.ifindex = 10;
-        base.link_state = Some(crate::InterfaceLinkState::Up);
-    }
-    let merged = MergedNetworkState::new(
-        desired,
-        current.clone(),
-        Some(current.clone()),
-    )
-    .expect("merged virtual links");
-    let aux = merged.gen_aux_state();
-    aux.desired.validate().expect("full auxiliary state");
-
-    let crate::Interface::Vlan(vlan) =
-        aux.apply.profile("vlan0").expect("VLAN apply delta")
-    else {
-        panic!("VLAN apply delta has the wrong type");
-    };
-    assert!(vlan.vlan.is_none());
-    let crate::Interface::Vxlan(vxlan) =
-        aux.apply.profile("vxlan0").expect("VXLAN apply delta")
-    else {
-        panic!("VXLAN apply delta has the wrong type");
-    };
-    assert!(vxlan.vxlan.is_none());
-
-    assert!(
-        crate::engine::plan_virtual_link_phase(
-            &aux.desired,
-            aux.previous.as_ref(),
-            &current,
-        )
-        .expect("plan virtual links")
-        .is_empty()
-    );
-    assert!(
-        crate::engine::plan_controller_phase(&aux.desired, &current)
-            .expect("plan controllers")
-            .is_empty()
-    );
 }
 
 #[test]

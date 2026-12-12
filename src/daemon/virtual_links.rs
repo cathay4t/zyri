@@ -2,16 +2,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use crate::{
-    ApplyDelta, Error, ErrorCode, Interface, InterfaceKind, NetworkState,
-    Retryability, VirtualLinkConfig, VirtualLinkDesired,
-    engine::{
-        ResourceLeaseKey,
-        planner::{
-            LiveLink, ManagedVirtualLink, NetworkExpectation, NetworkOperation,
-            Plan, PlannedOperation, ResourcePlan, live_links, resolve_profile,
-        },
-    },
+use zyri::{
+    ApplyDelta, Error, ErrorCode, Interface, InterfaceKind, LinkSelector,
+    LiveLink, ManagedVirtualLink, NetworkExpectation, NetworkOperation,
+    NetworkState, Plan, PlannedOperation, ResourceLeaseKey, ResourcePlan,
+    Retryability, VirtualLinkConfig, VirtualLinkDesired, live_links,
+    resolve_profile,
 };
 
 /// Plans creation and deletion of virtual links before layer-3 work.
@@ -366,7 +362,7 @@ fn parent_name(
 
 fn profile_name(profile: &Interface) -> Result<Option<String>, Error> {
     Ok(match profile.selector()? {
-        crate::LinkSelector::Name(name) => Some(name),
+        LinkSelector::Name(name) => Some(name),
         _ => None,
     })
 }
@@ -384,14 +380,16 @@ fn plan_from_parts(
     if operations.is_empty() && expectations.is_empty() {
         return Plan::default();
     }
-    let lease = ResourceLeaseKey::VirtualLinks;
+    let mut resource = ResourcePlan::new(
+        ResourceLeaseKey::VirtualLinks,
+        Some(profile.to_owned()),
+    );
+    resource.operations = operations;
+    for expectation in expectations {
+        resource.push_expectation(expectation);
+    }
     Plan {
-        resources: vec![ResourcePlan {
-            lease,
-            profile: Some(profile.to_owned()),
-            operations,
-            expectations,
-        }],
+        resources: vec![resource],
     }
 }
 
@@ -457,5 +455,5 @@ pub fn plan_wireguard_phase(
 }
 
 #[cfg(test)]
-#[path = "../unit_tests/engine/virtual_links.rs"]
+#[path = "unit_tests/virtual_links.rs"]
 mod tests;

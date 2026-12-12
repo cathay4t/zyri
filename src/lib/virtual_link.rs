@@ -340,7 +340,7 @@ impl WireguardPeer {
 
 impl VirtualLinkConfig {
     /// Returns the required profile kind.
-    pub(crate) const fn kind(&self) -> InterfaceKind {
+    pub const fn kind(&self) -> InterfaceKind {
         match self {
             Self::Dummy => InterfaceKind::Dummy,
             Self::Veth { .. } => InterfaceKind::Veth,
@@ -357,7 +357,7 @@ impl VirtualLinkConfig {
     }
 
     /// Returns the profile that must exist before this link can be created.
-    pub(crate) fn parent(&self) -> Option<&str> {
+    pub fn parent(&self) -> Option<&str> {
         match self {
             Self::Vlan { parent, .. }
             | Self::IpVlan { parent, .. }
@@ -415,7 +415,7 @@ impl VirtualLinkConfig {
     }
 
     /// Returns whether the configuration must be recreated to change.
-    pub(crate) fn requires_recreate(&self, other: &Self) -> bool {
+    pub fn requires_recreate(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Dummy, Self::Dummy) => false,
             (Self::Veth { peer: left }, Self::Veth { peer: right }) => {
@@ -463,13 +463,13 @@ impl VirtualLinkConfig {
     }
 
     /// Returns whether this is a WireGuard configuration.
-    pub(crate) const fn is_wireguard(&self) -> bool {
+    pub const fn is_wireguard(&self) -> bool {
         matches!(self, Self::WireGuard { .. })
     }
 
     /// Returns whether this is a MACsec configuration handled by a wired
     /// authentication worker rather than a plain rtnetlink link.
-    pub(crate) const fn is_macsec(&self) -> bool {
+    pub const fn is_macsec(&self) -> bool {
         matches!(self, Self::Macsec { .. })
     }
 }
@@ -486,7 +486,7 @@ pub struct VirtualLinkDesired {
 
 impl VirtualLinkDesired {
     /// Returns the owning profile kind.
-    pub(crate) const fn kind(&self) -> InterfaceKind {
+    pub const fn kind(&self) -> InterfaceKind {
         self.config.kind()
     }
 

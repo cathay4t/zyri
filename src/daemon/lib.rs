@@ -4,19 +4,27 @@
 
 mod access;
 mod activation;
+mod boot;
 mod capabilities;
+mod carrier_activation;
 mod configuration;
 mod dhcp;
+mod dhcp_session;
 mod event;
 mod features;
 mod ipv6;
+mod ipv6_plan;
 mod jobs;
+mod leases;
 pub(crate) mod logging;
 mod notify;
 mod observation;
 mod persistence;
 mod resume;
 mod server;
+mod session;
+mod transaction;
+mod virtual_links;
 mod wifi;
 
 pub use capabilities::{

@@ -446,10 +446,11 @@ async fn absent_and_udev_pending_profiles_are_visible_without_jobs() {
 async fn shutdown_releases_persistence_for_an_active_saved_lease() {
     use std::net::{IpAddr, Ipv4Addr};
 
-    use zyri::Dhcp4SessionIdentity;
     use zyri_ipc::Dhcp4SessionState;
 
-    use crate::dhcp::ManagedDhcp4Session;
+    use crate::{
+        dhcp::ManagedDhcp4Session, dhcp_session::Dhcp4SessionIdentity,
+    };
 
     let (persistence, path) = persistence();
     let observation =
@@ -630,9 +631,7 @@ fn missing_dhcp_lease_resources_request_replan() {
 fn saved_lease_restore_matches_durable_identity_and_ignores_expiry() {
     use std::net::{IpAddr, Ipv4Addr};
 
-    use zyri::Dhcp4SessionIdentity;
-
-    use crate::dhcp::Dhcp4Runtime;
+    use crate::{dhcp::Dhcp4Runtime, dhcp_session::Dhcp4SessionIdentity};
 
     let old_link = LinkId::new(7);
     let live_link = LinkId::new(7);

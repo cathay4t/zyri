@@ -5,9 +5,8 @@ use std::net::{IpAddr, Ipv4Addr};
 use crate::{
     BaseInterface, DnsResolver, DnsResolverClient, EthernetInterface,
     Interface, InterfaceKind, InterfaceState, IpFamily, IpPrefix, LinkSelector,
-    MergedNetworkState, NetworkState, RouteEntry, RouteRuleEntry, RouteRules,
-    Routes, StaticRoute,
-    engine::NetworkOperation,
+    MergedNetworkState, NetworkOperation, NetworkState, RouteEntry,
+    RouteRuleEntry, RouteRules, Routes, StaticRoute,
     tests::support::{interface, live_interface, running_state},
 };
 

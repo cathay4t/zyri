@@ -1,18 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::{
-    Error, ErrorCode, Interface, InterfaceType, LinkSelector, Retryability,
-    WifiState,
-    engine::session::{
-        SessionGenerationTracker, SessionIdentity, SessionSelection,
-    },
+use zyri::{
+    Error, ErrorCode, Interface, InterfaceType, LinkId, LinkSelector,
+    Retryability, WifiState,
+};
+
+use crate::session::{
+    SessionGenerationTracker, SessionIdentity, SessionSelection,
 };
 
 /// Stable identity for one DHCPv4 session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dhcp4SessionIdentity {
     pub profile: String,
-    pub link: crate::LinkId,
+    pub link: LinkId,
     pub network_key: String,
     pub profile_generation: u64,
 }
@@ -72,7 +73,7 @@ pub fn dhcp4_network_key(link: &Interface) -> Result<String, Error> {
                 wifi.state == Some(WifiState::Completed)
                     && !wifi.ssid.is_empty()
             })
-            .map(|wifi| crate::wifi_network_key(&wifi.ssid))
+            .map(|wifi| zyri::wifi_network_key(&wifi.ssid))
             .ok_or_else(|| {
                 Error::new(
                     ErrorCode::DependencyUnavailable,
@@ -180,5 +181,5 @@ fn invalid(message: impl Into<String>) -> Error {
 }
 
 #[cfg(test)]
-#[path = "../unit_tests/engine/dhcp.rs"]
+#[path = "unit_tests/dhcp_session.rs"]
 mod tests;

@@ -17,8 +17,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{
-    Error, InterfaceAutoConnect, NetworkState, engine::planner::resolve_profile,
+use zyri::{
+    Error, InterfaceAutoConnect, NetworkState, RouteRules, resolve_profile,
 };
 
 /// One boot-time non-NIC selection.
@@ -196,7 +196,7 @@ pub fn select_boot_non_nic_state(
             .cloned()
             .collect::<Vec<_>>();
         if !selected_rules.is_empty() {
-            state.route_rules = Some(crate::RouteRules {
+            state.route_rules = Some(RouteRules {
                 running: None,
                 config: Some(selected_rules),
             });
@@ -334,5 +334,5 @@ fn profile_aliases(state: &NetworkState) -> BTreeMap<String, String> {
 }
 
 #[cfg(test)]
-#[path = "../unit_tests/engine/boot.rs"]
+#[path = "unit_tests/boot.rs"]
 mod tests;

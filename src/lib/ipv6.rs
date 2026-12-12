@@ -68,7 +68,7 @@ pub struct Ipv6Config {
     pub request_prefix_delegation: bool,
     /// Metric used for router-advertised default and information routes.
     #[serde(default = "default_ipv6_route_metric")]
-    pub(crate) route_metric: u32,
+    pub route_metric: u32,
 }
 
 impl Default for Ipv6Config {
@@ -136,7 +136,7 @@ impl RaPreference {
 
     /// Returns a deterministic metric offset where a stronger preference
     /// sorts first.
-    pub(crate) const fn metric_offset(self) -> u32 {
+    pub const fn metric_offset(self) -> u32 {
         match self {
             Self::High => 0,
             Self::Medium => 100,
@@ -215,11 +215,11 @@ pub struct RaMtu {
 #[serde(deny_unknown_fields)]
 pub struct RouterAdvertisementFacts {
     pub profile: String,
-    pub(crate) link: LinkId,
-    pub(crate) network_key: String,
-    pub(crate) profile_generation: u64,
+    pub link: LinkId,
+    pub network_key: String,
+    pub profile_generation: u64,
     /// Wall-clock time at which the latest advertisement was received.
-    pub(crate) observed_at_unix_ms: u64,
+    pub observed_at_unix_ms: u64,
     #[serde(default)]
     pub routers: Vec<RaRouter>,
     #[serde(default)]
@@ -463,10 +463,7 @@ impl RouterAdvertisementFacts {
     /// Returns the best default router at one timestamp.
     ///
     /// Preference dominates, then remaining lifetime, then address order.
-    pub(crate) fn selected_router(
-        &self,
-        now_unix_ms: u64,
-    ) -> Option<&RaRouter> {
+    pub fn selected_router(&self, now_unix_ms: u64) -> Option<&RaRouter> {
         self.routers
             .iter()
             .filter(|router| router.expires_at_unix_ms > now_unix_ms)
@@ -705,7 +702,7 @@ impl DhcpLease6 {
 }
 
 /// Returns the route table used by IPv6 autoconfiguration routes.
-pub(crate) const fn ipv6_route_table() -> u32 {
+pub const fn ipv6_route_table() -> u32 {
     MAIN_ROUTE_TABLE
 }
 
@@ -792,6 +789,43 @@ fn validate_domain(domain: &str) -> Result<(), Error> {
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::new(ErrorCode::InvalidRequest, message, Retryability::Never)
+}
+
+/// Selects the interface identifier and prefix length for a DHCPv6 address.
+pub fn dhcp6_address_prefix(
+    address: Ipv6Addr,
+    onlink_prefixes: &[IpPrefix],
+) -> IpPrefix {
+    let matching = onlink_prefixes
+        .iter()
+        .filter_map(|prefix| {
+            let IpAddr::V6(prefix_address) = prefix.address else {
+                return None;
+            };
+            prefix_contains(prefix_address, prefix.prefix_len, address)
+                .then_some(prefix.prefix_len)
+        })
+        .max();
+    IpPrefix {
+        address: IpAddr::V6(address),
+        prefix_len: matching.unwrap_or(128),
+    }
+}
+
+fn prefix_contains(
+    prefix: Ipv6Addr,
+    prefix_len: u8,
+    address: Ipv6Addr,
+) -> bool {
+    if prefix_len > 128 {
+        return false;
+    }
+    let mask = if prefix_len == 0 {
+        0
+    } else {
+        u128::MAX << (128 - u32::from(prefix_len))
+    };
+    u128::from(prefix) & mask == u128::from(address) & mask
 }
 
 #[cfg(test)]

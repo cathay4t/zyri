@@ -2,10 +2,11 @@
 
 use std::collections::BTreeSet;
 
-use zyri::{Dhcp4SessionIdentity, LinkId};
+use zyri::LinkId;
 use zyri_ipc::{Dhcp4SessionState, JobId};
 
 use super::{Dhcp4Runtime, retry_delay_ms};
+use crate::dhcp_session::Dhcp4SessionIdentity;
 
 fn identity(network_key: &str) -> Dhcp4SessionIdentity {
     Dhcp4SessionIdentity {

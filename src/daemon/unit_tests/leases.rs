@@ -2,8 +2,9 @@
 
 use std::sync::{Arc, Barrier};
 
-use super::{ResourceLeaseKey, ResourceLeaseManager};
-use crate::{ErrorCode, LinkId};
+use zyri::{ErrorCode, LinkId, ResourceLeaseKey};
+
+use super::ResourceLeaseManager;
 
 fn link(index: u32) -> ResourceLeaseKey {
     ResourceLeaseKey::Link(LinkId::new(index))

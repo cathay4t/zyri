@@ -528,7 +528,7 @@ impl Interface {
     }
 
     /// Replaces all secret material with the public redaction marker.
-    pub(crate) fn hide_secrets(&mut self) {
+    pub fn hide_secrets(&mut self) {
         match self {
             Self::WifiPhy(iface) => redact_wifi(&mut iface.wifi),
             Self::WifiCfg(iface) => redact_wifi(&mut iface.wifi),

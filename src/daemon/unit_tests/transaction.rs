@@ -9,24 +9,27 @@ use std::{
     time::{Duration, Instant},
 };
 
+use zyri::{
+    Error, ErrorCode, Interface, InterfaceKind, IpFamily, IpPrefix,
+    LinkSelector, NetworkOperation, NetworkState, Retryability, RouteEntry,
+    StaticRoute, plan_apply, verify_plan_details,
+};
+
 use super::{
     SimpleHooks, TransactionAdapter, TransactionHooks, execute_plan,
     execute_plan_without_verify,
 };
 use crate::{
-    Error, ErrorCode, Interface, InterfaceKind, IpFamily, IpPrefix,
-    LinkSelector, NetworkState, Retryability, RouteEntry, StaticRoute,
-    engine::{
-        leases::ResourceLeaseManager,
-        planner::{NetworkOperation, plan_apply, verify_plan_details},
+    leases::ResourceLeaseManager,
+    test_support::{
+        configured_state, interface, live_interface, running_state,
     },
-    tests::support::{interface, live_interface, running_state, state},
 };
 
 fn link(index: u32, name: &str) -> Interface {
     let mut interface =
         live_interface(index, name, InterfaceKind::Ethernet, true);
-    interface.base_mut().state = crate::InterfaceState::Down;
+    interface.base_mut().state = zyri::InterfaceState::Down;
     interface.base_mut().mac_address =
         Some(format!("02:00:00:00:00:{index:02x}"));
     interface.base_mut().permanent_mac_address =
@@ -72,7 +75,7 @@ fn desired(indices: &[u32]) -> NetworkState {
             metric: None,
         })
         .collect();
-    state(profiles, routes, Vec::new(), Vec::new())
+    configured_state(profiles, routes, Vec::new(), Vec::new())
 }
 
 struct FakeAdapter {
@@ -192,9 +195,9 @@ fn apply_operation(snapshot: &mut NetworkState, operation: &NetworkOperation) {
                 .find(|interface| interface.link_id() == *link)
             {
                 interface.base_mut().state = if *up {
-                    crate::InterfaceState::Up
+                    zyri::InterfaceState::Up
                 } else {
-                    crate::InterfaceState::Down
+                    zyri::InterfaceState::Down
                 };
             }
         }
@@ -212,17 +215,17 @@ fn apply_operation(snapshot: &mut NetworkState, operation: &NetworkOperation) {
             let addresses = match family {
                 IpFamily::Ipv4 => base
                     .ipv4
-                    .get_or_insert_with(|| crate::InterfaceIpv4 {
+                    .get_or_insert_with(|| zyri::InterfaceIpv4 {
                         enabled: Some(true),
-                        ..crate::InterfaceIpv4::default()
+                        ..zyri::InterfaceIpv4::default()
                     })
                     .addresses
                     .get_or_insert_with(Vec::new),
                 IpFamily::Ipv6 => base
                     .ipv6
-                    .get_or_insert_with(|| crate::InterfaceIpv6 {
+                    .get_or_insert_with(|| zyri::InterfaceIpv6 {
                         enabled: Some(true),
-                        ..crate::InterfaceIpv6::default()
+                        ..zyri::InterfaceIpv6::default()
                     })
                     .addresses
                     .get_or_insert_with(Vec::new),
@@ -231,7 +234,7 @@ fn apply_operation(snapshot: &mut NetworkState, operation: &NetworkOperation) {
                 address.ip == id.address
                     && address.prefix_length == id.prefix_len
             }) {
-                addresses.push(crate::InterfaceIpAddr {
+                addresses.push(zyri::InterfaceIpAddr {
                     ip: id.address,
                     prefix_length: id.prefix_len,
                     valid_life_time: None,

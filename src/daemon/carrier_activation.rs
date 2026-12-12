@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::{LinkId, NetworkState, engine::planner::resolve_profile};
+use zyri::{LinkId, NetworkState, resolve_profile};
 
 /// One auto-connect profile resolved to the link that should activate it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,5 +77,5 @@ impl ActivationTracker {
 }
 
 #[cfg(test)]
-#[path = "../unit_tests/engine/activation.rs"]
+#[path = "unit_tests/carrier_activation.rs"]
 mod tests;

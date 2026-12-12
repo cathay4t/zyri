@@ -5,28 +5,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
-use crate::{Error, ErrorCode, LinkId, Retryability};
-
-/// Resource identity guarded by an in-memory operation lease.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ResourceLeaseKey {
-    /// One live link and every link-scoped resource below it.
-    Link(LinkId),
-    /// Virtual-link namespace operations that have no live link yet.
-    VirtualLinks,
-    /// Global policy-routing rules.
-    GlobalRules,
-}
-
-impl std::fmt::Display for ResourceLeaseKey {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Link(link) => write!(formatter, "link {link}"),
-            Self::VirtualLinks => formatter.write_str("virtual links"),
-            Self::GlobalRules => formatter.write_str("global rules"),
-        }
-    }
-}
+use zyri::{Error, ErrorCode, ResourceLeaseKey, Retryability};
 
 #[derive(Debug)]
 struct LeaseState {
@@ -121,5 +100,5 @@ impl Drop for ResourceLease {
 }
 
 #[cfg(test)]
-#[path = "../unit_tests/engine/leases.rs"]
+#[path = "unit_tests/leases.rs"]
 mod tests;

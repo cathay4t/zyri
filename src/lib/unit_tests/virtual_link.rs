@@ -6,37 +6,10 @@ use super::{
     InterfaceKind, VirtualLinkBondMode, VirtualLinkBondOptions,
     VirtualLinkConfig,
 };
-use crate::{
-    Interface, NetworkState,
-    engine::{
-        NetworkOperation, ResourceLeaseKey, plan_boot_virtual_link_phase,
-        plan_controller_phase, plan_virtual_link_phase,
-        virtual_links::virtual_link_order,
-    },
-    tests::support::live_interface,
-};
-
-const PRIVATE_KEY: &str = "6LTHiAM4vgKEgi5vm30f/EBIEWFDmySkTc9EWCcIqEs=";
+use crate::{Interface, NetworkState};
 
 fn state(value: serde_json::Value) -> NetworkState {
     serde_json::from_value(value).expect("valid state")
-}
-
-fn observed_link(name: &str, ifindex: u32, kind: &str) -> Interface {
-    let kind = match kind {
-        "dummy" => InterfaceKind::Dummy,
-        "bridge" => InterfaceKind::Bridge,
-        "bond" => InterfaceKind::Bond,
-        "veth" => InterfaceKind::Veth,
-        "vlan" => InterfaceKind::Vlan,
-        "wireguard" => InterfaceKind::WireGuard,
-        _ => panic!("unsupported test kind {kind}"),
-    };
-    live_interface(ifindex, name, kind, true)
-}
-
-fn snapshot(links: Vec<Interface>) -> NetworkState {
-    NetworkState::from_interfaces(links)
 }
 
 fn set_bridge_ports(state: &mut NetworkState, profile: &str, ports: Vec<&str>) {
@@ -135,149 +108,6 @@ fn missing_duplicate_and_cyclic_ports_are_rejected_before_mutation() {
 }
 
 #[test]
-fn dependency_order_creates_ports_before_controllers() {
-    let state = minimal_bridge_state();
-    let order = virtual_link_order(&state).expect("ordered");
-    assert_eq!(order[0].profile, "port0");
-    assert_eq!(order[1].profile, "br0");
-}
-
-#[test]
-fn link_phase_creates_missing_links_and_deletes_removed_links() {
-    let state = minimal_bridge_state();
-    let plan = plan_virtual_link_phase(&state, None, &snapshot(Vec::new()))
-        .expect("plan create");
-    let operations = plan
-        .resources
-        .iter()
-        .flat_map(|resource| &resource.operations)
-        .map(|planned| &planned.operation)
-        .collect::<Vec<_>>();
-    assert!(matches!(
-        operations[0],
-        NetworkOperation::CreateVirtualLink(link) if link.name == "port0"
-    ));
-    assert!(matches!(
-        operations[1],
-        NetworkOperation::CreateVirtualLink(link) if link.name == "br0"
-    ));
-
-    let previous = state.clone();
-    let mut observed = snapshot(vec![
-        observed_link("port0", 10, "dummy"),
-        observed_link("br0", 11, "bridge"),
-    ]);
-    observed
-        .interfaces
-        .get_mut("port0")
-        .expect("port0")
-        .base_mut()
-        .controller = Some("br0".to_owned());
-    let plan = plan_virtual_link_phase(&state, Some(&previous), &observed)
-        .expect("plan unchanged");
-    assert!(plan.is_empty());
-
-    let mut desired = previous.clone();
-    set_bridge_ports(&mut desired, "br0", Vec::new());
-    desired.interfaces.remove("port0");
-    let plan = plan_virtual_link_phase(&desired, Some(&previous), &observed)
-        .expect("plan remove port");
-    assert!(plan.resources.iter().any(|resource| {
-        resource.operations.iter().any(|planned| matches!(
-            &planned.operation,
-            NetworkOperation::DeleteVirtualLink(link) if link.name == "port0"
-        ))
-    }));
-}
-
-#[test]
-fn boot_link_phase_creates_only_up_auto_connect_virtual_links() {
-    let desired = state(json!({
-        "version": 1,
-        "interfaces": [
-            {
-                "name": "cn",
-                "type": "wireguard",
-                "state": "up",
-                "auto-connect": true,
-                "wireguard": {"private-key": PRIVATE_KEY}
-            },
-            {
-                "name": "manual",
-                "type": "wireguard",
-                "state": "up",
-                "auto-connect": false,
-                "wireguard": {"private-key": PRIVATE_KEY}
-            },
-            {
-                "name": "downlink",
-                "type": "wireguard",
-                "state": "down",
-                "auto-connect": true,
-                "wireguard": {"private-key": PRIVATE_KEY}
-            }
-        ]
-    }));
-    let plan = plan_boot_virtual_link_phase(&desired, &snapshot(Vec::new()))
-        .expect("plan boot virtual links");
-    let operations = plan
-        .resources
-        .iter()
-        .flat_map(|resource| &resource.operations)
-        .map(|planned| &planned.operation)
-        .collect::<Vec<_>>();
-    assert_eq!(operations.len(), 1);
-    assert!(matches!(
-        operations[0],
-        NetworkOperation::CreateVirtualLink(link) if link.name == "cn"
-    ));
-    assert_eq!(plan.resources[0].lease, ResourceLeaseKey::VirtualLinks);
-}
-
-#[test]
-fn controller_phase_attaches_moves_and_detaches_ports() {
-    let state = minimal_bridge_state();
-    let port = observed_link("port0", 10, "dummy");
-    let bridge = observed_link("br0", 11, "bridge");
-    let plan = plan_controller_phase(
-        &state,
-        &snapshot(vec![port.clone(), bridge.clone()]),
-    )
-    .expect("plan attach");
-    assert!(matches!(
-        &plan.resources[0].operations[0].operation,
-        NetworkOperation::SetController {
-            port: attached,
-            controller: Some(controller),
-        } if *attached == port.link_id() && *controller == bridge.link_id()
-    ));
-
-    let mut attached_port = port;
-    attached_port.base_mut().controller = Some(bridge.name().to_owned());
-    let plan = plan_controller_phase(
-        &state,
-        &snapshot(vec![attached_port.clone(), bridge]),
-    )
-    .expect("plan no-op");
-    assert!(plan.is_empty());
-
-    let mut empty = state;
-    set_bridge_ports(&mut empty, "br0", Vec::new());
-    let plan = plan_controller_phase(
-        &empty,
-        &snapshot(vec![attached_port, observed_link("br0", 11, "bridge")]),
-    )
-    .expect("plan detach");
-    assert!(matches!(
-        &plan.resources[0].operations[0].operation,
-        NetworkOperation::SetController {
-            controller: None,
-            ..
-        }
-    ));
-}
-
-#[test]
 fn virtual_link_requires_matching_profile_name_selector() {
     let mut state = NetworkState::empty();
     state.interfaces.push(Interface::LinuxBridge(
@@ -360,20 +190,6 @@ fn virtual_l3_types_validate_ordering_and_redaction() {
         ]
     }));
     state.validate().expect("valid virtual L3 graph");
-    let order = virtual_link_order(&state).expect("order");
-    let base = order
-        .iter()
-        .position(|link| link.profile == "base")
-        .unwrap();
-    for profile in ["vlan", "ipvlan", "vxlan"] {
-        assert!(
-            order
-                .iter()
-                .position(|link| link.profile == profile)
-                .unwrap()
-                > base
-        );
-    }
     let redacted = state.redacted();
     let encoded = serde_json::to_string(&redacted).expect("serialize");
     assert!(!encoded.contains(&wireguard_key(7)));

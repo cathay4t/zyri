@@ -14,25 +14,16 @@ use std::{
 };
 
 use zyri::{
-    ActivationTracker, BaseInterface, BootNonNicSelection, Dhcp6Mode,
-    DhcpLease4, DhcpLease6, DnsCacheDesired, DnsCacheStatus, Error, ErrorCause,
-    ErrorCode, ErrorContext, EthernetInterface, Interface,
-    InterfaceAutoConnect, InterfaceIdentifier, InterfaceIpv4, InterfaceIpv6,
-    InterfaceKind, InterfaceState, InterfaceType, Ipv6KernelState, LinkId,
-    LinkSelector, MAIN_ROUTE_TABLE, MergedNetworkState, NetworkOperation,
-    NetworkState, Plan, ResolverFacts, ResolverStatus, ResourceLeaseKey,
-    ResourceLeaseManager, Retryability, RouteRuleState, RouteRules, RouteState,
-    RouterAdvertisementFacts, SimpleHooks, TransactionAdapter,
-    TransactionHooks, WifiAuthType, WifiCfgInterface, WifiConfig,
-    boot_desired_state, classify_profile, dhcp4_network_key,
-    dhcp4_session_identity, dhcp6_iaid, dhcp6_kernel_state,
-    dhcp6_onlink_prefixes, dhcp6_session_identity, execute_plan,
-    execute_plan_without_verify, plan_apply, plan_boot_rules,
-    plan_boot_virtual_link_phase, plan_carrier_activation,
-    plan_controller_phase, plan_dhcp4_lease, plan_ipv6_kernel_state,
-    plan_link_renames, plan_profile_restore, plan_virtual_link_phase,
-    plan_wireguard_phase, ra_kernel_state, ra_session_identity,
-    resolve_profile, select_boot_non_nic_state,
+    BaseInterface, Dhcp6Mode, DhcpLease4, DhcpLease6, DnsCacheDesired,
+    DnsCacheStatus, Error, ErrorCause, ErrorCode, ErrorContext,
+    EthernetInterface, Interface, InterfaceAutoConnect, InterfaceIdentifier,
+    InterfaceIpv4, InterfaceIpv6, InterfaceKind, InterfaceState, InterfaceType,
+    LinkId, LinkSelector, MAIN_ROUTE_TABLE, MergedNetworkState,
+    NetworkOperation, NetworkState, Plan, ResolverFacts, ResolverStatus,
+    ResourceLeaseKey, Retryability, RouteRuleState, RouteRules, RouteState,
+    RouterAdvertisementFacts, WifiAuthType, WifiCfgInterface, WifiConfig,
+    classify_profile, plan_apply, plan_boot_rules, plan_carrier_activation,
+    plan_dhcp4_lease, plan_link_renames, plan_profile_restore, resolve_profile,
 };
 use zyri_ipc::{
     ApplyOptions, BootActivationState, BootActivationStatus, Dhcp4SessionState,
@@ -46,19 +37,40 @@ use zyri_netconf::{
 
 use crate::{
     activation::{ActivationMonitorKey, ActivationMonitorRegistry},
+    boot::{
+        BootNonNicSelection, boot_desired_state, select_boot_non_nic_state,
+    },
+    carrier_activation::ActivationTracker,
     dhcp::{Dhcp4JobKind, Dhcp4JobRequest, Dhcp4Runtime, retry_delay_ms},
+    dhcp_session::{
+        Dhcp4SessionIdentity, dhcp4_network_key, dhcp4_session_identity,
+    },
     event::{EventReceiver, EventRecvError, ReconcileKind},
     ipv6::{
         Ipv6JobKind, Ipv6JobRequest, Ipv6Runtime, ManagedDhcp6Session,
         ipv6_retry_delay_ms,
     },
+    ipv6_plan::{
+        Ipv6KernelState, Ipv6SessionIdentity, dhcp6_iaid, dhcp6_kernel_state,
+        dhcp6_onlink_prefixes, dhcp6_session_identity, plan_ipv6_kernel_state,
+        ra_kernel_state, ra_session_identity,
+    },
     jobs::{
         APPLY_JOB_STAGES, DHCP4_JOB_STAGES, JobContext, JobManager,
         UP_JOB_STAGES, WIFI_CONNECT_JOB_STAGES,
     },
+    leases::ResourceLeaseManager,
     observation::ObservationService,
     persistence::{LoadedConfiguration, PendingTransaction, PersistenceStore},
     resume::ResumeMonitor,
+    transaction::{
+        SimpleHooks, TransactionAdapter, TransactionHooks, execute_plan,
+        execute_plan_without_verify,
+    },
+    virtual_links::{
+        plan_boot_virtual_link_phase, plan_controller_phase,
+        plan_virtual_link_phase, plan_wireguard_phase,
+    },
     wifi::WifiManager,
 };
 
@@ -4074,7 +4086,7 @@ impl ConfigurationService {
                 let link = current_link
                     .cloned()
                     .unwrap_or_else(|| link_placeholder(&lease));
-                let identity = zyri::Dhcp4SessionIdentity {
+                let identity = Dhcp4SessionIdentity {
                     profile: profile.clone(),
                     link: link.link_id(),
                     network_key: lease.network_key.clone(),
@@ -4358,7 +4370,7 @@ impl ConfigurationService {
                 let link = current_link
                     .cloned()
                     .unwrap_or_else(|| link_placeholder6(&lease));
-                let identity = zyri::Ipv6SessionIdentity {
+                let identity = Ipv6SessionIdentity {
                     profile: profile.clone(),
                     link: link.link_id(),
                     network_key: lease.network_key.clone(),
@@ -6402,7 +6414,7 @@ fn reconcile_dhcp6_session(
 
 fn restored_saved_dhcp6_lease(
     runtime: &Ipv6Runtime,
-    identity: &zyri::Ipv6SessionIdentity,
+    identity: &Ipv6SessionIdentity,
     link: LinkId,
     now_unix_ms: u64,
 ) -> Option<DhcpLease6> {
@@ -6420,7 +6432,7 @@ fn restored_saved_dhcp6_lease(
 
 fn expired_saved_dhcp6_lease(
     runtime: &Ipv6Runtime,
-    identity: &zyri::Ipv6SessionIdentity,
+    identity: &Ipv6SessionIdentity,
     link: LinkId,
     now_unix_ms: u64,
 ) -> Option<DhcpLease6> {
@@ -6551,7 +6563,7 @@ fn dhcp4_lease_needs_replan(
 
 fn restored_saved_dhcp4_lease(
     runtime: &Dhcp4Runtime,
-    identity: &zyri::Dhcp4SessionIdentity,
+    identity: &Dhcp4SessionIdentity,
     link: LinkId,
     now_unix_ms: u64,
 ) -> Option<DhcpLease4> {
@@ -6569,7 +6581,7 @@ fn restored_saved_dhcp4_lease(
 
 fn expired_saved_dhcp4_lease(
     runtime: &Dhcp4Runtime,
-    identity: &zyri::Dhcp4SessionIdentity,
+    identity: &Dhcp4SessionIdentity,
     link: LinkId,
     now_unix_ms: u64,
 ) -> Option<DhcpLease4> {
