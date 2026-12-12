@@ -122,6 +122,14 @@ interfaces:
         crate::InterfaceType::Vlan
     );
     let encoded = state.to_yaml().expect("serialize state");
+    assert!(
+        encoded.contains("- name: br0\n  type: linux-bridge\n"),
+        "{encoded}"
+    );
+    assert!(
+        encoded.contains("- name: wlan0\n  type: wifi-phy\n"),
+        "{encoded}"
+    );
     assert!(encoded.contains("type: linux-bridge\n"), "{encoded}");
     assert!(encoded.contains("type: wifi-cfg\n"), "{encoded}");
     assert!(encoded.contains("base-iface: br0\n"), "{encoded}");

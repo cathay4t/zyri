@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use zyri_derive::JsonDisplayHideSecrets;
 
 use super::{
@@ -13,9 +13,7 @@ use super::{
 use crate::{Error, ErrorCode, InterfaceKind, LinkSelector, Retryability};
 
 /// One kernel or userspace network interface.
-#[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonDisplayHideSecrets,
-)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonDisplayHideSecrets)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum Interface {
     Loopback(LoopbackInterface),
@@ -37,6 +35,92 @@ pub enum Interface {
     OvsBridge(OvsBridgeInterface),
     Tun(UnknownInterface),
     Unknown(UnknownInterface),
+}
+
+impl Serialize for Interface {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let iface_type = self.iface_type().as_str();
+        match self {
+            Self::Loopback(iface) => {
+                serialize_interface(self.name(), iface_type, iface, serializer)
+            }
+            Self::Ethernet(iface) => {
+                serialize_interface(self.name(), iface_type, iface, serializer)
+            }
+            Self::Veth(iface) => {
+                serialize_interface(self.name(), iface_type, iface, serializer)
+            }
+            Self::Dummy(iface) => {
+                serialize_interface(self.name(), iface_type, iface, serializer)
+            }
+            Self::WifiPhy(iface) => {
+                serialize_interface(self.name(), iface_type, iface, serializer)
+            }
+            Self::WifiCfg(iface) => {
+                serialize_interface(self.name(), iface_type, iface, serializer)
+            }
+            Self::LinuxBridge(iface) => {
+                serialize_interface(self.name(), iface_type, iface, serializer)
+            }
+            Self::Bond(iface) => {
+                serialize_interface(self.name(), iface_type, iface, serializer)
+            }
+            Self::Vlan(iface) => {
+                serialize_interface(self.name(), iface_type, iface, serializer)
+            }
+            Self::IpVlan(iface) => {
+                serialize_interface(self.name(), iface_type, iface, serializer)
+            }
+            Self::Vrf(iface) => {
+                serialize_interface(self.name(), iface_type, iface, serializer)
+            }
+            Self::Vxlan(iface) => {
+                serialize_interface(self.name(), iface_type, iface, serializer)
+            }
+            Self::Wireguard(iface) => {
+                serialize_interface(self.name(), iface_type, iface, serializer)
+            }
+            Self::Macsec(iface) => {
+                serialize_interface(self.name(), iface_type, iface, serializer)
+            }
+            Self::OvsBridge(iface) => {
+                serialize_interface(self.name(), iface_type, iface, serializer)
+            }
+            Self::Tun(iface) | Self::Unknown(iface) => {
+                serialize_interface(self.name(), iface_type, iface, serializer)
+            }
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct InterfaceWire<'a, T> {
+    name: &'a str,
+    #[serde(rename = "type")]
+    iface_type: &'static str,
+    #[serde(flatten)]
+    fields: &'a T,
+}
+
+fn serialize_interface<S, T>(
+    name: &str,
+    iface_type: &'static str,
+    fields: &T,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+    T: Serialize,
+{
+    InterfaceWire {
+        name,
+        iface_type,
+        fields,
+    }
+    .serialize(serializer)
 }
 
 impl Interface {

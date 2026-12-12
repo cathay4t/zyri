@@ -371,6 +371,7 @@ impl InterfaceIpAddr {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct BaseInterface {
+    #[serde(skip_serializing)]
     pub name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub kernel_iface_name: String,
