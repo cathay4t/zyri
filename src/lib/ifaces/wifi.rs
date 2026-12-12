@@ -113,6 +113,12 @@ pub struct WifiConfig {
 }
 
 impl WifiConfig {
+    /// Converts one signal strength in dBm to a percentage.
+    pub fn signal_dbm_to_percent(dbm: i16) -> u8 {
+        let dbm = dbm.clamp(-100, -50);
+        (100.0 * f64::from(dbm + 100) / 50.0) as u8
+    }
+
     /// Replaces the configured passphrase with the public redaction marker.
     pub(crate) fn hide_secrets(&mut self) {
         if self.password.is_some() {

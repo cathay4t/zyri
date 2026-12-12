@@ -106,7 +106,7 @@ pub fn apply_wifi_overlay(
             signal_percent: observed
                 .signal_dbm
                 .and_then(|value| i16::try_from(value).ok())
-                .map(zyri::wifi_signal_percent),
+                .map(zyri::WifiConfig::signal_dbm_to_percent),
         });
     }
 }

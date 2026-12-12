@@ -2288,12 +2288,6 @@ pub enum RouteRuleAction {
     Prohibit,
 }
 
-/// Returns the shared signal percentage for one dBm value.
-pub fn wifi_signal_percent(dbm: i16) -> u8 {
-    let dbm = dbm.clamp(-100, -50);
-    (100.0 * f64::from(-100 - dbm) / 50.0) as u8
-}
-
 #[cfg(test)]
 #[path = "unit_tests/network_state.rs"]
 mod tests;

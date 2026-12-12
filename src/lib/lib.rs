@@ -90,7 +90,7 @@ pub use self::{
         NipartDnsFallback, NipartDnsUpstreamGroup, RouteEntry, RouteRuleAction,
         RouteRuleEntry, RouteRuleState, RouteRules, RouteState, RouteType,
         Routes, merge_network_states, network_state_section_to_yaml,
-        network_state_to_yaml, wifi_signal_percent,
+        network_state_to_yaml,
     },
     observed::{
         AddressId, IpFamily, IpPrefix, LinkId, LinkSelector, LinkTransition,

@@ -29,7 +29,7 @@ pub use zyri::{
     VxlanInterface, WifiAuthType, WifiCfgInterface, WifiConfig,
     WifiPhyInterface, WifiState, WireguardConfig, WireguardInterface,
     WireguardIpAddress, WireguardPeerConfig, merge_network_states,
-    network_state_section_to_yaml, network_state_to_yaml, wifi_signal_percent,
+    network_state_section_to_yaml, network_state_to_yaml,
 };
 
 #[cfg(test)]

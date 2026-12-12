@@ -6,6 +6,7 @@ use super::{
     REDACTED_WIFI_SECRET, WifiDesired, WifiProfile, WifiSecurity,
     wifi_network_key,
 };
+use crate::WifiConfig;
 
 fn wpa2() -> WifiProfile {
     WifiProfile {
@@ -94,4 +95,12 @@ fn network_key_tracks_ssid_not_bssid_or_signal() {
     assert_eq!(wifi_network_key("Home"), "ssid:486f6d65");
     assert_eq!(wifi_network_key("Home"), wpa2().address_network_key());
     assert_ne!(wifi_network_key("Home"), wifi_network_key("Office"));
+}
+
+#[test]
+fn signal_dbm_to_percent_clamps_and_scales() {
+    assert_eq!(WifiConfig::signal_dbm_to_percent(-100), 0);
+    assert_eq!(WifiConfig::signal_dbm_to_percent(-75), 50);
+    assert_eq!(WifiConfig::signal_dbm_to_percent(-50), 100);
+    assert_eq!(WifiConfig::signal_dbm_to_percent(-40), 100);
 }
