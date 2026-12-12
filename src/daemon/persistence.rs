@@ -1080,8 +1080,9 @@ fn write_applied_pair(
     secrets_path: &Path,
     desired: &NetworkState,
 ) -> Result<(), Error> {
-    let mut state = desired.clone();
-    let secrets = state.extract_secrets();
+    let mut secret_state = desired.clone();
+    let secrets = secret_state.extract_secrets();
+    let state = desired.redacted();
     let state = yaml_bytes(&state, "applied configuration")?;
     let secrets = yaml_bytes(&secrets, "applied secrets")?;
     write_public_file(config_path, &state, 0o644)?;

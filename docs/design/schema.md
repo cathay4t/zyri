@@ -453,8 +453,9 @@ subsystem, such as `PlannedOperation`, `DhcpSession`, or `WifiLinkState`.
 
 Saved configuration must be the public schema.
 
-- `applied.yml` uses the public schema.
-- `applied.secrets.yml` uses the same schema with only secret material.
+- `applied.yml` uses the public schema with secret fields replaced by
+  `<_hidden_>`.
+- `applied.secrets.yml` uses the same schema with the actual secret material.
 - `/var/lib/zyri` stores DHCP lease snapshots only. Applied configuration,
   secrets, transaction journals, and resolver backups must not be written
   there.

@@ -11,7 +11,10 @@ use std::{
     },
 };
 
-use zyri::{Dhcp4Route, DhcpLease4, ErrorCode, IpPrefix, LinkId, NetworkState};
+use zyri::{
+    Dhcp4Route, DhcpLease4, ErrorCode, HIDE_SECRET_STR, IpPrefix, LinkId,
+    NetworkState,
+};
 use zyri_ipc::{PersistenceSource, PersistenceState, RestorePolicy};
 
 use super::{
@@ -199,6 +202,10 @@ fn applied_yaml_round_trips_with_secrets_in_separate_file() {
     let secrets = fs::read_to_string(&secrets_path).expect("secret YAML");
     assert!(applied.contains("type: wifi-phy"), "{applied}");
     assert!(applied.contains("auth-type: WPA3-PSK"), "{applied}");
+    assert!(
+        applied.contains(&format!("password: {HIDE_SECRET_STR}")),
+        "{applied}"
+    );
     assert!(!applied.contains("correct horse"), "{applied}");
     assert!(secrets.contains("correct horse"), "{secrets}");
     assert_eq!(
@@ -262,6 +269,14 @@ fn wireguard_private_material_is_written_only_to_the_secret_sidecar() {
         .expect("applied YAML");
     let secrets = fs::read_to_string(config.join(APPLIED_SECRETS_FILE))
         .expect("secret YAML");
+    assert!(
+        applied.contains(&format!("private-key: {HIDE_SECRET_STR}")),
+        "{applied}"
+    );
+    assert!(
+        applied.contains(&format!("preshared-key: {HIDE_SECRET_STR}")),
+        "{applied}"
+    );
     assert!(!applied.contains(private_key), "{applied}");
     assert!(secrets.contains(private_key), "{secrets}");
     let (_, reopened) = open(&root);
