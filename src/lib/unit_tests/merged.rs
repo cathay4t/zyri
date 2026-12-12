@@ -3,10 +3,10 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 use crate::{
-    BaseInterface, EthernetInterface, Interface, InterfaceKind, InterfaceState,
-    IpFamily, IpPrefix, LinkSelector, MergedNetworkState, NetworkDnsClient,
-    NetworkDnsResolver, NetworkRoute, NetworkRouteRule, NetworkRouteRules,
-    NetworkRoutes, NetworkState, StaticRoute,
+    BaseInterface, DnsResolver, DnsResolverClient, EthernetInterface,
+    Interface, InterfaceKind, InterfaceState, IpFamily, IpPrefix, LinkSelector,
+    MergedNetworkState, NetworkState, RouteEntry, RouteRuleEntry, RouteRules,
+    Routes, StaticRoute,
     engine::NetworkOperation,
     tests::support::{interface, live_interface, running_state},
 };
@@ -26,8 +26,8 @@ fn observed_route(
     destination: &str,
     gateway: Option<&str>,
     metric: Option<u32>,
-) -> NetworkRoute {
-    NetworkRoute {
+) -> RouteEntry {
+    RouteEntry {
         state: None,
         destination: Some(destination.to_owned()),
         next_hop_interface: Some("eth0".to_owned()),
@@ -86,9 +86,9 @@ fn saved_with_resources() -> NetworkState {
         fwmark: None,
         fwmask: None,
     }]);
-    saved.dns_resolver = Some(NetworkDnsResolver {
+    saved.dns_resolver = Some(DnsResolver {
         running: None,
-        config: Some(NetworkDnsClient {
+        config: Some(DnsResolverClient {
             server: Some(vec!["192.0.2.53".to_owned()]),
             search: Some(vec!["example.test".to_owned()]),
             options: Some(vec!["ndots:2".to_owned()]),
@@ -139,9 +139,9 @@ fn partial_interface_apply_preserves_unrelated_resources() {
 fn route_only_partial_apply_uses_saved_interface_and_is_additive() {
     let saved = saved_with_resources();
     let mut desired = NetworkState::empty();
-    desired.routes = NetworkRoutes {
+    desired.routes = Routes {
         running: None,
-        config: Some(vec![NetworkRoute {
+        config: Some(vec![RouteEntry {
             state: None,
             destination: Some("203.0.113.0/24".to_owned()),
             next_hop_interface: Some("lan".to_owned()),
@@ -200,7 +200,7 @@ fn route_only_partial_apply_uses_saved_interface_and_is_additive() {
 fn empty_route_config_preserves_saved_routes() {
     let saved = saved_with_resources();
     let desired = NetworkState {
-        routes: NetworkRoutes {
+        routes: Routes {
             running: None,
             config: Some(Vec::new()),
         },
@@ -223,10 +223,10 @@ fn empty_route_config_preserves_saved_routes() {
 fn absent_route_removes_only_matching_saved_route() {
     let saved = saved_with_resources();
     let mut desired = NetworkState::empty();
-    desired.routes = NetworkRoutes {
+    desired.routes = Routes {
         running: None,
-        config: Some(vec![NetworkRoute {
-            state: Some(crate::NetworkRouteState::Absent),
+        config: Some(vec![RouteEntry {
+            state: Some(crate::RouteState::Absent),
             destination: Some(DESTINATION.to_owned()),
             next_hop_interface: Some("lan".to_owned()),
             next_hop_address: None,
@@ -265,9 +265,9 @@ fn absent_route_removes_only_matching_saved_route() {
 fn partial_route_reapply_inherits_saved_metric() {
     let saved = saved_with_resources();
     let mut desired = NetworkState::empty();
-    desired.routes = NetworkRoutes {
+    desired.routes = Routes {
         running: None,
-        config: Some(vec![NetworkRoute {
+        config: Some(vec![RouteEntry {
             state: None,
             destination: Some(DESTINATION.to_owned()),
             next_hop_interface: Some("lan".to_owned()),
@@ -293,11 +293,11 @@ fn partial_route_reapply_inherits_saved_metric() {
 fn route_rule_changes_are_additive_and_remove_by_filter() {
     let saved = saved_with_resources();
     let mut desired = NetworkState::empty();
-    desired.route_rules = Some(NetworkRouteRules {
+    desired.route_rules = Some(RouteRules {
         running: None,
-        config: Some(vec![NetworkRouteRule {
+        config: Some(vec![RouteRuleEntry {
             state: None,
-            family: Some(crate::NetworkAddressFamily::Ipv4),
+            family: Some(crate::AddressFamily::Ipv4),
             source: Some("203.0.113.10/32".to_owned()),
             destination: None,
             priority: Some(300),
@@ -321,11 +321,11 @@ fn route_rule_changes_are_additive_and_remove_by_filter() {
     );
 
     let mut remove = NetworkState::empty();
-    remove.route_rules = Some(NetworkRouteRules {
+    remove.route_rules = Some(RouteRules {
         running: None,
-        config: Some(vec![NetworkRouteRule {
-            state: Some(crate::NetworkRouteState::Absent),
-            family: Some(crate::NetworkAddressFamily::Ipv4),
+        config: Some(vec![RouteRuleEntry {
+            state: Some(crate::RouteRuleState::Absent),
+            family: Some(crate::AddressFamily::Ipv4),
             source: Some("192.0.2.10/32".to_owned()),
             destination: None,
             priority: None,
@@ -356,9 +356,9 @@ fn route_rule_changes_are_additive_and_remove_by_filter() {
 fn dns_fields_merge_partially_and_empty_object_disables_ownership() {
     let saved = saved_with_resources();
     let mut desired = NetworkState::empty();
-    desired.dns_resolver = Some(NetworkDnsResolver {
+    desired.dns_resolver = Some(DnsResolver {
         running: None,
-        config: Some(NetworkDnsClient {
+        config: Some(DnsResolverClient {
             server: None,
             search: Some(vec!["new.example".to_owned()]),
             options: None,
@@ -385,16 +385,16 @@ fn dns_fields_merge_partially_and_empty_object_disables_ownership() {
     assert!(!repeated.gen_state_for_apply().dns_resolver.is_some());
 
     let mut disable = NetworkState::empty();
-    disable.dns_resolver = Some(NetworkDnsResolver::default());
+    disable.dns_resolver = Some(DnsResolver::default());
     let merged = MergedNetworkState::new(disable, snapshot(), Some(saved))
         .expect("merged");
     assert!(merged.gen_state_for_save().dns_resolver.is_none());
 }
 
-fn observed_rule(source: &str) -> NetworkRouteRule {
-    NetworkRouteRule {
+fn observed_rule(source: &str) -> RouteRuleEntry {
+    RouteRuleEntry {
         state: None,
-        family: Some(crate::NetworkAddressFamily::Ipv4),
+        family: Some(crate::AddressFamily::Ipv4),
         source: Some(source.to_owned()),
         destination: None,
         priority: Some(200),
@@ -422,7 +422,7 @@ fn absent_interface_cleans_up_rules_bound_to_it() {
     let mut observed = snapshot();
     observed
         .route_rules
-        .get_or_insert_with(NetworkRouteRules::default)
+        .get_or_insert_with(RouteRules::default)
         .running
         .get_or_insert_with(Vec::new)
         .push(observed_rule("192.0.2.10/32"));
@@ -440,10 +440,10 @@ fn absent_interface_cleans_up_rules_bound_to_it() {
 #[test]
 fn absent_route_can_remove_a_route_on_a_current_only_profile() {
     let mut desired = NetworkState::empty();
-    desired.routes = NetworkRoutes {
+    desired.routes = Routes {
         running: None,
-        config: Some(vec![NetworkRoute {
-            state: Some(crate::NetworkRouteState::Absent),
+        config: Some(vec![RouteEntry {
+            state: Some(crate::RouteState::Absent),
             destination: Some(DESTINATION.to_owned()),
             next_hop_interface: Some("eth0".to_owned()),
             next_hop_address: None,
@@ -475,9 +475,9 @@ fn positive_route_to_absent_profile_is_rejected() {
     let mut absent = base_interface("eth0", "lan");
     absent.base_mut().state = crate::InterfaceState::Absent;
     let mut desired = NetworkState::from_interfaces(vec![absent]);
-    desired.routes = NetworkRoutes {
+    desired.routes = Routes {
         running: None,
-        config: Some(vec![NetworkRoute {
+        config: Some(vec![RouteEntry {
             state: None,
             destination: Some("203.0.113.0/24".to_owned()),
             next_hop_interface: Some("lan".to_owned()),

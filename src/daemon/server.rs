@@ -29,7 +29,7 @@ use zyri_ipc::{
     Reply, ReplyPayload, Request, RestorePolicy, ServerHello, Status,
     read_frame_async_with_deadline, write_frame_async_with_deadline,
 };
-use zyri_schema::{NetworkDnsResolver, from_yaml, network_state_to_yaml};
+use zyri_schema::{DnsResolver, from_yaml, network_state_to_yaml};
 
 use crate::{
     access::{PeerIdentity, authorize, peer_identity},
@@ -1000,7 +1000,7 @@ fn process_request(context: RequestContext, request: Request) -> Reply {
             let mut state = observed;
             state.dns_resolver =
                 configuration.running_dns_resolver().map(|running| {
-                    NetworkDnsResolver {
+                    DnsResolver {
                         running: Some(running),
                         config: None,
                         cache: None,

@@ -9,8 +9,8 @@ use super::{
 };
 use crate::{
     Dhcp6Address, Dhcp6Mode, DhcpLease6, Interface, InterfaceKind, IpPrefix,
-    Ipv6Config, LinkId, LinkSelector, NetworkRoute, NetworkState, RaDnsServer,
-    RaMtu, RaPreference, RaPrefix, RaRouter, RaSearchDomain,
+    Ipv6Config, LinkId, LinkSelector, NetworkState, RaDnsServer, RaMtu,
+    RaPreference, RaPrefix, RaRouter, RaSearchDomain, RouteEntry,
     RouterAdvertisementFacts,
     engine::planner::{
         ManagedRoute, ManagedRouteProtocol, NetworkExpectation,
@@ -241,7 +241,7 @@ fn gateway_change_removes_the_old_route_before_adding_the_new_one() {
     });
     let mut observed = snapshot();
     let old = &previous.routes[0];
-    observed.routes.running = Some(vec![NetworkRoute {
+    observed.routes.running = Some(vec![RouteEntry {
         state: None,
         destination: Some("::/0".to_owned()),
         next_hop_interface: Some("eth0".to_owned()),
@@ -302,7 +302,7 @@ fn lifetime_refresh_replaces_the_route_without_removing_it() {
     });
     let mut observed = snapshot();
     let old = &previous.routes[0];
-    observed.routes.running = Some(vec![NetworkRoute {
+    observed.routes.running = Some(vec![RouteEntry {
         state: None,
         destination: Some("::/0".to_owned()),
         next_hop_interface: Some("eth0".to_owned()),

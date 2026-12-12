@@ -19,8 +19,8 @@ use zyri_ipc::{
     JobState, MAX_FRAME_BYTES, MAX_REQUEST_DEADLINE_MS, ReplyPayload,
 };
 use zyri_schema::{
-    Interface, NetworkRoute, NetworkRouteRule, NetworkRouteRules, NetworkState,
-    NetworkStateSection, WaitOnline, from_yaml, merge_network_states,
+    Interface, NetworkState, NetworkStateSection, NipartWaitOnline, RouteEntry,
+    RouteRuleEntry, RouteRules, from_yaml, merge_network_states,
     network_state_section_to_yaml, network_state_to_yaml,
 };
 
@@ -268,7 +268,7 @@ fn wait_online(
                 })?;
             state.wait_online.unwrap_or_default()
         }
-        None => WaitOnline::default(),
+        None => NipartWaitOnline::default(),
     };
 
     let started = Instant::now();
@@ -1447,7 +1447,7 @@ fn filter_state_with_interfaces(
         .flatten()
         .chain(extra_names.iter().map(|name| (*name).to_owned()))
         .collect::<std::collections::BTreeSet<_>>();
-    let route_matches = |route: &NetworkRoute| {
+    let route_matches = |route: &RouteEntry| {
         route
             .next_hop_interface
             .as_deref()
@@ -1458,11 +1458,9 @@ fn filter_state_with_interfaces(
     routes.config = filter_routes(routes.config, &route_matches);
 
     let route_rules = state.route_rules.as_ref().and_then(|rules| {
-        filter_rules(rules.config.as_deref(), &names).map(|config| {
-            NetworkRouteRules {
-                running: None,
-                config: Some(config),
-            }
+        filter_rules(rules.config.as_deref(), &names).map(|config| RouteRules {
+            running: None,
+            config: Some(config),
         })
     });
 
@@ -1478,9 +1476,9 @@ fn filter_state_with_interfaces(
 }
 
 fn filter_routes(
-    routes: Option<Vec<NetworkRoute>>,
-    matches: &impl Fn(&NetworkRoute) -> bool,
-) -> Option<Vec<NetworkRoute>> {
+    routes: Option<Vec<RouteEntry>>,
+    matches: &impl Fn(&RouteEntry) -> bool,
+) -> Option<Vec<RouteEntry>> {
     let routes = routes?
         .into_iter()
         .filter(|route| matches(route))
@@ -1489,9 +1487,9 @@ fn filter_routes(
 }
 
 fn filter_rules(
-    rules: Option<&[NetworkRouteRule]>,
+    rules: Option<&[RouteRuleEntry]>,
     names: &std::collections::BTreeSet<String>,
-) -> Option<Vec<NetworkRouteRule>> {
+) -> Option<Vec<RouteRuleEntry>> {
     let rules = rules?
         .iter()
         .filter(|rule| {

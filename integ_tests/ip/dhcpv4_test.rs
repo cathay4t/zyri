@@ -10,7 +10,7 @@ use std::{
 use rstest::rstest;
 use zyri::{
     BaseInterface, Dhcp4Config, ErrorCode, EthernetInterface, Interface,
-    InterfaceState, LinkState,
+    InterfaceState, InterfaceLinkState,
 };
 use zyri_integ_tests::support::{NetworkNamespace, netns};
 use zyri_netconf::{Dhcp4Client, Dhcp4ExchangeRequest};
@@ -215,7 +215,7 @@ fn observed_link() -> Interface {
         name: CLIENT.to_owned(),
         kernel_iface_name: CLIENT.to_owned(),
         state: InterfaceState::Up,
-        link_state: Some(LinkState::Up),
+        link_state: Some(InterfaceLinkState::Up),
         mtu: Some(1500),
         mac_address: Some("02:00:00:00:08:01".to_owned()),
         permanent_mac_address: Some("02:00:00:00:08:01".to_owned()),

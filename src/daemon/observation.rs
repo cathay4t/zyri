@@ -168,8 +168,8 @@ fn push_selector(selectors: &mut Vec<LinkSelector>, selector: LinkSelector) {
 #[cfg(test)]
 mod tests {
     use zyri::{
-        BaseInterface, Interface, InterfaceState, Interfaces, NetworkRoute,
-        NetworkRoutes, NetworkState, VethConfig, VethInterface,
+        BaseInterface, Interface, InterfaceState, Interfaces, NetworkState,
+        RouteEntry, Routes, VethConfig, VethInterface,
     };
 
     use super::link_interest;
@@ -191,8 +191,8 @@ mod tests {
                     }),
                 },
             )]),
-            routes: NetworkRoutes {
-                config: Some(vec![NetworkRoute {
+            routes: Routes {
+                config: Some(vec![RouteEntry {
                     state: None,
                     destination: None,
                     next_hop_interface: Some("eth2".to_owned()),

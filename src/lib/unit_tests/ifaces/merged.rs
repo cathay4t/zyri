@@ -275,21 +275,21 @@ fn observed_static_address_is_already_satisfied() {
     let mut desired = desired();
     let interface = desired.interfaces.get_mut("lan").unwrap();
     interface.base_mut().auto_connect = None;
-    interface.base_mut().ipv6 = Some(crate::Ipv6 {
+    interface.base_mut().ipv6 = Some(crate::InterfaceIpv6 {
         enabled: Some(false),
-        ..crate::Ipv6::default()
+        ..crate::InterfaceIpv6::default()
     });
     let mut observed = snapshot();
     let interface = observed.interfaces.get_mut("eth0").expect("eth0");
-    interface.base_mut().ipv4 = Some(crate::Ipv4 {
+    interface.base_mut().ipv4 = Some(crate::InterfaceIpv4 {
         enabled: Some(true),
-        addresses: Some(vec![crate::IpAddrConfig {
+        addresses: Some(vec![crate::InterfaceIpAddr {
             ip: "192.0.2.10".parse().unwrap(),
             prefix_length: 24,
             valid_life_time: None,
             preferred_life_time: None,
         }]),
-        ..crate::Ipv4::default()
+        ..crate::InterfaceIpv4::default()
     });
     let merged = MergedNetworkState::from_observed(desired, None, observed)
         .expect("merged state");
@@ -717,7 +717,7 @@ fn existing_vlan_and_vxlan_allow_unrelated_aux_planning() {
         base.mtu = Some(1400);
         base.carrier = true;
         base.ifindex = 10;
-        base.link_state = Some(crate::LinkState::Up);
+        base.link_state = Some(crate::InterfaceLinkState::Up);
     }
     let merged = MergedNetworkState::new(
         desired,

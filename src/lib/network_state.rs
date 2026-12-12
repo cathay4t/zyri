@@ -13,10 +13,10 @@ use zyri_derive::JsonDisplayHideSecrets;
 use crate::{
     BaseInterface, DnsCacheDesired, DnsGroupDesired, DnsUpstreamDesired, Error,
     ErrorCode, Interface, InterfaceIdentifier, InterfaceState, InterfaceType,
-    Interfaces, IpFamily, IpPrefix, LinkId, ResolverDesired, Retryability,
-    StaticRoute, StaticRule, UnknownInterface, VirtualLinkConfig,
-    VirtualLinkDesired, WaitOnline, WifiDesired, WifiNetworkConfig,
-    WifiProfile, WifiSecurity, WifiState,
+    Interfaces, IpFamily, IpPrefix, LinkId, NipartWaitOnline, ResolverDesired,
+    Retryability, StaticRoute, StaticRule, UnknownInterface, VirtualLinkConfig,
+    VirtualLinkDesired, WifiConfig, WifiDesired, WifiProfile, WifiSecurity,
+    WifiState,
 };
 
 /// Network-state schema version emitted and accepted by Zyri.
@@ -43,21 +43,21 @@ pub struct NetworkState {
         rename = "wait-online",
         skip_serializing_if = "Option::is_none"
     )]
-    pub wait_online: Option<WaitOnline>,
+    pub wait_online: Option<NipartWaitOnline>,
     #[serde(default)]
-    pub routes: NetworkRoutes,
+    pub routes: Routes,
     #[serde(
         default,
         rename = "route-rules",
         skip_serializing_if = "Option::is_none"
     )]
-    pub route_rules: Option<NetworkRouteRules>,
+    pub route_rules: Option<RouteRules>,
     #[serde(
         default,
         rename = "dns-resolver",
         skip_serializing_if = "Option::is_none"
     )]
-    pub dns_resolver: Option<NetworkDnsResolver>,
+    pub dns_resolver: Option<DnsResolver>,
     #[serde(default)]
     pub interfaces: Interfaces,
 }
@@ -79,7 +79,7 @@ impl NetworkState {
             version: NETWORK_STATE_VERSION,
             description: None,
             wait_online: None,
-            routes: NetworkRoutes {
+            routes: Routes {
                 running: None,
                 config: None,
             },
@@ -169,7 +169,7 @@ impl NetworkState {
                         IpFamily::Ipv6 => "::/0".to_owned(),
                     },
                 };
-                Ok(NetworkRoute {
+                Ok(RouteEntry {
                     state: None,
                     destination: Some(destination),
                     next_hop_interface: Some(route.profile),
@@ -194,11 +194,11 @@ impl NetworkState {
     pub(crate) fn set_configured_rules(&mut self, rules: Vec<StaticRule>) {
         let rules = rules
             .into_iter()
-            .map(|rule| NetworkRouteRule {
+            .map(|rule| RouteRuleEntry {
                 state: None,
                 family: Some(match rule.family {
-                    IpFamily::Ipv4 => NetworkAddressFamily::Ipv4,
-                    IpFamily::Ipv6 => NetworkAddressFamily::Ipv6,
+                    IpFamily::Ipv4 => AddressFamily::Ipv4,
+                    IpFamily::Ipv6 => AddressFamily::Ipv6,
                 }),
                 source: rule.source.map(|source| source.to_string()),
                 destination: rule
@@ -213,7 +213,7 @@ impl NetworkState {
                 suppress_prefix_length: None,
             })
             .collect::<Vec<_>>();
-        self.route_rules = (!rules.is_empty()).then_some(NetworkRouteRules {
+        self.route_rules = (!rules.is_empty()).then_some(RouteRules {
             running: None,
             config: Some(rules),
         });
@@ -732,9 +732,9 @@ impl NetworkState {
                 !matches!(
                     route.state,
                     Some(
-                        NetworkRouteState::Absent
-                            | NetworkRouteState::Ignore
-                            | NetworkRouteState::Saved
+                        RouteState::Absent
+                            | RouteState::Ignore
+                            | RouteState::Saved
                     )
                 )
             })
@@ -805,9 +805,7 @@ impl NetworkState {
             .unwrap_or_default();
         rules
             .iter()
-            .filter(|rule| {
-                !matches!(rule.state, Some(NetworkRouteState::Absent))
-            })
+            .filter(|rule| !matches!(rule.state, Some(RouteRuleState::Absent)))
             .map(|rule| {
                 if rule.action.is_some() {
                     return Err(Error::new(
@@ -832,8 +830,8 @@ impl NetworkState {
                     .map(parse_prefix)
                     .transpose()?;
                 let family = match rule.family {
-                    Some(NetworkAddressFamily::Ipv4) => IpFamily::Ipv4,
-                    Some(NetworkAddressFamily::Ipv6) => IpFamily::Ipv6,
+                    Some(AddressFamily::Ipv4) => IpFamily::Ipv4,
+                    Some(AddressFamily::Ipv6) => IpFamily::Ipv6,
                     None => source
                         .map(|prefix| prefix.family())
                         .or_else(|| destination.map(|prefix| prefix.family()))
@@ -974,7 +972,7 @@ impl NetworkState {
         for rule in rules {
             if !previous_rules.contains(rule) {
                 diff.route_rules
-                    .get_or_insert_with(NetworkRouteRules::default)
+                    .get_or_insert_with(RouteRules::default)
                     .config
                     .get_or_insert_with(Vec::new)
                     .push(rule.clone());
@@ -983,9 +981,9 @@ impl NetworkState {
         for rule in previous_rules {
             if !rules.contains(rule) {
                 let mut absent = rule.clone();
-                absent.state = Some(NetworkRouteState::Absent);
+                absent.state = Some(RouteRuleState::Absent);
                 diff.route_rules
-                    .get_or_insert_with(NetworkRouteRules::default)
+                    .get_or_insert_with(RouteRules::default)
                     .config
                     .get_or_insert_with(Vec::new)
                     .push(absent);
@@ -995,7 +993,7 @@ impl NetworkState {
         if self.dns_resolver != previous.dns_resolver {
             diff.dns_resolver = self.dns_resolver.clone();
             if diff.dns_resolver.is_none() && previous.dns_resolver.is_some() {
-                diff.dns_resolver = Some(NetworkDnsResolver::default());
+                diff.dns_resolver = Some(DnsResolver::default());
             }
         }
         diff
@@ -1449,7 +1447,7 @@ fn wifi_cfg_targets_connected_phy(
     }
 }
 
-fn add_wifi_network(desired: &mut WifiDesired, wifi: &WifiNetworkConfig) {
+fn add_wifi_network(desired: &mut WifiDesired, wifi: &WifiConfig) {
     if wifi.ssid.is_empty() {
         return;
     }
@@ -1496,39 +1494,39 @@ fn remap_parent(
 /// `routes` section.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct NetworkRoutes {
+pub struct Routes {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub running: Option<Vec<NetworkRoute>>,
+    pub running: Option<Vec<RouteEntry>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config: Option<Vec<NetworkRoute>>,
+    pub config: Option<Vec<RouteEntry>>,
 }
 
 /// `route-rules` section.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct NetworkRouteRules {
+pub struct RouteRules {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub running: Option<Vec<NetworkRouteRule>>,
+    pub running: Option<Vec<RouteRuleEntry>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config: Option<Vec<NetworkRouteRule>>,
+    pub config: Option<Vec<RouteRuleEntry>>,
 }
 
 /// `dns-resolver` section.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct NetworkDnsResolver {
+pub struct DnsResolver {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub running: Option<NetworkDnsClient>,
+    pub running: Option<DnsResolverClient>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config: Option<NetworkDnsClient>,
+    pub config: Option<DnsResolverClient>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache: Option<NetworkDnsCache>,
+    pub cache: Option<DnsCacheConfig>,
 }
 
 /// DNS cache configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct NetworkDnsCache {
+pub struct DnsCacheConfig {
     #[serde(default)]
     pub enabled: bool,
     #[serde(default = "default_dns_bind")]
@@ -1540,18 +1538,18 @@ pub struct NetworkDnsCache {
     #[serde(default)]
     pub auto_dns: bool,
     #[serde(default)]
-    pub fallback: NetworkDnsFallback,
+    pub fallback: NipartDnsFallback,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub doh: Option<NetworkDnsDoh>,
+    pub doh: Option<NipartDnsDoh>,
     #[serde(default)]
-    pub groups: Vec<NetworkDnsGroup>,
+    pub groups: Vec<NipartDnsUpstreamGroup>,
 }
 
 fn default_dns_bind() -> String {
     crate::DNS_DEFAULT_BIND.to_string()
 }
 
-impl Default for NetworkDnsCache {
+impl Default for DnsCacheConfig {
     fn default() -> Self {
         Self {
             enabled: false,
@@ -1559,7 +1557,7 @@ impl Default for NetworkDnsCache {
             max_cache_size: None,
             load_etc_hosts: false,
             auto_dns: false,
-            fallback: NetworkDnsFallback::default(),
+            fallback: NipartDnsFallback::default(),
             doh: None,
             groups: Vec::new(),
         }
@@ -1569,7 +1567,7 @@ impl Default for NetworkDnsCache {
 /// DNS fallback upstream group.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct NetworkDnsFallback {
+pub struct NipartDnsFallback {
     #[serde(default)]
     pub nameservers: Vec<String>,
 }
@@ -1577,14 +1575,14 @@ pub struct NetworkDnsFallback {
 /// DNS-over-HTTPS bootstrap configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct NetworkDnsDoh {
+pub struct NipartDnsDoh {
     pub url: String,
 }
 
 /// Split-DNS group.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct NetworkDnsGroup {
+pub struct NipartDnsUpstreamGroup {
     pub name: String,
     #[serde(default)]
     pub domains: Vec<String>,
@@ -1599,7 +1597,7 @@ pub struct NetworkDnsGroup {
 /// Resolver-file client configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct NetworkDnsClient {
+pub struct DnsResolverClient {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1608,7 +1606,7 @@ pub struct NetworkDnsClient {
     pub options: Option<Vec<String>>,
 }
 
-fn desired_resolver(client: &NetworkDnsClient) -> ResolverDesired {
+fn desired_resolver(client: &DnsResolverClient) -> ResolverDesired {
     ResolverDesired {
         servers: client
             .server
@@ -1622,9 +1620,7 @@ fn desired_resolver(client: &NetworkDnsClient) -> ResolverDesired {
     }
 }
 
-fn desired_dns_cache(
-    cache: &NetworkDnsCache,
-) -> Result<DnsCacheDesired, Error> {
+fn desired_dns_cache(cache: &DnsCacheConfig) -> Result<DnsCacheDesired, Error> {
     if !cache.enabled {
         return Err(invalid("DNS cache section must set enabled: true"));
     }
@@ -1819,8 +1815,8 @@ fn merge_interface_secrets(
 }
 
 fn merge_wifi_secret(
-    target: &mut Option<WifiNetworkConfig>,
-    source: &Option<WifiNetworkConfig>,
+    target: &mut Option<WifiConfig>,
+    source: &Option<WifiConfig>,
     name: &str,
 ) -> Result<(), Error> {
     let (Some(target), Some(source)) = (target.as_mut(), source.as_ref())
@@ -1883,16 +1879,16 @@ fn extract_interface_secrets(interface: &mut Interface) -> Option<Interface> {
 
 fn extract_wifi_secret(
     secret: &mut Interface,
-    config: &mut Option<WifiNetworkConfig>,
+    config: &mut Option<WifiConfig>,
 ) -> Option<Interface> {
     let config = config.as_mut()?;
     let password = config.password.take()?;
     match secret {
         Interface::WifiPhy(secret) => {
-            secret.wifi = Some(WifiNetworkConfig {
+            secret.wifi = Some(WifiConfig {
                 ssid: config.ssid.clone(),
                 password: Some(password),
-                ..WifiNetworkConfig {
+                ..WifiConfig {
                     ssid: String::new(),
                     state: None,
                     auth_type: None,
@@ -1910,10 +1906,10 @@ fn extract_wifi_secret(
             });
         }
         Interface::WifiCfg(secret) => {
-            secret.wifi = Some(WifiNetworkConfig {
+            secret.wifi = Some(WifiConfig {
                 ssid: config.ssid.clone(),
                 password: Some(password),
-                ..WifiNetworkConfig {
+                ..WifiConfig {
                     ssid: String::new(),
                     state: None,
                     auth_type: None,
@@ -1986,18 +1982,18 @@ pub enum NetworkStateSection {
 #[derive(Serialize)]
 struct DnsSection<'a> {
     #[serde(rename = "dns-resolver")]
-    dns_resolver: &'a Option<NetworkDnsResolver>,
+    dns_resolver: &'a Option<DnsResolver>,
 }
 
 #[derive(Serialize)]
 struct RoutesSection<'a> {
-    routes: &'a NetworkRoutes,
+    routes: &'a Routes,
 }
 
 #[derive(Serialize)]
 struct RouteRulesSection<'a> {
     #[serde(rename = "route-rules")]
-    route_rules: &'a Option<NetworkRouteRules>,
+    route_rules: &'a Option<RouteRules>,
 }
 
 /// Serializes only one top-level section so the output can be reused as an
@@ -2078,7 +2074,7 @@ pub fn merge_network_states(
                 && next_config.search.is_none()
                 && next_config.options.is_none()
             {
-                dns.config = Some(NetworkDnsClient::default());
+                dns.config = Some(DnsResolverClient::default());
             } else {
                 let mut config = dns.config.take().unwrap_or_default();
                 if next_config.server.is_some() {
@@ -2108,9 +2104,9 @@ fn same_profile(left: &Interface, right: &Interface) -> bool {
 }
 
 fn diff_route_entries(
-    previous: Option<&[NetworkRoute]>,
-    current: Option<&[NetworkRoute]>,
-) -> Option<Vec<NetworkRoute>> {
+    previous: Option<&[RouteEntry]>,
+    current: Option<&[RouteEntry]>,
+) -> Option<Vec<RouteEntry>> {
     let previous = previous.unwrap_or_default();
     let current = current.unwrap_or_default();
     let mut changed = Vec::new();
@@ -2122,7 +2118,7 @@ fn diff_route_entries(
     for route in previous {
         if !current.contains(route) {
             let mut absent = route.clone();
-            absent.state = Some(NetworkRouteState::Absent);
+            absent.state = Some(RouteState::Absent);
             changed.push(absent);
         }
     }
@@ -2191,7 +2187,7 @@ where
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize,
 )]
 #[serde(rename_all = "kebab-case")]
-pub enum NetworkRouteState {
+pub enum RouteState {
     Absent,
     Ignore,
     Saved,
@@ -2202,7 +2198,7 @@ pub enum NetworkRouteState {
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize,
 )]
 #[serde(rename_all = "kebab-case")]
-pub enum NetworkRouteType {
+pub enum RouteType {
     Blackhole,
     Unreachable,
     Prohibit,
@@ -2213,9 +2209,9 @@ pub enum NetworkRouteType {
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize,
 )]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct NetworkRoute {
+pub struct RouteEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub state: Option<NetworkRouteState>,
+    pub state: Option<RouteState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2227,9 +2223,20 @@ pub struct NetworkRoute {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub table_id: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub route_type: Option<NetworkRouteType>,
+    pub route_type: Option<RouteType>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+}
+
+/// Route-rule state.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum RouteRuleState {
+    Absent,
+    Ignore,
+    Saved,
 }
 
 /// One desired or running route rule.
@@ -2237,11 +2244,11 @@ pub struct NetworkRoute {
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize,
 )]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct NetworkRouteRule {
+pub struct RouteRuleEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub state: Option<NetworkRouteState>,
+    pub state: Option<RouteRuleState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub family: Option<NetworkAddressFamily>,
+    pub family: Option<AddressFamily>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2255,7 +2262,7 @@ pub struct NetworkRouteRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fwmask: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub action: Option<NetworkRouteRuleAction>,
+    pub action: Option<RouteRuleAction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub iif: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2267,7 +2274,7 @@ pub struct NetworkRouteRule {
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize,
 )]
 #[serde(rename_all = "kebab-case")]
-pub enum NetworkAddressFamily {
+pub enum AddressFamily {
     Ipv4,
     Ipv6,
 }
@@ -2277,7 +2284,7 @@ pub enum NetworkAddressFamily {
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize,
 )]
 #[serde(rename_all = "kebab-case")]
-pub enum NetworkRouteRuleAction {
+pub enum RouteRuleAction {
     Blackhole,
     Unreachable,
     Prohibit,

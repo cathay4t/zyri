@@ -212,7 +212,7 @@ impl Interface {
     }
 
     /// Returns the Wi-Fi network policy of a Wi-Fi interface.
-    pub fn wifi(&self) -> Option<&super::WifiNetworkConfig> {
+    pub fn wifi(&self) -> Option<&super::WifiConfig> {
         match self {
             Self::WifiPhy(iface) => iface.wifi.as_ref(),
             Self::WifiCfg(iface) => iface.wifi.as_ref(),
@@ -558,7 +558,7 @@ impl Interface {
     }
 }
 
-fn redact_wifi(config: &mut Option<super::WifiNetworkConfig>) {
+fn redact_wifi(config: &mut Option<super::WifiConfig>) {
     if let Some(config) = config
         && config.password.is_some()
     {
@@ -566,7 +566,7 @@ fn redact_wifi(config: &mut Option<super::WifiNetworkConfig>) {
     }
 }
 
-fn bridge_ports(config: Option<&super::BridgeConfig>) -> Vec<String> {
+fn bridge_ports(config: Option<&super::LinuxBridgeConfig>) -> Vec<String> {
     config
         .and_then(|config| config.ports.as_ref())
         .map(|ports| ports.iter().map(|port| port.name.clone()).collect())
@@ -574,7 +574,7 @@ fn bridge_ports(config: Option<&super::BridgeConfig>) -> Vec<String> {
 }
 
 fn bridge_options(
-    config: Option<&super::BridgeConfig>,
+    config: Option<&super::LinuxBridgeConfig>,
 ) -> InternalBridgeOptions {
     let options = config.and_then(|config| config.options.as_ref());
     let stp = options.and_then(|options| options.stp.as_ref());
@@ -596,7 +596,7 @@ fn bridge_options(
 }
 
 fn ovs_ports(
-    config: Option<&super::BridgeConfig>,
+    config: Option<&super::OvsBridgeConfig>,
 ) -> Result<Vec<OvsPort>, Error> {
     let Some(ports) = config.and_then(|config| config.ports.as_ref()) else {
         return Ok(Vec::new());

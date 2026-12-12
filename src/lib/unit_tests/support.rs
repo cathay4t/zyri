@@ -3,10 +3,11 @@
 //! Shared constructors for unit tests that exercise the public state model.
 
 use crate::{
-    AutoConnect, BaseInterface, Dhcp4Config, EthernetInterface, Interface,
-    InterfaceIdentifier, InterfaceKind, InterfaceState, IpPrefix, Ipv4, Ipv6,
-    LinkSelector, NetworkState, StaticRoute, StaticRule, WifiCfgInterface,
-    WifiDesired, WifiNetworkConfig, WifiPhyInterface, WifiSecurity,
+    BaseInterface, Dhcp4Config, EthernetInterface, Interface,
+    InterfaceAutoConnect, InterfaceIdentifier, InterfaceIpv4, InterfaceIpv6,
+    InterfaceKind, InterfaceState, IpPrefix, LinkSelector, NetworkState,
+    StaticRoute, StaticRule, WifiCfgInterface, WifiConfig, WifiDesired,
+    WifiPhyInterface, WifiSecurity,
 };
 
 /// Builds one running interface for planner and verifier tests.
@@ -32,9 +33,9 @@ pub(crate) fn live_interface(
     base.ifindex = ifindex;
     base.carrier = carrier;
     base.link_state = Some(if carrier {
-        crate::LinkState::Up
+        crate::InterfaceLinkState::Up
     } else {
-        crate::LinkState::Down
+        crate::InterfaceLinkState::Down
     });
     interface
 }
@@ -77,7 +78,7 @@ pub(crate) fn interface(
     let ipv4 = addresses
         .iter()
         .filter(|address| address.family() == crate::IpFamily::Ipv4)
-        .map(|address| crate::IpAddrConfig {
+        .map(|address| crate::InterfaceIpAddr {
             ip: address.address,
             prefix_length: address.prefix_len,
             valid_life_time: None,
@@ -87,7 +88,7 @@ pub(crate) fn interface(
     let ipv6_addresses = addresses
         .iter()
         .filter(|address| address.family() == crate::IpFamily::Ipv6)
-        .map(|address| crate::IpAddrConfig {
+        .map(|address| crate::InterfaceIpAddr {
             ip: address.address,
             prefix_length: address.prefix_len,
             valid_life_time: None,
@@ -106,7 +107,7 @@ pub(crate) fn interface(
         } else {
             InterfaceState::Down
         },
-        auto_connect: Some(AutoConnect::Bool(auto_connect)),
+        auto_connect: Some(InterfaceAutoConnect::Bool(auto_connect)),
         mtu: mtu.map(u64::from),
         mac_address,
         ipv4,
@@ -132,7 +133,7 @@ pub(crate) fn interface(
         InterfaceKind::Bridge => {
             Interface::LinuxBridge(crate::LinuxBridgeInterface {
                 base,
-                bridge: Some(crate::BridgeConfig::default()),
+                bridge: Some(crate::LinuxBridgeConfig::default()),
             })
         }
         InterfaceKind::Bond => Interface::Bond(crate::BondInterface {
@@ -163,23 +164,23 @@ pub(crate) fn interface(
         InterfaceKind::OvsBridge => {
             Interface::OvsBridge(crate::OvsBridgeInterface {
                 base,
-                bridge: Some(crate::BridgeConfig::default()),
+                bridge: Some(crate::OvsBridgeConfig::default()),
             })
         }
     }
 }
 
 fn ipv4_config(
-    addresses: Vec<crate::IpAddrConfig>,
+    addresses: Vec<crate::InterfaceIpAddr>,
     dhcp4: Option<Dhcp4Config>,
-) -> Option<Ipv4> {
+) -> Option<InterfaceIpv4> {
     if addresses.is_empty() && dhcp4.is_none() {
-        return Some(Ipv4 {
+        return Some(InterfaceIpv4 {
             enabled: Some(false),
-            ..Ipv4::default()
+            ..InterfaceIpv4::default()
         });
     }
-    Some(Ipv4 {
+    Some(InterfaceIpv4 {
         enabled: Some(true),
         dhcp: dhcp4.as_ref().map(|_| true),
         addresses: (!addresses.is_empty()).then_some(addresses),
@@ -190,21 +191,21 @@ fn ipv4_config(
             .as_ref()
             .and_then(|config| config.client_identifier.clone()),
         dhcp_hostname: dhcp4.and_then(|config| config.hostname),
-        ..Ipv4::default()
+        ..InterfaceIpv4::default()
     })
 }
 
 fn ipv6_config(
-    addresses: Vec<crate::IpAddrConfig>,
+    addresses: Vec<crate::InterfaceIpAddr>,
     config: Option<crate::Ipv6Config>,
-) -> Option<Ipv6> {
+) -> Option<InterfaceIpv6> {
     if addresses.is_empty() && config.is_none() {
-        return Some(Ipv6 {
+        return Some(InterfaceIpv6 {
             enabled: Some(false),
-            ..Ipv6::default()
+            ..InterfaceIpv6::default()
         });
     }
-    Some(Ipv6 {
+    Some(InterfaceIpv6 {
         enabled: Some(true),
         dhcp: config
             .as_ref()
@@ -236,12 +237,12 @@ pub(crate) fn state(
                 } else {
                     InterfaceState::Down
                 },
-                auto_connect: Some(AutoConnect::Bool(true)),
+                auto_connect: Some(InterfaceAutoConnect::Bool(true)),
                 ..BaseInterface::default()
             };
             interfaces.push(Interface::WifiCfg(WifiCfgInterface {
                 base,
-                wifi: Some(WifiNetworkConfig {
+                wifi: Some(WifiConfig {
                     ssid: network.ssid,
                     state: None,
                     auth_type: Some(match network.security {

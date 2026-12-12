@@ -14,16 +14,17 @@ use std::{
 };
 
 use zyri::{
-    ActivationTracker, AutoConnect, BaseInterface, BootNonNicSelection,
-    Dhcp6Mode, DhcpLease4, DhcpLease6, DnsCacheDesired, DnsCacheStatus, Error,
-    ErrorCause, ErrorCode, ErrorContext, EthernetInterface, Interface,
-    InterfaceIdentifier, InterfaceKind, InterfaceState, InterfaceType, Ipv4,
-    Ipv6, Ipv6KernelState, LinkId, LinkSelector, MAIN_ROUTE_TABLE,
-    MergedNetworkState, NetworkOperation, NetworkRouteRules, NetworkRouteState,
+    ActivationTracker, BaseInterface, BootNonNicSelection, Dhcp6Mode,
+    DhcpLease4, DhcpLease6, DnsCacheDesired, DnsCacheStatus, Error, ErrorCause,
+    ErrorCode, ErrorContext, EthernetInterface, Interface,
+    InterfaceAutoConnect, InterfaceIdentifier, InterfaceIpv4, InterfaceIpv6,
+    InterfaceKind, InterfaceState, InterfaceType, Ipv6KernelState, LinkId,
+    LinkSelector, MAIN_ROUTE_TABLE, MergedNetworkState, NetworkOperation,
     NetworkState, Plan, ResolverFacts, ResolverStatus, ResourceLeaseKey,
-    ResourceLeaseManager, Retryability, RouterAdvertisementFacts, SimpleHooks,
-    TransactionAdapter, TransactionHooks, WifiAuthType, WifiCfgInterface,
-    WifiNetworkConfig, boot_desired_state, classify_profile, dhcp4_network_key,
+    ResourceLeaseManager, Retryability, RouteRuleState, RouteRules, RouteState,
+    RouterAdvertisementFacts, SimpleHooks, TransactionAdapter,
+    TransactionHooks, WifiAuthType, WifiCfgInterface, WifiConfig,
+    boot_desired_state, classify_profile, dhcp4_network_key,
     dhcp4_session_identity, dhcp6_iaid, dhcp6_kernel_state,
     dhcp6_onlink_prefixes, dhcp6_session_identity, execute_plan,
     execute_plan_without_verify, plan_apply, plan_boot_rules,
@@ -522,7 +523,7 @@ impl ConfigurationService {
     /// Reads the effective resolver file for the running-state query.
     pub(crate) fn running_dns_resolver(
         &self,
-    ) -> Option<zyri_schema::NetworkDnsClient> {
+    ) -> Option<zyri_schema::DnsResolverClient> {
         let content = std::fs::read_to_string(self.resolver.path()).ok()?;
         parse_running_dns_resolver(&content)
     }
@@ -2305,11 +2306,10 @@ impl ConfigurationService {
                 state.routes.config.get_or_insert_default().extend(routes);
             }
             if !rules.is_empty() {
-                let section =
-                    state.route_rules.get_or_insert(NetworkRouteRules {
-                        running: None,
-                        config: None,
-                    });
+                let section = state.route_rules.get_or_insert(RouteRules {
+                    running: None,
+                    config: None,
+                });
                 section.config.get_or_insert_default().extend(rules);
             }
         }
@@ -6592,13 +6592,13 @@ fn cleanup_profile(profile: &str) -> Interface {
         kernel_iface_name: name,
         profile_name: Some(profile.to_owned()),
         state: InterfaceState::Up,
-        ipv4: Some(Ipv4 {
+        ipv4: Some(InterfaceIpv4 {
             enabled: Some(false),
-            ..Ipv4::default()
+            ..InterfaceIpv4::default()
         }),
-        ipv6: Some(zyri::Ipv6 {
+        ipv6: Some(zyri::InterfaceIpv6 {
             enabled: Some(false),
-            ..zyri::Ipv6::default()
+            ..zyri::InterfaceIpv6::default()
         }),
         ..BaseInterface::default()
     };
@@ -6973,17 +6973,14 @@ fn wifi_cfg_matches_route_name(cfg: &Interface, name: &str) -> bool {
         || cfg.wifi().is_some_and(|wifi| wifi.ssid == name)
 }
 
-fn route_targets_wifi_cfg(route: &zyri::NetworkRoute, cfg: &Interface) -> bool {
+fn route_targets_wifi_cfg(route: &zyri::RouteEntry, cfg: &Interface) -> bool {
     route
         .next_hop_interface
         .as_deref()
         .is_some_and(|target| wifi_cfg_matches_route_name(cfg, target))
 }
 
-fn rule_targets_wifi_cfg(
-    rule: &zyri::NetworkRouteRule,
-    cfg: &Interface,
-) -> bool {
+fn rule_targets_wifi_cfg(rule: &zyri::RouteRuleEntry, cfg: &Interface) -> bool {
     rule.iif
         .as_deref()
         .is_some_and(|target| wifi_cfg_matches_route_name(cfg, target))
@@ -6991,8 +6988,8 @@ fn rule_targets_wifi_cfg(
 
 fn wifi_l3_signature(
     cfg: &Interface,
-    routes: &[zyri::NetworkRoute],
-    rules: &[zyri::NetworkRouteRule],
+    routes: &[zyri::RouteEntry],
+    rules: &[zyri::RouteRuleEntry],
 ) -> u64 {
     let mut hasher = DefaultHasher::new();
     format!(
@@ -7118,7 +7115,7 @@ fn up_state_for_profile(
         .cloned()
         .collect::<Vec<_>>();
     if !rules.is_empty() {
-        state.route_rules = Some(NetworkRouteRules {
+        state.route_rules = Some(RouteRules {
             running: None,
             config: Some(rules),
         });
@@ -7148,18 +7145,18 @@ fn down_state_for_profile(
     }
     // Explicit values are required: a partial merge would otherwise keep the
     // saved DHCP and address properties.
-    target.base_mut().ipv4 = Some(Ipv4 {
+    target.base_mut().ipv4 = Some(InterfaceIpv4 {
         enabled: Some(false),
         dhcp: Some(false),
         addresses: Some(Vec::new()),
-        ..Ipv4::default()
+        ..InterfaceIpv4::default()
     });
-    target.base_mut().ipv6 = Some(Ipv6 {
+    target.base_mut().ipv6 = Some(InterfaceIpv6 {
         enabled: Some(true),
         dhcp: Some(false),
         autoconf: Some(false),
         addresses: Some(Vec::new()),
-        ..Ipv6::default()
+        ..InterfaceIpv6::default()
     });
     let mut state = NetworkState::from_interfaces(vec![target]);
 
@@ -7177,7 +7174,7 @@ fn down_state_for_profile(
         })
         .cloned()
         .map(|mut route| {
-            route.state = Some(NetworkRouteState::Absent);
+            route.state = Some(RouteState::Absent);
             route
         })
         .collect::<Vec<_>>();
@@ -7196,12 +7193,12 @@ fn down_state_for_profile(
         })
         .cloned()
         .map(|mut rule| {
-            rule.state = Some(NetworkRouteState::Absent);
+            rule.state = Some(RouteRuleState::Absent);
             rule
         })
         .collect::<Vec<_>>();
     if !rules.is_empty() {
-        state.route_rules = Some(NetworkRouteRules {
+        state.route_rules = Some(RouteRules {
             running: None,
             config: Some(rules),
         });
@@ -7399,12 +7396,13 @@ fn prepare_wifi_connect(
             .get_mut(&profile_id)
             .expect("existing Wi-Fi profile");
         profile.base_mut().state = InterfaceState::Up;
-        profile.base_mut().auto_connect = Some(AutoConnect::Bool(true));
+        profile.base_mut().auto_connect =
+            Some(InterfaceAutoConnect::Bool(true));
         if profile.base().dhcp4().is_none() && profile.addresses().is_empty() {
-            profile.base_mut().ipv4 = Some(Ipv4 {
+            profile.base_mut().ipv4 = Some(InterfaceIpv4 {
                 enabled: Some(true),
                 dhcp: Some(true),
-                ..Ipv4::default()
+                ..InterfaceIpv4::default()
             });
         }
         profile_id
@@ -7427,12 +7425,12 @@ fn prepare_wifi_connect(
             profile_name: Some(profile_id.clone()),
             identifier: mac.map(|_| InterfaceIdentifier::MacAddress),
             state: InterfaceState::Up,
-            auto_connect: Some(AutoConnect::Bool(true)),
+            auto_connect: Some(InterfaceAutoConnect::Bool(true)),
             mac_address: mac.map(str::to_owned),
-            ipv4: Some(Ipv4 {
+            ipv4: Some(InterfaceIpv4 {
                 enabled: Some(true),
                 dhcp: Some(true),
-                ..Ipv4::default()
+                ..InterfaceIpv4::default()
             }),
             ..BaseInterface::default()
         };
@@ -7453,14 +7451,14 @@ fn prepare_wifi_connect(
         name: ssid.to_owned(),
         profile_name: Some(ssid.to_owned()),
         state: InterfaceState::Up,
-        auto_connect: Some(AutoConnect::Bool(true)),
+        auto_connect: Some(InterfaceAutoConnect::Bool(true)),
         ..BaseInterface::default()
     };
     desired
         .interfaces
         .push(Interface::WifiCfg(WifiCfgInterface {
             base,
-            wifi: Some(WifiNetworkConfig {
+            wifi: Some(WifiConfig {
                 ssid: ssid.to_owned(),
                 state: None,
                 auth_type: Some(if password.is_some() {
@@ -7496,7 +7494,7 @@ fn prepare_wifi_connect(
 
 fn parse_running_dns_resolver(
     content: &str,
-) -> Option<zyri_schema::NetworkDnsClient> {
+) -> Option<zyri_schema::DnsResolverClient> {
     let mut servers = Vec::new();
     let mut search = Vec::new();
     let mut options = Vec::new();
@@ -7523,7 +7521,7 @@ fn parse_running_dns_resolver(
     if servers.is_empty() && search.is_empty() && options.is_empty() {
         None
     } else {
-        Some(zyri_schema::NetworkDnsClient {
+        Some(zyri_schema::DnsResolverClient {
             server: (!servers.is_empty()).then_some(servers),
             search: (!search.is_empty()).then_some(search),
             options: (!options.is_empty()).then_some(options),

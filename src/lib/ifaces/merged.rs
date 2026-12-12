@@ -591,7 +591,7 @@ fn clear_cross_ssid_wifi_facts(
 
 fn wifi_config_mut(
     interface: &mut Interface,
-) -> Option<&mut crate::WifiNetworkConfig> {
+) -> Option<&mut crate::WifiConfig> {
     match interface {
         Interface::WifiPhy(interface) => interface.wifi.as_mut(),
         Interface::WifiCfg(interface) => interface.wifi.as_mut(),

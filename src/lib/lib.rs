@@ -43,12 +43,12 @@ pub use ipv6::{
 pub(crate) use ipv6::{IPV6_RA_DEFAULT_ROUTE_METRIC, ipv6_route_table};
 pub(crate) use merged::{MergedDnsResolver, MergedRouteRules, MergedRoutes};
 pub use network_state::{
-    NETWORK_STATE_VERSION, NetworkAddressFamily, NetworkDnsCache,
-    NetworkDnsClient, NetworkDnsDoh, NetworkDnsFallback, NetworkDnsGroup,
-    NetworkDnsResolver, NetworkRoute, NetworkRouteRule, NetworkRouteRuleAction,
-    NetworkRouteRules, NetworkRouteState, NetworkRouteType, NetworkRoutes,
-    NetworkState, NetworkStateSection, merge_network_states,
-    network_state_section_to_yaml, network_state_to_yaml, wifi_signal_percent,
+    AddressFamily, DnsCacheConfig, DnsResolver, DnsResolverClient,
+    NETWORK_STATE_VERSION, NetworkState, NetworkStateSection, NipartDnsDoh,
+    NipartDnsFallback, NipartDnsUpstreamGroup, RouteEntry, RouteRuleAction,
+    RouteRuleEntry, RouteRuleState, RouteRules, RouteState, RouteType, Routes,
+    merge_network_states, network_state_section_to_yaml, network_state_to_yaml,
+    wifi_signal_percent,
 };
 pub use observed::{
     AddressId, IpFamily, IpPrefix, LinkId, LinkSelector, LinkTransition,
@@ -68,7 +68,7 @@ pub use virtual_link::{
     VirtualLinkDesired, VirtualLinkIpVlanMode, VirtualLinkOvsBond,
     VirtualLinkOvsVlan, WireguardPeer, WireguardSecret,
 };
-pub use wait_online::{WaitOnline, WaitOnlineCondition};
+pub use wait_online::{NipartWaitOnline, NipartWaitOnlineCondition};
 pub(crate) use wifi::WIFI_DEFAULT_ROAM_THRESHOLD_DBM;
 pub use wifi::{
     REDACTED_WIFI_SECRET, WifiDesired, WifiLinkState, WifiObserved,
@@ -115,18 +115,21 @@ pub use self::{
     },
     ifaces::{
         base::{
-            AutoConnect, BaseInterface, InterfaceIdentifier, InterfaceState,
-            InterfaceType, IpAddrConfig, Ipv4, Ipv6, LinkState,
+            BaseInterface, InterfaceAutoConnect, InterfaceIdentifier,
+            InterfaceIpAddr, InterfaceIpv4, InterfaceIpv6, InterfaceLinkState,
+            InterfaceState, InterfaceType,
         },
-        bond::{BondConfig, BondInterface, BondMode, BondOptions, BondPort},
+        bond::{
+            BondConfig, BondInterface, BondMode, BondOptions, BondPortConfig,
+        },
         dummy::DummyInterface,
         ethernet::{EthernetInterface, VethConfig, VethInterface},
         interface::Interface,
         interfaces::Interfaces,
         ipvlan::{IpVlanConfig, IpVlanInterface, IpVlanMode},
         linux_bridge::{
-            BridgeConfig, BridgeOptions, BridgePort, BridgeStpOptions,
-            LinuxBridgeInterface, OvsBond, OvsVlan,
+            LinuxBridgeConfig, LinuxBridgeInterface, LinuxBridgeOptions,
+            LinuxBridgePortConfig, LinuxBridgeStpOptions,
         },
         loopback::LoopbackInterface,
         macsec::{MacsecConfig, MacsecInterface},
@@ -134,14 +137,17 @@ pub use self::{
             ApplyDelta, AuxiliaryApplyState, MergedInterface, MergedInterfaces,
             MergedNetworkState,
         },
-        ovs_bridge::OvsBridgeInterface,
+        ovs_bridge::{
+            OvsBond, OvsBridgeConfig, OvsBridgeInterface, OvsBridgePortConfig,
+            OvsVlan,
+        },
         unknown::UnknownInterface,
         vlan::{VlanConfig, VlanInterface},
-        vrf::{VrfConfig, VrfInterface, VrfPort},
+        vrf::{VrfConfig, VrfInterface},
         vxlan::{VxlanConfig, VxlanInterface},
         wifi::{
-            WifiAuthType, WifiCfgInterface, WifiNetworkConfig,
-            WifiPhyInterface, WifiState,
+            WifiAuthType, WifiCfgInterface, WifiConfig, WifiPhyInterface,
+            WifiState,
         },
         wireguard::{
             WireguardConfig, WireguardInterface, WireguardIpAddress,

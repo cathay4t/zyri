@@ -14,8 +14,8 @@ use std::{
 use rstest::rstest;
 use zyri::{
     Interface, InterfaceState, IpPrefix, MAIN_ROUTE_TABLE,
-    NetworkAddressFamily, NetworkRoute, NetworkRouteRule, NetworkRouteRules,
-    NetworkRouteState, NetworkRoutes, NetworkState,
+    AddressFamily, RouteEntry, RouteRuleEntry, RouteRuleState, RouteRules,
+    RouteState, Routes, NetworkState,
 };
 use zyri_integ_tests::support::{
     NetworkNamespace, TestDirectory, netns, test_directory,
@@ -148,7 +148,7 @@ fn apply_is_transactional_and_idempotent(
         let ipv4 = interface.base_mut().ipv4.as_mut().expect("ipv4");
         ipv4.addresses
             .get_or_insert_with(Vec::new)
-            .push(zyri::IpAddrConfig {
+            .push(zyri::InterfaceIpAddr {
                 ip: stale.address,
                 prefix_length: stale.prefix_len,
                 valid_life_time: None,
@@ -429,7 +429,7 @@ routes:
         let saved_profile = saved.profile("zup-office").expect("saved profile");
         assert_eq!(
             saved_profile.base().auto_connect,
-            Some(zyri::AutoConnect::Bool(false)),
+            Some(zyri::InterfaceAutoConnect::Bool(false)),
             "up must not persist an auto-connect change"
         );
 
@@ -723,10 +723,10 @@ fn cleanup_configuration() -> NetworkState {
             },
         },
     )]);
-    state.routes = NetworkRoutes {
+    state.routes = Routes {
         running: None,
-        config: Some(vec![NetworkRoute {
-            state: Some(NetworkRouteState::Absent),
+        config: Some(vec![RouteEntry {
+            state: Some(RouteState::Absent),
             destination: None,
             next_hop_interface: Some("loopback".to_owned()),
             next_hop_address: None,
@@ -736,11 +736,11 @@ fn cleanup_configuration() -> NetworkState {
             source: None,
         }]),
     };
-    state.route_rules = Some(NetworkRouteRules {
+    state.route_rules = Some(RouteRules {
         running: None,
-        config: Some(vec![NetworkRouteRule {
-            state: Some(NetworkRouteState::Absent),
-            family: Some(zyri::NetworkAddressFamily::Ipv4),
+        config: Some(vec![RouteRuleEntry {
+            state: Some(RouteRuleState::Absent),
+            family: Some(zyri::AddressFamily::Ipv4),
             source: None,
             destination: None,
             priority: Some(4242),
@@ -777,25 +777,25 @@ fn configuration() -> NetworkState {
                 kernel_iface_name: "lo".to_owned(),
                 profile_name: Some("loopback".to_owned()),
                 state: InterfaceState::Up,
-                ipv4: Some(zyri::Ipv4 {
+                ipv4: Some(zyri::InterfaceIpv4 {
                     enabled: Some(true),
-                    addresses: Some(vec![zyri::IpAddrConfig {
+                    addresses: Some(vec![zyri::InterfaceIpAddr {
                         ip: address.address,
                         prefix_length: address.prefix_len,
                         valid_life_time: None,
                         preferred_life_time: None,
                     }]),
-                    ..zyri::Ipv4::default()
+                    ..zyri::InterfaceIpv4::default()
                 }),
-                ipv6: Some(zyri::Ipv6 {
+                ipv6: Some(zyri::InterfaceIpv6 {
                     enabled: Some(false),
-                    ..zyri::Ipv6::default()
+                    ..zyri::InterfaceIpv6::default()
                 }),
                 ..zyri::BaseInterface::default()
             },
         },
     )]);
-    state.routes.config = Some(vec![NetworkRoute {
+    state.routes.config = Some(vec![RouteEntry {
         state: None,
         destination: Some(destination.to_string()),
         next_hop_interface: Some("loopback".to_owned()),
@@ -805,11 +805,11 @@ fn configuration() -> NetworkState {
         route_type: None,
         source: None,
     }]);
-    state.route_rules = Some(NetworkRouteRules {
+    state.route_rules = Some(RouteRules {
         running: None,
-        config: Some(vec![NetworkRouteRule {
+        config: Some(vec![RouteRuleEntry {
             state: None,
-            family: Some(NetworkAddressFamily::Ipv4),
+            family: Some(AddressFamily::Ipv4),
             source: Some(destination.to_string()),
             destination: None,
             priority: Some(4242),

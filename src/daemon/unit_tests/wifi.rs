@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use zyri::{
-    BaseInterface, Interface, InterfaceState, InterfaceType, LinkState,
-    NetworkState, WifiLinkState, WifiPhyInterface, WifiState,
+    BaseInterface, Interface, InterfaceLinkState, InterfaceState,
+    InterfaceType, NetworkState, WifiLinkState, WifiPhyInterface, WifiState,
 };
 
 use super::configs_from_network_state;
@@ -27,7 +27,7 @@ fn snapshot_with_name(name: &str) -> NetworkState {
         name: name.to_owned(),
         kernel_iface_name: name.to_owned(),
         state: InterfaceState::Up,
-        link_state: Some(LinkState::Down),
+        link_state: Some(InterfaceLinkState::Down),
         mtu: Some(1500),
         mac_address: Some("02:00:00:00:00:01".to_owned()),
         permanent_mac_address: Some("02:00:00:00:00:01".to_owned()),

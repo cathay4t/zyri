@@ -15,7 +15,7 @@ use super::{
 };
 use crate::{
     Error, ErrorCode, Interface, InterfaceKind, IpFamily, IpPrefix,
-    LinkSelector, NetworkRoute, NetworkState, Retryability, StaticRoute,
+    LinkSelector, NetworkState, Retryability, RouteEntry, StaticRoute,
     engine::{
         leases::ResourceLeaseManager,
         planner::{NetworkOperation, plan_apply, verify_plan_details},
@@ -212,17 +212,17 @@ fn apply_operation(snapshot: &mut NetworkState, operation: &NetworkOperation) {
             let addresses = match family {
                 IpFamily::Ipv4 => base
                     .ipv4
-                    .get_or_insert_with(|| crate::Ipv4 {
+                    .get_or_insert_with(|| crate::InterfaceIpv4 {
                         enabled: Some(true),
-                        ..crate::Ipv4::default()
+                        ..crate::InterfaceIpv4::default()
                     })
                     .addresses
                     .get_or_insert_with(Vec::new),
                 IpFamily::Ipv6 => base
                     .ipv6
-                    .get_or_insert_with(|| crate::Ipv6 {
+                    .get_or_insert_with(|| crate::InterfaceIpv6 {
                         enabled: Some(true),
-                        ..crate::Ipv6::default()
+                        ..crate::InterfaceIpv6::default()
                     })
                     .addresses
                     .get_or_insert_with(Vec::new),
@@ -231,7 +231,7 @@ fn apply_operation(snapshot: &mut NetworkState, operation: &NetworkOperation) {
                 address.ip == id.address
                     && address.prefix_length == id.prefix_len
             }) {
-                addresses.push(crate::IpAddrConfig {
+                addresses.push(crate::InterfaceIpAddr {
                     ip: id.address,
                     prefix_length: id.prefix_len,
                     valid_life_time: None,
@@ -270,7 +270,7 @@ fn apply_operation(snapshot: &mut NetworkState, operation: &NetworkOperation) {
         }
         NetworkOperation::AddRoute(route) => {
             snapshot.routes.running.get_or_insert_with(Vec::new).push(
-                NetworkRoute {
+                RouteEntry {
                     state: None,
                     destination: Some(route.destination.map_or_else(
                         || match route.family {
@@ -331,7 +331,7 @@ fn apply_operation(snapshot: &mut NetworkState, operation: &NetworkOperation) {
     }
 }
 
-fn network_gateway(route: &NetworkRoute) -> Option<std::net::IpAddr> {
+fn network_gateway(route: &RouteEntry) -> Option<std::net::IpAddr> {
     route
         .next_hop_address
         .as_deref()

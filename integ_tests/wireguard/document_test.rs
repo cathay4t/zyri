@@ -525,7 +525,7 @@ interfaces:
             assert_eq!(saved.base().state, zyri::InterfaceState::Up);
             assert_eq!(
                 saved.base().auto_connect,
-                Some(zyri::AutoConnect::Bool(false))
+                Some(zyri::InterfaceAutoConnect::Bool(false))
             );
 
             let job = start_up(&mut client, "wg-manual");

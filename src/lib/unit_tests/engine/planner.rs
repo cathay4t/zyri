@@ -10,9 +10,9 @@ use super::{
 };
 use crate::{
     Dhcp4Config, Dhcp4Route, DhcpLease4, Interface, InterfaceKind,
-    InterfaceState, IpFamily, IpPrefix, LinkId, LinkSelector, NetworkRoute,
-    NetworkState, StaticRoute, StaticRule, WifiDesired, WifiNetworkConfig,
-    WifiProfile, WifiSecurity, WifiState,
+    InterfaceState, IpFamily, IpPrefix, LinkId, LinkSelector, NetworkState,
+    RouteEntry, StaticRoute, StaticRule, WifiConfig, WifiDesired, WifiProfile,
+    WifiSecurity, WifiState,
     tests::support::{interface, live_interface, running_state, state},
 };
 
@@ -35,16 +35,17 @@ fn add_test_address(
     prefix_length: u8,
 ) {
     let interface = state.interfaces.get_mut(name).expect("test interface");
-    let ipv4 = interface
-        .base_mut()
-        .ipv4
-        .get_or_insert_with(|| crate::Ipv4 {
-            enabled: Some(true),
-            ..crate::Ipv4::default()
-        });
+    let ipv4 =
+        interface
+            .base_mut()
+            .ipv4
+            .get_or_insert_with(|| crate::InterfaceIpv4 {
+                enabled: Some(true),
+                ..crate::InterfaceIpv4::default()
+            });
     ipv4.addresses
         .get_or_insert_with(Vec::new)
-        .push(crate::IpAddrConfig {
+        .push(crate::InterfaceIpAddr {
             ip: address,
             prefix_length,
             valid_life_time: None,
@@ -63,7 +64,7 @@ fn add_test_route(
         .routes
         .running
         .get_or_insert_with(Vec::new)
-        .push(NetworkRoute {
+        .push(RouteEntry {
             state: None,
             destination: Some(destination.to_owned()),
             next_hop_interface: Some("eth0".to_owned()),
@@ -167,10 +168,10 @@ fn wifi_static_layer3_waits_for_an_authorized_association() {
     if let Interface::WifiPhy(interface) =
         unassociated.interfaces.get_mut("wlan0").expect("wlan0")
     {
-        interface.wifi = Some(WifiNetworkConfig {
+        interface.wifi = Some(WifiConfig {
             ssid: "Home".to_owned(),
             state: Some(WifiState::Disconnected),
-            ..WifiNetworkConfig::default()
+            ..WifiConfig::default()
         });
     }
     let plan = plan_apply(&desired, None, &unassociated).expect("plan");
@@ -185,12 +186,12 @@ fn wifi_static_layer3_waits_for_an_authorized_association() {
 
     let interface = unassociated.interfaces.get_mut("wlan0").expect("wlan0");
     interface.base_mut().carrier = true;
-    interface.base_mut().link_state = Some(crate::LinkState::Up);
+    interface.base_mut().link_state = Some(crate::InterfaceLinkState::Up);
     if let Interface::WifiPhy(interface) = interface {
-        interface.wifi = Some(WifiNetworkConfig {
+        interface.wifi = Some(WifiConfig {
             ssid: "Home".to_owned(),
             state: Some(WifiState::Completed),
-            ..WifiNetworkConfig::default()
+            ..WifiConfig::default()
         });
     }
     let plan = plan_apply(&desired, None, &unassociated).expect("plan");
@@ -806,15 +807,15 @@ fn dhcp_expiry_withdraws_address_route_and_managed_mtu() {
 fn dhcp_expiry_keeps_an_identical_static_address() {
     let mut profile = dhcp_profile();
     let lease = dhcp_lease([192, 0, 2, 10], [192, 0, 2, 1]);
-    profile.base_mut().ipv4 = Some(crate::Ipv4 {
+    profile.base_mut().ipv4 = Some(crate::InterfaceIpv4 {
         enabled: Some(true),
-        addresses: Some(vec![crate::IpAddrConfig {
+        addresses: Some(vec![crate::InterfaceIpAddr {
             ip: lease.address.address,
             prefix_length: lease.address.prefix_len,
             valid_life_time: None,
             preferred_life_time: None,
         }]),
-        ..crate::Ipv4::default()
+        ..crate::InterfaceIpv4::default()
     });
     let observed = dhcp_observed(&lease, true, true);
     let plan = plan_dhcp4_lease(&profile, Some(&lease), None, &observed)

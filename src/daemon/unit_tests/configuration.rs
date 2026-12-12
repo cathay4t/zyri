@@ -11,8 +11,8 @@ use std::{
 
 use zyri::{
     BaseInterface, Dhcp4Route, DhcpLease4, DummyInterface, ErrorCode,
-    EthernetInterface, Interface, InterfaceKind, InterfaceState, IpPrefix,
-    LinkId, LinkSelector, LinkState, NetworkState, WifiNetworkConfig,
+    EthernetInterface, Interface, InterfaceKind, InterfaceLinkState,
+    InterfaceState, IpPrefix, LinkId, LinkSelector, NetworkState, WifiConfig,
     WifiPhyInterface, WifiState,
 };
 
@@ -38,9 +38,9 @@ fn live_ethernet(
             InterfaceState::Down
         },
         link_state: Some(if carrier {
-            LinkState::Up
+            InterfaceLinkState::Up
         } else {
-            LinkState::Down
+            InterfaceLinkState::Down
         }),
         mtu: Some(1500),
         mac_address: Some("02:00:00:00:00:01".to_owned()),
@@ -57,7 +57,7 @@ fn live_wifi(name: &str, ifindex: u32) -> Interface {
         name: name.to_owned(),
         kernel_iface_name: name.to_owned(),
         state: InterfaceState::Up,
-        link_state: Some(LinkState::Up),
+        link_state: Some(InterfaceLinkState::Up),
         mtu: Some(1500),
         mac_address: Some("02:00:00:00:00:01".to_owned()),
         permanent_mac_address: Some("02:00:00:00:00:01".to_owned()),
@@ -73,7 +73,7 @@ fn live_dummy(name: &str, ifindex: u32) -> Interface {
         name: name.to_owned(),
         kernel_iface_name: name.to_owned(),
         state: InterfaceState::Up,
-        link_state: Some(LinkState::Up),
+        link_state: Some(InterfaceLinkState::Up),
         mtu: Some(1500),
         ifindex,
         carrier: true,
@@ -208,10 +208,10 @@ async fn reconciler_materializes_wifi_cfg_l3_after_restart() {
 
     let mut link = live_wifi("wlan0", 7);
     if let Interface::WifiPhy(interface) = &mut link {
-        interface.wifi = Some(WifiNetworkConfig {
+        interface.wifi = Some(WifiConfig {
             ssid: "Home".to_owned(),
             state: Some(WifiState::Completed),
-            ..WifiNetworkConfig::default()
+            ..WifiConfig::default()
         });
     }
     let observed = NetworkState::from_interfaces(vec![link]);
@@ -592,19 +592,19 @@ fn missing_dhcp_lease_resources_request_replan() {
     assert!(super::dhcp4_lease_needs_replan(&profile, &lease, &observed));
 
     let interface = observed.interfaces.get_mut("eth0").expect("eth0");
-    interface.base_mut().ipv4 = Some(zyri::Ipv4 {
+    interface.base_mut().ipv4 = Some(zyri::InterfaceIpv4 {
         enabled: Some(true),
-        addresses: Some(vec![zyri::IpAddrConfig {
+        addresses: Some(vec![zyri::InterfaceIpAddr {
             ip: lease.address.address,
             prefix_length: lease.address.prefix_len,
             valid_life_time: None,
             preferred_life_time: None,
         }]),
-        ..zyri::Ipv4::default()
+        ..zyri::InterfaceIpv4::default()
     });
     assert!(super::dhcp4_lease_needs_replan(&profile, &lease, &observed));
 
-    observed.routes.running = Some(vec![zyri::NetworkRoute {
+    observed.routes.running = Some(vec![zyri::RouteEntry {
         state: None,
         destination: Some("0.0.0.0/0".to_owned()),
         next_hop_interface: Some("eth0".to_owned()),
@@ -854,7 +854,7 @@ fn up_state_marks_the_saved_profile_up_with_its_routes_and_rules() {
     assert!(target.base().state.is_up());
     assert_eq!(
         target.base().auto_connect,
-        Some(zyri::AutoConnect::Bool(false)),
+        Some(zyri::InterfaceAutoConnect::Bool(false)),
         "explicit activation must not change the saved policy"
     );
     assert_eq!(
@@ -995,7 +995,7 @@ fn down_state_downs_a_physical_profile_and_purges_l3() {
             .iter()
             .map(|route| route.state)
             .collect::<Vec<_>>(),
-        [Some(zyri::NetworkRouteState::Absent)]
+        [Some(zyri::RouteState::Absent)]
     );
     assert_eq!(
         desired
@@ -1006,7 +1006,7 @@ fn down_state_downs_a_physical_profile_and_purges_l3() {
             .iter()
             .map(|rule| rule.state)
             .collect::<Vec<_>>(),
-        [Some(zyri::NetworkRouteState::Absent)]
+        [Some(zyri::RouteRuleState::Absent)]
     );
 }
 

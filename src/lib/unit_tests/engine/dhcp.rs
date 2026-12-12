@@ -5,8 +5,7 @@ use super::{
     dhcp4_profile_generation, dhcp4_session_identity,
 };
 use crate::{
-    Dhcp4Config, Interface, InterfaceKind, LinkSelector, WifiNetworkConfig,
-    WifiState,
+    Dhcp4Config, Interface, InterfaceKind, LinkSelector, WifiConfig, WifiState,
     tests::support::{interface, live_interface},
 };
 
@@ -17,10 +16,10 @@ fn link(name: &str, _incarnation: u64) -> Interface {
     base.permanent_mac_address = Some("02:00:00:00:00:07".to_owned());
     base.sysfs_path = Some("/sys/devices/pci0/net/wlan0".to_owned());
     if let Interface::WifiPhy(wifi) = &mut link {
-        wifi.wifi = Some(WifiNetworkConfig {
+        wifi.wifi = Some(WifiConfig {
             ssid: "example".to_owned(),
             state: Some(WifiState::Completed),
-            ..WifiNetworkConfig::default()
+            ..WifiConfig::default()
         });
     }
     link
@@ -112,11 +111,11 @@ fn wired_key_survives_incarnation_and_profile_generation_tracks_config() {
     assert_eq!(dhcp4_network_key(&observed).expect("same key"), first);
 
     let mut changed = profile();
-    changed.base_mut().ipv4 = Some(crate::Ipv4 {
+    changed.base_mut().ipv4 = Some(crate::InterfaceIpv4 {
         enabled: Some(true),
         dhcp: Some(true),
         auto_route_metric: Some(42),
-        ..crate::Ipv4::default()
+        ..crate::InterfaceIpv4::default()
     });
     assert_ne!(
         dhcp4_profile_generation(&profile()),

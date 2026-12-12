@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use zyri::{
-    Error, Interface, LinkState, NetworkState, WifiAuthType, WifiLinkState,
-    WifiNetworkConfig, WifiObserved, WifiProfile, WifiRfkillState,
+    Error, Interface, InterfaceLinkState, NetworkState, WifiAuthType,
+    WifiConfig, WifiLinkState, WifiObserved, WifiProfile, WifiRfkillState,
 };
 
 /// Configuration for one Wi-Fi station interface.
@@ -83,32 +83,31 @@ pub fn apply_wifi_overlay(
         let associated = wifi.observed.is_some() && wifi.network_key.is_some();
         interface.base.carrier = associated;
         interface.base.link_state = Some(if associated {
-            LinkState::Up
+            InterfaceLinkState::Up
         } else {
-            LinkState::Down
+            InterfaceLinkState::Down
         });
-        interface.wifi =
-            wifi.observed.as_ref().map(|observed| WifiNetworkConfig {
-                ssid: observed.ssid.clone(),
-                state: associated.then_some(zyri::WifiState::Completed),
-                auth_type: Some(wifi_auth_type(observed.security)),
-                bssid: (!observed.bssid.is_empty())
-                    .then(|| observed.bssid.to_ascii_uppercase()),
-                password: None,
-                hidden: false,
-                base_iface: None,
-                generation: None,
-                frequency_mhz: observed.frequency_mhz,
-                rx_bitrate_mb: None,
-                tx_bitrate_mb: None,
-                signal_dbm: observed
-                    .signal_dbm
-                    .and_then(|value| i16::try_from(value).ok()),
-                signal_percent: observed
-                    .signal_dbm
-                    .and_then(|value| i16::try_from(value).ok())
-                    .map(zyri::wifi_signal_percent),
-            });
+        interface.wifi = wifi.observed.as_ref().map(|observed| WifiConfig {
+            ssid: observed.ssid.clone(),
+            state: associated.then_some(zyri::WifiState::Completed),
+            auth_type: Some(wifi_auth_type(observed.security)),
+            bssid: (!observed.bssid.is_empty())
+                .then(|| observed.bssid.to_ascii_uppercase()),
+            password: None,
+            hidden: false,
+            base_iface: None,
+            generation: None,
+            frequency_mhz: observed.frequency_mhz,
+            rx_bitrate_mb: None,
+            tx_bitrate_mb: None,
+            signal_dbm: observed
+                .signal_dbm
+                .and_then(|value| i16::try_from(value).ok()),
+            signal_percent: observed
+                .signal_dbm
+                .and_then(|value| i16::try_from(value).ok())
+                .map(zyri::wifi_signal_percent),
+        });
     }
 }
 

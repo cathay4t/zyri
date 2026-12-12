@@ -282,7 +282,7 @@ fn snapshot_with_wifi(interface: &str) -> NetworkState {
         name: interface.to_owned(),
         kernel_iface_name: interface.to_owned(),
         state: crate::InterfaceState::Up,
-        link_state: Some(crate::LinkState::Up),
+        link_state: Some(crate::InterfaceLinkState::Up),
         mtu: Some(1500),
         mac_address: Some("02:00:00:00:00:01".to_owned()),
         permanent_mac_address: Some("02:00:00:00:00:01".to_owned()),
@@ -562,10 +562,10 @@ fn connected_projection_only_copies_the_associated_ssid_l3() {
     if let Some(Interface::WifiPhy(phy)) =
         observed.interfaces.as_mut_slice().first_mut()
     {
-        phy.wifi = Some(crate::WifiNetworkConfig {
+        phy.wifi = Some(crate::WifiConfig {
             ssid: "Home".to_owned(),
             state: Some(crate::WifiState::Completed),
-            ..crate::WifiNetworkConfig::default()
+            ..crate::WifiConfig::default()
         });
     }
     state.bind_wifi_profiles(Some(&observed));

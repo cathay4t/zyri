@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use crate::{
     AddressId, Dhcp4Route, DhcpLease4, Error, ErrorCode, ErrorContext,
     Interface, InterfaceKind, InterfaceType, IpFamily, IpPrefix, LinkId,
-    NetworkRoute, NetworkRouteRule, NetworkRoutes, NetworkState, Retryability,
+    NetworkState, Retryability, RouteEntry, RouteRuleEntry, Routes,
     StaticRoute, StaticRule, VirtualLinkConfig, dhcp4_route_table,
     engine::leases::ResourceLeaseKey,
 };
@@ -52,11 +52,11 @@ pub(crate) fn live_links(
     observed.interfaces.iter().map(LiveLink::new)
 }
 
-fn running_routes(observed: &NetworkState) -> &[NetworkRoute] {
+fn running_routes(observed: &NetworkState) -> &[RouteEntry] {
     observed.routes.running.as_deref().unwrap_or_default()
 }
 
-fn running_rules(observed: &NetworkState) -> &[NetworkRouteRule] {
+fn running_rules(observed: &NetworkState) -> &[RouteRuleEntry] {
     observed
         .route_rules
         .as_ref()
@@ -75,10 +75,10 @@ fn link_by_name<'a>(
     live_links(observed).find(|link| link.name == name)
 }
 
-fn network_family(family: IpFamily) -> crate::NetworkAddressFamily {
+fn network_family(family: IpFamily) -> crate::AddressFamily {
     match family {
-        IpFamily::Ipv4 => crate::NetworkAddressFamily::Ipv4,
-        IpFamily::Ipv6 => crate::NetworkAddressFamily::Ipv6,
+        IpFamily::Ipv4 => crate::AddressFamily::Ipv4,
+        IpFamily::Ipv6 => crate::AddressFamily::Ipv6,
     }
 }
 
@@ -101,7 +101,7 @@ pub(crate) fn route_destination_matches(
     }
 }
 
-fn route_gateway(route: &NetworkRoute) -> Option<std::net::IpAddr> {
+fn route_gateway(route: &RouteEntry) -> Option<std::net::IpAddr> {
     route
         .next_hop_address
         .as_deref()
@@ -167,7 +167,7 @@ impl ManagedRoute {
         link_name: &str,
         family: IpFamily,
         route: &StaticRoute,
-        observed: &NetworkRoute,
+        observed: &RouteEntry,
     ) -> Self {
         Self {
             link,
@@ -184,7 +184,7 @@ impl ManagedRoute {
         .with_observed_facts(observed)
     }
 
-    fn with_observed_facts(mut self, observed: &NetworkRoute) -> Self {
+    fn with_observed_facts(mut self, observed: &RouteEntry) -> Self {
         if self.destination.is_none() {
             self.destination =
                 observed.destination.as_deref().and_then(parse_prefix);
@@ -201,7 +201,7 @@ impl ManagedRoute {
         self
     }
 
-    pub(crate) fn matches(&self, observed: &NetworkRoute) -> bool {
+    pub(crate) fn matches(&self, observed: &RouteEntry) -> bool {
         let destination =
             observed.destination.as_deref().and_then(parse_prefix);
         let family = destination
@@ -257,7 +257,7 @@ impl ManagedRule {
         }
     }
 
-    fn matches(&self, observed: &NetworkRouteRule) -> bool {
+    fn matches(&self, observed: &RouteRuleEntry) -> bool {
         observed.family == Some(network_family(self.family))
             && observed.priority == self.priority.map(i64::from)
             && observed.table_id == Some(self.table)
@@ -2012,9 +2012,7 @@ pub(crate) fn plan_merged(
             merged
                 .saved
                 .as_ref()
-                .map_or_else(NetworkRoutes::default, |saved| {
-                    saved.routes.clone()
-                })
+                .map_or_else(Routes::default, |saved| saved.routes.clone())
         };
         for target in merged.routes.changed_profiles() {
             let Some(profile) = profile_by_route_target(&committed, target)
@@ -2023,7 +2021,7 @@ pub(crate) fn plan_merged(
                     merged.routes.for_apply.as_ref().is_some_and(|routes| {
                         routes.iter().any(|route| {
                             !route.state.is_some_and(|state| {
-                                state == crate::NetworkRouteState::Absent
+                                state == crate::RouteState::Absent
                             }) && route.next_hop_interface.as_deref()
                                 == Some(target)
                         })

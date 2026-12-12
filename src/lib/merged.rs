@@ -15,9 +15,8 @@ use std::{
 };
 
 use crate::{
-    IpFamily, NetworkDnsClient, NetworkDnsResolver, NetworkRoute,
-    NetworkRouteRule, NetworkRouteRules, NetworkRouteState, NetworkRoutes,
-    NetworkState,
+    DnsResolver, DnsResolverClient, IpFamily, NetworkState, RouteEntry,
+    RouteRuleEntry, RouteRuleState, RouteRules, RouteState, Routes,
 };
 
 const DEFAULT_ROUTE_TABLE: u32 = 254;
@@ -26,22 +25,22 @@ const DEFAULT_RULE_PRIORITY: i64 = 30_000;
 /// Merged static-route view.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct MergedRoutes {
-    pub(crate) desired: NetworkRoutes,
-    pub(crate) saved: NetworkRoutes,
+    pub(crate) desired: Routes,
+    pub(crate) saved: Routes,
     /// Minimal route changes requested by this apply.
-    pub(crate) for_apply: Option<Vec<NetworkRoute>>,
+    pub(crate) for_apply: Option<Vec<RouteEntry>>,
     /// Routes expected after this apply.
-    pub(crate) for_verify: Option<Vec<NetworkRoute>>,
+    pub(crate) for_verify: Option<Vec<RouteEntry>>,
     /// Effective durable route configuration.
-    pub(crate) for_save: NetworkRoutes,
+    pub(crate) for_save: Routes,
     changed_profiles: BTreeSet<String>,
-    removed_current: Vec<NetworkRoute>,
+    removed_current: Vec<RouteEntry>,
 }
 
 impl MergedRoutes {
     /// Merges route configuration using additive partial-edit semantics.
     pub(crate) fn new(
-        desired: &NetworkRoutes,
+        desired: &Routes,
         current: &NetworkState,
         saved: Option<&NetworkState>,
     ) -> Self {
@@ -112,7 +111,7 @@ impl MergedRoutes {
                 }
                 effective.retain(|saved| !route_equivalent(saved, &route));
 
-                let save_only = route.state == Some(NetworkRouteState::Saved);
+                let save_only = route.state == Some(RouteState::Saved);
                 let in_saved = saved_config
                     .iter()
                     .any(|saved| route_equivalent(saved, &route));
@@ -145,7 +144,7 @@ impl MergedRoutes {
                     .collect::<Vec<_>>()
             })
             .filter(|routes| !routes.is_empty());
-        let for_save = NetworkRoutes {
+        let for_save = Routes {
             running: None,
             config: (!effective.is_empty()).then_some(effective),
         };
@@ -173,12 +172,12 @@ impl MergedRoutes {
     }
 
     /// Returns the effective route configuration used by the planner.
-    pub(crate) fn gen_state_for_plan(&self) -> NetworkRoutes {
+    pub(crate) fn gen_state_for_plan(&self) -> Routes {
         self.for_save.clone()
     }
 
     /// Returns the previous route configuration used for removal planning.
-    pub(crate) fn gen_state_for_previous(&self) -> NetworkRoutes {
+    pub(crate) fn gen_state_for_previous(&self) -> Routes {
         let mut config = self.saved.config.clone().unwrap_or_default();
         for route in &self.removed_current {
             if !config.iter().any(|item| route_equivalent(item, route)) {
@@ -186,15 +185,15 @@ impl MergedRoutes {
             }
         }
         sort_routes(&mut config);
-        NetworkRoutes {
+        Routes {
             running: None,
             config: (!config.is_empty()).then_some(config),
         }
     }
 
     /// Returns the minimal route section for an apply diff.
-    pub(crate) fn gen_state_for_apply(&self) -> NetworkRoutes {
-        NetworkRoutes {
+    pub(crate) fn gen_state_for_apply(&self) -> Routes {
+        Routes {
             running: None,
             config: self.for_apply.clone(),
         }
@@ -204,18 +203,18 @@ impl MergedRoutes {
 /// Merged route-rule view.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct MergedRouteRules {
-    pub(crate) desired: Option<NetworkRouteRules>,
-    pub(crate) saved: Option<NetworkRouteRules>,
-    pub(crate) for_apply: Option<Vec<NetworkRouteRule>>,
-    pub(crate) for_verify: Option<Vec<NetworkRouteRule>>,
-    pub(crate) for_save: Option<NetworkRouteRules>,
-    removed_current: Vec<NetworkRouteRule>,
+    pub(crate) desired: Option<RouteRules>,
+    pub(crate) saved: Option<RouteRules>,
+    pub(crate) for_apply: Option<Vec<RouteRuleEntry>>,
+    pub(crate) for_verify: Option<Vec<RouteRuleEntry>>,
+    pub(crate) for_save: Option<RouteRules>,
+    removed_current: Vec<RouteRuleEntry>,
 }
 
 impl MergedRouteRules {
     /// Merges route-rule configuration using additive partial-edit semantics.
     pub(crate) fn new(
-        desired: &Option<NetworkRouteRules>,
+        desired: &Option<RouteRules>,
         current: &NetworkState,
         saved: Option<&NetworkState>,
     ) -> Self {
@@ -282,7 +281,7 @@ impl MergedRouteRules {
                 }
                 effective.retain(|saved| !rule_equivalent(saved, &rule));
 
-                let save_only = rule.state == Some(NetworkRouteState::Saved);
+                let save_only = rule.state == Some(RouteRuleState::Saved);
                 let in_saved = saved_config
                     .iter()
                     .any(|saved| rule_equivalent(saved, &rule));
@@ -310,7 +309,7 @@ impl MergedRouteRules {
                     .collect::<Vec<_>>()
             })
             .filter(|rules| !rules.is_empty());
-        let for_save = (!effective.is_empty()).then_some(NetworkRouteRules {
+        let for_save = (!effective.is_empty()).then_some(RouteRules {
             running: None,
             config: Some(effective),
         });
@@ -332,12 +331,12 @@ impl MergedRouteRules {
     }
 
     /// Returns the effective route-rule configuration used by the planner.
-    pub(crate) fn gen_state_for_plan(&self) -> Option<NetworkRouteRules> {
+    pub(crate) fn gen_state_for_plan(&self) -> Option<RouteRules> {
         self.for_save.clone()
     }
 
     /// Returns the previous route rules used for removal planning.
-    pub(crate) fn gen_state_for_previous(&self) -> Option<NetworkRouteRules> {
+    pub(crate) fn gen_state_for_previous(&self) -> Option<RouteRules> {
         let mut config = self
             .saved
             .as_ref()
@@ -349,15 +348,15 @@ impl MergedRouteRules {
             }
         }
         sort_rules(&mut config);
-        (!config.is_empty()).then_some(NetworkRouteRules {
+        (!config.is_empty()).then_some(RouteRules {
             running: None,
             config: Some(config),
         })
     }
 
     /// Returns the minimal route-rule section for an apply diff.
-    pub(crate) fn gen_state_for_apply(&self) -> Option<NetworkRouteRules> {
-        self.for_apply.clone().map(|config| NetworkRouteRules {
+    pub(crate) fn gen_state_for_apply(&self) -> Option<RouteRules> {
+        self.for_apply.clone().map(|config| RouteRules {
             running: None,
             config: Some(config),
         })
@@ -367,10 +366,10 @@ impl MergedRouteRules {
 /// Merged DNS resolver and cache view.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct MergedDnsResolver {
-    pub(crate) desired: Option<NetworkDnsResolver>,
-    pub(crate) saved: Option<NetworkDnsResolver>,
-    pub(crate) for_apply: Option<NetworkDnsResolver>,
-    pub(crate) for_save: Option<NetworkDnsResolver>,
+    pub(crate) desired: Option<DnsResolver>,
+    pub(crate) saved: Option<DnsResolver>,
+    pub(crate) for_apply: Option<DnsResolver>,
+    pub(crate) for_save: Option<DnsResolver>,
 }
 
 impl MergedDnsResolver {
@@ -379,7 +378,7 @@ impl MergedDnsResolver {
     /// An omitted `dns-resolver` section preserves the saved configuration.
     /// An explicit empty `dns-resolver` object disables resolver ownership.
     pub(crate) fn new(
-        desired: Option<&NetworkDnsResolver>,
+        desired: Option<&DnsResolver>,
         saved: Option<&NetworkState>,
     ) -> Self {
         let saved = saved.and_then(|state| state.dns_resolver.clone());
@@ -398,7 +397,7 @@ impl MergedDnsResolver {
             return Self {
                 desired: Some(desired.clone()),
                 saved,
-                for_apply: Some(NetworkDnsResolver::default()),
+                for_apply: Some(DnsResolver::default()),
                 for_save: None,
             };
         }
@@ -413,19 +412,18 @@ impl MergedDnsResolver {
             .cache
             .clone()
             .or_else(|| saved.as_ref().and_then(|dns| dns.cache.clone()));
-        let for_save = (config.is_some() || cache.is_some()).then_some(
-            NetworkDnsResolver {
+        let for_save =
+            (config.is_some() || cache.is_some()).then_some(DnsResolver {
                 running: None,
                 config: config.clone(),
                 cache: cache.clone(),
-            },
-        );
+            });
 
         let config_changed = desired.config.is_some() && config != saved_config;
         let cache_changed = desired.cache.is_some()
             && cache != saved.as_ref().and_then(|dns| dns.cache.clone());
         let for_apply =
-            (config_changed || cache_changed).then_some(NetworkDnsResolver {
+            (config_changed || cache_changed).then_some(DnsResolver {
                 running: None,
                 config: config_changed.then_some(config).flatten(),
                 cache: cache_changed.then_some(cache).flatten(),
@@ -446,17 +444,17 @@ impl MergedDnsResolver {
     }
 
     /// Returns the effective resolver configuration used for apply.
-    pub(crate) fn gen_state_for_apply(&self) -> Option<NetworkDnsResolver> {
+    pub(crate) fn gen_state_for_apply(&self) -> Option<DnsResolver> {
         self.for_apply.clone()
     }
 
     /// Returns the effective durable resolver configuration.
-    pub(crate) fn gen_state_for_save(&self) -> Option<NetworkDnsResolver> {
+    pub(crate) fn gen_state_for_save(&self) -> Option<DnsResolver> {
         self.for_save.clone()
     }
 }
 
-fn collect_current_routes(current: &NetworkState) -> Vec<NetworkRoute> {
+fn collect_current_routes(current: &NetworkState) -> Vec<RouteEntry> {
     let mut routes = current
         .routes
         .config
@@ -470,26 +468,23 @@ fn collect_current_routes(current: &NetworkState) -> Vec<NetworkRoute> {
     routes
 }
 
-fn is_absent_route(route: &NetworkRoute) -> bool {
-    route.state == Some(NetworkRouteState::Absent)
+fn is_absent_route(route: &RouteEntry) -> bool {
+    route.state == Some(RouteState::Absent)
 }
 
-fn is_ignored_route(route: &NetworkRoute) -> bool {
-    route.state == Some(NetworkRouteState::Ignore)
+fn is_ignored_route(route: &RouteEntry) -> bool {
+    route.state == Some(RouteState::Ignore)
 }
 
-fn is_absent_rule(rule: &NetworkRouteRule) -> bool {
-    rule.state == Some(NetworkRouteState::Absent)
+fn is_absent_rule(rule: &RouteRuleEntry) -> bool {
+    rule.state == Some(RouteRuleState::Absent)
 }
 
-fn is_ignored_rule(rule: &NetworkRouteRule) -> bool {
-    rule.state == Some(NetworkRouteState::Ignore)
+fn is_ignored_rule(rule: &RouteRuleEntry) -> bool {
+    rule.state == Some(RouteRuleState::Ignore)
 }
 
-fn route_filter_matches(
-    filter: &NetworkRoute,
-    candidate: &NetworkRoute,
-) -> bool {
+fn route_filter_matches(filter: &RouteEntry, candidate: &RouteEntry) -> bool {
     let absent = is_absent_route(filter);
     if let Some(destination) = filter.destination.as_deref()
         && !destination.is_empty()
@@ -543,7 +538,7 @@ fn route_filter_matches(
     true
 }
 
-fn inherit_route_fields(route: &mut NetworkRoute, saved: &NetworkRoute) {
+fn inherit_route_fields(route: &mut RouteEntry, saved: &RouteEntry) {
     if route.destination.is_none() {
         route.destination.clone_from(&saved.destination);
     }
@@ -569,7 +564,7 @@ fn inherit_route_fields(route: &mut NetworkRoute, saved: &NetworkRoute) {
     }
 }
 
-fn route_equivalent(left: &NetworkRoute, right: &NetworkRoute) -> bool {
+fn route_equivalent(left: &RouteEntry, right: &RouteEntry) -> bool {
     route_destination_key(left) == route_destination_key(right)
         && left.next_hop_interface == right.next_hop_interface
         && normalized_address(left.next_hop_address.as_deref())
@@ -581,7 +576,7 @@ fn route_equivalent(left: &NetworkRoute, right: &NetworkRoute) -> bool {
             == normalized_address(right.source.as_deref())
 }
 
-fn route_destination_key(route: &NetworkRoute) -> Option<String> {
+fn route_destination_key(route: &RouteEntry) -> Option<String> {
     route
         .destination
         .as_deref()
@@ -595,7 +590,7 @@ fn route_destination_key(route: &NetworkRoute) -> Option<String> {
         })
 }
 
-fn route_table(route: &NetworkRoute) -> u32 {
+fn route_table(route: &RouteEntry) -> u32 {
     route
         .table_id
         .filter(|table| *table != 0)
@@ -610,7 +605,7 @@ trait RouteFamily {
     fn gateway_family(&self) -> Option<IpFamily>;
 }
 
-impl RouteFamily for NetworkRoute {
+impl RouteFamily for RouteEntry {
     fn gateway_family(&self) -> Option<IpFamily> {
         self.next_hop_address
             .as_deref()
@@ -627,8 +622,8 @@ impl RouteFamily for NetworkRoute {
 }
 
 fn rule_filter_matches(
-    filter: &NetworkRouteRule,
-    candidate: &NetworkRouteRule,
+    filter: &RouteRuleEntry,
+    candidate: &RouteRuleEntry,
 ) -> bool {
     let absent = is_absent_rule(filter);
     if !prefix_filter_matches(
@@ -708,7 +703,7 @@ fn prefix_filter_matches(
             .and_then(canonical_network)
 }
 
-fn inherit_rule_fields(rule: &mut NetworkRouteRule, saved: &NetworkRouteRule) {
+fn inherit_rule_fields(rule: &mut RouteRuleEntry, saved: &RouteRuleEntry) {
     if rule.family.is_none() {
         rule.family = saved.family;
     }
@@ -741,7 +736,7 @@ fn inherit_rule_fields(rule: &mut NetworkRouteRule, saved: &NetworkRouteRule) {
     }
 }
 
-fn rule_equivalent(left: &NetworkRouteRule, right: &NetworkRouteRule) -> bool {
+fn rule_equivalent(left: &RouteRuleEntry, right: &RouteRuleEntry) -> bool {
     canonical_network_option(left.source.as_deref())
         == canonical_network_option(right.source.as_deref())
         && canonical_network_option(left.destination.as_deref())
@@ -756,7 +751,7 @@ fn rule_equivalent(left: &NetworkRouteRule, right: &NetworkRouteRule) -> bool {
         && left.suppress_prefix_length == right.suppress_prefix_length
 }
 
-fn rule_family(rule: &NetworkRouteRule) -> Option<crate::NetworkAddressFamily> {
+fn rule_family(rule: &RouteRuleEntry) -> Option<crate::AddressFamily> {
     rule.family
         .or_else(|| {
             canonical_network_option(rule.source.as_deref())
@@ -770,15 +765,15 @@ fn rule_family(rule: &NetworkRouteRule) -> Option<crate::NetworkAddressFamily> {
         })
 }
 
-fn prefix_family(value: &str) -> Option<crate::NetworkAddressFamily> {
+fn prefix_family(value: &str) -> Option<crate::AddressFamily> {
     let address = value.split_once('/').map_or(value, |(address, _)| address);
     match address.parse::<IpAddr>().ok()? {
-        IpAddr::V4(_) => Some(crate::NetworkAddressFamily::Ipv4),
-        IpAddr::V6(_) => Some(crate::NetworkAddressFamily::Ipv6),
+        IpAddr::V4(_) => Some(crate::AddressFamily::Ipv4),
+        IpAddr::V6(_) => Some(crate::AddressFamily::Ipv6),
     }
 }
 
-fn rule_priority(rule: &NetworkRouteRule) -> Option<i64> {
+fn rule_priority(rule: &RouteRuleEntry) -> Option<i64> {
     Some(
         rule.priority
             .filter(|priority| *priority != 0)
@@ -786,7 +781,7 @@ fn rule_priority(rule: &NetworkRouteRule) -> Option<i64> {
     )
 }
 
-fn rule_table(rule: &NetworkRouteRule) -> u32 {
+fn rule_table(rule: &RouteRuleEntry) -> u32 {
     rule.table_id
         .filter(|table| *table != 0)
         .unwrap_or(DEFAULT_ROUTE_TABLE)
@@ -827,15 +822,15 @@ fn normalized_address(value: Option<&str>) -> Option<String> {
 }
 
 fn merge_dns_client(
-    saved: Option<&NetworkDnsClient>,
-    desired: &NetworkDnsClient,
-) -> NetworkDnsClient {
+    saved: Option<&DnsResolverClient>,
+    desired: &DnsResolverClient,
+) -> DnsResolverClient {
     if desired.server.is_none()
         && desired.search.is_none()
         && desired.options.is_none()
     {
         // `config: {}` clears the static resolver configuration.
-        return NetworkDnsClient::default();
+        return DnsResolverClient::default();
     }
     let mut merged = saved.cloned().unwrap_or_default();
     if desired.server.is_some() {
@@ -850,13 +845,13 @@ fn merge_dns_client(
     merged
 }
 
-fn sort_routes(routes: &mut [NetworkRoute]) {
+fn sort_routes(routes: &mut [RouteEntry]) {
     routes.sort_by(|left, right| {
         route_sort_key(left).cmp(&route_sort_key(right))
     });
 }
 
-fn route_sort_key(route: &NetworkRoute) -> String {
+fn route_sort_key(route: &RouteEntry) -> String {
     format!(
         "{}|{}|{}|{}|{}|{}|{:?}|{:?}",
         route.next_hop_interface.as_deref().unwrap_or_default(),
@@ -873,11 +868,11 @@ fn route_sort_key(route: &NetworkRoute) -> String {
     )
 }
 
-fn sort_rules(rules: &mut [NetworkRouteRule]) {
+fn sort_rules(rules: &mut [RouteRuleEntry]) {
     rules.sort_by_key(rule_sort_key);
 }
 
-fn rule_sort_key(rule: &NetworkRouteRule) -> String {
+fn rule_sort_key(rule: &RouteRuleEntry) -> String {
     format!(
         "{:?}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}",
         rule_family(rule),

@@ -17,8 +17,8 @@ use std::{
 use rstest::rstest;
 use zyri::{
     BaseInterface, Interface, InterfaceState, LoopbackInterface,
-    NetworkDnsCache, NetworkDnsClient, NetworkDnsFallback, NetworkDnsGroup,
-    NetworkDnsResolver, NetworkState,
+    DnsCacheConfig, DnsResolverClient, NipartDnsFallback, NipartDnsUpstreamGroup,
+    DnsResolver, NetworkState,
 };
 use zyri_integ_tests::support::{
     NetworkNamespace, TestDirectory, netns, test_directory,
@@ -61,9 +61,9 @@ fn resolver_and_cache_lifecycle(
         // Static resolver ownership replaces the symlink.
         let mut desired =
             NetworkState::from_interfaces(vec![loopback_profile()]);
-        desired.dns_resolver = Some(NetworkDnsResolver {
+        desired.dns_resolver = Some(DnsResolver {
             running: None,
-            config: Some(NetworkDnsClient {
+            config: Some(DnsResolverClient {
                 server: Some(vec!["192.0.2.53".to_owned()]),
                 search: Some(vec!["example.test".to_owned()]),
                 options: Some(vec!["ndots:2".to_owned()]),
@@ -83,7 +83,7 @@ fn resolver_and_cache_lifecycle(
 
         // Disabling resolver management restores the captured symlink.
         let mut disabled = desired.clone();
-        disabled.dns_resolver = Some(NetworkDnsResolver::default());
+        disabled.dns_resolver = Some(DnsResolver::default());
         apply(&mut client, disabled);
         assert!(resolver.is_symlink(), "restored resolver is not a symlink");
         assert_eq!(
@@ -94,7 +94,7 @@ fn resolver_and_cache_lifecycle(
         // The cache binds locally and the resolver file points only at it.
         let upstream = TestDnsUpstream::start();
         desired.dns_resolver.as_mut().expect("dns resolver").config =
-            Some(NetworkDnsClient {
+            Some(DnsResolverClient {
                 server: Some(vec!["192.0.2.53".to_owned()]),
                 search: None,
                 options: None,
@@ -134,9 +134,9 @@ fn resolver_and_cache_lifecycle(
             .dns_resolver
             .as_mut()
             .expect("dns resolver")
-            .cache = Some(NetworkDnsCache {
+            .cache = Some(DnsCacheConfig {
             enabled: false,
-            ..NetworkDnsCache::default()
+            ..DnsCacheConfig::default()
         });
         apply(&mut client, without_cache);
         let content = fs::read_to_string(&resolver).expect("read resolver");
@@ -164,29 +164,29 @@ fn loopback_profile() -> Interface {
             kernel_iface_name: "lo".to_owned(),
             profile_name: Some("loopback".to_owned()),
             state: InterfaceState::Up,
-            ipv4: Some(zyri::Ipv4 {
+            ipv4: Some(zyri::InterfaceIpv4 {
                 enabled: Some(false),
-                ..zyri::Ipv4::default()
+                ..zyri::InterfaceIpv4::default()
             }),
-            ipv6: Some(zyri::Ipv6 {
+            ipv6: Some(zyri::InterfaceIpv6 {
                 enabled: Some(false),
-                ..zyri::Ipv6::default()
+                ..zyri::InterfaceIpv6::default()
             }),
             ..BaseInterface::default()
         },
     })
 }
 
-fn cache_config(upstream: SocketAddr) -> NetworkDnsCache {
-    NetworkDnsCache {
+fn cache_config(upstream: SocketAddr) -> DnsCacheConfig {
+    DnsCacheConfig {
         enabled: true,
         bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 53)).to_string(),
         max_cache_size: Some(64),
         load_etc_hosts: true,
         auto_dns: true,
-        fallback: NetworkDnsFallback::default(),
+        fallback: NipartDnsFallback::default(),
         doh: None,
-        groups: vec![NetworkDnsGroup {
+        groups: vec![NipartDnsUpstreamGroup {
             name: "default".to_owned(),
             domains: Vec::new(),
             nameservers: vec![upstream.to_string()],

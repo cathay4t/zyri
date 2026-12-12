@@ -135,7 +135,7 @@ fn observed_bridge(ifindex: u32, name: &str, mac: &str) -> NetworkState {
                 permanent_mac_address: Some(mac.to_owned()),
                 ..BaseInterface::default()
             },
-            bridge: Some(zyri::BridgeConfig::default()),
+            bridge: Some(zyri::LinuxBridgeConfig::default()),
         },
     )])
 }

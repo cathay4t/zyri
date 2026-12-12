@@ -7,8 +7,8 @@ use std::{
 
 use crate::{
     Dhcp6Mode, DhcpLease6, Error, ErrorCode, ErrorContext, Interface,
-    InterfaceType, IpFamily, IpPrefix, LinkId, LinkSelector, NetworkRoute,
-    NetworkState, Retryability, RouterAdvertisementFacts, WifiState,
+    InterfaceType, IpFamily, IpPrefix, LinkId, LinkSelector, NetworkState,
+    Retryability, RouteEntry, RouterAdvertisementFacts, WifiState,
     engine::{
         leases::ResourceLeaseKey,
         planner::{
@@ -736,7 +736,7 @@ fn address_exists(observed: &NetworkState, id: &crate::AddressId) -> bool {
 fn managed_route_from_observed(
     link: crate::LinkId,
     link_name: &str,
-    route: &NetworkRoute,
+    route: &RouteEntry,
 ) -> ManagedRoute {
     ManagedRoute {
         link,
@@ -774,7 +774,7 @@ fn address_present(observed: &NetworkState, id: &crate::AddressId) -> bool {
 fn interface_address<'a>(
     observed: &'a NetworkState,
     id: &crate::AddressId,
-) -> Option<&'a crate::IpAddrConfig> {
+) -> Option<&'a crate::InterfaceIpAddr> {
     let interface = observed
         .interfaces
         .iter()
@@ -805,7 +805,7 @@ fn link_name_for(observed: &NetworkState, link: LinkId) -> Option<&str> {
         .map(Interface::name)
 }
 
-fn running_routes(observed: &NetworkState) -> &[NetworkRoute] {
+fn running_routes(observed: &NetworkState) -> &[RouteEntry] {
     observed.routes.running.as_deref().unwrap_or_default()
 }
 

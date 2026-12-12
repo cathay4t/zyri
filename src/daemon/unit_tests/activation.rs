@@ -3,7 +3,8 @@
 use std::time::{Duration, Instant};
 
 use zyri::{
-    AutoConnect, BaseInterface, Interface, InterfaceState, NetworkState,
+    BaseInterface, Interface, InterfaceAutoConnect, InterfaceState,
+    NetworkState,
 };
 
 use super::{ActivationMonitorKey, ActivationMonitorRegistry};
@@ -20,7 +21,7 @@ fn ethernet(
             name: name.to_owned(),
             kernel_iface_name: name.to_owned(),
             state: InterfaceState::Up,
-            auto_connect: Some(AutoConnect::Bool(auto_connect)),
+            auto_connect: Some(InterfaceAutoConnect::Bool(auto_connect)),
             ifindex,
             carrier,
             udev_ready,

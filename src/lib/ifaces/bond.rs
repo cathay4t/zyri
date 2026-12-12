@@ -21,7 +21,7 @@ pub struct BondConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<BondMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ports: Option<Vec<BondPort>>,
+    pub ports: Option<Vec<BondPortConfig>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<BondOptions>,
 }
@@ -29,7 +29,7 @@ pub struct BondConfig {
 /// Bond port entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct BondPort {
+pub struct BondPortConfig {
     pub name: String,
 }
 

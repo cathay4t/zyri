@@ -18,7 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    AutoConnect, Error, NetworkState, engine::planner::resolve_profile,
+    Error, InterfaceAutoConnect, NetworkState, engine::planner::resolve_profile,
 };
 
 /// One boot-time non-NIC selection.
@@ -196,7 +196,7 @@ pub fn select_boot_non_nic_state(
             .cloned()
             .collect::<Vec<_>>();
         if !selected_rules.is_empty() {
-            state.route_rules = Some(crate::NetworkRouteRules {
+            state.route_rules = Some(crate::RouteRules {
                 running: None,
                 config: Some(selected_rules),
             });
@@ -221,7 +221,7 @@ fn excluded_profile_ids(
                 .base()
                 .auto_connect
                 .as_ref()
-                .is_some_and(AutoConnect::is_manual)
+                .is_some_and(InterfaceAutoConnect::is_manual)
         })
         .map(|profile| profile.profile_id().to_owned())
         .collect::<BTreeSet<_>>();

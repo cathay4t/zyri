@@ -121,7 +121,7 @@ pub enum InterfaceIdentifier {
 /// Link carrier state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum LinkState {
+pub enum InterfaceLinkState {
     Up,
     Dormant,
     Down,
@@ -133,7 +133,7 @@ pub enum LinkState {
 /// `auto-connect` value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum AutoConnect {
+pub enum InterfaceAutoConnect {
     Bool(bool),
     Wifi {
         wifi: String,
@@ -144,7 +144,7 @@ pub enum AutoConnect {
     },
 }
 
-impl AutoConnect {
+impl InterfaceAutoConnect {
     /// Returns the current boolean activation policy.
     pub(crate) const fn enabled(&self) -> bool {
         matches!(self, Self::Bool(true))
@@ -159,7 +159,7 @@ impl AutoConnect {
 /// IPv4 interface configuration in nmstate form.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct Ipv4 {
+pub struct InterfaceIpv4 {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -169,7 +169,7 @@ pub struct Ipv4 {
         rename = "address",
         skip_serializing_if = "Option::is_none"
     )]
-    pub addresses: Option<Vec<IpAddrConfig>>,
+    pub addresses: Option<Vec<InterfaceIpAddr>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_gateway: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -184,7 +184,7 @@ pub struct Ipv4 {
     pub dhcp_hostname: Option<String>,
 }
 
-impl Default for Ipv4 {
+impl Default for InterfaceIpv4 {
     fn default() -> Self {
         Self {
             enabled: Some(false),
@@ -200,7 +200,7 @@ impl Default for Ipv4 {
     }
 }
 
-impl Ipv4 {
+impl InterfaceIpv4 {
     /// Returns the DHCPv4 client policy represented by this section.
     pub(crate) fn dhcp4(&self) -> Option<Dhcp4Config> {
         if self.enabled == Some(false) || self.dhcp != Some(true) {
@@ -239,7 +239,7 @@ impl Ipv4 {
 /// IPv6 interface configuration in nmstate form.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct Ipv6 {
+pub struct InterfaceIpv6 {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -251,14 +251,14 @@ pub struct Ipv6 {
         rename = "address",
         skip_serializing_if = "Option::is_none"
     )]
-    pub addresses: Option<Vec<IpAddrConfig>>,
+    pub addresses: Option<Vec<InterfaceIpAddr>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_route_metric: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dhcp_request_prefix_delegation: Option<bool>,
 }
 
-impl Default for Ipv6 {
+impl Default for InterfaceIpv6 {
     fn default() -> Self {
         Self {
             enabled: Some(false),
@@ -271,7 +271,7 @@ impl Default for Ipv6 {
     }
 }
 
-impl Ipv6 {
+impl InterfaceIpv6 {
     /// Returns the IPv6 autoconfiguration policy represented by this section.
     pub(crate) fn ipv6_config(&self) -> Option<Ipv6Config> {
         if self.enabled == Some(false) {
@@ -324,7 +324,7 @@ impl Ipv6 {
 /// One IPv4 or IPv6 address entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct IpAddrConfig {
+pub struct InterfaceIpAddr {
     pub ip: IpAddr,
     pub prefix_length: u8,
     #[serde(
@@ -343,7 +343,7 @@ pub struct IpAddrConfig {
     pub preferred_life_time: Option<String>,
 }
 
-impl IpAddrConfig {
+impl InterfaceIpAddr {
     fn validate(&self, allow_loopback: bool) -> Result<(), Error> {
         IpPrefix::new(self.ip, self.prefix_length)?;
         if self.ip.is_unspecified()
@@ -383,9 +383,9 @@ pub struct BaseInterface {
     #[serde(default)]
     pub state: InterfaceState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auto_connect: Option<AutoConnect>,
+    pub auto_connect: Option<InterfaceAutoConnect>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub link_state: Option<LinkState>,
+    pub link_state: Option<InterfaceLinkState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtu: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -393,9 +393,9 @@ pub struct BaseInterface {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permanent_mac_address: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ipv4: Option<Ipv4>,
+    pub ipv4: Option<InterfaceIpv4>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ipv6: Option<Ipv6>,
+    pub ipv6: Option<InterfaceIpv6>,
     /// Kernel ifindex for a running interface. Ignored by the YAML schema.
     #[serde(skip)]
     pub ifindex: u32,
@@ -440,7 +440,9 @@ impl BaseInterface {
     /// An omitted policy defaults to `true`, matching the nmstate and nipart
     /// schema.
     pub(crate) fn auto_connect(&self) -> bool {
-        self.auto_connect.as_ref().is_none_or(AutoConnect::enabled)
+        self.auto_connect
+            .as_ref()
+            .is_none_or(InterfaceAutoConnect::enabled)
     }
 
     /// Returns whether the profile may participate in daemon boot
@@ -515,12 +517,12 @@ impl BaseInterface {
 
     /// Returns the DHCPv4 client policy.
     pub fn dhcp4(&self) -> Option<Dhcp4Config> {
-        self.ipv4.as_ref().and_then(Ipv4::dhcp4)
+        self.ipv4.as_ref().and_then(InterfaceIpv4::dhcp4)
     }
 
     /// Returns the IPv6 autoconfiguration policy.
     pub(crate) fn ipv6_config(&self) -> Option<Ipv6Config> {
-        self.ipv6.as_ref().and_then(Ipv6::ipv6_config)
+        self.ipv6.as_ref().and_then(InterfaceIpv6::ipv6_config)
     }
 
     /// Validates common identity and address configuration.

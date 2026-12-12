@@ -12,7 +12,7 @@ use futures_util::TryStreamExt;
 use rtnetlink::{
     Handle, new_connection,
     packet_route::{
-        AddressFamily,
+        AddressFamily as RtAddressFamily,
         address::{AddressAttribute, AddressMessage},
         link::{LinkAttribute, LinkFlags, LinkInfo, LinkMessage, Prop, State},
         route::{
@@ -23,14 +23,16 @@ use rtnetlink::{
     },
 };
 use zyri::{
-    BaseInterface, BondPort, BridgeConfig, BridgePort, Error, ErrorCause,
-    ErrorCode, EthernetInterface, Interface, InterfaceState, InterfaceType,
-    Interfaces, IpAddrConfig, IpFamily, IpPrefix, IpVlanInterface, Ipv4, Ipv6,
-    LinkState, LinuxBridgeInterface, LoopbackInterface, NetworkAddressFamily,
-    NetworkRoute, NetworkRouteRule, NetworkRouteRules, NetworkRoutes,
-    NetworkState, UnknownInterface, VethInterface, VlanInterface, VrfInterface,
-    VxlanInterface, WifiPhyInterface, WireguardConfig, WireguardInterface,
-    WireguardIpAddress, WireguardPeerConfig,
+    AddressFamily, BaseInterface, BondPortConfig, Error, ErrorCause, ErrorCode,
+    EthernetInterface, Interface, InterfaceIpAddr, InterfaceIpv4,
+    InterfaceIpv6, InterfaceLinkState, InterfaceState, InterfaceType,
+    Interfaces, IpFamily, IpPrefix, IpVlanInterface, LinuxBridgeConfig,
+    LinuxBridgeInterface, LinuxBridgePortConfig, LoopbackInterface,
+    NetworkState, OvsBridgeConfig, OvsBridgePortConfig, RouteEntry,
+    RouteRuleEntry, RouteRules, Routes, UnknownInterface, VethInterface,
+    VlanInterface, VrfInterface, VxlanInterface, WifiPhyInterface,
+    WireguardConfig, WireguardInterface, WireguardIpAddress,
+    WireguardPeerConfig,
 };
 
 use super::{Shared, lifecycle::ObservationPhase, udev};
@@ -247,11 +249,11 @@ fn build_network_state(
     });
 
     NetworkState {
-        routes: NetworkRoutes {
+        routes: Routes {
             running: (!running_routes.is_empty()).then_some(running_routes),
             config: None,
         },
-        route_rules: (!running_rules.is_empty()).then_some(NetworkRouteRules {
+        route_rules: (!running_rules.is_empty()).then_some(RouteRules {
             running: Some(running_rules),
             config: None,
         }),
@@ -336,19 +338,17 @@ fn interface_from_link(
         InterfaceType::LinuxBridge => {
             Interface::LinuxBridge(LinuxBridgeInterface {
                 base,
-                bridge: Some(BridgeConfig {
+                bridge: Some(LinuxBridgeConfig {
                     ports: Some(
                         ports()
                             .into_iter()
-                            .map(|name| BridgePort {
+                            .map(|name| LinuxBridgePortConfig {
                                 name,
                                 vlan: None,
-                                link_aggregation: None,
-                                external_ids: None,
                             })
                             .collect(),
                     ),
-                    ..BridgeConfig::default()
+                    ..LinuxBridgeConfig::default()
                 }),
             })
         }
@@ -357,7 +357,10 @@ fn interface_from_link(
             bond: Some(zyri::BondConfig {
                 mode: None,
                 ports: Some(
-                    ports().into_iter().map(|name| BondPort { name }).collect(),
+                    ports()
+                        .into_iter()
+                        .map(|name| BondPortConfig { name })
+                        .collect(),
                 ),
                 options: None,
             }),
@@ -385,19 +388,17 @@ fn interface_from_link(
         InterfaceType::OvsBridge => {
             Interface::OvsBridge(zyri::OvsBridgeInterface {
                 base,
-                bridge: Some(BridgeConfig {
+                bridge: Some(OvsBridgeConfig {
                     ports: Some(
                         ports()
                             .into_iter()
-                            .map(|name| BridgePort {
+                            .map(|name| OvsBridgePortConfig {
                                 name,
-                                vlan: None,
-                                link_aggregation: None,
-                                external_ids: None,
+                                ..OvsBridgePortConfig::default()
                             })
                             .collect(),
                     ),
-                    ..BridgeConfig::default()
+                    ..OvsBridgeConfig::default()
                 }),
             })
         }
@@ -411,39 +412,39 @@ fn interface_from_link(
     }
 }
 
-fn ipv4_from_kernel(addresses: &[&KernelAddress]) -> Ipv4 {
+fn ipv4_from_kernel(addresses: &[&KernelAddress]) -> InterfaceIpv4 {
     let addresses = addresses
         .iter()
         .filter(|address| address.family == IpFamily::Ipv4)
         .map(|address| ip_addr_from_kernel(address))
         .collect::<Vec<_>>();
     if addresses.is_empty() {
-        return Ipv4 {
+        return InterfaceIpv4 {
             enabled: Some(false),
-            ..Ipv4::default()
+            ..InterfaceIpv4::default()
         };
     }
-    Ipv4 {
+    InterfaceIpv4 {
         enabled: Some(true),
         dhcp: addresses
             .iter()
             .any(|address| address.valid_life_time.is_some())
             .then_some(true),
         addresses: Some(addresses),
-        ..Ipv4::default()
+        ..InterfaceIpv4::default()
     }
 }
 
-fn ipv6_from_kernel(addresses: &[&KernelAddress]) -> Ipv6 {
+fn ipv6_from_kernel(addresses: &[&KernelAddress]) -> InterfaceIpv6 {
     let mapped_addresses = addresses
         .iter()
         .filter(|address| address.family == IpFamily::Ipv6)
         .map(|address| ip_addr_from_kernel(address))
         .collect::<Vec<_>>();
     if mapped_addresses.is_empty() {
-        return Ipv6 {
+        return InterfaceIpv6 {
             enabled: Some(false),
-            ..Ipv6::default()
+            ..InterfaceIpv6::default()
         };
     }
     let dynamic = addresses.iter().filter(|address| {
@@ -460,17 +461,17 @@ fn ipv6_from_kernel(addresses: &[&KernelAddress]) -> Ipv6 {
             autoconf = true;
         }
     }
-    Ipv6 {
+    InterfaceIpv6 {
         enabled: Some(true),
         dhcp: dhcp.then_some(true),
         autoconf: autoconf.then_some(true),
         addresses: Some(mapped_addresses),
-        ..Ipv6::default()
+        ..InterfaceIpv6::default()
     }
 }
 
-fn ip_addr_from_kernel(address: &KernelAddress) -> IpAddrConfig {
-    IpAddrConfig {
+fn ip_addr_from_kernel(address: &KernelAddress) -> InterfaceIpAddr {
+    InterfaceIpAddr {
         ip: address.address,
         prefix_length: address.prefix_len,
         valid_life_time: address
@@ -487,7 +488,7 @@ fn ip_addr_from_kernel(address: &KernelAddress) -> IpAddrConfig {
 fn route_from_kernel(
     route: &KernelRoute,
     links: &[KernelLink],
-) -> Option<NetworkRoute> {
+) -> Option<RouteEntry> {
     if !matches!(route.scope.as_str(), "universe" | "link")
         || !matches!(
             route.protocol.as_str(),
@@ -505,9 +506,9 @@ fn route_from_kernel(
     }
     let route_type = match route.kind.as_str() {
         "unicast" => None,
-        "blackhole" => Some(zyri::NetworkRouteType::Blackhole),
-        "unreachable" => Some(zyri::NetworkRouteType::Unreachable),
-        "prohibit" => Some(zyri::NetworkRouteType::Prohibit),
+        "blackhole" => Some(zyri::RouteType::Blackhole),
+        "unreachable" => Some(zyri::RouteType::Unreachable),
+        "prohibit" => Some(zyri::RouteType::Prohibit),
         _ => return None,
     };
     let next_hop_interface = route.output_ifindex.and_then(|ifindex| {
@@ -523,7 +524,7 @@ fn route_from_kernel(
         IpFamily::Ipv4 => "0.0.0.0",
         IpFamily::Ipv6 => "::",
     };
-    Some(NetworkRoute {
+    Some(RouteEntry {
         state: None,
         destination: Some(route.destination.map_or_else(
             || match route.family {
@@ -546,15 +547,15 @@ fn route_from_kernel(
     })
 }
 
-fn rule_from_kernel(rule: &KernelRule) -> Option<NetworkRouteRule> {
+fn rule_from_kernel(rule: &KernelRule) -> Option<RouteRuleEntry> {
     if rule.action != "to_table" {
         return None;
     }
-    Some(NetworkRouteRule {
+    Some(RouteRuleEntry {
         state: None,
         family: Some(match rule.family {
-            IpFamily::Ipv4 => NetworkAddressFamily::Ipv4,
-            IpFamily::Ipv6 => NetworkAddressFamily::Ipv6,
+            IpFamily::Ipv4 => AddressFamily::Ipv4,
+            IpFamily::Ipv6 => AddressFamily::Ipv6,
         }),
         source: rule.source.map(|source| source.to_string()),
         destination: rule
@@ -570,14 +571,16 @@ fn rule_from_kernel(rule: &KernelRule) -> Option<NetworkRouteRule> {
     })
 }
 
-fn link_state(oper_state: &str) -> LinkState {
+fn link_state(oper_state: &str) -> InterfaceLinkState {
     match oper_state.trim().to_ascii_lowercase().as_str() {
-        "up" => LinkState::Up,
-        "dormant" => LinkState::Dormant,
-        "down" => LinkState::Down,
-        "lowerlayerdown" | "lower-layer-down" => LinkState::LowerLayerDown,
-        "testing" => LinkState::Testing,
-        _ => LinkState::Unknown,
+        "up" => InterfaceLinkState::Up,
+        "dormant" => InterfaceLinkState::Dormant,
+        "down" => InterfaceLinkState::Down,
+        "lowerlayerdown" | "lower-layer-down" => {
+            InterfaceLinkState::LowerLayerDown
+        }
+        "testing" => InterfaceLinkState::Testing,
+        _ => InterfaceLinkState::Unknown,
     }
 }
 
@@ -782,7 +785,7 @@ async fn read_routes(
     warnings: &mut Vec<String>,
 ) -> Result<Vec<KernelRoute>, Error> {
     let mut routes = Vec::new();
-    for family in [AddressFamily::Inet, AddressFamily::Inet6] {
+    for family in [RtAddressFamily::Inet, RtAddressFamily::Inet6] {
         let mut stream = handle.route().dump().match_family(family).execute();
         while let Some(message) = stream
             .try_next()
@@ -805,8 +808,8 @@ fn normalize_route(
     warnings: &mut Vec<String>,
 ) -> Option<KernelRoute> {
     let family = match message.header.address_family {
-        AddressFamily::Inet => IpFamily::Ipv4,
-        AddressFamily::Inet6 => IpFamily::Ipv6,
+        RtAddressFamily::Inet => IpFamily::Ipv4,
+        RtAddressFamily::Inet6 => IpFamily::Ipv6,
         _ => return None,
     };
     let mut destination = None;
@@ -879,7 +882,7 @@ async fn read_rules(
     warnings: &mut Vec<String>,
 ) -> Result<Vec<KernelRule>, Error> {
     let mut rules = Vec::new();
-    for family in [AddressFamily::Inet, AddressFamily::Inet6] {
+    for family in [RtAddressFamily::Inet, RtAddressFamily::Inet6] {
         let mut stream = handle.rule().get().match_family(family).execute();
         while let Some(message) = stream
             .try_next()
@@ -887,8 +890,8 @@ async fn read_rules(
             .map_err(|error| netlink_error("dump rtnetlink rules", error))?
         {
             let family = match message.header.family {
-                AddressFamily::Inet => IpFamily::Ipv4,
-                AddressFamily::Inet6 => IpFamily::Ipv6,
+                RtAddressFamily::Inet => IpFamily::Ipv4,
+                RtAddressFamily::Inet6 => IpFamily::Ipv6,
                 _ => continue,
             };
             let source = rule_prefix(

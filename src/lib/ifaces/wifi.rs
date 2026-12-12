@@ -21,7 +21,7 @@ pub struct WifiPhyInterface {
     #[serde(flatten)]
     pub base: BaseInterface,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wifi: Option<WifiNetworkConfig>,
+    pub wifi: Option<WifiConfig>,
 }
 
 /// Userspace-only Wi-Fi profile.
@@ -40,7 +40,7 @@ pub struct WifiCfgInterface {
     #[serde(flatten)]
     pub base: BaseInterface,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wifi: Option<WifiNetworkConfig>,
+    pub wifi: Option<WifiConfig>,
 }
 
 /// Query-only Wi-Fi state.
@@ -79,7 +79,7 @@ pub enum WifiAuthType {
     JsonDisplayHideSecrets,
 )]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct WifiNetworkConfig {
+pub struct WifiConfig {
     #[serde(default)]
     pub ssid: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -112,7 +112,7 @@ pub struct WifiNetworkConfig {
     pub signal_percent: Option<u8>,
 }
 
-impl WifiNetworkConfig {
+impl WifiConfig {
     /// Replaces the configured passphrase with the public redaction marker.
     pub(crate) fn hide_secrets(&mut self) {
         if self.password.is_some() {

@@ -2,8 +2,8 @@
 
 use super::ActivationTracker;
 use crate::{
-    AutoConnect, Interface, InterfaceKind, IpPrefix, LinkSelector,
-    NetworkState, WifiDesired, WifiNetworkConfig, WifiProfile, WifiSecurity,
+    Interface, InterfaceAutoConnect, InterfaceKind, IpPrefix, LinkSelector,
+    NetworkState, WifiConfig, WifiDesired, WifiProfile, WifiSecurity,
     WifiState,
     tests::support::{interface, live_interface, running_state, state},
 };
@@ -51,10 +51,10 @@ fn snapshot(link: Interface) -> NetworkState {
 fn wifi_profiles_without_auto_connect_wait_for_an_explicit_apply() {
     let mut link = live_interface(7, "eth0", InterfaceKind::Wifi, true);
     if let Interface::WifiPhy(interface) = &mut link {
-        interface.wifi = Some(WifiNetworkConfig {
+        interface.wifi = Some(WifiConfig {
             ssid: "Home".to_owned(),
             state: Some(WifiState::Completed),
-            ..WifiNetworkConfig::default()
+            ..WifiConfig::default()
         });
     }
     let wifi = vec![WifiDesired {
@@ -81,7 +81,7 @@ fn wifi_profiles_without_auto_connect_wait_for_an_explicit_apply() {
         .get_mut("lan")
         .expect("lan")
         .base_mut()
-        .auto_connect = Some(AutoConnect::Bool(true));
+        .auto_connect = Some(InterfaceAutoConnect::Bool(true));
     let pending = tracker.pending(&desired, &observed, 4);
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].profile, "lan");
@@ -150,7 +150,7 @@ fn explicit_only_profiles_are_never_carrier_activated() {
         .get_mut("lan")
         .expect("lan")
         .base_mut()
-        .auto_connect = Some(AutoConnect::Bool(false));
+        .auto_connect = Some(InterfaceAutoConnect::Bool(false));
     let tracker = ActivationTracker::new();
     assert!(
         tracker

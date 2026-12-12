@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use zyri::{
-    BaseInterface, Interface, InterfaceState, LinkState, NetworkState,
+    BaseInterface, Interface, InterfaceLinkState, InterfaceState, NetworkState,
     WifiLinkState, WifiObserved, WifiPhyInterface, WifiProfile,
     WifiRfkillState, WifiSecurity, WifiState,
 };
@@ -46,7 +46,7 @@ fn snapshot() -> NetworkState {
         name: "wlan0".to_owned(),
         kernel_iface_name: "wlan0".to_owned(),
         state: InterfaceState::Up,
-        link_state: Some(LinkState::Down),
+        link_state: Some(InterfaceLinkState::Down),
         mtu: Some(1500),
         mac_address: Some("02:00:00:00:00:01".to_owned()),
         permanent_mac_address: Some("02:00:00:00:00:01".to_owned()),
@@ -109,7 +109,7 @@ fn overlay_authorizes_only_associated_wifi_links() {
     apply_wifi_overlay(&mut observed, &links);
     let interface = observed.interface_by_name("wlan0").expect("wlan0");
     assert!(interface.base().carrier);
-    assert_eq!(interface.base().link_state, Some(LinkState::Up));
+    assert_eq!(interface.base().link_state, Some(InterfaceLinkState::Up));
     let wifi = interface.wifi().expect("wifi");
     assert_eq!(wifi.state, Some(WifiState::Completed));
     assert_eq!(wifi.signal_dbm, Some(-45));

@@ -47,11 +47,9 @@ fn set_bridge_ports(state: &mut NetworkState, profile: &str, ports: Vec<&str>) {
     bridge.bridge.as_mut().expect("bridge config").ports = Some(
         ports
             .into_iter()
-            .map(|name| crate::BridgePort {
+            .map(|name| crate::LinuxBridgePortConfig {
                 name: name.to_owned(),
                 vlan: None,
-                link_aggregation: None,
-                external_ids: None,
             })
             .collect(),
     );
@@ -289,14 +287,12 @@ fn virtual_link_requires_matching_profile_name_selector() {
                 state: crate::InterfaceState::Up,
                 ..crate::BaseInterface::default()
             },
-            bridge: Some(crate::BridgeConfig {
-                ports: Some(vec![crate::BridgePort {
+            bridge: Some(crate::LinuxBridgeConfig {
+                ports: Some(vec![crate::LinuxBridgePortConfig {
                     name: "missing".to_owned(),
                     vlan: None,
-                    link_aggregation: None,
-                    external_ids: None,
                 }]),
-                ..crate::BridgeConfig::default()
+                ..crate::LinuxBridgeConfig::default()
             }),
         },
     ));

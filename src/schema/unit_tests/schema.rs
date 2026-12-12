@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::{
-    NetworkState, WaitOnline, WaitOnlineCondition, from_yaml,
+    NetworkState, NipartWaitOnline, NipartWaitOnlineCondition, from_yaml,
     merge_network_states, to_yaml,
 };
 
@@ -11,7 +11,7 @@ fn wait_online_uses_nipart_defaults_and_round_trips() {
         .expect("parse default wait-online");
     let wait_online = defaults.wait_online.expect("wait-online");
     assert_eq!(wait_online.timeout_sec, 30);
-    assert_eq!(wait_online.conditions, [WaitOnlineCondition::Gateway]);
+    assert_eq!(wait_online.conditions, [NipartWaitOnlineCondition::Gateway]);
 
     let state: NetworkState = from_yaml(
         br#"version: 1
@@ -25,11 +25,11 @@ wait-online:
     .expect("parse wait-online configuration");
     assert_eq!(
         state.wait_online,
-        Some(WaitOnline {
+        Some(NipartWaitOnline {
             timeout_sec: 45,
             conditions: vec![
-                WaitOnlineCondition::Gateway4,
-                WaitOnlineCondition::Gateway6,
+                NipartWaitOnlineCondition::Gateway4,
+                NipartWaitOnlineCondition::Gateway6,
             ],
         })
     );
@@ -69,9 +69,9 @@ wait-online:
         merge_network_states(base, replacement).expect("merge replacement");
     assert_eq!(
         merged.wait_online,
-        Some(WaitOnline {
+        Some(NipartWaitOnline {
             timeout_sec: 5,
-            conditions: vec![WaitOnlineCondition::Gateway6],
+            conditions: vec![NipartWaitOnlineCondition::Gateway6],
         })
     );
 }

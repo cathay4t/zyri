@@ -10,8 +10,8 @@ use std::{
 
 use rstest::rstest;
 use zyri::{
-    AutoConnect, BaseInterface, Dhcp4Config, EthernetInterface, Interface,
-    InterfaceState, IpPrefix, Ipv4, Ipv6, LinkState, RouterAdvertisementFacts,
+    InterfaceAutoConnect, BaseInterface, Dhcp4Config, EthernetInterface, Interface,
+    InterfaceState, IpPrefix, InterfaceIpv4, InterfaceIpv6, InterfaceLinkState, RouterAdvertisementFacts,
     plan_ipv6_kernel_state, ra_kernel_state,
 };
 use zyri_integ_tests::support::{NetworkNamespace, TestRuntime, netns};
@@ -563,7 +563,7 @@ fn observed_link() -> Interface {
         name: CLIENT.to_owned(),
         kernel_iface_name: CLIENT.to_owned(),
         state: InterfaceState::Up,
-        link_state: Some(LinkState::Up),
+        link_state: Some(InterfaceLinkState::Up),
         mtu: Some(1500),
         mac_address: Some("02:00:00:00:09:01".to_owned()),
         permanent_mac_address: Some("02:00:00:00:09:01".to_owned()),
@@ -581,17 +581,17 @@ fn ipv6_profile() -> Interface {
             kernel_iface_name: CLIENT.to_owned(),
             profile_name: Some("lan".to_owned()),
             state: InterfaceState::Up,
-            auto_connect: Some(AutoConnect::Bool(true)),
-            ipv4: Some(Ipv4 {
+            auto_connect: Some(InterfaceAutoConnect::Bool(true)),
+            ipv4: Some(InterfaceIpv4 {
                 enabled: Some(false),
-                ..Ipv4::default()
+                ..InterfaceIpv4::default()
             }),
-            ipv6: Some(Ipv6 {
+            ipv6: Some(InterfaceIpv6 {
                 enabled: Some(true),
                 dhcp: Some(false),
                 autoconf: Some(true),
                 auto_route_metric: Some(1024),
-                ..Ipv6::default()
+                ..InterfaceIpv6::default()
             }),
             ..BaseInterface::default()
         },

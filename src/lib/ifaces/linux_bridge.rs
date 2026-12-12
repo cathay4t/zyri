@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 
-use super::BaseInterface;
+use super::{BaseInterface, ovs_bridge::OvsVlan};
 
 /// Linux bridge controller.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -13,70 +11,34 @@ pub struct LinuxBridgeInterface {
     #[serde(flatten)]
     pub base: BaseInterface,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bridge: Option<BridgeConfig>,
+    pub bridge: Option<LinuxBridgeConfig>,
 }
 
-/// Linux bridge or OVS bridge configuration.
+/// Linux bridge configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct BridgeConfig {
+pub struct LinuxBridgeConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ports: Option<Vec<BridgePort>>,
+    pub ports: Option<Vec<LinuxBridgePortConfig>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub options: Option<BridgeOptions>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub external_ids: Option<BTreeMap<String, String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fail_mode: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub datapath_type: Option<String>,
+    pub options: Option<LinuxBridgeOptions>,
 }
 
-/// Bridge port entry.
+/// Linux bridge port entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct BridgePort {
+pub struct LinuxBridgePortConfig {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vlan: Option<OvsVlan>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub link_aggregation: Option<OvsBond>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub external_ids: Option<BTreeMap<String, String>>,
 }
 
-/// OVS port VLAN policy.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct OvsVlan {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tag: Option<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mode: Option<String>,
-    #[serde(default)]
-    pub(crate) trunks: Vec<u16>,
-}
-
-/// OVS port bond policy.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct OvsBond {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mode: Option<String>,
-    #[serde(default)]
-    pub(crate) ports: Vec<BridgePort>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) updelay: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) downdelay: Option<u32>,
-}
-
-/// Bridge options used by Zyri.
+/// Linux bridge options used by Zyri.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct BridgeOptions {
+pub struct LinuxBridgeOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) stp: Option<BridgeStpOptions>,
+    pub(crate) stp: Option<LinuxBridgeStpOptions>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) vlan_filtering: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -85,10 +47,10 @@ pub struct BridgeOptions {
     pub(crate) multicast_snooping: Option<bool>,
 }
 
-/// Bridge STP options used by Zyri.
+/// Linux bridge STP options used by Zyri.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct BridgeStpOptions {
+pub struct LinuxBridgeStpOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
