@@ -5,9 +5,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use zyri::{
     ApplyDelta, Error, ErrorCode, Interface, InterfaceKind, LinkSelector,
     LiveLink, ManagedVirtualLink, NetworkExpectation, NetworkOperation,
-    NetworkState, Plan, PlannedOperation, ResourceLeaseKey, ResourcePlan,
-    Retryability, VirtualLinkConfig, VirtualLinkDesired, live_links,
-    resolve_profile,
+    NetworkState, NipartInterface, Plan, PlannedOperation, ResourceLeaseKey,
+    ResourcePlan, Retryability, live_links, resolve_profile,
 };
 
 /// Plans creation and deletion of virtual links before layer-3 work.
@@ -49,7 +48,7 @@ where
     let desired_virtual_links = desired.virtual_links();
     let desired_links = desired_virtual_links
         .iter()
-        .map(|link| (link.profile.as_str(), link))
+        .map(|link| (link.profile_id(), link))
         .collect::<BTreeMap<_, _>>();
     let mut operations = Vec::new();
     let mut expectations = Vec::new();
@@ -57,19 +56,19 @@ where
 
     if let Some(previous) = previous {
         for link in virtual_link_order(previous)?.into_iter().rev() {
-            if link.config.is_macsec() {
+            if matches!(link, Interface::Macsec(_)) {
                 continue;
             }
-            let unchanged = desired_links
-                .get(link.profile.as_str())
-                .is_some_and(|desired| {
-                    desired.kind() == link.kind()
-                        && !desired.config.requires_recreate(&link.config)
+            let kind = link.kind()?;
+            let unchanged =
+                desired_links.get(link.profile_id()).is_some_and(|desired| {
+                    desired.kind().ok() == Some(kind)
+                        && !desired.need_delete_before_change(&link)
                 });
             if unchanged {
                 continue;
             }
-            let Some(profile) = previous.profile(&link.profile) else {
+            let Some(profile) = previous.profile(link.profile_id()) else {
                 continue;
             };
             let Some(name) = profile_name(profile)? else {
@@ -79,16 +78,15 @@ where
                 continue;
             };
             if observed_link.name != name
-                || !observed_kind_matches(observed_link, link.kind())
+                || !observed_kind_matches(observed_link, kind)
             {
                 continue;
             }
             let managed = ManagedVirtualLink {
-                profile: link.profile.clone(),
+                profile: link.profile_id().to_owned(),
                 name: observed_link.name.to_owned(),
-                kind: link.kind(),
-                parent: parent_name(previous, &link.config)?,
-                config: link.config.clone(),
+                parent: parent_name(previous, &link)?,
+                interface: link.clone(),
             };
             operations.push(PlannedOperation::new(
                 NetworkOperation::DeleteVirtualLink(managed.clone()),
@@ -101,10 +99,11 @@ where
     }
 
     for link in virtual_link_order(desired)? {
-        if link.config.is_macsec() {
+        if matches!(link, Interface::Macsec(_)) {
             continue;
         }
-        let Some(profile) = desired.profile(&link.profile) else {
+        let kind = link.kind()?;
+        let Some(profile) = desired.profile(link.profile_id()) else {
             continue;
         };
         if !include(profile) {
@@ -120,11 +119,11 @@ where
             live_links(observed).find(|item| item.name == name)
         {
             if !removed_names.contains(&name)
-                && observed_kind_matches(existing, link.kind())
+                && observed_kind_matches(existing, kind)
             {
                 continue;
             }
-            if !observed_kind_matches(existing, link.kind())
+            if !observed_kind_matches(existing, kind)
                 && !removed_names.contains(&name)
             {
                 return Err(Error::new(
@@ -133,18 +132,17 @@ where
                         "link {name:?} already exists as {:?}, not requested \
                          kind {:?}",
                         existing.interface.iface_type(),
-                        link.kind()
+                        kind
                     ),
                     Retryability::AfterExternalChange,
                 ));
             }
         }
         let managed = ManagedVirtualLink {
-            profile: link.profile.clone(),
+            profile: link.profile_id().to_owned(),
             name: name.clone(),
-            kind: link.kind(),
-            parent: parent_name(desired, &link.config)?,
-            config: link.config.clone(),
+            parent: parent_name(desired, &link)?,
+            interface: link.clone(),
         };
         operations.push(PlannedOperation::new(
             NetworkOperation::CreateVirtualLink(managed.clone()),
@@ -152,7 +150,7 @@ where
         ));
         expectations.push(NetworkExpectation::LinkKind {
             name: name.clone(),
-            kind: link.kind(),
+            kind,
         });
     }
 
@@ -174,19 +172,23 @@ pub fn plan_controller_phase(
     let mut controllers = Vec::new();
     let mut desired_ports = BTreeMap::new();
     for link in &virtual_links {
-        if !matches!(link.kind(), InterfaceKind::Bridge | InterfaceKind::Bond) {
+        if !matches!(
+            link.kind(),
+            Ok(InterfaceKind::Bridge | InterfaceKind::Bond)
+        ) {
             continue;
         }
-        let controller = resolve_observed(desired, &link.profile, observed)?;
+        let controller =
+            resolve_observed(desired, link.profile_id(), observed)?;
         controllers.push(controller.id);
-        for port in link.config.ports() {
-            if let Some(existing) =
-                desired_ports.insert(port.clone(), link.profile.clone())
+        for port in link.ports().into_iter().flatten() {
+            if let Some(existing) = desired_ports
+                .insert(port.to_owned(), link.profile_id().to_owned())
             {
                 return Err(invalid(format!(
                     "port profile {port:?} belongs to both {existing:?} and \
                      {:?}",
-                    link.profile
+                    link.profile_id()
                 )));
             }
         }
@@ -229,11 +231,15 @@ pub fn plan_controller_phase(
     }
 
     for link in &virtual_links {
-        if !matches!(link.kind(), InterfaceKind::Bridge | InterfaceKind::Bond) {
+        if !matches!(
+            link.kind(),
+            Ok(InterfaceKind::Bridge | InterfaceKind::Bond)
+        ) {
             continue;
         }
-        let controller = resolve_observed(desired, &link.profile, observed)?;
-        for port in link.config.ports() {
+        let controller =
+            resolve_observed(desired, link.profile_id(), observed)?;
+        for port in link.ports().into_iter().flatten() {
             let port_link = resolve_observed(desired, port, observed)?;
             let previous_controller =
                 port_link.interface.base().controller.as_deref().and_then(
@@ -278,11 +284,11 @@ pub fn plan_controller_phase(
 /// Returns virtual links in dependency order: ports before controllers.
 pub(crate) fn virtual_link_order(
     state: &NetworkState,
-) -> Result<Vec<VirtualLinkDesired>, Error> {
+) -> Result<Vec<Interface>, Error> {
     let links = state.virtual_links();
     let by_profile = links
         .iter()
-        .map(|link| (link.profile.as_str(), link))
+        .map(|link| (link.profile_id(), link))
         .collect::<BTreeMap<_, _>>();
     let mut visiting = HashSet::new();
     let mut visited = HashSet::new();
@@ -300,28 +306,28 @@ pub(crate) fn virtual_link_order(
 }
 
 fn visit_link<'a>(
-    link: &'a VirtualLinkDesired,
-    links: &BTreeMap<&str, &'a VirtualLinkDesired>,
+    link: &'a Interface,
+    links: &BTreeMap<&str, &'a Interface>,
     visiting: &mut HashSet<String>,
     visited: &mut HashSet<String>,
-    ordered: &mut Vec<VirtualLinkDesired>,
+    ordered: &mut Vec<Interface>,
 ) -> Result<(), Error> {
-    if visited.contains(&link.profile) {
+    if visited.contains(link.profile_id()) {
         return Ok(());
     }
-    if !visiting.insert(link.profile.clone()) {
+    if !visiting.insert(link.profile_id().to_owned()) {
         return Err(invalid(format!(
             "virtual link dependency cycle includes profile {:?}",
-            link.profile
+            link.profile_id()
         )));
     }
-    for dependency in link.config.dependencies() {
+    for dependency in link.dependencies() {
         if let Some(dependency_link) = links.get(dependency) {
             visit_link(dependency_link, links, visiting, visited, ordered)?;
         }
     }
-    visiting.remove(&link.profile);
-    visited.insert(link.profile.clone());
+    visiting.remove(link.profile_id());
+    visited.insert(link.profile_id().to_owned());
     ordered.push(link.clone());
     Ok(())
 }
@@ -350,9 +356,9 @@ fn resolve_observed<'a>(
 
 fn parent_name(
     state: &NetworkState,
-    config: &VirtualLinkConfig,
+    interface: &Interface,
 ) -> Result<Option<String>, Error> {
-    let Some(parent) = config.parent() else {
+    let Some(parent) = interface.parent() else {
         return Ok(None);
     };
     Ok(state
@@ -416,33 +422,35 @@ pub fn plan_wireguard_phase(
         .map(NetworkState::virtual_links)
         .unwrap_or_default();
     for link in desired.virtual_links() {
-        if !link.config.is_wireguard() {
+        if !matches!(link, Interface::Wireguard(_)) {
             continue;
         }
         let Some(Interface::Wireguard(changed)) =
-            changes.profile(&link.profile)
+            changes.profile(link.profile_id())
         else {
             continue;
         };
         if changed.wireguard.is_none() {
             continue;
         }
-        let observed_link = resolve_observed(desired, &link.profile, observed)?;
-        let previous_config = previous_virtual_links
+        let observed_link =
+            resolve_observed(desired, link.profile_id(), observed)?;
+        let previous_interface = previous_virtual_links
             .iter()
             .find(|item| {
-                item.profile == link.profile && item.config.is_wireguard()
+                item.profile_id() == link.profile_id()
+                    && matches!(item, Interface::Wireguard(_))
             })
-            .map(|item| item.config.clone());
-        let inverse = previous_config.unwrap_or_else(|| link.config.clone());
+            .cloned();
+        let inverse = previous_interface.unwrap_or_else(|| link.clone());
         operations.push(PlannedOperation::new(
             NetworkOperation::SetWireguard {
                 link: observed_link.id,
-                config: link.config.clone(),
+                interface: link.clone(),
             },
             NetworkOperation::SetWireguard {
                 link: observed_link.id,
-                config: inverse,
+                interface: inverse,
             },
         ));
     }

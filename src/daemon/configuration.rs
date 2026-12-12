@@ -19,12 +19,12 @@ use zyri::{
     ErrorContext, EthernetInterface, Interface, InterfaceAutoConnect,
     InterfaceIdentifier, InterfaceIpv4, InterfaceIpv6, InterfaceKind,
     InterfaceState, InterfaceType, LinkId, LinkSelector, MAIN_ROUTE_TABLE,
-    MergedNetworkState, NetworkOperation, NetworkState, Plan, ResolverFacts,
-    ResolverStatus, ResourceLeaseKey, Retryability, RouteRuleState, RouteRules,
-    RouteState, RouterAdvertisementFacts, WifiAuthType, WifiCfgInterface,
-    WifiConfig, classify_profile, plan_apply, plan_boot_rules,
-    plan_carrier_activation, plan_dhcp4_lease, plan_link_renames,
-    plan_profile_restore, resolve_profile,
+    MergedNetworkState, NetworkOperation, NetworkState, NipartInterface, Plan,
+    ResolverFacts, ResolverStatus, ResourceLeaseKey, Retryability,
+    RouteRuleState, RouteRules, RouteState, RouterAdvertisementFacts,
+    WifiAuthType, WifiCfgInterface, WifiConfig, classify_profile, plan_apply,
+    plan_boot_rules, plan_carrier_activation, plan_dhcp4_lease,
+    plan_link_renames, plan_profile_restore, resolve_profile,
 };
 use zyri_ipc::{
     ApplyOptions, BootActivationState, BootActivationStatus, Dhcp4SessionState,
@@ -1714,14 +1714,15 @@ impl ConfigurationService {
             context.check_active("verify")?;
             let snapshot = self.fresh(context.deadline())?;
             let ready = desired.virtual_links().iter().all(|link| {
-                let zyri::VirtualLinkConfig::Macsec { macsec_iface, .. } =
-                    &link.config
-                else {
+                let Interface::Macsec(iface) = link else {
                     return true;
                 };
-                let expected = macsec_iface.clone().or_else(|| {
+                let Some(config) = iface.macsec.as_ref() else {
+                    return false;
+                };
+                let expected = config.macsec_iface.clone().or_else(|| {
                     desired
-                        .profile(&link.profile)
+                        .profile(link.profile_id())
                         .and_then(|profile| profile.selector().ok())
                         .and_then(|selector| selector_name(&selector))
                 });
@@ -3077,10 +3078,10 @@ impl ConfigurationService {
                     return false;
                 };
                 let missing = resolve_profile(profile, observed).is_err();
-                let has_dependencies = selection
-                    .state
-                    .virtual_link(profile_id)
-                    .is_some_and(|config| !config.dependencies().is_empty());
+                let has_dependencies =
+                    selection.state.virtual_link(profile_id).is_some_and(
+                        |interface| !interface.dependencies().is_empty(),
+                    );
                 pending.contains_key(*profile_id)
                     || (missing && has_dependencies)
             })
@@ -6790,23 +6791,33 @@ fn macsec_configs(
 ) -> Result<Vec<MacsecInterfaceConfig>, Error> {
     let mut configs = Vec::new();
     for link in &desired.virtual_links() {
-        let zyri::VirtualLinkConfig::Macsec {
-            parent,
-            cak,
-            ckn,
-            key_server_priority,
-            can_be_key_server,
-            replay_window,
-            encrypt,
-            macsec_iface,
-        } = &link.config
-        else {
+        let Interface::Macsec(iface) = link else {
             continue;
         };
-        let profile = desired.profile(&link.profile).ok_or_else(|| {
+        let config = iface.macsec.as_ref().ok_or_else(|| {
             Error::new(
                 ErrorCode::InvalidRequest,
-                format!("unknown MACsec profile {:?}", link.profile),
+                format!(
+                    "MACsec profile {:?} has no macsec section",
+                    link.profile_id()
+                ),
+                Retryability::Never,
+            )
+        })?;
+        let parent = config.base_iface.as_deref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::InvalidRequest,
+                format!(
+                    "MACsec profile {:?} has no base-iface",
+                    link.profile_id()
+                ),
+                Retryability::Never,
+            )
+        })?;
+        let profile = desired.profile(link.profile_id()).ok_or_else(|| {
+            Error::new(
+                ErrorCode::InvalidRequest,
+                format!("unknown MACsec profile {:?}", link.profile_id()),
                 Retryability::Never,
             )
         })?;
@@ -6843,14 +6854,14 @@ fn macsec_configs(
         }
         configs.push(MacsecInterfaceConfig {
             profile: profile.profile_id().to_owned(),
-            interface: macsec_iface.clone().unwrap_or(interface),
+            interface: config.macsec_iface.clone().unwrap_or(interface),
             parent: parent_name,
-            cak: decode_hex(cak.expose())?,
-            ckn: decode_hex(ckn.expose())?,
-            key_server_priority: *key_server_priority,
-            can_be_key_server: *can_be_key_server,
-            replay_window: *replay_window,
-            encrypt: *encrypt,
+            cak: decode_hex(&config.cak)?,
+            ckn: decode_hex(&config.ckn)?,
+            key_server_priority: config.key_server_priority.unwrap_or(0xff),
+            can_be_key_server: config.can_be_key_server,
+            replay_window: config.replay_window,
+            encrypt: config.encrypt,
         });
     }
     Ok(configs)

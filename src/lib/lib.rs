@@ -48,6 +48,7 @@ pub use self::{
         },
         dummy::DummyInterface,
         ethernet::{EthernetInterface, VethConfig, VethInterface},
+        iface_trait::NipartInterface,
         interface::Interface,
         interfaces::Interfaces,
         ipvlan::{IpVlanConfig, IpVlanInterface, IpVlanMode},
@@ -112,12 +113,6 @@ pub use self::{
     route_config::{
         InterfaceKind, MAIN_ROUTE_TABLE, StaticRoute, StaticRule,
         format_mac_address, parse_mac_address,
-    },
-    virtual_link::{
-        MacsecCkn, MacsecSecret, OvsPort, OvsVlanMode, VirtualLinkBondMode,
-        VirtualLinkBondOptions, VirtualLinkBridgeOptions, VirtualLinkConfig,
-        VirtualLinkDesired, VirtualLinkIpVlanMode, VirtualLinkOvsBond,
-        VirtualLinkOvsVlan, WireguardPeer, WireguardSecret,
     },
     wait_online::{NipartWaitOnline, NipartWaitOnlineCondition},
     wifi::{

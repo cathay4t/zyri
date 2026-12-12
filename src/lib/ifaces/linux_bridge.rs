@@ -38,13 +38,13 @@ pub struct LinuxBridgePortConfig {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct LinuxBridgeOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) stp: Option<LinuxBridgeStpOptions>,
+    pub stp: Option<LinuxBridgeStpOptions>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) vlan_filtering: Option<bool>,
+    pub vlan_filtering: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) vlan_default_pvid: Option<u16>,
+    pub vlan_default_pvid: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) multicast_snooping: Option<bool>,
+    pub multicast_snooping: Option<bool>,
 }
 
 /// Linux bridge STP options used by Zyri.
@@ -52,13 +52,13 @@ pub struct LinuxBridgeOptions {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct LinuxBridgeStpOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) enabled: Option<bool>,
+    pub enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) forward_delay: Option<u32>,
+    pub forward_delay: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) hello_time: Option<u32>,
+    pub hello_time: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) max_age: Option<u32>,
+    pub max_age: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) priority: Option<u16>,
+    pub priority: Option<u16>,
 }

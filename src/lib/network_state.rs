@@ -13,10 +13,9 @@ use zyri_derive::JsonDisplayHideSecrets;
 use crate::{
     BaseInterface, DnsCacheDesired, DnsGroupDesired, DnsUpstreamDesired, Error,
     ErrorCode, Interface, InterfaceIdentifier, InterfaceState, InterfaceType,
-    Interfaces, IpFamily, IpPrefix, LinkId, NipartWaitOnline, ResolverDesired,
-    Retryability, StaticRoute, StaticRule, UnknownInterface, VirtualLinkConfig,
-    VirtualLinkDesired, WifiConfig, WifiDesired, WifiProfile, WifiSecurity,
-    WifiState,
+    Interfaces, IpFamily, IpPrefix, LinkId, NipartInterface, NipartWaitOnline,
+    ResolverDesired, Retryability, StaticRoute, StaticRule, UnknownInterface,
+    WifiConfig, WifiDesired, WifiProfile, WifiSecurity, WifiState,
 };
 
 /// Network-state schema version emitted and accepted by Zyri.
@@ -253,29 +252,30 @@ impl NetworkState {
             && self.dns_resolver.is_none()
     }
 
-    /// Returns a list of virtual-link configurations derived from concrete
-    /// interfaces and rewritten to profile identifiers.
-    pub fn virtual_links(&self) -> Vec<VirtualLinkDesired> {
+    /// Returns virtual-link interfaces with parent references rewritten to
+    /// profile identifiers.
+    pub fn virtual_links(&self) -> Vec<Interface> {
         let aliases = self.profile_aliases();
         let mut links = Vec::new();
         for interface in self.interfaces.profiles() {
-            let Ok(Some(mut config)) = interface.virtual_link() else {
+            if !interface.is_virtual() {
                 continue;
-            };
-            remap_parent(&mut config, &aliases);
-            links.push(VirtualLinkDesired {
-                profile: interface.profile_id().to_owned(),
-                config,
-            });
+            }
+            let mut interface = interface.clone();
+            remap_virtual_parent(&mut interface, &aliases);
+            links.push(interface);
         }
         links
     }
 
-    /// Returns one virtual-link configuration by profile.
-    pub fn virtual_link(&self, profile: &str) -> Option<VirtualLinkConfig> {
-        let mut config = self.profile(profile)?.virtual_link().ok()??;
-        remap_parent(&mut config, &self.profile_aliases());
-        Some(config)
+    /// Returns one virtual-link interface by profile.
+    pub fn virtual_link(&self, profile: &str) -> Option<Interface> {
+        let mut interface = self.profile(profile)?.clone();
+        if !interface.is_virtual() {
+            return None;
+        }
+        remap_virtual_parent(&mut interface, &self.profile_aliases());
+        Some(interface)
     }
 
     /// Selects the PHY used by an unbound `wifi-cfg`.
@@ -1476,15 +1476,27 @@ fn add_wifi_network(desired: &mut WifiDesired, wifi: &WifiConfig) {
     });
 }
 
-fn remap_parent(
-    config: &mut VirtualLinkConfig,
+fn remap_virtual_parent(
+    interface: &mut Interface,
     aliases: &BTreeMap<String, String>,
 ) {
-    let parent = match config {
-        VirtualLinkConfig::Vlan { parent, .. }
-        | VirtualLinkConfig::IpVlan { parent, .. }
-        | VirtualLinkConfig::Vxlan { parent, .. }
-        | VirtualLinkConfig::Macsec { parent, .. } => Some(parent),
+    let parent = match interface {
+        Interface::Vlan(iface) => iface
+            .vlan
+            .as_mut()
+            .and_then(|vlan| vlan.base_iface.as_mut()),
+        Interface::IpVlan(iface) => iface
+            .ipvlan
+            .as_mut()
+            .and_then(|ipvlan| ipvlan.base_iface.as_mut()),
+        Interface::Vxlan(iface) => iface
+            .vxlan
+            .as_mut()
+            .and_then(|vxlan| vxlan.base_iface.as_mut()),
+        Interface::Macsec(iface) => iface
+            .macsec
+            .as_mut()
+            .and_then(|macsec| macsec.base_iface.as_mut()),
         _ => None,
     };
     if let Some(parent) = parent

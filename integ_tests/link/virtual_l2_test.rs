@@ -7,24 +7,28 @@ use std::{
 
 use rstest::rstest;
 use zyri::{
-    InterfaceKind, LinkId, ManagedVirtualLink, NetworkOperation,
-    VirtualLinkBondMode, VirtualLinkBondOptions, VirtualLinkBridgeOptions,
-    VirtualLinkConfig,
+    BaseInterface, BondConfig, BondInterface, BondMode, BondOptions,
+    DummyInterface, Interface, InterfaceState, LinkId, LinuxBridgeConfig,
+    LinuxBridgeInterface, LinuxBridgeOptions, LinuxBridgeStpOptions,
+    ManagedVirtualLink, NetworkOperation, VethConfig, VethInterface,
 };
 use zyri_integ_tests::support::{NetworkNamespace, netns};
 use zyri_netconf::NetworkExecutor;
 
-fn link(
-    name: &str,
-    kind: InterfaceKind,
-    config: VirtualLinkConfig,
-) -> ManagedVirtualLink {
+fn base(name: &str) -> BaseInterface {
+    BaseInterface {
+        name: name.to_owned(),
+        state: InterfaceState::Up,
+        ..BaseInterface::default()
+    }
+}
+
+fn link(name: &str, interface: Interface) -> ManagedVirtualLink {
     ManagedVirtualLink {
         profile: name.to_owned(),
         name: name.to_owned(),
-        kind,
         parent: None,
-        config,
+        interface,
     }
 }
 
@@ -33,37 +37,50 @@ fn virtual_l2_links_are_created_attached_and_deleted(netns: NetworkNamespace) {
     netns.run("virtual_l2_links_are_created_attached_and_deleted", || {
         let executor = NetworkExecutor::new();
         let deadline = || Instant::now() + Duration::from_secs(3);
-        let dummy =
-            link("m06d0", InterfaceKind::Dummy, VirtualLinkConfig::Dummy);
+        let dummy = link(
+            "m06d0",
+            Interface::Dummy(DummyInterface {
+                base: base("m06d0"),
+            }),
+        );
         let veth = link(
             "m06v0",
-            InterfaceKind::Veth,
-            VirtualLinkConfig::Veth {
-                peer: "m06v1".to_owned(),
-            },
+            Interface::Veth(VethInterface {
+                base: base("m06v0"),
+                veth: Some(VethConfig {
+                    peer: "m06v1".to_owned(),
+                }),
+            }),
         );
         let bridge = link(
             "m06br0",
-            InterfaceKind::Bridge,
-            VirtualLinkConfig::Bridge {
-                ports: Vec::new(),
-                options: VirtualLinkBridgeOptions {
-                    stp: true,
-                    ..VirtualLinkBridgeOptions::default()
-                },
-            },
+            Interface::LinuxBridge(LinuxBridgeInterface {
+                base: base("m06br0"),
+                bridge: Some(LinuxBridgeConfig {
+                    ports: None,
+                    options: Some(LinuxBridgeOptions {
+                        stp: Some(LinuxBridgeStpOptions {
+                            enabled: Some(true),
+                            ..LinuxBridgeStpOptions::default()
+                        }),
+                        ..LinuxBridgeOptions::default()
+                    }),
+                }),
+            }),
         );
         let bond = link(
             "m06b0",
-            InterfaceKind::Bond,
-            VirtualLinkConfig::Bond {
-                ports: Vec::new(),
-                mode: VirtualLinkBondMode::ActiveBackup,
-                options: VirtualLinkBondOptions {
-                    miimon: Some(100),
-                    ..VirtualLinkBondOptions::default()
-                },
-            },
+            Interface::Bond(BondInterface {
+                base: base("m06b0"),
+                bond: Some(BondConfig {
+                    mode: Some(BondMode::ActiveBackup),
+                    ports: None,
+                    options: Some(BondOptions {
+                        miimon: Some(100),
+                        ..BondOptions::default()
+                    }),
+                }),
+            }),
         );
         for link in [&dummy, &veth, &bridge, &bond] {
             executor

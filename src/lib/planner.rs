@@ -6,7 +6,7 @@ use crate::{
     AddressId, Dhcp4Route, DhcpLease4, Error, ErrorCode, ErrorContext,
     Interface, InterfaceKind, InterfaceType, IpFamily, IpPrefix, LinkId,
     NetworkState, Retryability, RouteEntry, RouteRuleEntry, Routes,
-    StaticRoute, StaticRule, VirtualLinkConfig, dhcp4_route_table,
+    StaticRoute, StaticRule, dhcp4_route_table,
 };
 
 /// Resource identity guarded by an in-memory operation lease.
@@ -305,9 +305,15 @@ pub struct ManagedAddress {
 pub struct ManagedVirtualLink {
     pub profile: String,
     pub name: String,
-    pub kind: InterfaceKind,
     pub parent: Option<String>,
-    pub config: VirtualLinkConfig,
+    pub interface: Interface,
+}
+
+impl ManagedVirtualLink {
+    /// Returns the interface kind of this managed link.
+    pub fn kind(&self) -> Result<InterfaceKind, Error> {
+        self.interface.kind()
+    }
 }
 
 /// One reversible kernel operation.
@@ -346,7 +352,7 @@ pub enum NetworkOperation {
     },
     SetWireguard {
         link: LinkId,
-        config: VirtualLinkConfig,
+        interface: Interface,
     },
 }
 
@@ -783,18 +789,17 @@ pub fn plan_profile_restore(
     // A newly created virtual link starts with no WireGuard keys or peers.
     // Boot restoration must restore the device configuration as well as the
     // link and its layer-3 state.
-    if let Some(config @ VirtualLinkConfig::WireGuard { .. }) =
-        profile.virtual_link()?
+    if matches!(profile, Interface::Wireguard(_))
         && let Some(group) = groups.get_mut(&ResourceLeaseKey::Link(link.id))
     {
         group.operations.push(PlannedOperation::new(
             NetworkOperation::SetWireguard {
                 link: link.id,
-                config: config.clone(),
+                interface: profile.clone(),
             },
             NetworkOperation::SetWireguard {
                 link: link.id,
-                config,
+                interface: profile.clone(),
             },
         ));
     }
@@ -1912,8 +1917,11 @@ pub fn operation_is_satisfied(
             .iter()
             .any(|item| rule.matches(item)),
         NetworkOperation::CreateVirtualLink(link) => {
+            let Ok(kind) = link.kind() else {
+                return false;
+            };
             link_by_name(observed, &link.name)
-                .is_some_and(|item| observed_kind_matches(item, link.kind))
+                .is_some_and(|item| observed_kind_matches(item, kind))
         }
         NetworkOperation::DeleteVirtualLink(link) => {
             link_by_name(observed, &link.name).is_none()

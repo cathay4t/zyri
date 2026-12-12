@@ -18,7 +18,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use zyri::{
-    Error, InterfaceAutoConnect, NetworkState, RouteRules, resolve_profile,
+    Error, Interface, InterfaceAutoConnect, NetworkState, NipartInterface,
+    RouteRules, resolve_profile,
 };
 
 /// One boot-time non-NIC selection.
@@ -86,16 +87,16 @@ pub fn select_boot_non_nic_state(
     let mut virtuals = Vec::new();
 
     for profile in boot.profiles() {
-        let Ok(Some(config)) = profile.virtual_link() else {
+        if !profile.is_virtual() {
             if resolve_profile(profile, observed).is_ok() {
                 ready_ids.insert(profile.profile_id().to_owned());
             }
             continue;
-        };
-        if !profile.up() || config.is_macsec() {
+        }
+        if !profile.up() || matches!(profile, Interface::Macsec(_)) {
             continue;
         }
-        virtuals.push((profile, config));
+        virtuals.push(profile);
     }
 
     // Start with every profile whose selector already resolves. This includes
@@ -108,14 +109,14 @@ pub fn select_boot_non_nic_state(
 
     loop {
         let mut changed = false;
-        for (profile, config) in &virtuals {
+        for profile in &virtuals {
             let profile_id = profile.profile_id();
             if selected_ids.contains(profile_id) {
                 continue;
             }
             if resolve_profile(profile, observed).is_ok()
                 || dependencies_ready(
-                    &config.dependencies(),
+                    &profile.dependencies(),
                     &aliases,
                     &ready_ids,
                     observed,
@@ -132,12 +133,12 @@ pub fn select_boot_non_nic_state(
     }
 
     let mut pending_virtuals = BTreeMap::new();
-    for (profile, config) in &virtuals {
+    for profile in &virtuals {
         let profile_id = profile.profile_id();
         if selected_ids.contains(profile_id) {
             continue;
         }
-        let missing = config
+        let missing = profile
             .dependencies()
             .into_iter()
             .filter(|dependency| {
@@ -150,10 +151,10 @@ pub fn select_boot_non_nic_state(
 
     let mut included_ids = selected_ids.clone();
     for profile_id in &selected_ids {
-        let Some(config) = desired.virtual_link(profile_id) else {
+        let Some(interface) = desired.virtual_link(profile_id) else {
             continue;
         };
-        for dependency in config.dependencies() {
+        for dependency in interface.dependencies() {
             if let Some(dependency_id) = aliases.get(dependency) {
                 included_ids.insert(dependency_id.clone());
             }
@@ -235,25 +236,22 @@ fn excluded_profile_ids(
             if excluded.contains(profile_id) {
                 continue;
             }
-            let depends_on_excluded =
-                profile.virtual_link().ok().flatten().is_some_and(|config| {
-                    config.dependencies().iter().any(|dependency| {
-                        alias_is_excluded(dependency, aliases, &excluded)
-                    })
+            let depends_on_excluded = profile.is_virtual()
+                && profile.dependencies().iter().any(|dependency| {
+                    alias_is_excluded(dependency, aliases, &excluded)
                 });
             let port_of_excluded_controller =
                 desired.profiles().any(|controller| {
                     if !excluded.contains(controller.profile_id()) {
                         return false;
                     }
-                    controller.virtual_link().ok().flatten().is_some_and(
-                        |config| {
-                            config.ports().iter().any(|port| {
+                    controller.is_virtual()
+                        && controller.ports().is_some_and(|ports| {
+                            ports.into_iter().any(|port| {
                                 alias_profile_id(port, aliases)
                                     .is_some_and(|id| id == profile_id)
                             })
-                        },
-                    )
+                        })
                 });
             if depends_on_excluded || port_of_excluded_controller {
                 excluded.insert(profile_id.to_owned());

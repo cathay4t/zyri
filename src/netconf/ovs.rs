@@ -14,8 +14,8 @@ use std::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zyri::{
-    Error, ErrorCode, ManagedVirtualLink, OvsPort, OvsVlanMode, Retryability,
-    VirtualLinkConfig,
+    Error, ErrorCode, Interface, ManagedVirtualLink, OvsBridgePortConfig,
+    Retryability,
 };
 
 /// Default OVSDB server socket.
@@ -94,15 +94,18 @@ impl OvsClient {
         &mut self,
         link: &ManagedVirtualLink,
     ) -> Result<(), Error> {
-        let VirtualLinkConfig::OvsBridge {
-            ports,
-            external_ids,
-            fail_mode,
-            datapath_type,
-        } = &link.config
-        else {
+        let Interface::OvsBridge(iface) = &link.interface else {
             return Err(invalid("OVS create received a non-OVS configuration"));
         };
+        let bridge = iface.bridge.as_ref();
+        let ports = bridge
+            .and_then(|bridge| bridge.ports.as_deref())
+            .unwrap_or_default();
+        let external_ids =
+            bridge.and_then(|bridge| bridge.external_ids.as_ref());
+        let fail_mode = bridge.and_then(|bridge| bridge.fail_mode.as_deref());
+        let datapath_type =
+            bridge.and_then(|bridge| bridge.datapath_type.as_deref());
         let bridge_name = &link.name;
         let mut operations = Vec::new();
         let mut port_names = Vec::new();
@@ -131,11 +134,11 @@ impl OvsClient {
         }));
         for (index, port) in ports.iter().enumerate() {
             let members = port
-                .bond
+                .link_aggregation
                 .as_ref()
                 .map(|bond| bond.ports.as_slice())
                 .filter(|members| !members.is_empty())
-                .unwrap_or_else(|| std::slice::from_ref(&port.name));
+                .unwrap_or_else(|| std::slice::from_ref(port));
             let interface_refs = members
                 .iter()
                 .enumerate()
@@ -151,7 +154,9 @@ impl OvsClient {
                 "name": port.name,
                 "interfaces": ["set", interface_refs],
             });
-            add_string_map(&mut port_row, "external_ids", &port.external_ids);
+            if let Some(ids) = port.external_ids.as_ref() {
+                add_string_map(&mut port_row, "external_ids", ids);
+            }
             add_vlan(&mut port_row, port);
             add_bond(&mut port_row, port);
             port_rows.push(json!({
@@ -166,8 +171,8 @@ impl OvsClient {
                     "table": "Interface",
                     "uuid-name": format!("iface{index}_{member_index}"),
                     "row": {
-                        "name": member,
-                        "type": if member == bridge_name { "internal" } else { "system" },
+                        "name": member.name,
+                        "type": if member.name == *bridge_name { "internal" } else { "system" },
                     },
                 }));
             }
@@ -176,12 +181,15 @@ impl OvsClient {
             "name": bridge_name,
             "ports": ["set", port_names],
         });
-        add_string_map(&mut bridge_row, "external_ids", external_ids);
+        if let Some(external_ids) = external_ids {
+            add_string_map(&mut bridge_row, "external_ids", external_ids);
+        }
         if let Some(mode) = fail_mode {
-            bridge_row["fail_mode"] = Value::String(mode.clone());
+            bridge_row["fail_mode"] = Value::String(mode.to_owned());
         }
         if let Some(datapath_type) = datapath_type {
-            bridge_row["datapath_type"] = Value::String(datapath_type.clone());
+            bridge_row["datapath_type"] =
+                Value::String(datapath_type.to_owned());
         }
         operations.push(json!({
             "op": "insert",
@@ -429,31 +437,26 @@ fn add_string_map(
     ]);
 }
 
-fn add_vlan(row: &mut Value, port: &OvsPort) {
+fn add_vlan(row: &mut Value, port: &OvsBridgePortConfig) {
     let Some(vlan) = &port.vlan else {
         return;
     };
     if let Some(tag) = vlan.tag {
         row["tag"] = json!(tag);
     }
-    if let Some(mode) = vlan.mode {
-        row["vlan_mode"] = json!(match mode {
-            OvsVlanMode::Trunk => "trunk",
-            OvsVlanMode::Access => "access",
-            OvsVlanMode::NativeTagged => "native-tagged",
-            OvsVlanMode::NativeUntagged => "native-untagged",
-        });
+    if let Some(mode) = vlan.mode.as_deref() {
+        row["vlan_mode"] = json!(mode);
     }
     if !vlan.trunks.is_empty() {
         row["trunks"] = json!(["set", vlan.trunks]);
     }
 }
 
-fn add_bond(row: &mut Value, port: &OvsPort) {
-    let Some(bond) = &port.bond else {
+fn add_bond(row: &mut Value, port: &OvsBridgePortConfig) {
+    let Some(bond) = port.link_aggregation.as_ref() else {
         return;
     };
-    row["bond_mode"] = json!(bond.mode);
+    row["bond_mode"] = json!(bond.mode.as_deref().unwrap_or("balance-slb"));
     if let Some(updelay) = bond.updelay {
         row["bond_updelay"] = json!(updelay);
     }

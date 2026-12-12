@@ -1,816 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{
-    collections::HashSet,
-    fmt,
-    net::{IpAddr, SocketAddr},
-};
-
-use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
 
 use crate::{
-    Error, ErrorCode, Interface, InterfaceKind, NetworkState, Retryability,
+    Error, ErrorCode, Interface, IpPrefix, LinkSelector, NetworkState,
+    NipartInterface, Retryability,
 };
 
 const MAX_PORTS_PER_CONTROLLER: usize = 128;
 const MAX_LINK_NAME_BYTES: usize = 15;
-const MIN_BRIDGE_PRIORITY: u16 = 0;
-const MAX_BRIDGE_PRIORITY: u16 = 65_535;
-
-/// Kernel virtual-link configuration attached to one interface profile.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
-pub enum VirtualLinkConfig {
-    /// A Linux dummy link.
-    Dummy,
-    /// A veth pair. The configured profile owns the local end.
-    Veth { peer: String },
-    /// A Linux bridge controller and its ports.
-    Bridge {
-        #[serde(default)]
-        ports: Vec<String>,
-        #[serde(default)]
-        options: VirtualLinkBridgeOptions,
-    },
-    /// A Linux bonding controller and its ports.
-    Bond {
-        #[serde(default)]
-        ports: Vec<String>,
-        mode: VirtualLinkBondMode,
-        #[serde(default)]
-        options: VirtualLinkBondOptions,
-    },
-    /// An 802.1Q VLAN interface.
-    Vlan { id: u16, parent: String },
-    /// An IPVLAN interface.
-    #[serde(rename = "ipvlan")]
-    IpVlan {
-        parent: String,
-        mode: VirtualLinkIpVlanMode,
-    },
-    /// A VRF routing table device.
-    Vrf { table: u32 },
-    /// A VXLAN tunnel interface.
-    Vxlan {
-        id: u32,
-        parent: String,
-        #[serde(default = "default_vxlan_port")]
-        destination_port: u16,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        local: Option<IpAddr>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        remote: Option<IpAddr>,
-        #[serde(default)]
-        learning: bool,
-    },
-    /// A MACsec interface secured through MKA.
-    Macsec {
-        parent: String,
-        cak: MacsecSecret,
-        ckn: MacsecCkn,
-        #[serde(default = "default_macsec_priority")]
-        key_server_priority: u8,
-        #[serde(default)]
-        can_be_key_server: bool,
-        #[serde(default)]
-        replay_window: u32,
-        #[serde(default = "default_macsec_encrypt")]
-        encrypt: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        macsec_iface: Option<String>,
-    },
-    /// A WireGuard interface and its peers.
-    #[serde(rename = "wireguard")]
-    WireGuard {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        private_key: Option<WireguardSecret>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        listen_port: Option<u16>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        fwmark: Option<u32>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        peers: Option<Vec<WireguardPeer>>,
-    },
-    /// An Open vSwitch bridge and its ports.
-    #[serde(rename = "ovs-bridge")]
-    OvsBridge {
-        #[serde(default)]
-        ports: Vec<OvsPort>,
-        #[serde(default)]
-        external_ids: std::collections::BTreeMap<String, String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        fail_mode: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        datapath_type: Option<String>,
-    },
-}
-
-/// MACsec connectivity association key.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct MacsecSecret(String);
-
-impl fmt::Debug for MacsecSecret {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("[redacted]")
-    }
-}
-
-impl MacsecSecret {
-    /// Validates a hexadecimal 16- or 32-byte CAK.
-    pub(crate) fn new(value: impl Into<String>) -> Result<Self, Error> {
-        let value = normalize_hex(value.into(), "MACsec CAK")?;
-        if value.len() != 32 && value.len() != 64 {
-            return Err(invalid("MACsec CAK must contain 16 or 32 octets"));
-        }
-        Ok(Self(value))
-    }
-
-    /// Returns the normalized hexadecimal CAK material.
-    pub fn expose(&self) -> &str {
-        &self.0
-    }
-
-    /// Returns whether this value is redacted.
-    pub(crate) fn is_redacted(&self) -> bool {
-        self.0 == crate::REDACTED_WIFI_SECRET
-    }
-}
-
-/// MACsec connectivity association key name.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct MacsecCkn(String);
-
-impl fmt::Debug for MacsecCkn {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("[redacted]")
-    }
-}
-
-impl MacsecCkn {
-    /// Validates a hexadecimal 1- to 32-byte CKN.
-    pub(crate) fn new(value: impl Into<String>) -> Result<Self, Error> {
-        let value = normalize_hex(value.into(), "MACsec CKN")?;
-        if value.is_empty() || value.len() > 64 {
-            return Err(invalid("MACsec CKN must contain 1 to 32 octets"));
-        }
-        Ok(Self(value))
-    }
-
-    /// Returns the normalized hexadecimal CKN material.
-    pub fn expose(&self) -> &str {
-        &self.0
-    }
-
-    /// Returns whether this value is redacted.
-    pub(crate) fn is_redacted(&self) -> bool {
-        self.0 == crate::REDACTED_WIFI_SECRET
-    }
-}
-
-fn normalize_hex(value: String, field: &str) -> Result<String, Error> {
-    let cleaned = value
-        .chars()
-        .filter(|character| {
-            !character.is_ascii_whitespace() && *character != ':'
-        })
-        .collect::<String>();
-    if !cleaned.len().is_multiple_of(2)
-        || !cleaned
-            .chars()
-            .all(|character| character.is_ascii_hexdigit())
-    {
-        return Err(invalid(format!(
-            "{field} must contain an even number of hexadecimal characters"
-        )));
-    }
-    Ok(cleaned)
-}
-
-const fn default_macsec_priority() -> u8 {
-    0xff
-}
-
-const fn default_macsec_encrypt() -> bool {
-    true
-}
-
-/// One Open vSwitch port.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-pub struct OvsPort {
-    /// OVS port name.
-    pub name: String,
-    /// Kernel profile carrying this OVS port. Defaults to `name`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub interface: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vlan: Option<VirtualLinkOvsVlan>,
-    #[serde(default)]
-    pub external_ids: std::collections::BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bond: Option<VirtualLinkOvsBond>,
-}
-
-/// OVS port VLAN policy.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct VirtualLinkOvsVlan {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tag: Option<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mode: Option<OvsVlanMode>,
-    #[serde(default)]
-    pub trunks: Vec<u16>,
-}
-
-/// OVS VLAN mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum OvsVlanMode {
-    Trunk,
-    Access,
-    NativeTagged,
-    NativeUntagged,
-}
-
-/// OVS port bond policy.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct VirtualLinkOvsBond {
-    #[serde(default = "default_ovs_bond_mode")]
-    pub mode: String,
-    #[serde(default)]
-    pub ports: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updelay: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub downdelay: Option<u32>,
-}
-
-fn default_ovs_bond_mode() -> String {
-    "balance-slb".to_owned()
-}
-
-const fn default_vxlan_port() -> u16 {
-    4789
-}
-
-/// IPVLAN forwarding mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum VirtualLinkIpVlanMode {
-    L2,
-    L3,
-    L3s,
-}
-
-/// WireGuard private or pre-shared key.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct WireguardSecret(String);
-
-impl fmt::Debug for WireguardSecret {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(crate::REDACTED_WIREGUARD_SECRET)
-    }
-}
-
-impl WireguardSecret {
-    /// Validates and stores a base64-encoded 32-byte WireGuard key.
-    pub fn new(value: impl Into<String>) -> Result<Self, Error> {
-        let value = value.into();
-        validate_wireguard_key(&value)?;
-        Ok(Self(value))
-    }
-
-    /// Returns the serialized key material.
-    ///
-    /// Callers must enforce root-only access before exposing this value.
-    pub fn expose(&self) -> &str {
-        &self.0
-    }
-
-    /// Returns whether this key has been replaced by the redaction marker.
-    pub fn is_redacted(&self) -> bool {
-        self.0 == crate::REDACTED_WIREGUARD_SECRET
-            || self.0 == crate::REDACTED_WIFI_SECRET
-    }
-}
-
-/// One WireGuard peer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WireguardPeer {
-    /// Base64-encoded public key.
-    pub public_key: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preshared_key: Option<WireguardSecret>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub endpoint: Option<SocketAddr>,
-    #[serde(default)]
-    pub allowed_ips: Vec<crate::IpPrefix>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub persistent_keepalive: Option<u16>,
-}
-
-impl WireguardPeer {
-    fn validate(&self) -> Result<(), Error> {
-        validate_wireguard_key(&self.public_key)?;
-        if self.endpoint.is_none() {
-            return Err(invalid("WireGuard peer endpoint is required"));
-        }
-        if let Some(key) = &self.preshared_key
-            && !key.is_redacted()
-        {
-            validate_wireguard_key(key.expose())?;
-        }
-        if self.allowed_ips.len() > 256 {
-            return Err(invalid("WireGuard peer has too many allowed IPs"));
-        }
-        for prefix in &self.allowed_ips {
-            crate::IpPrefix::new(prefix.address, prefix.prefix_len).map_err(
-                |_| invalid("WireGuard peer has an invalid allowed IP"),
-            )?;
-        }
-        Ok(())
-    }
-}
-
-impl VirtualLinkConfig {
-    /// Returns the required profile kind.
-    pub const fn kind(&self) -> InterfaceKind {
-        match self {
-            Self::Dummy => InterfaceKind::Dummy,
-            Self::Veth { .. } => InterfaceKind::Veth,
-            Self::Bridge { .. } => InterfaceKind::Bridge,
-            Self::Bond { .. } => InterfaceKind::Bond,
-            Self::Vlan { .. } => InterfaceKind::Vlan,
-            Self::IpVlan { .. } => InterfaceKind::IpVlan,
-            Self::Vrf { .. } => InterfaceKind::Vrf,
-            Self::Vxlan { .. } => InterfaceKind::Vxlan,
-            Self::Macsec { .. } => InterfaceKind::Macsec,
-            Self::WireGuard { .. } => InterfaceKind::WireGuard,
-            Self::OvsBridge { .. } => InterfaceKind::OvsBridge,
-        }
-    }
-
-    /// Returns the profile that must exist before this link can be created.
-    pub fn parent(&self) -> Option<&str> {
-        match self {
-            Self::Vlan { parent, .. }
-            | Self::IpVlan { parent, .. }
-            | Self::Vxlan { parent, .. }
-            | Self::Macsec { parent, .. } => Some(parent),
-            Self::Dummy
-            | Self::Veth { .. }
-            | Self::Bridge { .. }
-            | Self::Bond { .. }
-            | Self::Vrf { .. }
-            | Self::WireGuard { .. }
-            | Self::OvsBridge { .. } => None,
-        }
-    }
-
-    /// Returns the controller ports, if this type is a controller.
-    pub fn ports(&self) -> &[String] {
-        match self {
-            Self::Bridge { ports, .. } | Self::Bond { ports, .. } => ports,
-            Self::Dummy
-            | Self::Veth { .. }
-            | Self::Vlan { .. }
-            | Self::IpVlan { .. }
-            | Self::Vrf { .. }
-            | Self::Vxlan { .. }
-            | Self::WireGuard { .. }
-            | Self::OvsBridge { .. }
-            | Self::Macsec { .. } => &[],
-        }
-    }
-
-    /// Returns profiles that must exist before this link can be created.
-    pub fn dependencies(&self) -> Vec<&str> {
-        let mut dependencies = Vec::new();
-        if let Some(parent) = self.parent() {
-            dependencies.push(parent);
-        }
-        match self {
-            Self::Bridge { ports, .. } | Self::Bond { ports, .. } => {
-                dependencies.extend(ports.iter().map(String::as_str));
-            }
-            Self::OvsBridge { ports, .. } => {
-                for port in ports {
-                    dependencies
-                        .push(port.interface.as_deref().unwrap_or(&port.name));
-                    if let Some(bond) = &port.bond {
-                        dependencies
-                            .extend(bond.ports.iter().map(String::as_str));
-                    }
-                }
-            }
-            _ => {}
-        }
-        dependencies
-    }
-
-    /// Returns whether the configuration must be recreated to change.
-    pub fn requires_recreate(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Dummy, Self::Dummy) => false,
-            (Self::Veth { peer: left }, Self::Veth { peer: right }) => {
-                left != right
-            }
-            (
-                Self::Bridge { options: left, .. },
-                Self::Bridge { options: right, .. },
-            ) => left != right,
-            (
-                Self::Bond {
-                    mode: left_mode,
-                    options: left_options,
-                    ..
-                },
-                Self::Bond {
-                    mode: right_mode,
-                    options: right_options,
-                    ..
-                },
-            ) => left_mode != right_mode || left_options != right_options,
-            (
-                Self::Vlan {
-                    id: left_id,
-                    parent: left_parent,
-                },
-                Self::Vlan {
-                    id: right_id,
-                    parent: right_parent,
-                },
-            ) => left_id != right_id || left_parent != right_parent,
-            (
-                Self::IpVlan {
-                    parent: left_parent,
-                    mode: left_mode,
-                },
-                Self::IpVlan {
-                    parent: right_parent,
-                    mode: right_mode,
-                },
-            ) => left_parent != right_parent || left_mode != right_mode,
-            (Self::WireGuard { .. }, Self::WireGuard { .. }) => false,
-            _ => self != other,
-        }
-    }
-
-    /// Returns whether this is a WireGuard configuration.
-    pub const fn is_wireguard(&self) -> bool {
-        matches!(self, Self::WireGuard { .. })
-    }
-
-    /// Returns whether this is a MACsec configuration handled by a wired
-    /// authentication worker rather than a plain rtnetlink link.
-    pub const fn is_macsec(&self) -> bool {
-        matches!(self, Self::Macsec { .. })
-    }
-}
-
-/// One configured virtual link.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VirtualLinkDesired {
-    /// Profile ID that owns this link.
-    pub profile: String,
-    /// Virtual link type and attributes.
-    #[serde(flatten)]
-    pub config: VirtualLinkConfig,
-}
-
-impl VirtualLinkDesired {
-    /// Returns the owning profile kind.
-    pub const fn kind(&self) -> InterfaceKind {
-        self.config.kind()
-    }
-
-    fn validate(&self, profile: &Interface) -> Result<(), Error> {
-        if self.profile != profile.profile_id() {
-            return Err(invalid(format!(
-                "virtual link references profile {:?}, but profile ID is {:?}",
-                self.profile,
-                profile.profile_id()
-            )));
-        }
-        if self.kind() != profile.kind()? {
-            return Err(invalid(format!(
-                "virtual link for profile {:?} is {:?}, but profile kind is \
-                 {:?}",
-                self.profile,
-                self.kind(),
-                profile.kind()?
-            )));
-        }
-        let crate::LinkSelector::Name(name) = &profile.selector()? else {
-            return Err(invalid(format!(
-                "virtual link profile {:?} must use a name selector",
-                self.profile
-            )));
-        };
-        validate_link_name(name, "virtual link name")?;
-        match &self.config {
-            VirtualLinkConfig::Dummy => {}
-            VirtualLinkConfig::Veth { peer } => {
-                validate_link_name(peer, "veth peer name")?;
-                if peer == name {
-                    return Err(invalid(format!(
-                        "veth link {name:?} cannot peer with itself"
-                    )));
-                }
-            }
-            VirtualLinkConfig::Bridge { ports, options } => {
-                validate_ports(ports)?;
-                options.validate()?;
-            }
-            VirtualLinkConfig::Bond {
-                ports,
-                mode: _,
-                options,
-            } => {
-                validate_ports(ports)?;
-                options.validate()?;
-            }
-            VirtualLinkConfig::Vlan { id, parent } => {
-                if *id == 0 || *id > 4094 {
-                    return Err(invalid(format!(
-                        "VLAN ID {id} is outside the supported range 1..=4094"
-                    )));
-                }
-                validate_parent(parent)?;
-            }
-            VirtualLinkConfig::IpVlan { parent, .. } => {
-                validate_parent(parent)?;
-            }
-            VirtualLinkConfig::Vrf { table } => {
-                if *table == 0 || *table == crate::MAIN_ROUTE_TABLE {
-                    return Err(invalid(format!(
-                        "VRF table {table} must be a non-zero non-main table"
-                    )));
-                }
-            }
-            VirtualLinkConfig::Vxlan {
-                id,
-                parent,
-                destination_port,
-                local,
-                remote,
-                ..
-            } => {
-                if *id == 0 || *id > 0x00ff_ffff {
-                    return Err(invalid(format!(
-                        "VXLAN VNI {id} is outside the supported 24-bit range"
-                    )));
-                }
-                if *destination_port == 0 {
-                    return Err(invalid(
-                        "VXLAN destination port must be greater than zero",
-                    ));
-                }
-                validate_parent(parent)?;
-                if let (Some(local), Some(remote)) = (local, remote)
-                    && local.is_ipv6() != remote.is_ipv6()
-                {
-                    return Err(invalid(
-                        "VXLAN local and remote addresses use different \
-                         families",
-                    ));
-                }
-            }
-            VirtualLinkConfig::OvsBridge {
-                ports,
-                external_ids,
-                fail_mode,
-                datapath_type,
-                ..
-            } => {
-                if ports.len() > 128 {
-                    return Err(invalid("OVS bridge has too many ports"));
-                }
-                let mut names = HashSet::new();
-                for port in ports {
-                    if port.name.is_empty()
-                        || port.name.chars().any(char::is_control)
-                    {
-                        return Err(invalid(
-                            "OVS port name must not be empty or contain \
-                             control characters",
-                        ));
-                    }
-                    if !names.insert(port.name.as_str()) {
-                        return Err(invalid(format!(
-                            "OVS bridge has duplicate port {:?}",
-                            port.name
-                        )));
-                    }
-                    if let Some(vlan) = &port.vlan {
-                        if vlan.tag == Some(0) {
-                            return Err(invalid(
-                                "OVS VLAN tag must be greater than zero",
-                            ));
-                        }
-                        if vlan.trunks.len() > 4094 {
-                            return Err(invalid(
-                                "OVS VLAN trunk list is too long",
-                            ));
-                        }
-                    }
-                    if let Some(bond) = &port.bond
-                        && bond.ports.is_empty()
-                    {
-                        return Err(invalid(format!(
-                            "OVS bond port {:?} has no member interfaces",
-                            port.name
-                        )));
-                    }
-                }
-                for key in external_ids.keys().chain(
-                    ports.iter().flat_map(|port| port.external_ids.keys()),
-                ) {
-                    if key.is_empty() || key.chars().any(char::is_control) {
-                        return Err(invalid(
-                            "OVS external-id keys must not be empty or \
-                             contain control characters",
-                        ));
-                    }
-                }
-                if fail_mode.as_deref().is_some_and(|mode| {
-                    !matches!(mode, "secure" | "standalone")
-                }) {
-                    return Err(invalid(
-                        "OVS fail mode must be secure or standalone",
-                    ));
-                }
-                if datapath_type.as_deref().is_some_and(str::is_empty) {
-                    return Err(invalid("OVS datapath type must not be empty"));
-                }
-            }
-            VirtualLinkConfig::Macsec {
-                parent,
-                cak,
-                ckn,
-                macsec_iface,
-                ..
-            } => {
-                validate_parent(parent)?;
-                if !cak.is_redacted() {
-                    MacsecSecret::new(cak.expose())?;
-                }
-                if !ckn.is_redacted() {
-                    MacsecCkn::new(ckn.expose())?;
-                }
-                if let Some(name) = macsec_iface {
-                    validate_link_name(name, "MACsec interface name")?;
-                }
-            }
-            VirtualLinkConfig::WireGuard {
-                private_key,
-                listen_port,
-                peers,
-                ..
-            } => {
-                if let Some(private_key) = private_key
-                    && !private_key.is_redacted()
-                {
-                    validate_wireguard_key(private_key.expose())?;
-                }
-                if *listen_port == Some(0) {
-                    return Err(invalid(
-                        "WireGuard listen port must be greater than zero",
-                    ));
-                }
-                if let Some(peers) = peers {
-                    if peers.len() > 128 {
-                        return Err(invalid(
-                            "WireGuard interface has too many peers",
-                        ));
-                    }
-                    let mut keys = HashSet::new();
-                    for peer in peers {
-                        peer.validate()?;
-                        if !keys.insert(peer.public_key.as_str()) {
-                            return Err(invalid(format!(
-                                "WireGuard interface has duplicate peer {:?}",
-                                peer.public_key
-                            )));
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Linux bridge options implemented by Zyri.
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
-)]
-#[serde(deny_unknown_fields)]
-pub struct VirtualLinkBridgeOptions {
-    #[serde(default)]
-    pub stp: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub forward_delay: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hello_time: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_age: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub priority: Option<u16>,
-    #[serde(default)]
-    pub vlan_filtering: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vlan_default_pvid: Option<u16>,
-    #[serde(default)]
-    pub multicast_snooping: bool,
-}
-
-impl VirtualLinkBridgeOptions {
-    fn validate(&self) -> Result<(), Error> {
-        if let Some(priority) = self.priority
-            && !(MIN_BRIDGE_PRIORITY..=MAX_BRIDGE_PRIORITY).contains(&priority)
-        {
-            return Err(invalid(format!(
-                "bridge priority {priority} is outside the supported range"
-            )));
-        }
-        for (name, value) in [
-            ("forward_delay", self.forward_delay),
-            ("hello_time", self.hello_time),
-            ("max_age", self.max_age),
-        ] {
-            if value == Some(0) {
-                return Err(invalid(format!(
-                    "bridge option {name} must be greater than zero"
-                )));
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Linux bonding mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum VirtualLinkBondMode {
-    BalanceRr,
-    ActiveBackup,
-    BalanceXor,
-    Broadcast,
-    #[serde(rename = "802.3ad")]
-    Lacp,
-    BalanceTlb,
-    BalanceAlb,
-}
-
-/// Linux bonding options implemented by Zyri.
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
-)]
-#[serde(deny_unknown_fields)]
-pub struct VirtualLinkBondOptions {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub miimon: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updelay: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub downdelay: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub min_links: Option<u32>,
-    #[serde(default)]
-    pub use_carrier: bool,
-}
-
-impl VirtualLinkBondOptions {
-    fn validate(&self) -> Result<(), Error> {
-        if self.miimon == Some(0)
-            && (self.updelay.is_some() || self.downdelay.is_some())
-        {
-            return Err(invalid(
-                "bond updelay and downdelay require a non-zero miimon",
-            ));
-        }
-        if let Some(updelay) = self.updelay
-            && let Some(miimon) = self.miimon
-            && updelay % miimon != 0
-        {
-            return Err(invalid("bond updelay must be a multiple of miimon"));
-        }
-        if let Some(downdelay) = self.downdelay
-            && let Some(miimon) = self.miimon
-            && downdelay % miimon != 0
-        {
-            return Err(invalid("bond downdelay must be a multiple of miimon"));
-        }
-        Ok(())
-    }
-}
 
 /// Validates virtual-link ownership, ports, and controller cycles.
 pub(crate) fn validate_virtual_links(
@@ -819,64 +17,53 @@ pub(crate) fn validate_virtual_links(
     let profiles = state
         .profiles()
         .map(|profile| (profile.profile_id(), profile))
-        .collect::<std::collections::BTreeMap<_, _>>();
+        .collect::<BTreeMap<_, _>>();
     let mut seen = HashSet::new();
     let virtual_links = state.virtual_links();
     for link in &virtual_links {
-        let Some(profile) = profiles.get(link.profile.as_str()) else {
+        if !profiles.contains_key(link.profile_id()) {
             return Err(invalid(format!(
                 "virtual link references unknown profile {:?}",
-                link.profile
-            )));
-        };
-        link.validate(profile)?;
-        if !seen.insert(link.profile.as_str()) {
-            return Err(invalid(format!(
-                "duplicate virtual link for profile {:?}",
-                link.profile
+                link.profile_id()
             )));
         }
-        if let Some(parent) = link.config.parent()
+        validate_virtual_link(link)?;
+        if !seen.insert(link.profile_id()) {
+            return Err(invalid(format!(
+                "duplicate virtual link for profile {:?}",
+                link.profile_id()
+            )));
+        }
+        if let Some(parent) = link.parent()
             && !profiles.contains_key(parent)
         {
             return Err(invalid(format!(
                 "virtual link profile {:?} references missing parent profile \
                  {parent:?}",
-                link.profile
+                link.profile_id()
             )));
         }
-        for port in link.config.ports() {
-            let Some(port_profile) = profiles.get(port.as_str()) else {
-                return Err(invalid(format!(
-                    "virtual link profile {:?} references missing port \
-                     profile {port:?}",
-                    link.profile
-                )));
-            };
-            if port_profile.profile_id() == link.profile {
-                return Err(invalid(format!(
-                    "virtual link profile {:?} cannot contain itself as a port",
-                    link.profile
-                )));
+        if let Some(ports) = link.ports() {
+            for port in ports {
+                let Some(port_profile) = profiles.get(port) else {
+                    return Err(invalid(format!(
+                        "virtual link profile {:?} references missing port \
+                         profile {port:?}",
+                        link.profile_id()
+                    )));
+                };
+                if port_profile.profile_id() == link.profile_id() {
+                    return Err(invalid(format!(
+                        "virtual link profile {:?} cannot contain itself as a \
+                         port",
+                        link.profile_id()
+                    )));
+                }
             }
         }
     }
     for profile in state.profiles() {
-        let virtual_kind = matches!(
-            profile.kind()?,
-            InterfaceKind::Dummy
-                | InterfaceKind::Veth
-                | InterfaceKind::Bridge
-                | InterfaceKind::Bond
-                | InterfaceKind::Vlan
-                | InterfaceKind::IpVlan
-                | InterfaceKind::Vrf
-                | InterfaceKind::Vxlan
-                | InterfaceKind::WireGuard
-                | InterfaceKind::Macsec
-                | InterfaceKind::OvsBridge
-        );
-        if virtual_kind
+        if profile.is_virtual()
             && !profile.base().state.is_absent()
             && !seen.contains(profile.profile_id())
         {
@@ -889,17 +76,336 @@ pub(crate) fn validate_virtual_links(
     validate_graph(&virtual_links)
 }
 
-fn validate_graph(virtual_links: &[VirtualLinkDesired]) -> Result<(), Error> {
-    let mut parent = std::collections::BTreeMap::new();
+pub(crate) fn validate_virtual_link(link: &Interface) -> Result<(), Error> {
+    let LinkSelector::Name(name) = link.selector()? else {
+        return Err(invalid(format!(
+            "virtual link profile {:?} must use a name selector",
+            link.profile_id()
+        )));
+    };
+    validate_link_name(&name, "virtual link name")?;
+    if link.base().state.is_absent() {
+        return Ok(());
+    }
+    match link {
+        Interface::Dummy(_) => {}
+        Interface::Veth(iface) => {
+            let veth = iface.veth.as_ref().ok_or_else(|| {
+                invalid(format!(
+                    "veth interface {:?} has no veth section",
+                    iface.base.name
+                ))
+            })?;
+            validate_link_name(&veth.peer, "veth peer name")?;
+            if veth.peer == name {
+                return Err(invalid(format!(
+                    "veth link {name:?} cannot peer with itself"
+                )));
+            }
+        }
+        Interface::LinuxBridge(iface) => {
+            let bridge = iface.bridge.as_ref();
+            let ports: Vec<&str> = bridge
+                .and_then(|bridge| bridge.ports.as_ref())
+                .map(|ports| {
+                    ports.iter().map(|port| port.name.as_str()).collect()
+                })
+                .unwrap_or_default();
+            validate_ports(&ports)?;
+            if let Some(options) =
+                bridge.and_then(|bridge| bridge.options.as_ref())
+            {
+                validate_bridge_options(options)?;
+            }
+        }
+        Interface::Bond(iface) => {
+            let bond = iface.bond.as_ref().ok_or_else(|| {
+                invalid(format!(
+                    "bond interface {:?} has no bond section",
+                    iface.base.name
+                ))
+            })?;
+            if bond.mode.is_none() {
+                return Err(invalid(format!(
+                    "bond interface {:?} has no mode",
+                    iface.base.name
+                )));
+            }
+            let ports: Vec<&str> = bond
+                .ports
+                .as_ref()
+                .map(|ports| {
+                    ports.iter().map(|port| port.name.as_str()).collect()
+                })
+                .unwrap_or_default();
+            validate_ports(&ports)?;
+            if let Some(options) = bond.options.as_ref() {
+                validate_bond_options(options)?;
+            }
+        }
+        Interface::Vlan(iface) => {
+            let vlan = iface.vlan.as_ref().ok_or_else(|| {
+                invalid(format!(
+                    "VLAN interface {:?} has no vlan section",
+                    iface.base.name
+                ))
+            })?;
+            if vlan.id == 0 || vlan.id > 4094 {
+                return Err(invalid(format!(
+                    "VLAN ID {} is outside the supported range 1..=4094",
+                    vlan.id
+                )));
+            }
+            let parent = vlan.base_iface.as_deref().ok_or_else(|| {
+                invalid(format!(
+                    "VLAN interface {:?} has no base-iface",
+                    iface.base.name
+                ))
+            })?;
+            validate_parent(parent)?;
+        }
+        Interface::IpVlan(iface) => {
+            let ipvlan = iface.ipvlan.as_ref().ok_or_else(|| {
+                invalid(format!(
+                    "IPVLAN interface {:?} has no ipvlan section",
+                    iface.base.name
+                ))
+            })?;
+            let parent = ipvlan.base_iface.as_deref().ok_or_else(|| {
+                invalid(format!(
+                    "IPVLAN interface {:?} has no base-iface",
+                    iface.base.name
+                ))
+            })?;
+            validate_parent(parent)?;
+        }
+        Interface::Vrf(iface) => {
+            let vrf = iface.vrf.as_ref().ok_or_else(|| {
+                invalid(format!(
+                    "VRF interface {:?} has no vrf section",
+                    iface.base.name
+                ))
+            })?;
+            if vrf.table_id == 0 || vrf.table_id == crate::MAIN_ROUTE_TABLE {
+                return Err(invalid(format!(
+                    "VRF table {} must be a non-zero non-main table",
+                    vrf.table_id
+                )));
+            }
+        }
+        Interface::Vxlan(iface) => {
+            let vxlan = iface.vxlan.as_ref().ok_or_else(|| {
+                invalid(format!(
+                    "VXLAN interface {:?} has no vxlan section",
+                    iface.base.name
+                ))
+            })?;
+            if vxlan.id == 0 || vxlan.id > 0x00ff_ffff {
+                return Err(invalid(format!(
+                    "VXLAN VNI {} is outside the supported 24-bit range",
+                    vxlan.id
+                )));
+            }
+            if vxlan.dstport == Some(0) {
+                return Err(invalid(
+                    "VXLAN destination port must be greater than zero",
+                ));
+            }
+            let parent = vxlan.base_iface.as_deref().ok_or_else(|| {
+                invalid(format!(
+                    "VXLAN interface {:?} has no base-iface",
+                    iface.base.name
+                ))
+            })?;
+            validate_parent(parent)?;
+            if let (Some(local), Some(remote)) = (vxlan.local, vxlan.remote)
+                && local.is_ipv6() != remote.is_ipv6()
+            {
+                return Err(invalid(
+                    "VXLAN local and remote addresses use different families",
+                ));
+            }
+        }
+        Interface::Wireguard(iface) => {
+            let config = iface.wireguard.as_ref().ok_or_else(|| {
+                invalid(format!(
+                    "WireGuard interface {:?} has no wireguard section",
+                    iface.base.name
+                ))
+            })?;
+            if let Some(private_key) = config.private_key.as_deref()
+                && !crate::is_hide_secret_str(private_key)
+            {
+                validate_wireguard_key(private_key)?;
+            }
+            if config.listen_port == Some(0) {
+                return Err(invalid(
+                    "WireGuard listen port must be greater than zero",
+                ));
+            }
+            if let Some(peers) = config.peers.as_ref() {
+                if peers.len() > 128 {
+                    return Err(invalid(
+                        "WireGuard interface has too many peers",
+                    ));
+                }
+                let mut keys = HashSet::new();
+                for peer in peers {
+                    validate_wireguard_peer(peer)?;
+                    if !keys.insert(peer.public_key.as_str()) {
+                        return Err(invalid(format!(
+                            "WireGuard interface has duplicate peer {:?}",
+                            peer.public_key
+                        )));
+                    }
+                }
+            }
+        }
+        Interface::Macsec(iface) => {
+            let config = iface.macsec.as_ref().ok_or_else(|| {
+                invalid(format!(
+                    "MACsec interface {:?} has no macsec section",
+                    iface.base.name
+                ))
+            })?;
+            let parent = config.base_iface.as_deref().ok_or_else(|| {
+                invalid(format!(
+                    "MACsec interface {:?} has no base-iface",
+                    iface.base.name
+                ))
+            })?;
+            validate_parent(parent)?;
+            if !crate::is_hide_secret_str(&config.cak) {
+                validate_macsec_cak(&config.cak)?;
+            }
+            if !crate::is_hide_secret_str(&config.ckn) {
+                validate_macsec_ckn(&config.ckn)?;
+            }
+            if let Some(name) = config.macsec_iface.as_deref() {
+                validate_link_name(name, "MACsec interface name")?;
+            }
+        }
+        Interface::OvsBridge(iface) => {
+            let bridge = iface.bridge.as_ref();
+            let ports = bridge
+                .and_then(|bridge| bridge.ports.as_ref())
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            if ports.len() > MAX_PORTS_PER_CONTROLLER {
+                return Err(invalid(format!(
+                    "OVS bridge contains {} ports; maximum is \
+                     {MAX_PORTS_PER_CONTROLLER}",
+                    ports.len()
+                )));
+            }
+            let mut names = HashSet::new();
+            for port in ports {
+                if port.name.is_empty()
+                    || port.name.chars().any(char::is_control)
+                {
+                    return Err(invalid(
+                        "OVS port name must not be empty or contain control \
+                         characters",
+                    ));
+                }
+                if !names.insert(port.name.as_str()) {
+                    return Err(invalid(format!(
+                        "OVS bridge has duplicate port {:?}",
+                        port.name
+                    )));
+                }
+                if let Some(vlan) = port.vlan.as_ref() {
+                    if vlan.tag == Some(0) {
+                        return Err(invalid(
+                            "OVS VLAN tag must be greater than zero",
+                        ));
+                    }
+                    if vlan.mode.as_deref().is_some_and(|mode| {
+                        !matches!(
+                            mode,
+                            "trunk"
+                                | "access"
+                                | "native-tagged"
+                                | "native-untagged"
+                        )
+                    }) {
+                        return Err(invalid(
+                            "OVS VLAN mode must be trunk, access, \
+                             native-tagged, or native-untagged",
+                        ));
+                    }
+                    if vlan.trunks.len() > 4094 {
+                        return Err(invalid("OVS VLAN trunk list is too long"));
+                    }
+                }
+                if let Some(bond) = port.link_aggregation.as_ref()
+                    && bond.ports.is_empty()
+                {
+                    return Err(invalid(format!(
+                        "OVS bond port {:?} has no member interfaces",
+                        port.name
+                    )));
+                }
+            }
+            for key in bridge
+                .and_then(|bridge| bridge.external_ids.as_ref())
+                .into_iter()
+                .flat_map(|ids| ids.keys())
+                .chain(ports.iter().flat_map(|port| {
+                    port.external_ids.iter().flat_map(|ids| ids.keys())
+                }))
+            {
+                if key.is_empty() || key.chars().any(char::is_control) {
+                    return Err(invalid(
+                        "OVS external-id keys must not be empty or contain \
+                         control characters",
+                    ));
+                }
+            }
+            if bridge
+                .and_then(|bridge| bridge.fail_mode.as_deref())
+                .is_some_and(|mode| !matches!(mode, "secure" | "standalone"))
+            {
+                return Err(invalid(
+                    "OVS fail mode must be secure or standalone",
+                ));
+            }
+            if bridge
+                .and_then(|bridge| bridge.datapath_type.as_deref())
+                .is_some_and(str::is_empty)
+            {
+                return Err(invalid("OVS datapath type must not be empty"));
+            }
+        }
+        Interface::Loopback(_)
+        | Interface::Ethernet(_)
+        | Interface::WifiPhy(_)
+        | Interface::WifiCfg(_)
+        | Interface::Tun(_)
+        | Interface::Unknown(_) => {
+            return Err(invalid(format!(
+                "interface {:?} is not a virtual link",
+                link.profile_id()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_graph(virtual_links: &[Interface]) -> Result<(), Error> {
+    let mut parent = BTreeMap::new();
     for link in virtual_links {
-        for port in link.config.ports() {
+        if !matches!(link, Interface::LinuxBridge(_) | Interface::Bond(_)) {
+            continue;
+        }
+        for port in link.ports().into_iter().flatten() {
             if let Some(existing) =
-                parent.insert(port.clone(), link.profile.clone())
+                parent.insert(port.to_owned(), link.profile_id().to_owned())
             {
                 return Err(invalid(format!(
                     "port profile {port:?} belongs to both {existing:?} and \
                      {:?}",
-                    link.profile
+                    link.profile_id()
                 )));
             }
         }
@@ -907,14 +413,14 @@ fn validate_graph(virtual_links: &[VirtualLinkDesired]) -> Result<(), Error> {
     let mut visiting = HashSet::new();
     let mut visited = HashSet::new();
     for link in virtual_links {
-        visit(&link.profile, &parent, &mut visiting, &mut visited)?;
+        visit(link.profile_id(), &parent, &mut visiting, &mut visited)?;
     }
     Ok(())
 }
 
 fn visit(
     profile: &str,
-    parents: &std::collections::BTreeMap<String, String>,
+    parents: &BTreeMap<String, String>,
     visiting: &mut HashSet<String>,
     visited: &mut HashSet<String>,
 ) -> Result<(), Error> {
@@ -934,7 +440,7 @@ fn visit(
     Ok(())
 }
 
-fn validate_ports(ports: &[String]) -> Result<(), Error> {
+fn validate_ports(ports: &[&str]) -> Result<(), Error> {
     if ports.len() > MAX_PORTS_PER_CONTROLLER {
         return Err(invalid(format!(
             "controller contains {} ports; maximum is \
@@ -950,7 +456,7 @@ fn validate_ports(ports: &[String]) -> Result<(), Error> {
                  control characters",
             ));
         }
-        if !seen.insert(port.as_str()) {
+        if !seen.insert(*port) {
             return Err(invalid(format!(
                 "controller contains duplicate port profile {port:?}"
             )));
@@ -965,6 +471,72 @@ fn validate_parent(parent: &str) -> Result<(), Error> {
             "virtual link parent profile ID must not be empty or contain \
              control characters",
         ));
+    }
+    Ok(())
+}
+
+fn validate_bridge_options(
+    options: &crate::LinuxBridgeOptions,
+) -> Result<(), Error> {
+    let Some(stp) = options.stp.as_ref() else {
+        return Ok(());
+    };
+    for (name, value) in [
+        ("forward_delay", stp.forward_delay),
+        ("hello_time", stp.hello_time),
+        ("max_age", stp.max_age),
+    ] {
+        if value == Some(0) {
+            return Err(invalid(format!(
+                "bridge option {name} must be greater than zero"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_bond_options(options: &crate::BondOptions) -> Result<(), Error> {
+    if options.miimon == Some(0)
+        && (options.updelay.is_some() || options.downdelay.is_some())
+    {
+        return Err(invalid(
+            "bond updelay and downdelay require a non-zero miimon",
+        ));
+    }
+    if let Some(updelay) = options.updelay
+        && let Some(miimon) = options.miimon
+        && updelay % miimon != 0
+    {
+        return Err(invalid("bond updelay must be a multiple of miimon"));
+    }
+    if let Some(downdelay) = options.downdelay
+        && let Some(miimon) = options.miimon
+        && downdelay % miimon != 0
+    {
+        return Err(invalid("bond downdelay must be a multiple of miimon"));
+    }
+    Ok(())
+}
+
+fn validate_wireguard_peer(
+    peer: &crate::WireguardPeerConfig,
+) -> Result<(), Error> {
+    validate_wireguard_key(&peer.public_key)?;
+    if peer.endpoint.is_none() {
+        return Err(invalid("WireGuard peer endpoint is required"));
+    }
+    if let Some(key) = peer.preshared_key.as_deref()
+        && !crate::is_hide_secret_str(key)
+    {
+        validate_wireguard_key(key)?;
+    }
+    let allowed_ips = peer.allowed_ips.as_deref().unwrap_or_default();
+    if allowed_ips.len() > 256 {
+        return Err(invalid("WireGuard peer has too many allowed IPs"));
+    }
+    for prefix in allowed_ips {
+        IpPrefix::new(prefix.ip, prefix.prefix_length)
+            .map_err(|_| invalid("WireGuard peer has an invalid allowed IP"))?;
     }
     Ok(())
 }
@@ -986,6 +558,41 @@ fn validate_wireguard_key(value: &str) -> Result<(), Error> {
     Ok(())
 }
 
+fn validate_macsec_cak(value: &str) -> Result<(), Error> {
+    let value = normalize_hex(value, "MACsec CAK")?;
+    if value.len() != 32 && value.len() != 64 {
+        return Err(invalid("MACsec CAK must contain 16 or 32 octets"));
+    }
+    Ok(())
+}
+
+fn validate_macsec_ckn(value: &str) -> Result<(), Error> {
+    let value = normalize_hex(value, "MACsec CKN")?;
+    if value.is_empty() || value.len() > 64 {
+        return Err(invalid("MACsec CKN must contain 1 to 32 octets"));
+    }
+    Ok(())
+}
+
+fn normalize_hex(value: &str, field: &str) -> Result<String, Error> {
+    let cleaned = value
+        .chars()
+        .filter(|character| {
+            !character.is_ascii_whitespace() && *character != ':'
+        })
+        .collect::<String>();
+    if !cleaned.len().is_multiple_of(2)
+        || !cleaned
+            .chars()
+            .all(|character| character.is_ascii_hexdigit())
+    {
+        return Err(invalid(format!(
+            "{field} must contain an even number of hexadecimal characters"
+        )));
+    }
+    Ok(cleaned)
+}
+
 fn validate_link_name(name: &str, field: &str) -> Result<(), Error> {
     if name.is_empty()
         || name.len() > MAX_LINK_NAME_BYTES
@@ -1004,7 +611,3 @@ fn validate_link_name(name: &str, field: &str) -> Result<(), Error> {
 fn invalid(message: impl Into<String>) -> Error {
     Error::new(ErrorCode::InvalidRequest, message, Retryability::Never)
 }
-
-#[cfg(test)]
-#[path = "unit_tests/virtual_link.rs"]
-mod tests;

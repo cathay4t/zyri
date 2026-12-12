@@ -2,11 +2,8 @@
 
 use serde_json::json;
 
-use super::{
-    InterfaceKind, VirtualLinkBondMode, VirtualLinkBondOptions,
-    VirtualLinkConfig,
-};
-use crate::{Interface, NetworkState};
+use super::InterfaceKind;
+use crate::{Interface, NetworkState, NipartInterface};
 
 fn state(value: serde_json::Value) -> NetworkState {
     serde_json::from_value(value).expect("valid state")
@@ -58,23 +55,23 @@ fn virtual_link_types_validate_and_round_trip() {
         "port0"
     );
 
-    let config = VirtualLinkConfig::Bond {
-        ports: vec!["port0".to_owned()],
-        mode: VirtualLinkBondMode::ActiveBackup,
-        options: VirtualLinkBondOptions {
-            miimon: Some(100),
-            ..VirtualLinkBondOptions::default()
-        },
-    };
-    assert_eq!(config.kind(), InterfaceKind::Bond);
-    assert!(!config.requires_recreate(&VirtualLinkConfig::Bond {
-        ports: vec!["port0".to_owned()],
-        mode: VirtualLinkBondMode::ActiveBackup,
-        options: VirtualLinkBondOptions {
-            miimon: Some(100),
-            ..VirtualLinkBondOptions::default()
-        },
+    let bond_state = state(json!({
+        "version": 1,
+        "interfaces": [{
+            "name": "bond0",
+            "type": "bond",
+            "state": "up",
+            "bond": {
+                "mode": "active-backup",
+                "ports": [{"name": "port0"}],
+                "options": {"miimon": 100}
+            }
+        }]
     }));
+    let bond = bond_state.interfaces.get("bond0").expect("bond profile");
+    let identical = bond.clone();
+    assert_eq!(bond.kind(), Ok(InterfaceKind::Bond));
+    assert!(!bond.need_delete_before_change(&identical));
 }
 
 #[test]

@@ -19,8 +19,8 @@ pub struct IpVlanInterface {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct IpVlanConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) base_iface: Option<String>,
-    pub(crate) mode: IpVlanMode,
+    pub base_iface: Option<String>,
+    pub mode: IpVlanMode,
 }
 
 /// IPVLAN forwarding mode.

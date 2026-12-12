@@ -6,6 +6,7 @@ pub(crate) mod base;
 pub(crate) mod bond;
 pub(crate) mod dummy;
 pub(crate) mod ethernet;
+pub(crate) mod iface_trait;
 pub(crate) mod interface;
 pub(crate) mod interfaces;
 pub(crate) mod ipvlan;
@@ -23,16 +24,16 @@ pub(crate) mod wireguard;
 
 pub(crate) use self::{
     base::{BaseInterface, InterfaceType},
-    bond::{BondInterface, BondMode},
+    bond::BondInterface,
     dummy::DummyInterface,
     ethernet::{EthernetInterface, VethInterface},
     interface::Interface,
     interfaces::Interfaces,
-    ipvlan::{IpVlanInterface, IpVlanMode},
-    linux_bridge::{LinuxBridgeConfig, LinuxBridgeInterface},
+    ipvlan::IpVlanInterface,
+    linux_bridge::LinuxBridgeInterface,
     loopback::LoopbackInterface,
     macsec::MacsecInterface,
-    ovs_bridge::{OvsBridgeConfig, OvsBridgeInterface},
+    ovs_bridge::OvsBridgeInterface,
     unknown::UnknownInterface,
     vlan::VlanInterface,
     vrf::VrfInterface,

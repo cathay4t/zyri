@@ -2,7 +2,7 @@
 
 use crate::{
     InterfaceKind, InterfaceType, IpPrefix, LinkSelector, MergedNetworkState,
-    NetworkState,
+    NetworkState, NipartInterface,
     tests::support::{interface, live_interface, running_state, state},
 };
 
@@ -604,7 +604,7 @@ fn stale_wireguard_runtime_produces_apply_state() {
         .desired
         .profile("wg-manual")
         .expect("aux WireGuard profile");
-    assert!(aux.virtual_link().expect("virtual link").is_some());
+    assert!(aux.is_virtual());
 }
 
 #[test]

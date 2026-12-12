@@ -124,8 +124,8 @@ fn minimal_bridge_state() -> NetworkState {
 fn dependency_order_creates_ports_before_controllers() {
     let state = minimal_bridge_state();
     let order = virtual_link_order(&state).expect("ordered");
-    assert_eq!(order[0].profile, "port0");
-    assert_eq!(order[1].profile, "br0");
+    assert_eq!(order[0].profile_id(), "port0");
+    assert_eq!(order[1].profile_id(), "br0");
 }
 
 #[test]
@@ -282,13 +282,13 @@ fn virtual_link_order_handles_layer3_dependencies() {
     let order = virtual_link_order(&state).expect("order");
     let base = order
         .iter()
-        .position(|link| link.profile == "base")
+        .position(|link| link.profile_id() == "base")
         .unwrap();
     for profile in ["vlan", "ipvlan", "vxlan"] {
         assert!(
             order
                 .iter()
-                .position(|link| link.profile == profile)
+                .position(|link| link.profile_id() == profile)
                 .unwrap()
                 > base
         );

@@ -3,8 +3,8 @@
 use std::{sync::Arc, time::Duration};
 
 use zyri::{
-    ChangeNotify, Error, LinkSelector, NetworkState, ObservationHealth,
-    VirtualLinkConfig,
+    ChangeNotify, Error, Interface, LinkSelector, NetworkState,
+    NipartInterface, ObservationHealth,
 };
 
 /// Bridge between the control plane and Linux observation.
@@ -103,30 +103,35 @@ fn link_interest(desired: Option<&NetworkState>) -> Option<Vec<LinkSelector>> {
         }
     }
     for link in desired.virtual_links() {
-        match &link.config {
-            VirtualLinkConfig::Veth { peer } => {
-                push_name(&mut selectors, peer);
+        if let Interface::Veth(iface) = &link
+            && let Some(veth) = iface.veth.as_ref()
+        {
+            push_name(&mut selectors, &veth.peer);
+        }
+        if matches!(
+            link,
+            Interface::Vlan(_)
+                | Interface::IpVlan(_)
+                | Interface::Vxlan(_)
+                | Interface::Macsec(_)
+        ) && let Some(parent) = link.parent()
+        {
+            push_name(&mut selectors, parent);
+        }
+        if matches!(link, Interface::LinuxBridge(_) | Interface::Bond(_)) {
+            for port in link.ports().into_iter().flatten() {
+                push_name(&mut selectors, port);
             }
-            VirtualLinkConfig::Bridge { ports, .. }
-            | VirtualLinkConfig::Bond { ports, .. } => {
-                for port in ports {
-                    push_name(&mut selectors, port);
-                }
+        }
+        if let Interface::OvsBridge(iface) = &link
+            && let Some(ports) = iface
+                .bridge
+                .as_ref()
+                .and_then(|bridge| bridge.ports.as_ref())
+        {
+            for port in ports {
+                push_name(&mut selectors, &port.name);
             }
-            VirtualLinkConfig::Vlan { parent, .. }
-            | VirtualLinkConfig::IpVlan { parent, .. }
-            | VirtualLinkConfig::Vxlan { parent, .. }
-            | VirtualLinkConfig::Macsec { parent, .. } => {
-                push_name(&mut selectors, parent);
-            }
-            VirtualLinkConfig::OvsBridge { ports, .. } => {
-                for port in ports {
-                    push_name(&mut selectors, &port.name);
-                }
-            }
-            VirtualLinkConfig::Dummy
-            | VirtualLinkConfig::Vrf { .. }
-            | VirtualLinkConfig::WireGuard { .. } => {}
         }
     }
     for route in desired.routes.config.iter().flatten() {

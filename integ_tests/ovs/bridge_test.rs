@@ -3,7 +3,10 @@
 use std::{process::Command, thread, time::Duration};
 
 use rstest::rstest;
-use zyri::{InterfaceKind, ManagedVirtualLink, OvsPort, VirtualLinkConfig};
+use zyri::{
+    BaseInterface, Interface, InterfaceState, ManagedVirtualLink,
+    OvsBridgeConfig, OvsBridgeInterface, OvsBridgePortConfig,
+};
 use zyri_integ_tests::support::{Root, root};
 use zyri_netconf::OvsClient;
 
@@ -26,24 +29,33 @@ fn ovs_bridge_and_port_lifecycle(root: Root) {
         let link = ManagedVirtualLink {
             profile: bridge.clone(),
             name: bridge.clone(),
-            kind: InterfaceKind::OvsBridge,
             parent: None,
-            config: VirtualLinkConfig::OvsBridge {
-                ports: vec![OvsPort {
-                    name: port.clone(),
-                    interface: Some(port.clone()),
-                    vlan: None,
-                    external_ids: [("test".to_owned(), "yes".to_owned())]
-                        .into_iter()
-                        .collect(),
-                    bond: None,
-                }],
-                external_ids: [("bridge".to_owned(), "test".to_owned())]
-                    .into_iter()
-                    .collect(),
-                fail_mode: Some("secure".to_owned()),
-                datapath_type: None,
-            },
+            interface: Interface::OvsBridge(OvsBridgeInterface {
+                base: BaseInterface {
+                    name: bridge.clone(),
+                    state: InterfaceState::Up,
+                    ..BaseInterface::default()
+                },
+                bridge: Some(OvsBridgeConfig {
+                    ports: Some(vec![OvsBridgePortConfig {
+                        name: port.clone(),
+                        vlan: None,
+                        link_aggregation: None,
+                        external_ids: Some(
+                            [("test".to_owned(), "yes".to_owned())]
+                                .into_iter()
+                                .collect(),
+                        ),
+                    }]),
+                    external_ids: Some(
+                        [("bridge".to_owned(), "test".to_owned())]
+                            .into_iter()
+                            .collect(),
+                    ),
+                    fail_mode: Some("secure".to_owned()),
+                    datapath_type: None,
+                }),
+            }),
         };
         client.create_bridge(&link).expect("create OVS bridge");
         let bridges = client.bridges().expect("query OVS bridges");

@@ -7,7 +7,7 @@ use serde_json::Value;
 use super::{Interface, Interfaces};
 use crate::{
     Error, LinkSelector, MergedDnsResolver, MergedRouteRules, MergedRoutes,
-    NetworkState,
+    NetworkState, NipartInterface,
     planner::{Plan, plan_merged},
 };
 
@@ -437,16 +437,10 @@ fn extend_aux_dependencies(
                 continue;
             };
             let mut dependencies = interface
-                .virtual_link()
-                .ok()
-                .flatten()
-                .map(|link| {
-                    link.dependencies()
-                        .into_iter()
-                        .map(str::to_owned)
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
+                .dependencies()
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
             if let Some(base) =
                 interface.wifi().and_then(|wifi| wifi.base_iface.clone())
             {

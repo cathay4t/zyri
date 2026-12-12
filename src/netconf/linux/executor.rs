@@ -185,8 +185,7 @@ async fn execute_with_handle(
                 .or_else(ignore_missing)
         }
         NetworkOperation::CreateVirtualLink(link) => {
-            if matches!(link.config, zyri::VirtualLinkConfig::OvsBridge { .. })
-            {
+            if matches!(link.interface, zyri::Interface::OvsBridge(_)) {
                 let mut client = crate::ovs::OvsClient::connect(
                     std::path::Path::new(crate::ovs::DEFAULT_OVSDB_SOCKET),
                 )?;
@@ -201,8 +200,7 @@ async fn execute_with_handle(
                 .map_err(netlink_error)
         }
         NetworkOperation::DeleteVirtualLink(link) => {
-            if matches!(link.config, zyri::VirtualLinkConfig::OvsBridge { .. })
-            {
+            if matches!(link.interface, zyri::Interface::OvsBridge(_)) {
                 let mut client = crate::ovs::OvsClient::connect(
                     std::path::Path::new(crate::ovs::DEFAULT_OVSDB_SOCKET),
                 )?;
@@ -238,8 +236,8 @@ async fn execute_with_handle(
                 .await
                 .map_err(netlink_error)
         }
-        NetworkOperation::SetWireguard { link, config } => {
-            set_wireguard(handle, link, config).await
+        NetworkOperation::SetWireguard { link, interface } => {
+            set_wireguard(handle, link, interface).await
         }
         NetworkOperation::AddRule(rule) => {
             let message = rule_message(rule);
@@ -271,126 +269,200 @@ async fn virtual_link_message(
         BondMode as KernelBondMode, BridgeStpState,
         IpVlanMode as KernelIpVlanMode,
     };
-    use zyri::{VirtualLinkBondMode, VirtualLinkConfig, VirtualLinkIpVlanMode};
+    use zyri::Interface;
 
-    let message = match &link.config {
-        VirtualLinkConfig::Dummy => LinkDummy::new(&link.name).build(),
-        VirtualLinkConfig::Veth { peer } => {
-            LinkVeth::new(&link.name, peer).build()
+    let message = match &link.interface {
+        Interface::Dummy(_) => LinkDummy::new(&link.name).build(),
+        Interface::Veth(iface) => {
+            let peer = iface.veth.as_ref().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::InvalidRequest,
+                    format!("veth link {:?} has no peer", link.name),
+                    Retryability::Never,
+                )
+            })?;
+            LinkVeth::new(&link.name, &peer.peer).build()
         }
-        VirtualLinkConfig::Bridge { options, .. } => {
+        Interface::LinuxBridge(iface) => {
+            let options = iface
+                .bridge
+                .as_ref()
+                .and_then(|bridge| bridge.options.as_ref());
+            let stp = options.and_then(|options| options.stp.as_ref());
             let mut builder = LinkBridge::new(&link.name)
-                .stp_state(if options.stp {
-                    BridgeStpState::KernelStp
-                } else {
-                    BridgeStpState::Disabled
-                })
-                .vlan_filtering(options.vlan_filtering)
-                .mcast_snooping(options.multicast_snooping);
-            if let Some(value) = options.forward_delay {
+                .stp_state(
+                    if stp.and_then(|stp| stp.enabled).unwrap_or(false) {
+                        BridgeStpState::KernelStp
+                    } else {
+                        BridgeStpState::Disabled
+                    },
+                )
+                .vlan_filtering(
+                    options
+                        .and_then(|options| options.vlan_filtering)
+                        .unwrap_or(false),
+                )
+                .mcast_snooping(
+                    options
+                        .and_then(|options| options.multicast_snooping)
+                        .unwrap_or(false),
+                );
+            if let Some(value) = stp.and_then(|stp| stp.forward_delay) {
                 builder = builder.forward_delay(value);
             }
-            if let Some(value) = options.hello_time {
+            if let Some(value) = stp.and_then(|stp| stp.hello_time) {
                 builder = builder.hello_time(value);
             }
-            if let Some(value) = options.max_age {
+            if let Some(value) = stp.and_then(|stp| stp.max_age) {
                 builder = builder.max_age(value);
             }
-            if let Some(value) = options.priority {
+            if let Some(value) = stp.and_then(|stp| stp.priority) {
                 builder = builder.priority(value);
             }
-            if let Some(value) = options.vlan_default_pvid {
+            if let Some(value) =
+                options.and_then(|options| options.vlan_default_pvid)
+            {
                 builder = builder.vlan_default_pvid(value);
             }
             builder.build()
         }
-        VirtualLinkConfig::Bond { mode, options, .. } => {
+        Interface::Bond(iface) => {
+            let bond = iface.bond.as_ref().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::InvalidRequest,
+                    format!("bond link {:?} has no bond section", link.name),
+                    Retryability::Never,
+                )
+            })?;
+            let mode = bond.mode.ok_or_else(|| {
+                Error::new(
+                    ErrorCode::InvalidRequest,
+                    format!("bond link {:?} has no mode", link.name),
+                    Retryability::Never,
+                )
+            })?;
             let mode = match mode {
-                VirtualLinkBondMode::BalanceRr => KernelBondMode::BalanceRr,
-                VirtualLinkBondMode::ActiveBackup => {
-                    KernelBondMode::ActiveBackup
-                }
-                VirtualLinkBondMode::BalanceXor => KernelBondMode::BalanceXor,
-                VirtualLinkBondMode::Broadcast => KernelBondMode::Broadcast,
-                VirtualLinkBondMode::Lacp => KernelBondMode::Ieee8023Ad,
-                VirtualLinkBondMode::BalanceTlb => KernelBondMode::BalanceTlb,
-                VirtualLinkBondMode::BalanceAlb => KernelBondMode::BalanceAlb,
+                zyri::BondMode::BalanceRr => KernelBondMode::BalanceRr,
+                zyri::BondMode::ActiveBackup => KernelBondMode::ActiveBackup,
+                zyri::BondMode::BalanceXor => KernelBondMode::BalanceXor,
+                zyri::BondMode::Broadcast => KernelBondMode::Broadcast,
+                zyri::BondMode::Lacp => KernelBondMode::Ieee8023Ad,
+                zyri::BondMode::BalanceTlb => KernelBondMode::BalanceTlb,
+                zyri::BondMode::BalanceAlb => KernelBondMode::BalanceAlb,
             };
+            let options = bond.options.as_ref();
             let mut builder = LinkBond::new(&link.name).mode(mode);
-            if options.use_carrier {
+            if options
+                .and_then(|options| options.use_carrier)
+                .unwrap_or(false)
+            {
                 builder = builder.use_carrier(true);
             }
-            if let Some(value) = options.miimon {
+            if let Some(value) = options.and_then(|options| options.miimon) {
                 builder = builder.miimon(value);
             }
-            if let Some(value) = options.updelay {
+            if let Some(value) = options.and_then(|options| options.updelay) {
                 builder = builder.updelay(value);
             }
-            if let Some(value) = options.downdelay {
+            if let Some(value) = options.and_then(|options| options.downdelay) {
                 builder = builder.downdelay(value);
             }
-            if let Some(value) = options.min_links {
+            if let Some(value) = options.and_then(|options| options.min_links) {
                 builder = builder.min_links(value);
             }
             builder.build()
         }
-        VirtualLinkConfig::Vlan { id, .. } => {
+        Interface::Vlan(iface) => {
+            let vlan = iface.vlan.as_ref().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::InvalidRequest,
+                    format!("VLAN link {:?} has no vlan section", link.name),
+                    Retryability::Never,
+                )
+            })?;
             let parent = parent_index(handle, link).await?;
-            LinkVlan::new(&link.name, parent, *id).build()
+            LinkVlan::new(&link.name, parent, vlan.id).build()
         }
-        VirtualLinkConfig::IpVlan { mode, .. } => {
+        Interface::IpVlan(iface) => {
+            let ipvlan = iface.ipvlan.as_ref().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::InvalidRequest,
+                    format!(
+                        "IPVLAN link {:?} has no ipvlan section",
+                        link.name
+                    ),
+                    Retryability::Never,
+                )
+            })?;
             let parent = parent_index(handle, link).await?;
-            let mode = match mode {
-                VirtualLinkIpVlanMode::L2 => KernelIpVlanMode::L2,
-                VirtualLinkIpVlanMode::L3 => KernelIpVlanMode::L3,
-                VirtualLinkIpVlanMode::L3s => KernelIpVlanMode::L3S,
+            let mode = match ipvlan.mode {
+                zyri::IpVlanMode::L2 => KernelIpVlanMode::L2,
+                zyri::IpVlanMode::L3 => KernelIpVlanMode::L3,
+                zyri::IpVlanMode::L3s => KernelIpVlanMode::L3S,
             };
             LinkIpVlan::new(&link.name, parent, mode).build()
         }
-        VirtualLinkConfig::Vrf { table } => {
-            LinkVrf::new(&link.name, *table).build()
+        Interface::Vrf(iface) => {
+            let vrf = iface.vrf.as_ref().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::InvalidRequest,
+                    format!("VRF link {:?} has no vrf section", link.name),
+                    Retryability::Never,
+                )
+            })?;
+            LinkVrf::new(&link.name, vrf.table_id).build()
         }
-        VirtualLinkConfig::Vxlan {
-            id,
-            destination_port,
-            local,
-            remote,
-            learning,
-            ..
-        } => {
+        Interface::Vxlan(iface) => {
+            let vxlan = iface.vxlan.as_ref().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::InvalidRequest,
+                    format!("VXLAN link {:?} has no vxlan section", link.name),
+                    Retryability::Never,
+                )
+            })?;
             let parent = parent_index(handle, link).await?;
-            let mut builder = LinkVxlan::new(&link.name, *id)
+            let mut builder = LinkVxlan::new(&link.name, vxlan.id)
                 .dev(parent)
-                .port(*destination_port)
-                .learning(*learning);
-            if let Some(local) = local {
+                .port(vxlan.dstport.unwrap_or(4789))
+                .learning(vxlan.learning.unwrap_or(false));
+            if let Some(local) = vxlan.local {
                 builder = match local {
-                    std::net::IpAddr::V4(address) => builder.local(*address),
-                    std::net::IpAddr::V6(address) => builder.local6(*address),
+                    std::net::IpAddr::V4(address) => builder.local(address),
+                    std::net::IpAddr::V6(address) => builder.local6(address),
                 };
             }
-            if let Some(remote) = remote {
+            if let Some(remote) = vxlan.remote {
                 builder = match remote {
-                    std::net::IpAddr::V4(address) => builder.remote(*address),
-                    std::net::IpAddr::V6(address) => builder.remote6(*address),
+                    std::net::IpAddr::V4(address) => builder.remote(address),
+                    std::net::IpAddr::V6(address) => builder.remote6(address),
                 };
             }
             builder.build()
         }
-        VirtualLinkConfig::WireGuard { .. } => {
-            LinkWireguard::new(&link.name).build()
-        }
-        VirtualLinkConfig::Macsec { .. } => {
+        Interface::Wireguard(_) => LinkWireguard::new(&link.name).build(),
+        Interface::Macsec(_) => {
             return Err(Error::new(
                 ErrorCode::Internal,
                 "MACsec links are managed by the MACsec worker",
                 Retryability::Never,
             ));
         }
-        VirtualLinkConfig::OvsBridge { .. } => {
+        Interface::OvsBridge(_) => {
             return Err(Error::new(
                 ErrorCode::Internal,
                 "OVS bridge must be created through OVSDB",
+                Retryability::Never,
+            ));
+        }
+        Interface::Loopback(_)
+        | Interface::Ethernet(_)
+        | Interface::WifiPhy(_)
+        | Interface::WifiCfg(_)
+        | Interface::Tun(_)
+        | Interface::Unknown(_) => {
+            return Err(Error::new(
+                ErrorCode::InvalidRequest,
+                format!("link {:?} is not a virtual link", link.name),
                 Retryability::Never,
             ));
         }
@@ -431,25 +503,29 @@ async fn link_index_by_name(
 async fn set_wireguard(
     handle: &rtnetlink::Handle,
     link: &zyri::LinkId,
-    config: &zyri::VirtualLinkConfig,
+    interface: &zyri::Interface,
 ) -> Result<(), Error> {
     use nl_wireguard::{
         WireguardIpAddress, WireguardParsed, WireguardParsedDeviceFlags,
         WireguardParsedPeerFlags, WireguardPeerParsed,
     };
-    let zyri::VirtualLinkConfig::WireGuard {
-        private_key,
-        listen_port,
-        fwmark,
-        peers,
-    } = config
-    else {
+    let zyri::Interface::Wireguard(iface) = interface else {
         return Err(Error::new(
             ErrorCode::InvalidRequest,
-            "WireGuard operation received a non-WireGuard configuration",
+            "WireGuard operation received a non-WireGuard interface",
             Retryability::Never,
         ));
     };
+    let wireguard_config = iface.wireguard.as_ref().ok_or_else(|| {
+        Error::new(
+            ErrorCode::InvalidRequest,
+            format!(
+                "WireGuard interface {:?} has no wireguard section",
+                iface.base.name
+            ),
+            Retryability::Never,
+        )
+    })?;
     let name = link_name(handle, link.ifindex).await?;
     let (connection, mut wireguard, _) = nl_wireguard::new_connection()
         .map_err(|error| {
@@ -466,8 +542,8 @@ async fn set_wireguard(
             Retryability::AfterExternalChange,
         )
     })?;
-    let private_key = match private_key {
-        Some(key) if !key.is_redacted() => Some(key.expose().to_owned()),
+    let private_key = match wireguard_config.private_key.as_deref() {
+        Some(key) if !is_hidden_secret(key) => Some(key.to_owned()),
         _ => current.private_key.clone(),
     }
     .ok_or_else(|| {
@@ -480,7 +556,8 @@ async fn set_wireguard(
             Retryability::Never,
         )
     })?;
-    let peers = peers
+    let peers = wireguard_config
+        .peers
         .as_ref()
         .map(|peers| {
             peers
@@ -488,9 +565,9 @@ async fn set_wireguard(
                 .map(|peer| {
                     let mut parsed = WireguardPeerParsed::default();
                     parsed.public_key = Some(peer.public_key.clone());
-                    parsed.preshared_key = match peer.preshared_key.as_ref() {
-                        Some(key) if !key.is_redacted() => {
-                            Some(key.expose().to_owned())
+                    parsed.preshared_key = match peer.preshared_key.as_deref() {
+                        Some(key) if !is_hidden_secret(key) => {
+                            Some(key.to_owned())
                         }
                         _ => current
                             .peers
@@ -507,10 +584,12 @@ async fn set_wireguard(
                     parsed.persistent_keepalive = peer.persistent_keepalive;
                     parsed.allowed_ips = Some(
                         peer.allowed_ips
+                            .as_deref()
+                            .unwrap_or_default()
                             .iter()
                             .map(|prefix| WireguardIpAddress {
-                                ip_addr: prefix.address,
-                                prefix_length: prefix.prefix_len,
+                                ip_addr: prefix.ip,
+                                prefix_length: prefix.prefix_length,
                                 flags: None,
                             })
                             .collect(),
@@ -522,22 +601,26 @@ async fn set_wireguard(
                 .collect::<Result<Vec<_>, Error>>()
         })
         .transpose()?;
-    let mut config = WireguardParsed::default();
-    config.iface_name = Some(name);
-    config.private_key = Some(private_key);
-    config.listen_port = *listen_port;
-    config.fwmark = *fwmark;
+    let mut parsed = WireguardParsed::default();
+    parsed.iface_name = Some(name);
+    parsed.private_key = Some(private_key);
+    parsed.listen_port = wireguard_config.listen_port;
+    parsed.fwmark = wireguard_config.fwmark;
     if peers.is_some() {
-        config.flags = Some(vec![WireguardParsedDeviceFlags::ReplacePeers]);
+        parsed.flags = Some(vec![WireguardParsedDeviceFlags::ReplacePeers]);
     }
-    config.peers = peers;
-    wireguard.set(config).await.map_err(|error| {
+    parsed.peers = peers;
+    wireguard.set(parsed).await.map_err(|error| {
         Error::new(
             ErrorCode::Io,
             format!("WireGuard configuration failed: {error}"),
             Retryability::AfterExternalChange,
         )
     })
+}
+
+fn is_hidden_secret(value: &str) -> bool {
+    value == zyri::HIDE_SECRET_STR || value == "[redacted]"
 }
 
 async fn link_name(

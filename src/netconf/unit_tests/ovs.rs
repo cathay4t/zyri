@@ -10,8 +10,8 @@ use std::{
 
 use serde_json::{Value, json};
 use zyri::{
-    InterfaceKind, ManagedVirtualLink, OvsPort, OvsVlanMode, VirtualLinkConfig,
-    VirtualLinkOvsBond, VirtualLinkOvsVlan,
+    BaseInterface, Interface, InterfaceState, ManagedVirtualLink, OvsBond,
+    OvsBridgeConfig, OvsBridgeInterface, OvsBridgePortConfig, OvsVlan,
 };
 
 use super::OvsClient;
@@ -66,21 +66,25 @@ fn run_server(
     })
 }
 
-fn port() -> OvsPort {
-    OvsPort {
+fn port() -> OvsBridgePortConfig {
+    OvsBridgePortConfig {
         name: "eth0".to_owned(),
-        interface: Some("eth0".to_owned()),
-        vlan: Some(VirtualLinkOvsVlan {
+        vlan: Some(OvsVlan {
             tag: Some(100),
-            mode: Some(OvsVlanMode::Access),
+            mode: Some("access".to_owned()),
             trunks: Vec::new(),
         }),
-        external_ids: [("port-id".to_owned(), "1".to_owned())]
-            .into_iter()
-            .collect(),
-        bond: Some(VirtualLinkOvsBond {
-            mode: "balance-slb".to_owned(),
-            ports: vec!["eth1".to_owned()],
+        external_ids: Some(
+            [("port-id".to_owned(), "1".to_owned())]
+                .into_iter()
+                .collect(),
+        ),
+        link_aggregation: Some(OvsBond {
+            mode: Some("balance-slb".to_owned()),
+            ports: vec![OvsBridgePortConfig {
+                name: "eth1".to_owned(),
+                ..OvsBridgePortConfig::default()
+            }],
             updelay: Some(10),
             downdelay: Some(20),
         }),
@@ -91,16 +95,24 @@ fn bridge_link() -> ManagedVirtualLink {
     ManagedVirtualLink {
         profile: "br0".to_owned(),
         name: "br0".to_owned(),
-        kind: InterfaceKind::OvsBridge,
         parent: None,
-        config: VirtualLinkConfig::OvsBridge {
-            ports: vec![port()],
-            external_ids: [("bridge-id".to_owned(), "1".to_owned())]
-                .into_iter()
-                .collect(),
-            fail_mode: Some("secure".to_owned()),
-            datapath_type: Some("netdev".to_owned()),
-        },
+        interface: Interface::OvsBridge(OvsBridgeInterface {
+            base: BaseInterface {
+                name: "br0".to_owned(),
+                state: InterfaceState::Up,
+                ..BaseInterface::default()
+            },
+            bridge: Some(OvsBridgeConfig {
+                ports: Some(vec![port()]),
+                external_ids: Some(
+                    [("bridge-id".to_owned(), "1".to_owned())]
+                        .into_iter()
+                        .collect(),
+                ),
+                fail_mode: Some("secure".to_owned()),
+                datapath_type: Some("netdev".to_owned()),
+            }),
+        }),
     }
 }
 

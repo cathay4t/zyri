@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::{
-    NetworkState, NipartWaitOnline, NipartWaitOnlineCondition,
+    NetworkState, NipartInterface, NipartWaitOnline, NipartWaitOnlineCondition,
     merge_network_states,
 };
 
@@ -114,15 +114,8 @@ interfaces:
         NetworkState::from_yaml(yaml.as_bytes()).expect("parse state");
     assert_eq!(state.interfaces.len(), 5);
     assert_eq!(
-        state
-            .interfaces
-            .get("br0")
-            .expect("bridge")
-            .virtual_link()
-            .expect("config")
-            .expect("bridge config")
-            .ports(),
-        ["port0"]
+        state.interfaces.get("br0").expect("bridge").ports(),
+        Some(vec!["port0"])
     );
     assert_eq!(
         state.interfaces.get("vlan10").expect("vlan").iface_type(),

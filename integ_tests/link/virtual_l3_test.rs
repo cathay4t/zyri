@@ -8,8 +8,11 @@ use std::{
 
 use rstest::rstest;
 use zyri::{
-    InterfaceKind, IpPrefix, LinkId, ManagedVirtualLink, NetworkOperation,
-    VirtualLinkConfig, VirtualLinkIpVlanMode, WireguardPeer, WireguardSecret,
+    BaseInterface, DummyInterface, Interface, InterfaceState, IpVlanConfig,
+    IpVlanInterface, IpVlanMode, LinkId, ManagedVirtualLink, NetworkOperation,
+    VlanConfig, VlanInterface, VrfConfig, VrfInterface, VxlanConfig,
+    VxlanInterface, WireguardConfig, WireguardInterface, WireguardIpAddress,
+    WireguardPeerConfig,
 };
 use zyri_integ_tests::support::{NetworkNamespace, netns};
 use zyri_netconf::NetworkExecutor;
@@ -17,18 +20,24 @@ use zyri_netconf::NetworkExecutor;
 const PRIVATE_KEY: &str = "6LTHiAM4vgKEgi5vm30f/EBIEWFDmySkTc9EWCcIqEs=";
 const PEER_KEY: &str = "8bdQrVLqiw3ZoHCucNh1YfH0iCWuyStniRr8t7H24Fk=";
 
+fn base_iface(name: &str) -> BaseInterface {
+    BaseInterface {
+        name: name.to_owned(),
+        state: InterfaceState::Up,
+        ..BaseInterface::default()
+    }
+}
+
 fn link(
     name: &str,
-    kind: InterfaceKind,
     parent: Option<&str>,
-    config: VirtualLinkConfig,
+    interface: Interface,
 ) -> ManagedVirtualLink {
     ManagedVirtualLink {
         profile: name.to_owned(),
         name: name.to_owned(),
-        kind,
         parent: parent.map(ToOwned::to_owned),
-        config,
+        interface,
     }
 }
 
@@ -43,74 +52,85 @@ fn virtual_l3_and_wireguard_are_created_and_configured(
             let deadline = || Instant::now() + Duration::from_secs(5);
             let base = link(
                 "m07base",
-                InterfaceKind::Dummy,
                 None,
-                VirtualLinkConfig::Dummy,
+                Interface::Dummy(DummyInterface {
+                    base: base_iface("m07base"),
+                }),
             );
             let vlan = link(
                 "m07vlan",
-                InterfaceKind::Vlan,
                 Some("m07base"),
-                VirtualLinkConfig::Vlan {
-                    id: 10,
-                    parent: "base".to_owned(),
-                },
+                Interface::Vlan(VlanInterface {
+                    base: base_iface("m07vlan"),
+                    vlan: Some(VlanConfig {
+                        id: 10,
+                        base_iface: Some("base".to_owned()),
+                    }),
+                }),
             );
             let ipvlan = link(
                 "m07ipvlan",
-                InterfaceKind::IpVlan,
                 Some("m07base"),
-                VirtualLinkConfig::IpVlan {
-                    parent: "base".to_owned(),
-                    mode: VirtualLinkIpVlanMode::L3,
-                },
+                Interface::IpVlan(IpVlanInterface {
+                    base: base_iface("m07ipvlan"),
+                    ipvlan: Some(IpVlanConfig {
+                        base_iface: Some("base".to_owned()),
+                        mode: IpVlanMode::L3,
+                    }),
+                }),
             );
             let vrf = link(
                 "m07vrf",
-                InterfaceKind::Vrf,
                 None,
-                VirtualLinkConfig::Vrf { table: 100 },
+                Interface::Vrf(VrfInterface {
+                    base: base_iface("m07vrf"),
+                    vrf: Some(VrfConfig { table_id: 100 }),
+                }),
             );
             let vxlan = link(
                 "m07vxlan",
-                InterfaceKind::Vxlan,
                 Some("m07base"),
-                VirtualLinkConfig::Vxlan {
-                    id: 100,
-                    parent: "base".to_owned(),
-                    destination_port: 4789,
-                    local: None,
-                    remote: None,
-                    learning: true,
-                },
+                Interface::Vxlan(VxlanInterface {
+                    base: base_iface("m07vxlan"),
+                    vxlan: Some(VxlanConfig {
+                        id: 100,
+                        base_iface: Some("base".to_owned()),
+                        local: None,
+                        remote: None,
+                        dstport: Some(4789),
+                        learning: Some(true),
+                    }),
+                }),
             );
             let wireguard = link(
                 "m07wg",
-                InterfaceKind::WireGuard,
                 None,
-                VirtualLinkConfig::WireGuard {
-                    private_key: Some(
-                        WireguardSecret::new(PRIVATE_KEY).expect("private key"),
-                    ),
-                    listen_port: Some(51820),
-                    fwmark: None,
-                    peers: Some(vec![WireguardPeer {
-                        public_key: PEER_KEY.to_owned(),
-                        preshared_key: None,
-                        endpoint: Some(SocketAddr::new(
-                            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-                            51820,
-                        )),
-                        allowed_ips: vec![
-                            IpPrefix::new(
-                                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)),
-                                24,
-                            )
-                            .expect("allowed IP"),
-                        ],
-                        persistent_keepalive: Some(25),
-                    }]),
-                },
+                Interface::Wireguard(WireguardInterface {
+                    base: base_iface("m07wg"),
+                    wireguard: Some(WireguardConfig {
+                        public_key: None,
+                        private_key: Some(PRIVATE_KEY.to_owned()),
+                        listen_port: Some(51820),
+                        fwmark: None,
+                        peers: Some(vec![WireguardPeerConfig {
+                            public_key: PEER_KEY.to_owned(),
+                            preshared_key: None,
+                            endpoint: Some(SocketAddr::new(
+                                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+                                51820,
+                            )),
+                            allowed_ips: Some(vec![WireguardIpAddress {
+                                ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)),
+                                prefix_length: 24,
+                            }]),
+                            persistent_keepalive: Some(25),
+                            last_handshake: None,
+                            rx_bytes: None,
+                            tx_bytes: None,
+                            protocol_version: None,
+                        }]),
+                    }),
+                }),
             );
             for item in [&base, &vrf, &vlan, &ipvlan, &vxlan, &wireguard] {
                 executor
@@ -137,7 +157,7 @@ fn virtual_l3_and_wireguard_are_created_and_configured(
                 .execute(
                     &NetworkOperation::SetWireguard {
                         link: wg_link,
-                        config: wireguard.config.clone(),
+                        interface: wireguard.interface.clone(),
                     },
                     deadline(),
                 )

@@ -38,15 +38,15 @@ pub struct BondPortConfig {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct BondOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) miimon: Option<u32>,
+    pub miimon: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) updelay: Option<u32>,
+    pub updelay: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) downdelay: Option<u32>,
+    pub downdelay: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) min_links: Option<u32>,
+    pub min_links: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) use_carrier: Option<bool>,
+    pub use_carrier: Option<bool>,
 }
 
 /// Bond mode.

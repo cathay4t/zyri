@@ -52,7 +52,7 @@ pub struct OvsVlan {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
     #[serde(default)]
-    pub(crate) trunks: Vec<u16>,
+    pub trunks: Vec<u16>,
 }
 
 /// OVS port bond policy.
@@ -62,9 +62,9 @@ pub struct OvsBond {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
     #[serde(default)]
-    pub(crate) ports: Vec<OvsBridgePortConfig>,
+    pub ports: Vec<OvsBridgePortConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) updelay: Option<u32>,
+    pub updelay: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) downdelay: Option<u32>,
+    pub downdelay: Option<u32>,
 }
