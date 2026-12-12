@@ -288,7 +288,7 @@ impl ConfigurationService {
         persistence: Arc<PersistenceStore>,
         loaded: Option<LoadedConfiguration>,
         resolver_path: PathBuf,
-        state_directory: &Path,
+        runtime_directory: &Path,
     ) -> Self {
         let initial_desired =
             loaded.as_ref().map(|loaded| loaded.desired.clone());
@@ -322,7 +322,7 @@ impl ConfigurationService {
                 MacsecService::start(Vec::new())
                     .expect("empty MACsec service starts without workers"),
             ),
-            resolver: ResolverFile::new(resolver_path, state_directory),
+            resolver: ResolverFile::new(resolver_path, runtime_directory),
             resolver_lock: Mutex::new(()),
             resolver_error: Mutex::new(None),
             dns_environment: Arc::new(CacheEnvironment::new(
@@ -387,6 +387,12 @@ impl ConfigurationService {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         (state.saved_revision, state.saved.clone())
+    }
+
+    /// Returns whether a committed configuration is available for startup
+    /// restoration.
+    pub(crate) fn has_saved_configuration(&self) -> bool {
+        self.show_saved().1.is_some()
     }
 
     /// Returns a stable status summary without secret material.
@@ -1864,12 +1870,9 @@ impl ConfigurationService {
                 Retryability::Never,
             )
         })?;
-        let previous = state.saved.as_ref().map(|saved| {
-            LoadedConfiguration::new(state.saved_revision, saved.clone())
-        });
         if persist {
             let current = LoadedConfiguration::new(revision, desired.clone());
-            self.persistence.commit(previous.as_ref(), &current)?;
+            self.persistence.commit(&current)?;
             state.saved_revision = revision;
             state.saved = Some(desired.clone());
         }

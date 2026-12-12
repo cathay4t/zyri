@@ -46,6 +46,13 @@ const MAX_CLIENTS: usize = 64;
 const JOB_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const OBSERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
+fn runtime_directory(socket_path: &Path) -> PathBuf {
+    socket_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("/run/zyri"), Path::to_path_buf)
+}
+
 /// Lifecycle handle that wakes the asynchronous accept loop.
 #[derive(Clone)]
 pub struct StopHandle {
@@ -95,8 +102,9 @@ impl SocketIdentity {
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
     pub socket_path: PathBuf,
+    /// Private directory for DHCPv4 and DHCPv6 lease snapshots only.
     pub state_directory: PathBuf,
-    /// When set, durable intent is mirrored to `applied.yml` and
+    /// When set, durable intent is published to `applied.yml` and
     /// `applied.secrets.yml` in this directory.
     pub config_directory: Option<PathBuf>,
     pub resolver_path: PathBuf,
@@ -293,26 +301,37 @@ impl Daemon {
             .await?,
         );
         self.observation = Some(Arc::clone(&observation));
+        let runtime_directory = runtime_directory(&self.config.socket_path);
         let (persistence, loaded) =
             PersistenceStore::open_with_config_directory(
                 self.config.state_directory.clone(),
                 self.config.config_directory.clone(),
+                runtime_directory.clone(),
                 self.config.restore_policy,
             )?;
+        if let Some(error) = persistence.status().error.as_ref() {
+            crate::logging::error(
+                "restore_configuration_failed",
+                &[("error", &error.to_string())],
+            );
+        }
         let configuration = Arc::new(ConfigurationService::new(
             Arc::clone(&observation),
             persistence,
             loaded,
             self.config.resolver_path.clone(),
-            &self.config.state_directory,
+            &runtime_directory,
         ));
         self.configuration = Some(Arc::clone(&configuration));
         let startup_configuration = Arc::clone(&configuration);
         tokio::task::spawn_blocking(move || -> Result<(), Error> {
             startup_configuration.validate_capabilities()?;
-            startup_configuration.recover_pending_transactions()?;
-            startup_configuration.load_dhcp4_leases()?;
-            startup_configuration.initialize_dns_cache()
+            if startup_configuration.has_saved_configuration() {
+                startup_configuration.recover_pending_transactions()?;
+                startup_configuration.load_dhcp4_leases()?;
+                startup_configuration.initialize_dns_cache()?;
+            }
+            Ok(())
         })
         .await
         .map_err(|error| {
@@ -323,7 +342,9 @@ impl Daemon {
             )
         })??;
         crate::notify_ready()?;
-        if let Some((mut snapshot, _)) = observation.cached_for_reconcile() {
+        if configuration.has_saved_configuration()
+            && let Some((mut snapshot, _)) = observation.cached_for_reconcile()
+        {
             if let Err(error) = configuration.reconcile_wifi(&snapshot, false) {
                 log::warn!(
                     target: "zyrid",

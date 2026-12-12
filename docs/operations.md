@@ -62,8 +62,8 @@ types, and commands available to the connected user.
 
 Status and saved-config output are redacted by default. Only an authorized
 root client can reveal saved profile secrets with `zyri show --show-secrets`.
-`zyri status --secrets` reveals only the persistence secret sentinel; it does
-not reveal profile passwords or keys.
+`zyri status --secrets` reveals only an in-memory control-plane secret
+sentinel; it does not reveal profile passwords or keys.
 
 ## Configuration and jobs
 
@@ -121,17 +121,18 @@ resolver state.
 
 ## Persistence and recovery
 
-Zyri stores durable state under `/var/lib/zyri` and configuration under
-`/etc/zyri`. The default control socket is `/run/zyri/zyri.sock`.
+`/var/lib/zyri` stores only DHCPv4 and DHCPv6 lease snapshots. Applied
+configuration and its secret sidecar live under `/etc/zyri`. The default
+control socket is `/run/zyri/zyri.sock`; transaction journals and the resolver
+backup use `/run/zyri` and do not survive a reboot.
 
-On restart, Zyri restores the saved configuration. A pending transaction found
-after a crash is either completed safely or rolled back. Corrupt or unreadable
-state files are quarantined and reported in status. The last known good
-configuration remains available when recovery falls back to it.
-
-The daemon can run in degraded recovery mode or fail-closed mode depending on
-the configured restore policy. Degraded mode keeps the control plane available
-with the last usable configuration.
+On restart, Zyri restores only `applied.yml` and `applied.secrets.yml`. There
+is no last-known-good fallback and no internal configuration snapshot under
+`/var/lib/zyri`. If `applied.yml` is missing or invalid, the daemon logs the
+error, loads no desired configuration, and performs no restore action. In
+degraded mode the control plane remains available so an operator can inspect
+status and apply a replacement configuration. In fail-closed mode startup is
+refused.
 
 ## Boot activation
 

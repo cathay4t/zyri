@@ -44,6 +44,9 @@ fn resolver_and_cache_lifecycle(
         let daemon = Daemon::bind(
             DaemonConfig {
                 socket_path: socket.clone(),
+                config_directory: Some(
+                    state_directory.with_file_name("config"),
+                ),
                 state_directory,
                 resolver_path: resolver.clone(),
                 restore_policy: zyri_ipc::RestorePolicy::Degraded,

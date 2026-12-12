@@ -1138,6 +1138,7 @@ fn start_daemon(
         DaemonConfig {
             socket_path: socket.to_path_buf(),
             state_directory: state_directory.to_path_buf(),
+            config_directory: Some(state_directory.with_file_name("config")),
             resolver_path: socket.with_file_name("resolv.conf"),
             restore_policy: RestorePolicy::Degraded,
             ..DaemonConfig::default()

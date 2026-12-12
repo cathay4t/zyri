@@ -153,7 +153,8 @@ fn apply_is_transactional_and_idempotent(
                 preferred_life_time: None,
             },
         );
-        write_pending_transaction(&state_directory, &interrupted);
+        let runtime_directory = socket.parent().expect("socket parent");
+        write_pending_transaction(runtime_directory, &interrupted);
         remove_managed_kernel_state();
         add_stale_transaction_state();
         let (stop, daemon_thread) = start_daemon(&socket, &state_directory);
@@ -178,7 +179,9 @@ fn apply_is_transactional_and_idempotent(
         assert_eq!(restored, desired);
         wait_for_restored_state(&mut client);
         assert!(
-            !state_directory.join("pending/transaction-99.yml").exists(),
+            !runtime_directory
+                .join("pending/transaction-99.yml")
+                .exists(),
             "completed recovery journal was not removed"
         );
 
@@ -616,6 +619,7 @@ fn start_daemon(
         DaemonConfig {
             socket_path: socket.to_path_buf(),
             state_directory: state_directory.to_path_buf(),
+            config_directory: Some(state_directory.with_file_name("config")),
             resolver_path: socket.with_file_name("resolv.conf"),
             restore_policy: RestorePolicy::Degraded,
             ..DaemonConfig::default()
@@ -661,8 +665,12 @@ fn add_stale_transaction_state() {
     );
 }
 
-fn write_pending_transaction(state_directory: &Path, target: &NetworkState) {
-    let path = state_directory.join("pending/transaction-99.yml");
+fn write_pending_transaction(runtime_directory: &Path, target: &NetworkState) {
+    let pending_directory = runtime_directory.join("pending");
+    fs::create_dir_all(&pending_directory).expect("create pending directory");
+    fs::set_permissions(&pending_directory, fs::Permissions::from_mode(0o700))
+        .expect("set pending permissions");
+    let path = pending_directory.join("transaction-99.yml");
     #[derive(serde::Serialize)]
     struct Pending<'a> {
         format_version: u16,

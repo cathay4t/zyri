@@ -3626,7 +3626,11 @@ impl DaemonHandle {
             DaemonConfig {
                 socket_path: socket.to_path_buf(),
                 state_directory: state_directory.to_path_buf(),
-                config_directory: config_directory.map(Path::to_path_buf),
+                config_directory: Some(
+                    config_directory.map(Path::to_path_buf).unwrap_or_else(
+                        || state_directory.with_file_name("config"),
+                    ),
+                ),
                 resolver_path: resolver.to_path_buf(),
                 ..DaemonConfig::default()
             },

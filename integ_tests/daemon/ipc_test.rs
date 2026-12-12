@@ -42,8 +42,10 @@ impl RunningDaemon {
         let daemon = Daemon::bind(
             DaemonConfig {
                 socket_path: socket.clone(),
-                state_directory,
-                config_directory: None,
+                state_directory: state_directory.clone(),
+                config_directory: Some(
+                    state_directory.with_file_name("config"),
+                ),
                 resolver_path: directory.join("resolv.conf"),
                 restore_policy: zyri_ipc::RestorePolicy::Degraded,
                 job_workers: 2,

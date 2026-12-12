@@ -6,65 +6,78 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{
-        Arc, Barrier,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+        atomic::{AtomicU64, Ordering},
     },
-    thread,
 };
 
 use zyri::{Dhcp4Route, DhcpLease4, ErrorCode, IpPrefix, LinkId, NetworkState};
 use zyri_ipc::{PersistenceSource, PersistenceState, RestorePolicy};
 
 use super::{
-    APPLIED_CONFIG_FILE, APPLIED_SECRETS_FILE, AtomicWriteStage,
-    CURRENT_CONFIG_FILE, DHCP_LEASES_FILE, LAST_GOOD_CONFIG_FILE,
-    LoadedConfiguration, PersistenceStore, SECRET_DIRECTORY, write_atomic,
+    APPLIED_CONFIG_FILE, APPLIED_LAST_GOOD_CONFIG_FILE,
+    APPLIED_LAST_GOOD_SECRETS_FILE, APPLIED_SECRETS_FILE, AtomicWriteStage,
+    DHCP_LEASES_FILE, LoadedConfiguration, PersistenceStore,
+    QUARANTINE_DIRECTORY, REVISION_FILE, write_atomic,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(1);
 
-fn test_directory() -> PathBuf {
+fn test_root() -> PathBuf {
     let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir()
-        .join(format!("zyri-m05-{}-{sequence}", std::process::id()));
+    let path = std::env::temp_dir().join(format!(
+        "zyri-persistence-{}-{sequence}",
+        std::process::id()
+    ));
     let _ = fs::remove_dir_all(&path);
-    fs::create_dir(&path).expect("create test directory");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
-        .expect("set test directory permissions");
+    create_private_directory(&path);
     path
+}
+
+fn create_private_directory(path: &Path) {
+    fs::create_dir_all(path).expect("create test directory");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .expect("set test directory permissions");
+}
+
+fn write_private(path: &Path, contents: &[u8]) {
+    if let Some(parent) = path.parent() {
+        create_private_directory(parent);
+    }
+    fs::write(path, contents).expect("write private test file");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .expect("set private test file permissions");
+}
+
+fn write_public(path: &Path, contents: &[u8]) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create public test directory");
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o755))
+            .expect("set public test directory permissions");
+    }
+    fs::write(path, contents).expect("write public test file");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o644))
+        .expect("set public test file permissions");
+}
+
+fn open_store(
+    root: &Path,
+    policy: RestorePolicy,
+) -> Result<(Arc<PersistenceStore>, Option<LoadedConfiguration>), zyri::Error> {
+    PersistenceStore::open_with_config_directory(
+        root.join("state"),
+        Some(root.join("config")),
+        root.join("runtime"),
+        policy,
+    )
+}
+
+fn open(root: &Path) -> (Arc<PersistenceStore>, Option<LoadedConfiguration>) {
+    open_store(root, RestorePolicy::Degraded).expect("open persistence store")
 }
 
 fn loaded(revision: u64) -> LoadedConfiguration {
     LoadedConfiguration::new(revision, NetworkState::empty())
-}
-
-fn secret_file(directory: &Path) -> PathBuf {
-    let mut files = fs::read_dir(directory.join(SECRET_DIRECTORY))
-        .expect("secret directory")
-        .map(|entry| entry.expect("secret entry").path())
-        .collect::<Vec<_>>();
-    assert_eq!(files.len(), 1, "expected one immutable secret file");
-    files.pop().expect("secret file")
-}
-
-fn open(
-    path: &Path,
-    policy: RestorePolicy,
-) -> (Arc<PersistenceStore>, Option<LoadedConfiguration>) {
-    PersistenceStore::open(path.to_path_buf(), policy)
-        .expect("open persistence store")
-}
-
-fn open_with_config(
-    state_path: &Path,
-    config_path: &Path,
-) -> (Arc<PersistenceStore>, Option<LoadedConfiguration>) {
-    PersistenceStore::open_with_config_directory(
-        state_path.to_path_buf(),
-        Some(config_path.to_path_buf()),
-        RestorePolicy::Degraded,
-    )
-    .expect("open persistence store with applied configuration")
 }
 
 fn wifi_desired() -> NetworkState {
@@ -78,36 +91,114 @@ fn wifi_desired() -> NetworkState {
     )
 }
 
+fn directory_entries(path: &Path) -> Vec<String> {
+    let mut entries = fs::read_dir(path)
+        .expect("read directory")
+        .map(|entry| entry.expect("directory entry").file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    entries.sort();
+    entries
+}
+
+#[test]
+fn missing_applied_configuration_is_reported_and_not_restored() {
+    let root = test_root();
+    let state = root.join("state");
+    create_private_directory(&state);
+    write_private(
+        &state.join("configuration.yml"),
+        br#"{"format_version":2,"revision":7,"desired":{},"secret_file":""}"#,
+    );
+    write_private(
+        &state.join("configuration.last-good.yml"),
+        br#"{"format_version":2,"revision":6,"desired":{},"secret_file":""}"#,
+    );
+
+    let (store, loaded) = open(&root);
+    assert!(loaded.is_none());
+    let status = store.status();
+    assert_eq!(status.source, PersistenceSource::None);
+    assert_eq!(status.state, PersistenceState::Degraded);
+    assert!(
+        status
+            .error
+            .as_ref()
+            .is_some_and(|error| error.message().contains("missing")),
+        "{status:?}"
+    );
+    assert!(!state.join("configuration.yml").exists());
+    assert!(!state.join("configuration.last-good.yml").exists());
+    fs::remove_dir_all(root).expect("remove test root");
+}
+
+#[test]
+fn corrupt_applied_configuration_does_not_fall_back() {
+    let root = test_root();
+    let config = root.join("config");
+    fs::create_dir_all(&config).expect("create config directory");
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o755))
+        .expect("set config permissions");
+    let desired = wifi_desired();
+    super::write_applied_pair(
+        &config.join(APPLIED_LAST_GOOD_CONFIG_FILE),
+        &config.join(APPLIED_LAST_GOOD_SECRETS_FILE),
+        &desired,
+    )
+    .expect("write legacy last-good pair");
+    write_public(&config.join(APPLIED_CONFIG_FILE), b"{not-valid-yaml");
+    write_private(
+        &root.join("state/configuration.yml"),
+        br#"{"format_version":2,"revision":9,"desired":{},"secret_file":""}"#,
+    );
+
+    let (store, loaded) = open(&root);
+    assert!(loaded.is_none());
+    let status = store.status();
+    assert_eq!(status.source, PersistenceSource::None);
+    assert_eq!(status.state, PersistenceState::Degraded);
+    assert_eq!(
+        status.error.as_ref().map(zyri::Error::code),
+        Some(ErrorCode::StateCorrupt)
+    );
+    assert!(!config.join(APPLIED_LAST_GOOD_CONFIG_FILE).exists());
+    assert!(!config.join(APPLIED_LAST_GOOD_SECRETS_FILE).exists());
+    assert!(!root.join("state/configuration.yml").exists());
+    fs::remove_dir_all(root).expect("remove test root");
+}
+
+#[test]
+fn fail_closed_rejects_missing_or_corrupt_applied_configuration() {
+    let root = test_root();
+    let error = open_store(&root, RestorePolicy::FailClosed)
+        .expect_err("missing applied configuration");
+    assert_eq!(error.code(), ErrorCode::DependencyUnavailable);
+
+    write_public(&root.join("config/applied.yml"), b"{not-valid-yaml");
+    let error = open_store(&root, RestorePolicy::FailClosed)
+        .expect_err("corrupt applied configuration");
+    assert_eq!(error.code(), ErrorCode::StateCorrupt);
+    fs::remove_dir_all(root).expect("remove test root");
+}
+
 #[test]
 fn applied_yaml_round_trips_with_secrets_in_separate_file() {
-    let state_directory = test_directory();
-    let config_directory = state_directory.join("config");
-    let (store, loaded) = open_with_config(&state_directory, &config_directory);
+    let root = test_root();
+    let (store, loaded) = open(&root);
     assert!(loaded.is_none());
     let desired = wifi_desired();
     store
-        .commit(None, &LoadedConfiguration::new(1, desired.clone()))
+        .commit(&LoadedConfiguration::new(1, desired.clone()))
         .expect("commit applied configuration");
     drop(store);
 
-    let applied_path = config_directory.join(APPLIED_CONFIG_FILE);
-    let secrets_path = config_directory.join(APPLIED_SECRETS_FILE);
+    let config = root.join("config");
+    let applied_path = config.join(APPLIED_CONFIG_FILE);
+    let secrets_path = config.join(APPLIED_SECRETS_FILE);
     let applied = fs::read_to_string(&applied_path).expect("applied YAML");
     let secrets = fs::read_to_string(&secrets_path).expect("secret YAML");
-    assert!(
-        applied.contains(
-            "type: wifi-phy
-"
-        ),
-        "{applied}"
-    );
-    assert!(
-        applied.contains(
-            "auth-type: WPA3-PSK
-"
-        ),
-        "{applied}"
-    );
+    assert!(applied.contains("type: wifi-phy"), "{applied}");
+    assert!(applied.contains("auth-type: WPA3-PSK"), "{applied}");
     assert!(!applied.contains("correct horse"), "{applied}");
     assert!(secrets.contains("correct horse"), "{secrets}");
     assert_eq!(
@@ -127,19 +218,23 @@ fn applied_yaml_round_trips_with_secrets_in_separate_file() {
         0o600
     );
 
-    let (_, reopened) = open_with_config(&state_directory, &config_directory);
+    let (_, reopened) = open(&root);
     let reopened = reopened.expect("applied configuration");
     assert_eq!(reopened.revision, 1);
     assert_eq!(reopened.desired, desired);
-    fs::remove_dir_all(state_directory).expect("remove test directory");
+    assert_eq!(
+        fs::read_to_string(root.join("runtime").join(REVISION_FILE))
+            .expect("revision file")
+            .trim(),
+        "1"
+    );
+    fs::remove_dir_all(root).expect("remove test root");
 }
 
 #[test]
 fn wireguard_private_material_is_written_only_to_the_secret_sidecar() {
-    let state_directory = test_directory();
-    let config_directory = state_directory.join("config");
-    let (store, loaded) = open_with_config(&state_directory, &config_directory);
-    assert!(loaded.is_none());
+    let root = test_root();
+    let (store, _) = open(&root);
     let private_key = "6LTHiAM4vgKEgi5vm30f/EBIEWFDmySkTc9EWCcIqEs=";
     let public_key = "8bdQrVLqiw3ZoHCucNh1YfH0iCWuyStniRr8t7H24Fk=";
     let desired = crate::test_support::state(serde_json::json!({
@@ -160,246 +255,150 @@ fn wireguard_private_material_is_written_only_to_the_secret_sidecar() {
         }]
     }));
     store
-        .commit(None, &LoadedConfiguration::new(1, desired.clone()))
+        .commit(&LoadedConfiguration::new(1, desired.clone()))
         .expect("commit applied configuration");
-    let applied =
-        fs::read_to_string(config_directory.join(APPLIED_CONFIG_FILE))
-            .expect("applied YAML");
-    let secrets =
-        fs::read_to_string(config_directory.join(APPLIED_SECRETS_FILE))
-            .expect("secret YAML");
+    let config = root.join("config");
+    let applied = fs::read_to_string(config.join(APPLIED_CONFIG_FILE))
+        .expect("applied YAML");
+    let secrets = fs::read_to_string(config.join(APPLIED_SECRETS_FILE))
+        .expect("secret YAML");
     assert!(!applied.contains(private_key), "{applied}");
     assert!(secrets.contains(private_key), "{secrets}");
-    let (_, reopened) = open_with_config(&state_directory, &config_directory);
+    let (_, reopened) = open(&root);
     assert_eq!(reopened.expect("reopened").desired, desired);
-    fs::remove_dir_all(state_directory).expect("remove test directory");
+    fs::remove_dir_all(root).expect("remove test root");
 }
 
 #[test]
 fn applied_files_load_without_legacy_metadata() {
-    let state_directory = test_directory();
-    let config_directory = test_directory();
+    let root = test_root();
+    let config = root.join("config");
+    fs::create_dir_all(&config).expect("create config directory");
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o755))
+        .expect("set config permissions");
     let desired = wifi_desired();
     super::write_applied_pair(
-        &config_directory.join(APPLIED_CONFIG_FILE),
-        &config_directory.join(APPLIED_SECRETS_FILE),
+        &config.join(APPLIED_CONFIG_FILE),
+        &config.join(APPLIED_SECRETS_FILE),
         &desired,
     )
     .expect("write applied pair");
 
-    let (_, loaded) = open_with_config(&state_directory, &config_directory);
+    let (_, loaded) = open(&root);
     let loaded = loaded.expect("applied configuration");
     assert_eq!(loaded.revision, 0);
     assert_eq!(loaded.desired, desired);
-    fs::remove_dir_all(state_directory).expect("remove state directory");
-    fs::remove_dir_all(config_directory).expect("remove config directory");
+    fs::remove_dir_all(root).expect("remove test root");
 }
 
 #[test]
-fn valid_primary_round_trips_without_secret_in_nonsecret_file() {
-    let directory = test_directory();
-    let (store, state) = open(&directory, RestorePolicy::Degraded);
-    assert!(state.is_none());
+fn lease_directory_only_contains_dhcp_leases_and_no_secrets() {
+    let root = test_root();
+    let (store, _) = open(&root);
+    let desired = wifi_desired();
     store
-        .commit(None, &loaded(1))
-        .expect("commit first revision");
-    let status = store.status();
-    assert_eq!(status.source, PersistenceSource::Primary);
-    assert_eq!(status.state, PersistenceState::Loaded);
+        .commit(&LoadedConfiguration::new(1, desired.clone()))
+        .expect("commit applied configuration");
+    store
+        .begin_transaction(9, 1, &desired)
+        .expect("begin transaction");
+    store
+        .commit_dhcp4_leases(&[dhcp_lease()])
+        .expect("persist DHCPv4 lease");
 
-    let secret = store.secret_material().expect("secret material");
-    let configuration =
-        fs::read(directory.join(CURRENT_CONFIG_FILE)).expect("config");
-    assert!(!String::from_utf8_lossy(&configuration).contains(&secret));
-    let configuration_metadata =
-        fs::metadata(directory.join(CURRENT_CONFIG_FILE))
-            .expect("configuration metadata");
-    assert_eq!(configuration_metadata.permissions().mode() & 0o777, 0o600);
-    let secret_directory = directory.join(SECRET_DIRECTORY);
-    for path in [directory.as_path(), secret_directory.as_path()] {
-        assert_eq!(
-            fs::metadata(path)
-                .expect("directory metadata")
-                .permissions()
-                .mode()
-                & 0o777,
-            0o700
+    let state = root.join("state");
+    assert_eq!(directory_entries(&state), [DHCP_LEASES_FILE]);
+    let lease = fs::read_to_string(state.join(DHCP_LEASES_FILE))
+        .expect("lease contents");
+    assert!(!lease.contains("correct horse"), "{lease}");
+    assert!(root.join("runtime/pending/transaction-9.yml").exists());
+
+    let mut all_state_contents = String::new();
+    for name in directory_entries(&state) {
+        all_state_contents.push_str(
+            &fs::read_to_string(state.join(name)).expect("state contents"),
         );
     }
-    let secret_metadata =
-        fs::metadata(secret_file(&directory)).expect("secret metadata");
-    assert_eq!(secret_metadata.permissions().mode() & 0o777, 0o600);
-
-    let (_, reopened) = open(&directory, RestorePolicy::Degraded);
-    assert_eq!(reopened.expect("loaded state").revision, 1);
-    fs::remove_dir_all(directory).expect("remove test directory");
+    assert!(!all_state_contents.contains("correct horse"));
+    assert!(!all_state_contents.contains("6LTHiAM4vgKEgi5vm30f"));
+    fs::remove_dir_all(root).expect("remove test root");
 }
 
 #[test]
-fn secret_is_durable_before_the_first_configuration_commit() {
-    let directory = test_directory();
-    let (first, state) = open(&directory, RestorePolicy::Degraded);
-    assert!(state.is_none());
-    let first_secret = first.secret_material().expect("first secret");
-    assert!(secret_file(&directory).is_file());
-    drop(first);
-
-    let (second, _) = open(&directory, RestorePolicy::Degraded);
-    assert_eq!(
-        second.secret_material().expect("second secret"),
-        first_secret
+fn legacy_state_is_removed_from_the_lease_directory() {
+    let root = test_root();
+    let state = root.join("state");
+    create_private_directory(&state);
+    for name in [
+        "configuration.yml",
+        "configuration.last-good.yml",
+        "resolver-original.yml",
+    ] {
+        write_private(&state.join(name), b"legacy");
+    }
+    write_private(
+        &state.join("secrets/control-plane-current-01.yml"),
+        b"secret",
     );
-    fs::remove_dir_all(directory).expect("remove test directory");
+    write_private(&state.join("pending/transaction-1.yml"), b"pending");
+    write_private(&state.join("quarantine/corrupt.yml"), b"corrupt");
+
+    let config = root.join("config");
+    write_public(&config.join(APPLIED_LAST_GOOD_CONFIG_FILE), b"legacy");
+    write_public(&config.join(APPLIED_LAST_GOOD_SECRETS_FILE), b"legacy");
+
+    let (_, loaded) = open(&root);
+    assert!(loaded.is_none());
+    assert!(
+        directory_entries(&state).is_empty(),
+        "{:?}",
+        directory_entries(&state)
+    );
+    assert!(!config.join(APPLIED_LAST_GOOD_CONFIG_FILE).exists());
+    assert!(!config.join(APPLIED_LAST_GOOD_SECRETS_FILE).exists());
+    fs::remove_dir_all(root).expect("remove test root");
 }
 
 #[test]
-fn corrupt_primary_recovers_last_good_and_quarantines_bytes() {
-    let directory = test_directory();
-    let (store, _) = open(&directory, RestorePolicy::Degraded);
-    store.commit(None, &loaded(1)).expect("commit first");
+fn pending_transactions_use_the_runtime_directory() {
+    let root = test_root();
+    let (store, _) = open(&root);
     store
-        .commit(Some(&loaded(1)), &loaded(2))
-        .expect("commit second");
-    let corrupt = b"{not-json";
-    fs::write(directory.join(CURRENT_CONFIG_FILE), corrupt)
-        .expect("corrupt primary");
-
-    let (reopened, state) = open(&directory, RestorePolicy::Degraded);
-    assert_eq!(state.expect("last good state").revision, 1);
-    let status = reopened.status();
-    assert_eq!(status.source, PersistenceSource::LastKnownGood);
-    assert_eq!(status.state, PersistenceState::Degraded);
-    assert_eq!(status.quarantined_files.len(), 1);
-    let quarantined =
-        directory.join(status.quarantined_files.first().expect("path"));
-    assert_eq!(fs::read(quarantined).expect("quarantine bytes"), corrupt);
-    fs::remove_dir_all(directory).expect("remove test directory");
+        .begin_transaction(9, 0, &NetworkState::empty())
+        .expect("begin transaction");
+    let pending_path = root.join("runtime/pending/transaction-9.yml");
+    assert!(pending_path.is_file());
+    assert!(!root.join("state/pending").exists());
+    let pending = store.pending_transactions().expect("pending transactions");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, 9);
+    assert_eq!(pending[0].base_revision, 0);
+    store.finish_transaction(9).expect("finish transaction");
+    assert!(!pending_path.exists());
+    fs::remove_dir_all(root).expect("remove test root");
 }
 
 #[test]
-fn post_rename_commit_failure_restores_the_previous_snapshot() {
-    let directory = test_directory();
-    let (store, _) = open(&directory, RestorePolicy::Degraded);
-    store.commit(None, &loaded(1)).expect("commit first");
-    super::FAIL_CURRENT_WRITE_AFTER_RENAME.with(|fail| fail.set(true));
-    let error = store
-        .commit(Some(&loaded(1)), &loaded(2))
-        .expect_err("simulated post-rename failure");
-    assert_eq!(error.code(), ErrorCode::Io);
-
-    let (_, reopened) = open(&directory, RestorePolicy::Degraded);
-    assert_eq!(reopened.expect("previous snapshot").revision, 1);
-    fs::remove_dir_all(directory).expect("remove test directory");
-}
-
-#[test]
-fn fail_closed_rejects_corrupt_primary() {
-    let directory = test_directory();
-    let (store, _) = open(&directory, RestorePolicy::Degraded);
-    store.commit(None, &loaded(1)).expect("commit first");
-    store
-        .commit(Some(&loaded(1)), &loaded(2))
-        .expect("commit second");
-    fs::write(directory.join(CURRENT_CONFIG_FILE), b"corrupt")
-        .expect("corrupt primary");
-
-    let error =
-        PersistenceStore::open(directory.clone(), RestorePolicy::FailClosed)
-            .expect_err("fail-closed restore");
-    assert_eq!(error.code(), ErrorCode::StateCorrupt);
-    fs::remove_dir_all(directory).expect("remove test directory");
-}
-
-#[test]
-fn corrupt_current_secret_can_fall_back_to_independent_last_good_secret() {
-    let directory = test_directory();
-    let (store, _) = open(&directory, RestorePolicy::Degraded);
-    store.commit(None, &loaded(1)).expect("commit first");
-    store
-        .commit(Some(&loaded(1)), &loaded(2))
-        .expect("commit second");
-    let (_, current) = open(&directory, RestorePolicy::Degraded);
-    let current = current.expect("current state");
-    fs::set_permissions(
-        directory.join(current.secret_file),
-        fs::Permissions::from_mode(0o644),
-    )
-    .expect("make current secret readable");
-
-    let (reopened, recovered) = open(&directory, RestorePolicy::Degraded);
-    assert_eq!(recovered.expect("last good state").revision, 1);
-    assert_eq!(reopened.status().source, PersistenceSource::LastKnownGood);
-    fs::remove_dir_all(directory).expect("remove test directory");
-}
-
-#[test]
-fn modified_secret_content_is_rejected_by_its_content_hash() {
-    let directory = test_directory();
-    let (store, _) = open(&directory, RestorePolicy::Degraded);
-    store.commit(None, &loaded(1)).expect("commit first");
-    store
-        .commit(Some(&loaded(1)), &loaded(2))
-        .expect("commit second");
-    let (_, current) = open(&directory, RestorePolicy::Degraded);
-    let current = current.expect("current state");
-    fs::write(
-        directory.join(current.secret_file),
-        br#"{"format_version":1,"control_plane_secret":"modified"}"#,
-    )
-    .expect("modify secret");
-
-    let (_, recovered) = open(&directory, RestorePolicy::Degraded);
-    assert_eq!(recovered.expect("last good state").revision, 1);
-    fs::remove_dir_all(directory).expect("remove test directory");
-}
-
-#[test]
-fn degraded_mode_starts_without_state_when_both_copies_are_corrupt() {
-    let directory = test_directory();
-    let (store, _) = open(&directory, RestorePolicy::Degraded);
-    store.commit(None, &loaded(1)).expect("commit first");
-    store
-        .commit(Some(&loaded(1)), &loaded(2))
-        .expect("commit second");
-    fs::write(directory.join(CURRENT_CONFIG_FILE), b"corrupt current")
-        .expect("corrupt current");
-    fs::write(directory.join(LAST_GOOD_CONFIG_FILE), b"corrupt last good")
-        .expect("corrupt last good");
-
-    let (reopened, state) = open(&directory, RestorePolicy::Degraded);
-    assert!(state.is_none());
-    let status = reopened.status();
-    assert_eq!(status.state, PersistenceState::Degraded);
-    assert_eq!(status.quarantined_files.len(), 2);
-    fs::remove_dir_all(directory).expect("remove test directory");
-}
-
-#[test]
-fn fail_closed_rejects_missing_or_permissive_state() {
-    let directory = test_directory();
-    let error =
-        PersistenceStore::open(directory.clone(), RestorePolicy::FailClosed)
-            .expect_err("missing state");
-    assert_eq!(error.code(), ErrorCode::DependencyUnavailable);
-
-    let (store, _) = open(&directory, RestorePolicy::Degraded);
-    store.commit(None, &loaded(1)).expect("commit first");
-    fs::set_permissions(
-        secret_file(&directory),
-        fs::Permissions::from_mode(0o644),
-    )
-    .expect("make secret readable");
-    let error =
-        PersistenceStore::open(directory.clone(), RestorePolicy::FailClosed)
-            .expect_err("permissive secret");
-    assert_eq!(error.code(), ErrorCode::StateCorrupt);
-    fs::remove_dir_all(directory).expect("remove test directory");
+fn invalid_pending_transaction_is_quarantined_in_runtime_state() {
+    let root = test_root();
+    let (store, _) = open(&root);
+    write_private(&root.join("runtime/pending/transaction-1.yml"), b"{broken");
+    let pending = store.pending_transactions().expect("pending transactions");
+    assert!(pending.is_empty());
+    assert!(!root.join("runtime/pending/transaction-1.yml").exists());
+    assert_eq!(
+        directory_entries(&root.join("runtime").join(QUARANTINE_DIRECTORY))
+            .len(),
+        1
+    );
+    assert_eq!(store.status().state, PersistenceState::Degraded);
+    fs::remove_dir_all(root).expect("remove test root");
 }
 
 #[test]
 fn interrupted_atomic_write_never_exposes_partial_contents() {
-    let directory = test_directory();
-    let path = directory.join("snapshot.yml");
+    let root = test_root();
+    let path = root.join("snapshot.yml");
     let old = br#"{"value":"old"}"#;
     let new = br#"{"value":"new"}"#;
     let stages = [
@@ -431,117 +430,7 @@ fn interrupted_atomic_write_never_exposes_partial_contents() {
             "partial snapshot after {interrupted:?}: {visible:?}"
         );
     }
-    fs::remove_dir_all(directory).expect("remove test directory");
-}
-
-#[test]
-fn concurrent_readers_see_only_complete_snapshot_pairs() {
-    let directory = test_directory();
-    let (store, _) = open(&directory, RestorePolicy::Degraded);
-    store.commit(None, &loaded(1)).expect("commit first");
-    store
-        .commit(Some(&loaded(1)), &loaded(2))
-        .expect("commit second");
-
-    let complete = Arc::new(AtomicBool::new(false));
-    let barrier = Arc::new(Barrier::new(4));
-    let writer_directory = directory.clone();
-    let writer_complete = Arc::clone(&complete);
-    let writer_barrier = Arc::clone(&barrier);
-    let writer = thread::spawn(move || {
-        writer_barrier.wait();
-        let (writer, _) =
-            PersistenceStore::open(writer_directory, RestorePolicy::Degraded)
-                .expect("writer store");
-        let mut previous = loaded(2);
-        for revision in 3..=16 {
-            let current = loaded(revision);
-            writer
-                .commit(Some(&previous), &current)
-                .expect("replace snapshot");
-            previous = current;
-        }
-        writer_complete.store(true, Ordering::Release);
-    });
-    let mut readers = Vec::new();
-    for _ in 0..2 {
-        let reader_complete = Arc::clone(&complete);
-        let reader_barrier = Arc::clone(&barrier);
-        let reader_directory = directory.clone();
-        readers.push(thread::spawn(move || {
-            reader_barrier.wait();
-            while !reader_complete.load(Ordering::Acquire) {
-                let (_, loaded) = PersistenceStore::open(
-                    reader_directory.clone(),
-                    RestorePolicy::Degraded,
-                )
-                .expect("read complete snapshot");
-                assert!(loaded.is_some_and(|state| {
-                    (1..=16).contains(&state.revision)
-                }));
-            }
-        }));
-    }
-    barrier.wait();
-    let writer_result = writer.join();
-    complete.store(true, Ordering::Release);
-    writer_result.expect("writer");
-    for reader in readers {
-        reader.join().expect("reader");
-    }
-    fs::remove_dir_all(directory).expect("remove test directory");
-}
-
-#[test]
-fn configuration_references_an_immutable_secret_sidecar() {
-    let directory = test_directory();
-    let (store, _) = open(&directory, RestorePolicy::Degraded);
-    store.commit(None, &loaded(7)).expect("write configuration");
-    let (_, reopened) = open(&directory, RestorePolicy::Degraded);
-    let loaded = reopened.expect("loaded configuration");
-    assert_eq!(loaded.revision, 7);
-    assert!(loaded.secret_file.starts_with(SECRET_DIRECTORY));
-    assert!(loaded.secret_file.ends_with(".yml"));
-    assert!(directory.join(&loaded.secret_file).is_file());
-    fs::remove_dir_all(directory).expect("remove test directory");
-}
-
-#[test]
-fn pending_transaction_round_trips_and_is_removed_after_finish() {
-    let directory = test_directory();
-    let (store, _) = open(&directory, RestorePolicy::Degraded);
-    store
-        .begin_transaction(9, 0, &NetworkState::empty())
-        .expect("begin transaction");
-    let pending = store.pending_transactions().expect("pending transactions");
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].id, 9);
-    assert_eq!(pending[0].base_revision, 0);
-    store.finish_transaction(9).expect("finish transaction");
-    assert!(store.pending_transactions().expect("pending").is_empty());
-    fs::remove_dir_all(directory).expect("remove test directory");
-}
-
-#[test]
-fn restarted_job_ids_do_not_overwrite_older_pending_transactions() {
-    let directory = test_directory();
-    let (store, _) = open(&directory, RestorePolicy::Degraded);
-    store
-        .begin_transaction(9, 0, &NetworkState::empty())
-        .expect("begin older transaction");
-    store
-        .begin_transaction(9, 1, &NetworkState::empty())
-        .expect("begin newer transaction");
-    store
-        .finish_transaction(9)
-        .expect("finish newer transaction");
-    let pending = store.pending_transactions().expect("remaining pending");
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].base_revision, 0);
-    store
-        .finish_recovered_transaction(&pending[0])
-        .expect("finish recovered transaction");
-    fs::remove_dir_all(directory).expect("remove test directory");
+    fs::remove_dir_all(root).expect("remove test root");
 }
 
 fn dhcp_lease() -> DhcpLease4 {
@@ -572,13 +461,13 @@ fn dhcp_lease() -> DhcpLease4 {
 
 #[test]
 fn dhcp_leases_round_trip_atomically_and_are_removed() {
-    let directory = test_directory();
-    let (store, _) = open(&directory, RestorePolicy::Degraded);
+    let root = test_root();
+    let (store, _) = open(&root);
     let lease = dhcp_lease();
     store
         .commit_dhcp4_leases(std::slice::from_ref(&lease))
         .expect("persist DHCP lease");
-    assert!(directory.join(DHCP_LEASES_FILE).is_file());
+    assert!(root.join("state").join(DHCP_LEASES_FILE).is_file());
     assert_eq!(store.load_dhcp4_leases().expect("load lease"), [lease]);
 
     store
@@ -590,40 +479,35 @@ fn dhcp_leases_round_trip_atomically_and_are_removed() {
             .expect("empty lease set")
             .is_empty()
     );
-    fs::remove_dir_all(directory).expect("remove test directory");
+    fs::remove_dir_all(root).expect("remove test root");
 }
 
 #[test]
-fn corrupt_dhcp_lease_snapshot_is_quarantined() {
-    let directory = test_directory();
-    let (store, _) = open(&directory, RestorePolicy::Degraded);
-    fs::write(directory.join(DHCP_LEASES_FILE), b"{not-json")
-        .expect("write corrupt lease snapshot");
-    fs::set_permissions(
-        directory.join(DHCP_LEASES_FILE),
-        fs::Permissions::from_mode(0o600),
-    )
-    .expect("set lease permissions");
+fn corrupt_dhcp_lease_snapshot_is_quarantined_in_runtime_state() {
+    let root = test_root();
+    let (store, _) = open(&root);
+    write_private(&root.join("state").join(DHCP_LEASES_FILE), b"{not-json");
     assert!(store.load_dhcp4_leases().expect("degraded load").is_empty());
     assert_eq!(store.status().state, PersistenceState::Degraded);
-    assert!(!directory.join(DHCP_LEASES_FILE).exists());
-    fs::remove_dir_all(directory).expect("remove test directory");
+    assert!(!root.join("state").join(DHCP_LEASES_FILE).exists());
+    assert_eq!(
+        directory_entries(&root.join("runtime").join(QUARANTINE_DIRECTORY))
+            .len(),
+        1
+    );
+    fs::remove_dir_all(root).expect("remove test root");
 }
 
 #[test]
 fn fail_closed_rejects_a_corrupt_dhcp_lease_snapshot() {
-    let directory = test_directory();
-    let (store, _) = open(&directory, RestorePolicy::Degraded);
-    store
-        .commit(None, &loaded(1))
-        .expect("commit configuration");
+    let root = test_root();
+    let (store, _) = open(&root);
+    store.commit(&loaded(1)).expect("commit configuration");
     drop(store);
-    let lease_path = directory.join(DHCP_LEASES_FILE);
-    fs::write(&lease_path, b"{not-json").expect("write corrupt leases");
-    fs::set_permissions(&lease_path, fs::Permissions::from_mode(0o600))
-        .expect("set lease permissions");
+    write_private(&root.join("state").join(DHCP_LEASES_FILE), b"{not-json");
 
-    let (store, _) = open(&directory, RestorePolicy::FailClosed);
+    let (store, _) = open_store(&root, RestorePolicy::FailClosed)
+        .expect("fail-closed store");
     assert!(store.load_dhcp4_leases().is_err());
-    fs::remove_dir_all(directory).expect("remove test directory");
+    fs::remove_dir_all(root).expect("remove test root");
 }

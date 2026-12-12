@@ -68,9 +68,10 @@ Every mutation follows the same high-level sequence:
 
 If a step fails, the operation returns a typed error. Kernel changes and
 resolver-file changes are rolled back to the last committed state. A pending
-transaction journal allows recovery after a crash. Persisted state is loaded
-from the last known good copy and the daemon reports any recovery condition in
-`zyri status`.
+transaction journal in the runtime directory allows recovery after a crash.
+The applied configuration is loaded only from `/etc/zyri/applied.yml` and its
+secret sidecar. A missing or corrupt applied configuration is reported in
+`zyri status` and is never replaced from a fallback copy.
 
 ## Daemon lifecycle
 

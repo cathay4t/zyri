@@ -18,7 +18,7 @@ pub struct AccessInfo {
     pub privileged: bool,
 }
 
-/// Restore behavior after durable state cannot be read.
+/// Restore behavior after the applied configuration cannot be read.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
@@ -27,7 +27,7 @@ pub enum RestorePolicy {
     /// Keep the control plane available with no committed configuration.
     #[default]
     Degraded,
-    /// Refuse daemon startup when durable state cannot be restored.
+    /// Refuse daemon startup when the applied configuration cannot be loaded.
     FailClosed,
 }
 
@@ -50,7 +50,6 @@ pub enum PersistenceSource {
     #[default]
     None,
     Primary,
-    LastKnownGood,
 }
 
 /// Recovery outcome for durable desired state.
@@ -62,7 +61,6 @@ pub enum PersistenceState {
     #[default]
     NoState,
     Loaded,
-    Recovered,
     Degraded,
 }
 
@@ -93,7 +91,7 @@ pub struct BootActivationStatus {
     pub error: Option<Error>,
 }
 
-/// Durable-state and startup-restore health.
+/// Applied-configuration and DHCP lease persistence health.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistenceStatus {
     pub state_directory: String,

@@ -455,6 +455,11 @@ Saved configuration must be the public schema.
 
 - `applied.yml` uses the public schema.
 - `applied.secrets.yml` uses the same schema with only secret material.
+- `/var/lib/zyri` stores DHCP lease snapshots only. Applied configuration,
+  secrets, transaction journals, and resolver backups must not be written
+  there.
+- There is no last-known-good configuration fallback. Missing or corrupt
+  applied state is reported without restoring another snapshot.
 - Journals may use an internal format, but any public recovery file must use
   the public schema.
 - Persistence code parses and serializes public state through

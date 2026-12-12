@@ -65,6 +65,8 @@ fn spawn_daemon(
             socket.to_str().expect("socket path"),
             "--state-dir",
             directory.path.join("state").to_str().expect("state path"),
+            "--config-dir",
+            directory.path.join("config").to_str().expect("config path"),
         ])
         .env("NOTIFY_SOCKET", notify)
         .stdout(Stdio::null())

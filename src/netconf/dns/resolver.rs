@@ -193,11 +193,11 @@ impl std::fmt::Debug for ResolverFile {
 }
 
 impl ResolverFile {
-    /// Creates a resolver owner for one path and private state directory.
-    pub fn new(path: PathBuf, state_directory: &Path) -> Self {
+    /// Creates a resolver owner for one path and private runtime directory.
+    pub fn new(path: PathBuf, runtime_directory: &Path) -> Self {
         Self {
             path,
-            backup_path: state_directory.join(ORIGINAL_FILE),
+            backup_path: runtime_directory.join(ORIGINAL_FILE),
             state: Mutex::new(ResolverState::default()),
         }
     }

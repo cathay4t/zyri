@@ -15,9 +15,11 @@ RestartKillSignal=SIGTERM
 TimeoutStartSec=30s
 TimeoutStopSec=30s
 
+# Holds transaction journals and the resolver backup; cleared on reboot.
 RuntimeDirectory=zyri
 RuntimeDirectoryMode=0755
 ConfigurationDirectory=zyri
+# Holds DHCP lease snapshots only.
 StateDirectory=zyri
 StateDirectoryMode=0700
 

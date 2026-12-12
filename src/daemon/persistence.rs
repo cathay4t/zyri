@@ -23,29 +23,29 @@ use zyri_ipc::{
 };
 
 const STATE_FORMAT_VERSION: u16 = 1;
-const CONFIGURATION_FORMAT_VERSION: u16 = 2;
+const TRANSACTION_FORMAT_VERSION: u16 = 2;
 const MAX_STATE_FILE_BYTES: u64 = 1024 * 1024;
-const CURRENT_CONFIG_FILE: &str = "configuration.yml";
-const LAST_GOOD_CONFIG_FILE: &str = "configuration.last-good.yml";
 const APPLIED_CONFIG_FILE: &str = "applied.yml";
 const APPLIED_SECRETS_FILE: &str = "applied.secrets.yml";
 const APPLIED_LAST_GOOD_CONFIG_FILE: &str = "applied.last-good.yml";
 const APPLIED_LAST_GOOD_SECRETS_FILE: &str = "applied.last-good.secrets.yml";
+const REVISION_FILE: &str = "applied.revision";
 
 type AppliedFileBackup = Vec<(PathBuf, Option<Vec<u8>>)>;
-const SECRET_DIRECTORY: &str = "secrets";
 const DHCP_LEASES_FILE: &str = "dhcp4-leases.yml";
 const DHCP6_LEASES_FILE: &str = "dhcp6-leases.yml";
 const PENDING_DIRECTORY: &str = "pending";
 const QUARANTINE_DIRECTORY: &str = "quarantine";
 const SECRET_BYTES: usize = 32;
+const LEGACY_LEASE_DIRECTORY_FILES: &[&str] = &[
+    "configuration.yml",
+    "configuration.last-good.yml",
+    "resolver-original.yml",
+];
+const LEGACY_LEASE_DIRECTORIES: &[&str] =
+    &["secrets", PENDING_DIRECTORY, QUARANTINE_DIRECTORY];
 
 static TEMPORARY_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
-#[cfg(test)]
-thread_local! {
-    static FAIL_CURRENT_WRITE_AFTER_RENAME: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
-}
 
 /// Desired configuration loaded from, or ready to be written to, durable
 /// storage.
@@ -53,33 +53,12 @@ thread_local! {
 pub(crate) struct LoadedConfiguration {
     pub revision: u64,
     pub desired: NetworkState,
-    secret_file: String,
 }
 
 impl LoadedConfiguration {
     pub(crate) fn new(revision: u64, desired: NetworkState) -> Self {
-        Self {
-            revision,
-            desired,
-            secret_file: String::new(),
-        }
+        Self { revision, desired }
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ConfigurationSnapshot {
-    format_version: u16,
-    revision: u64,
-    desired: NetworkState,
-    secret_file: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SecretSnapshot {
-    format_version: u16,
-    control_plane_secret: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,10 +93,13 @@ struct PendingTransactionSnapshot {
     target: NetworkState,
 }
 
-/// Versioned non-secret and secret state stored below one private directory.
+/// DHCP lease persistence and the public applied configuration.
 pub(crate) struct PersistenceStore {
+    /// Private directory used only for DHCP lease snapshots.
     directory: PathBuf,
     config_directory: Option<PathBuf>,
+    /// Volatile daemon state such as transaction journals and resolver backup.
+    runtime_directory: PathBuf,
     policy: RestorePolicy,
     secret: Mutex<Option<String>>,
     status: Mutex<PersistenceStatus>,
@@ -130,6 +112,7 @@ impl std::fmt::Debug for PersistenceStore {
             .debug_struct("PersistenceStore")
             .field("directory", &self.directory)
             .field("config_directory", &self.config_directory)
+            .field("runtime_directory", &self.runtime_directory)
             .field("policy", &self.policy)
             .field("secret", &"[redacted]")
             .field("status", &self.status())
@@ -138,54 +121,43 @@ impl std::fmt::Debug for PersistenceStore {
 }
 
 impl PersistenceStore {
-    /// Opens durable state using the configured recovery policy.
-    #[cfg(test)]
-    pub(crate) fn open(
-        directory: PathBuf,
-        policy: RestorePolicy,
-    ) -> Result<(Arc<Self>, Option<LoadedConfiguration>), Error> {
-        Self::open_with_config_directory(directory, None, policy)
-    }
-
-    /// Opens durable state and writes nipart-compatible `applied.yml` files
-    /// into the optional configuration directory.
+    /// Opens the DHCP lease store, the applied configuration, and the
+    /// volatile runtime state used for transaction journals.
     pub(crate) fn open_with_config_directory(
         directory: PathBuf,
         config_directory: Option<PathBuf>,
+        runtime_directory: PathBuf,
         policy: RestorePolicy,
     ) -> Result<(Arc<Self>, Option<LoadedConfiguration>), Error> {
         prepare_state_directory(&directory)?;
+        remove_legacy_lease_state(&directory)?;
         if let Some(config_directory) = &config_directory {
             prepare_config_directory(config_directory)?;
+            remove_legacy_applied_state(config_directory)?;
         }
-        prepare_state_directory(&directory.join(SECRET_DIRECTORY))?;
-        prepare_state_directory(&directory.join(PENDING_DIRECTORY))?;
+        prepare_runtime_directory(&runtime_directory)?;
+        prepare_state_directory(&runtime_directory.join(PENDING_DIRECTORY))?;
+        prepare_state_directory(&runtime_directory.join(QUARANTINE_DIRECTORY))?;
         let mut status = base_status(&directory, policy);
-        status.quarantined_files = existing_quarantines(&directory)?;
+        status.quarantined_files = existing_quarantines(&runtime_directory)?;
         let store = Arc::new(Self {
             directory,
             config_directory,
+            runtime_directory,
             policy,
             secret: Mutex::new(None),
             status: Mutex::new(status),
             pending_paths: Mutex::new(BTreeMap::new()),
         });
         let loaded = store.load()?;
-        if let Err(error) = store.ensure_secret_persisted() {
-            if policy == RestorePolicy::FailClosed {
-                return Err(error);
-            }
-            store.mark_recovery_error(error);
-        }
         Ok((store, loaded))
     }
 
-    /// Writes the current and last-known-good snapshots before returning
-    /// success. The caller must only update in-memory committed state after
-    /// this function succeeds.
+    /// Publishes the applied configuration before returning success. The
+    /// caller must only update in-memory committed state after this function
+    /// succeeds.
     pub(crate) fn commit(
         &self,
-        previous: Option<&LoadedConfiguration>,
         current: &LoadedConfiguration,
     ) -> Result<(), Error> {
         if current.revision == 0 {
@@ -195,89 +167,19 @@ impl PersistenceStore {
         }
         current.desired.validate()?;
         let applied_backup = self.capture_applied_files()?;
-        if let Err(error) = self.write_applied_configuration(previous, current)
-        {
+        if let Err(error) = self.write_applied_configuration(current) {
             return Err(self.restore_applied_after_error(
                 applied_backup.as_ref(),
                 error,
                 "write applied configuration",
             ));
         }
-
-        let result = (|| -> Result<(), Error> {
-            let secret = self.secret_material()?;
-            let mut current = current.clone();
-            current.secret_file = write_secret_snapshot(
-                &self.directory,
-                "current",
-                &secret,
-                |_| Ok(()),
-            )?;
-            let mut previous_snapshot = previous.cloned();
-            if let Some(previous) = previous_snapshot.as_mut() {
-                previous.secret_file = write_secret_snapshot(
-                    &self.directory,
-                    "last-good",
-                    &secret,
-                    |_| Ok(()),
-                )?;
-                write_configuration_snapshot(
-                    &self.directory,
-                    LAST_GOOD_CONFIG_FILE,
-                    previous,
-                    |_| Ok(()),
-                )?;
-            }
-            if let Err(error) = write_configuration_snapshot(
-                &self.directory,
-                CURRENT_CONFIG_FILE,
-                &current,
-                current_commit_checkpoint,
-            ) {
-                let restored =
-                    if let Some(previous) = previous_snapshot.as_ref() {
-                        write_configuration_snapshot(
-                            &self.directory,
-                            CURRENT_CONFIG_FILE,
-                            previous,
-                            |_| Ok(()),
-                        )
-                    } else {
-                        remove_file_and_sync(
-                            &self.directory.join(CURRENT_CONFIG_FILE),
-                            &self.directory,
-                        )
-                    };
-                if let Err(restore_error) = restored {
-                    return Err(Error::new(
-                        ErrorCode::StateCorrupt,
-                        "configuration commit failed and the previous durable \
-                         snapshot could not be restored",
-                        Retryability::AfterExternalChange,
-                    )
-                    .with_cause(ErrorCause::new(format!(
-                        "commit error: {error}; restore error: {restore_error}"
-                    ))));
-                }
-                return Err(error);
-            }
-            Ok(())
-        })();
-
-        if let Err(error) = result {
-            return match self.restore_applied_files(applied_backup.as_ref()) {
-                Ok(()) => Err(error),
-                Err(restore_error) => Err(Error::new(
-                    ErrorCode::StateCorrupt,
-                    "configuration commit failed and the previous applied \
-                     files could not be restored",
-                    Retryability::AfterExternalChange,
-                )
-                .with_cause(ErrorCause::new(format!(
-                    "commit error: {error}; applied restore error: \
-                     {restore_error}"
-                )))),
-            };
+        if let Err(error) = self.write_revision(current.revision) {
+            return Err(self.restore_applied_after_error(
+                applied_backup.as_ref(),
+                error,
+                "write configuration revision",
+            ));
         }
 
         let mut status = self.status();
@@ -298,12 +200,7 @@ impl PersistenceStore {
             return Ok(None);
         };
         let mut files = Vec::new();
-        for name in [
-            APPLIED_CONFIG_FILE,
-            APPLIED_SECRETS_FILE,
-            APPLIED_LAST_GOOD_CONFIG_FILE,
-            APPLIED_LAST_GOOD_SECRETS_FILE,
-        ] {
+        for name in [APPLIED_CONFIG_FILE, APPLIED_SECRETS_FILE] {
             let path = directory.join(name);
             let bytes = match fs::symlink_metadata(&path) {
                 Ok(metadata) => {
@@ -377,25 +274,21 @@ impl PersistenceStore {
 
     fn write_applied_configuration(
         &self,
-        previous: Option<&LoadedConfiguration>,
         current: &LoadedConfiguration,
     ) -> Result<(), Error> {
         let Some(directory) = &self.config_directory else {
-            return Ok(());
+            return Err(Error::new(
+                ErrorCode::DependencyUnavailable,
+                "configuration directory is not configured; refusing to \
+                 persist desired state",
+                Retryability::Never,
+            ));
         };
         write_applied_pair(
             &directory.join(APPLIED_CONFIG_FILE),
             &directory.join(APPLIED_SECRETS_FILE),
             &current.desired,
-        )?;
-        if let Some(previous) = previous {
-            write_applied_pair(
-                &directory.join(APPLIED_LAST_GOOD_CONFIG_FILE),
-                &directory.join(APPLIED_LAST_GOOD_SECRETS_FILE),
-                &previous.desired,
-            )?;
-        }
-        Ok(())
+        )
     }
 
     /// Persists transaction intent before any kernel mutation.
@@ -414,7 +307,7 @@ impl PersistenceStore {
         }
         target.validate()?;
         let pending = PendingTransactionSnapshot {
-            format_version: CONFIGURATION_FORMAT_VERSION,
+            format_version: TRANSACTION_FORMAT_VERSION,
             transaction_id: id,
             base_revision,
             target: target.clone(),
@@ -459,14 +352,14 @@ impl PersistenceStore {
                 ));
             }
         }
-        sync_directory(&self.directory.join(PENDING_DIRECTORY))
+        sync_directory(&self.runtime_directory.join(PENDING_DIRECTORY))
     }
 
     /// Returns valid pending transactions and quarantines invalid journals.
     pub(crate) fn pending_transactions(
         &self,
     ) -> Result<Vec<PendingTransaction>, Error> {
-        let directory = self.directory.join(PENDING_DIRECTORY);
+        let directory = self.runtime_directory.join(PENDING_DIRECTORY);
         let mut entries = fs::read_dir(&directory)
             .map_err(|error| {
                 Error::from_io(
@@ -515,7 +408,7 @@ impl PersistenceStore {
             match result {
                 Ok(transaction) => pending.push(transaction),
                 Err(error) => {
-                    let _ = quarantine_file(&self.directory, &path)?;
+                    let _ = quarantine_file(&self.runtime_directory, &path)?;
                     if self.policy == RestorePolicy::FailClosed {
                         return Err(error);
                     }
@@ -573,7 +466,7 @@ impl PersistenceStore {
         match result {
             Ok(leases) => Ok(leases),
             Err(error) => {
-                let _ = quarantine_file(&self.directory, &path)?;
+                let _ = quarantine_file(&self.runtime_directory, &path)?;
                 if self.policy == RestorePolicy::FailClosed {
                     return Err(error);
                 }
@@ -621,7 +514,7 @@ impl PersistenceStore {
         match result {
             Ok(leases) => Ok(leases),
             Err(error) => {
-                let _ = quarantine_file(&self.directory, &path)?;
+                let _ = quarantine_file(&self.runtime_directory, &path)?;
                 if self.policy == RestorePolicy::FailClosed {
                     return Err(error);
                 }
@@ -663,153 +556,31 @@ impl PersistenceStore {
         Ok(value)
     }
 
-    fn ensure_secret_persisted(&self) -> Result<(), Error> {
-        let mut secret = self
-            .secret
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if secret.is_some() {
-            return Ok(());
-        }
-        if let Some(value) = self.load_existing_secret()? {
-            *secret = Some(value);
-            return Ok(());
-        }
-        let value = generate_secret()?;
-        write_secret_snapshot(&self.directory, "current", &value, |_| Ok(()))?;
-        *secret = Some(value);
-        Ok(())
-    }
-
-    fn load_existing_secret(&self) -> Result<Option<String>, Error> {
-        let directory = self.directory.join(SECRET_DIRECTORY);
-        let mut paths = fs::read_dir(&directory)
-            .map_err(|error| {
-                Error::from_io(
-                    format!("read secret directory {}", directory.display()),
-                    &error,
-                )
-            })?
-            .map(|entry| {
-                entry.map(|entry| entry.path()).map_err(|error| {
-                    Error::from_io(
-                        format!(
-                            "read secret directory {}",
-                            directory.display()
-                        ),
-                        &error,
-                    )
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        paths.retain(|path| {
-            path.file_name().is_some_and(|name| {
-                let name = name.to_string_lossy();
-                name.starts_with("control-plane-current-")
-                    && name.ends_with(".yml")
-            })
-        });
-        paths.sort();
-        match paths.as_slice() {
-            [] => Ok(None),
-            [path] => match read_secret_snapshot(path) {
-                Ok(secret) => Ok(Some(secret.control_plane_secret)),
-                Err(error) => {
-                    let _ = quarantine_file(&self.directory, path)?;
-                    if self.policy == RestorePolicy::FailClosed {
-                        return Err(error);
-                    }
-                    self.mark_recovery_error(error);
-                    Ok(None)
-                }
-            },
-            _ => Err(state_error(format!(
-                "secret directory {} contains multiple current secret files",
-                directory.display()
-            ))),
-        }
-    }
-
     fn load(&self) -> Result<Option<LoadedConfiguration>, Error> {
-        if let Some(loaded) = self.load_applied()? {
-            return Ok(Some(loaded));
-        }
-        let primary = self.load_pair(CURRENT_CONFIG_FILE, true)?;
-        if let Some(loaded) = primary {
+        let Some(directory) = &self.config_directory else {
             self.set_loaded_status(
-                PersistenceSource::Primary,
-                PersistenceState::Loaded,
+                PersistenceSource::None,
+                PersistenceState::NoState,
                 false,
                 None,
             );
-            return Ok(Some(loaded));
-        }
-
-        let primary_error =
-            self.status().error.clone().unwrap_or_else(|| {
-                state_error("current snapshot is unavailable")
-            });
-        if self.policy == RestorePolicy::FailClosed {
-            return Err(primary_error);
-        }
-
-        let last_good = self.load_pair(LAST_GOOD_CONFIG_FILE, false)?;
-        let Some(loaded) = last_good else {
-            let quarantined = self.status().quarantined_files;
-            let degraded = !quarantined.is_empty();
-            self.set_loaded_status(
-                PersistenceSource::None,
-                if degraded {
-                    PersistenceState::Degraded
-                } else {
-                    PersistenceState::NoState
-                },
-                degraded,
-                degraded.then_some(Box::new(primary_error)),
-            );
-            return Ok(None);
-        };
-
-        let promotion_error = write_configuration_snapshot(
-            &self.directory,
-            CURRENT_CONFIG_FILE,
-            &loaded,
-            |_| Ok(()),
-        )
-        .err();
-        let recovery_error =
-            promotion_error.map_or(primary_error.clone(), |error| {
-                Error::new(
-                    primary_error.code(),
-                    primary_error.message(),
-                    primary_error.retryability(),
-                )
-                .with_cause(ErrorCause::new(format!(
-                    "last-known-good recovery succeeded, but promotion \
-                     failed: {error}"
-                )))
-            });
-        self.set_loaded_status(
-            PersistenceSource::LastKnownGood,
-            PersistenceState::Recovered,
-            true,
-            Some(Box::new(recovery_error)),
-        );
-        Ok(Some(loaded))
-    }
-
-    fn load_applied(&self) -> Result<Option<LoadedConfiguration>, Error> {
-        let Some(directory) = &self.config_directory else {
             return Ok(None);
         };
         let primary_path = directory.join(APPLIED_CONFIG_FILE);
         match fs::symlink_metadata(&primary_path) {
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(None);
+                return self.reject_applied_configuration(Error::new(
+                    ErrorCode::DependencyUnavailable,
+                    format!(
+                        "required applied configuration {} is missing",
+                        primary_path.display()
+                    ),
+                    Retryability::AfterExternalChange,
+                ));
             }
             Err(error) => {
-                return Err(Error::from_io(
+                return self.reject_applied_configuration(Error::from_io(
                     format!(
                         "inspect applied configuration {}",
                         primary_path.display()
@@ -819,16 +590,10 @@ impl PersistenceStore {
             }
         }
 
-        let (revision, revision_error) =
-            match self.wrapper_revision(CURRENT_CONFIG_FILE) {
-                Ok(Some(revision)) => (revision, None),
-                Ok(None) => (0, None),
-                Err(error) if self.policy == RestorePolicy::FailClosed => {
-                    return Err(error);
-                }
-                Err(error) => (0, Some(error)),
-            };
-
+        let (revision, revision_error) = match self.read_revision() {
+            Ok(revision) => (revision, None),
+            Err(error) => (0, Some(error)),
+        };
         match read_applied_pair(
             directory,
             APPLIED_CONFIG_FILE,
@@ -844,141 +609,87 @@ impl PersistenceStore {
                 );
                 Ok(Some(loaded))
             }
-            Ok(None) => Ok(None),
-            Err(primary_error) => {
-                if self.policy == RestorePolicy::FailClosed {
-                    return Err(primary_error);
-                }
-                let recovery = read_applied_pair(
-                    directory,
-                    APPLIED_LAST_GOOD_CONFIG_FILE,
-                    APPLIED_LAST_GOOD_SECRETS_FILE,
-                );
-                match recovery {
-                    Ok(Some(desired)) => {
-                        let revision = self
-                            .wrapper_revision(LAST_GOOD_CONFIG_FILE)
-                            .ok()
-                            .flatten()
-                            .unwrap_or_else(|| revision.saturating_sub(1));
-                        let promotion_error =
-                            self.promote_applied_last_good(directory).err();
-                        let error =
-                            promotion_error.map_or(
-                                primary_error.clone(),
-                                |promotion_error| {
-                                    Error::new(
-                                        primary_error.code(),
-                                        primary_error.message(),
-                                        primary_error.retryability(),
-                                    )
-                                    .with_cause(ErrorCause::new(format!(
-                                        "last-known-good applied state \
-                                         recovered, but promotion failed: \
-                                         {promotion_error}"
-                                    )))
-                                },
-                            );
-                        let loaded =
-                            LoadedConfiguration::new(revision, desired);
-                        self.set_loaded_status(
-                            PersistenceSource::LastKnownGood,
-                            PersistenceState::Recovered,
-                            true,
-                            Some(Box::new(error)),
-                        );
-                        Ok(Some(loaded))
-                    }
-                    Ok(None) => {
-                        self.set_loaded_status(
-                            PersistenceSource::None,
-                            PersistenceState::Degraded,
-                            true,
-                            Some(Box::new(primary_error)),
-                        );
-                        Ok(None)
-                    }
-                    Err(last_good_error) => {
-                        self.set_loaded_status(
-                            PersistenceSource::None,
-                            PersistenceState::Degraded,
-                            true,
-                            Some(Box::new(
-                                Error::new(
-                                    primary_error.code(),
-                                    primary_error.message(),
-                                    primary_error.retryability(),
-                                )
-                                .with_cause(
-                                    ErrorCause::new(format!(
-                                        "last-known-good applied state error: \
-                                         {last_good_error}"
-                                    )),
-                                ),
-                            )),
-                        );
-                        Ok(None)
-                    }
-                }
-            }
+            Ok(None) => self.reject_applied_configuration(Error::new(
+                ErrorCode::DependencyUnavailable,
+                format!(
+                    "required applied configuration {} is missing",
+                    primary_path.display()
+                ),
+                Retryability::AfterExternalChange,
+            )),
+            Err(error) => self.reject_applied_configuration(error),
         }
     }
 
-    fn wrapper_revision(
+    fn reject_applied_configuration(
         &self,
-        configuration_name: &str,
-    ) -> Result<Option<u64>, Error> {
-        let path = self.directory.join(configuration_name);
+        error: Error,
+    ) -> Result<Option<LoadedConfiguration>, Error> {
+        if self.policy == RestorePolicy::FailClosed {
+            return Err(error);
+        }
+        self.set_loaded_status(
+            PersistenceSource::None,
+            PersistenceState::Degraded,
+            false,
+            Some(Box::new(error)),
+        );
+        Ok(None)
+    }
+
+    fn read_revision(&self) -> Result<u64, Error> {
+        let path = self.runtime_directory.join(REVISION_FILE);
         match fs::symlink_metadata(&path) {
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(None);
+                return Ok(0);
             }
             Err(error) => {
                 return Err(Error::from_io(
                     format!(
-                        "inspect configuration metadata {}",
+                        "inspect configuration revision {}",
                         path.display()
                     ),
                     &error,
                 ));
             }
         }
-        let snapshot: ConfigurationSnapshot = read_yaml_file(&path)?;
-        Ok(Some(snapshot.revision))
+        validate_private_file(&path)?;
+        let bytes = fs::read(&path).map_err(|error| {
+            Error::from_io(
+                format!("read configuration revision {}", path.display()),
+                &error,
+            )
+        })?;
+        String::from_utf8(bytes)
+            .map_err(|error| {
+                state_error(format!(
+                    "configuration revision {} is not UTF-8: {error}",
+                    path.display()
+                ))
+            })?
+            .trim()
+            .parse::<u64>()
+            .map_err(|error| {
+                state_error(format!(
+                    "configuration revision {} is not an unsigned integer: \
+                     {error}",
+                    path.display()
+                ))
+            })
     }
 
-    fn promote_applied_last_good(&self, directory: &Path) -> Result<(), Error> {
-        let configuration = fs::read(
-            directory.join(APPLIED_LAST_GOOD_CONFIG_FILE),
+    fn write_revision(&self, revision: u64) -> Result<(), Error> {
+        let bytes = revision.to_string();
+        write_atomic(
+            &self.runtime_directory.join(REVISION_FILE),
+            bytes.as_bytes(),
+            &mut |_| Ok(()),
         )
-        .map_err(|error| {
-            Error::from_io("read last-good applied configuration", &error)
-        })?;
-        let config_path = directory.join(APPLIED_CONFIG_FILE);
-        write_public_file(&config_path, &configuration, 0o644)?;
-        let secrets_path = directory.join(APPLIED_LAST_GOOD_SECRETS_FILE);
-        match fs::read(&secrets_path) {
-            Ok(secrets) => write_public_file(
-                &directory.join(APPLIED_SECRETS_FILE),
-                &secrets,
-                0o600,
-            ),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let target = directory.join(APPLIED_SECRETS_FILE);
-                match remove_file_and_sync(&target, directory) {
-                    Ok(()) => Ok(()),
-                    Err(error) => Err(error),
-                }
-            }
-            Err(error) => {
-                Err(Error::from_io("read last-good applied secrets", &error))
-            }
-        }
     }
 
     fn pending_path(&self, id: u64) -> PathBuf {
-        self.directory
+        self.runtime_directory
             .join(PENDING_DIRECTORY)
             .join(format!("transaction-{id}.yml"))
     }
@@ -992,103 +703,13 @@ impl PersistenceStore {
             let sequence =
                 TEMPORARY_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
             let candidate = self
-                .directory
+                .runtime_directory
                 .join(PENDING_DIRECTORY)
                 .join(format!("transaction-{id}-{sequence}.yml"));
             if fs::symlink_metadata(&candidate).is_err() {
                 return candidate;
             }
         }
-    }
-
-    fn load_pair(
-        &self,
-        configuration_name: &str,
-        current: bool,
-    ) -> Result<Option<LoadedConfiguration>, Error> {
-        let configuration_path = self.directory.join(configuration_name);
-        match fs::symlink_metadata(&configuration_path) {
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if current && self.policy == RestorePolicy::FailClosed {
-                    return Err(Error::new(
-                        ErrorCode::DependencyUnavailable,
-                        format!(
-                            "fail-closed restore policy requires durable \
-                             state in {}",
-                            self.directory.display()
-                        ),
-                        Retryability::Never,
-                    )
-                    .with_context(
-                        ErrorContext::default()
-                            .with_operation("restore_configuration")
-                            .with_resource_id(
-                                self.directory.display().to_string(),
-                            ),
-                    ));
-                }
-                return Ok(None);
-            }
-            Err(error) => {
-                return Err(Error::new(
-                    ErrorCode::Io,
-                    format!(
-                        "inspect persisted configuration {}: {error}",
-                        configuration_path.display()
-                    ),
-                    Retryability::AfterExternalChange,
-                ));
-            }
-        }
-
-        let mut referenced_secret = None;
-        let mut loaded_secret = None;
-        let result: Result<LoadedConfiguration, Error> = (|| {
-            let configuration: ConfigurationSnapshot =
-                read_yaml_file(&configuration_path)?;
-            let secret_path = resolve_secret_path(
-                &self.directory,
-                &configuration.secret_file,
-            )?;
-            referenced_secret = Some(secret_path.clone());
-            let secret = read_secret_snapshot(&secret_path)?;
-            validate_snapshots(&configuration, &secret)?;
-            loaded_secret = Some(secret.control_plane_secret);
-            Ok(LoadedConfiguration {
-                revision: configuration.revision,
-                desired: configuration.desired,
-                secret_file: configuration.secret_file,
-            })
-        })();
-
-        let error = match result {
-            Ok(loaded) => {
-                *self
-                    .secret
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    loaded_secret;
-                return Ok(Some(loaded));
-            }
-            Err(error) => error,
-        };
-        let mut quarantined = self.status().quarantined_files;
-        let paths = std::iter::once(&configuration_path)
-            .chain(referenced_secret.iter());
-        for path in paths {
-            if let Some(path) = quarantine_file(&self.directory, path)? {
-                quarantined.push(path);
-            }
-        }
-        let mut status = self.status();
-        status.quarantined_files = quarantined;
-        status.error = Some(error.clone());
-        *self
-            .status
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = status;
-        Ok(None)
     }
 
     fn set_loaded_status(
@@ -1110,24 +731,6 @@ impl PersistenceStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = status;
     }
-}
-
-#[cfg(test)]
-fn current_commit_checkpoint(stage: AtomicWriteStage) -> io::Result<()> {
-    if stage == AtomicWriteStage::Renamed
-        && FAIL_CURRENT_WRITE_AFTER_RENAME.with(|fail| fail.replace(false))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::Interrupted,
-            "simulated failure after current snapshot rename",
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(not(test))]
-fn current_commit_checkpoint(_stage: AtomicWriteStage) -> io::Result<()> {
-    Ok(())
 }
 
 fn base_status(directory: &Path, policy: RestorePolicy) -> PersistenceStatus {
@@ -1226,6 +829,123 @@ fn prepare_state_directory(path: &Path) -> Result<(), Error> {
         )?;
     }
     validate_private_directory(path)
+}
+
+fn prepare_runtime_directory(path: &Path) -> Result<(), Error> {
+    let existed = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_dir() => true,
+        Ok(_) => {
+            return Err(Error::new(
+                ErrorCode::PermissionDenied,
+                format!("runtime path {} is not a directory", path.display()),
+                Retryability::Never,
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(Error::from_io(
+                format!("inspect runtime directory {}", path.display()),
+                &error,
+            ));
+        }
+    };
+    if !existed {
+        fs::create_dir_all(path).map_err(|error| {
+            Error::from_io(
+                format!("create runtime directory {}", path.display()),
+                &error,
+            )
+        })?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(
+            |error| {
+                Error::from_io(
+                    format!(
+                        "set runtime directory permissions {}",
+                        path.display()
+                    ),
+                    &error,
+                )
+            },
+        )?;
+        return Ok(());
+    }
+    let metadata = fs::symlink_metadata(path).map_err(|error| {
+        Error::from_io(
+            format!("inspect runtime directory {}", path.display()),
+            &error,
+        )
+    })?;
+    if metadata.uid() != effective_uid() {
+        return Err(Error::new(
+            ErrorCode::PermissionDenied,
+            format!(
+                "runtime directory {} must be owned by effective UID {}",
+                path.display(),
+                effective_uid()
+            ),
+            Retryability::Never,
+        ));
+    }
+    Ok(())
+}
+
+fn remove_legacy_lease_state(directory: &Path) -> Result<(), Error> {
+    let mut changed = false;
+    for name in LEGACY_LEASE_DIRECTORY_FILES {
+        changed |= remove_path_if_exists(&directory.join(name))?;
+    }
+    for name in LEGACY_LEASE_DIRECTORIES {
+        changed |= remove_path_if_exists(&directory.join(name))?;
+    }
+    if changed {
+        sync_directory(directory)?;
+    }
+    Ok(())
+}
+
+fn remove_legacy_applied_state(directory: &Path) -> Result<(), Error> {
+    let mut changed = false;
+    for name in [
+        APPLIED_LAST_GOOD_CONFIG_FILE,
+        APPLIED_LAST_GOOD_SECRETS_FILE,
+    ] {
+        changed |= remove_path_if_exists(&directory.join(name))?;
+    }
+    if changed {
+        sync_directory(directory)?;
+    }
+    Ok(())
+}
+
+fn remove_path_if_exists(path: &Path) -> Result<bool, Error> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(false);
+        }
+        Err(error) => {
+            return Err(Error::from_io(
+                format!("inspect obsolete state {}", path.display()),
+                &error,
+            ));
+        }
+    };
+    if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() {
+        fs::remove_dir_all(path).map_err(|error| {
+            Error::from_io(
+                format!("remove obsolete state directory {}", path.display()),
+                &error,
+            )
+        })?;
+    } else {
+        fs::remove_file(path).map_err(|error| {
+            Error::from_io(
+                format!("remove obsolete state file {}", path.display()),
+                &error,
+            )
+        })?;
+    }
+    Ok(true)
 }
 
 fn validate_private_directory(path: &Path) -> Result<(), Error> {
@@ -1454,43 +1174,13 @@ fn validate_public_file(path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-fn validate_snapshots(
-    configuration: &ConfigurationSnapshot,
-    secret: &SecretSnapshot,
-) -> Result<(), Error> {
-    if configuration.format_version != CONFIGURATION_FORMAT_VERSION {
-        return Err(state_error(format!(
-            "configuration snapshot format {} is unsupported; expected {}",
-            configuration.format_version, CONFIGURATION_FORMAT_VERSION
-        )));
-    }
-    if secret.format_version != STATE_FORMAT_VERSION {
-        return Err(state_error(format!(
-            "secret snapshot format {} is unsupported; expected {}",
-            secret.format_version, STATE_FORMAT_VERSION
-        )));
-    }
-    if configuration.revision == 0 {
-        return Err(state_error(
-            "configuration snapshot revision must be greater than zero",
-        ));
-    }
-    if secret.control_plane_secret.is_empty()
-        || secret.control_plane_secret.len() > 4096
-        || secret.control_plane_secret.chars().any(char::is_control)
-    {
-        return Err(state_error("secret snapshot contains invalid material"));
-    }
-    configuration.desired.validate()
-}
-
 fn validate_pending_transaction(
     pending: PendingTransactionSnapshot,
 ) -> Result<PendingTransaction, Error> {
-    if pending.format_version != CONFIGURATION_FORMAT_VERSION {
+    if pending.format_version != TRANSACTION_FORMAT_VERSION {
         return Err(state_error(format!(
             "pending transaction format {} is unsupported; expected {}",
-            pending.format_version, CONFIGURATION_FORMAT_VERSION
+            pending.format_version, TRANSACTION_FORMAT_VERSION
         )));
     }
     if pending.transaction_id == 0 {
@@ -1593,29 +1283,6 @@ fn yaml_bytes<T: Serialize>(value: &T, what: &str) -> Result<Vec<u8>, Error> {
         .map_err(|error| state_error(format!("serialize {what}: {error}")))
 }
 
-fn read_secret_snapshot(path: &Path) -> Result<SecretSnapshot, Error> {
-    validate_private_file(path)?;
-    let bytes = fs::read(path).map_err(|error| {
-        Error::from_io(format!("read state file {}", path.display()), &error)
-    })?;
-    let expected_suffix = format!("-{:016x}.yml", hash(&bytes));
-    if !path
-        .file_name()
-        .is_some_and(|name| name.to_string_lossy().ends_with(&expected_suffix))
-    {
-        return Err(state_error(format!(
-            "secret file {} does not match its content hash",
-            path.display()
-        )));
-    }
-    rmsd_yaml::from_reader(bytes.as_slice()).map_err(|error| {
-        state_error(format!(
-            "state file {} is not valid YAML: {error}",
-            path.display()
-        ))
-    })
-}
-
 fn validate_private_file(path: &Path) -> Result<(), Error> {
     let metadata = fs::symlink_metadata(path).map_err(|error| {
         Error::from_io(format!("inspect state file {}", path.display()), &error)
@@ -1640,52 +1307,6 @@ fn validate_private_file(path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-fn write_secret_snapshot<F>(
-    directory: &Path,
-    scope: &str,
-    secret: &str,
-    mut checkpoint: F,
-) -> Result<String, Error>
-where
-    F: FnMut(AtomicWriteStage) -> io::Result<()>,
-{
-    let secret = SecretSnapshot {
-        format_version: STATE_FORMAT_VERSION,
-        control_plane_secret: secret.to_owned(),
-    };
-    let secret = yaml_bytes(&secret, "secret snapshot")?;
-    let relative = format!(
-        "{SECRET_DIRECTORY}/control-plane-{scope}-{:016x}.yml",
-        hash(&secret)
-    );
-    write_atomic(&directory.join(&relative), &secret, &mut checkpoint)?;
-    Ok(relative)
-}
-
-fn write_configuration_snapshot<F>(
-    directory: &Path,
-    configuration_name: &str,
-    loaded: &LoadedConfiguration,
-    mut checkpoint: F,
-) -> Result<(), Error>
-where
-    F: FnMut(AtomicWriteStage) -> io::Result<()>,
-{
-    let _ = resolve_secret_path(directory, &loaded.secret_file)?;
-    let configuration = ConfigurationSnapshot {
-        format_version: CONFIGURATION_FORMAT_VERSION,
-        revision: loaded.revision,
-        desired: loaded.desired.clone(),
-        secret_file: loaded.secret_file.clone(),
-    };
-    let configuration = yaml_bytes(&configuration, "configuration snapshot")?;
-    write_atomic(
-        &directory.join(configuration_name),
-        &configuration,
-        &mut checkpoint,
-    )
-}
-
 fn sync_directory(directory: &Path) -> Result<(), Error> {
     File::open(directory)
         .and_then(|directory| directory.sync_all())
@@ -1708,23 +1329,6 @@ fn remove_file_and_sync(path: &Path, directory: &Path) -> Result<(), Error> {
             &error,
         )),
     }
-}
-
-fn resolve_secret_path(
-    directory: &Path,
-    secret_file: &str,
-) -> Result<PathBuf, Error> {
-    let relative = Path::new(secret_file);
-    let valid = relative.strip_prefix(SECRET_DIRECTORY).is_ok_and(|name| {
-        name.components().count() == 1
-            && name.extension().is_some_and(|value| value == "yml")
-    });
-    if !valid {
-        return Err(state_error(format!(
-            "configuration references invalid secret path {secret_file:?}"
-        )));
-    }
-    Ok(directory.join(relative))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1825,7 +1429,7 @@ where
 }
 
 fn quarantine_file(
-    state_directory: &Path,
+    runtime_directory: &Path,
     path: &Path,
 ) -> Result<Option<String>, Error> {
     let metadata = match fs::symlink_metadata(path) {
@@ -1840,7 +1444,7 @@ fn quarantine_file(
             ));
         }
     };
-    let quarantine_directory = state_directory.join(QUARANTINE_DIRECTORY);
+    let quarantine_directory = runtime_directory.join(QUARANTINE_DIRECTORY);
     prepare_state_directory(&quarantine_directory)?;
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1888,7 +1492,7 @@ fn quarantine_file(
         })?;
     Ok(Some(
         destination
-            .strip_prefix(state_directory)
+            .strip_prefix(runtime_directory)
             .unwrap_or(&destination)
             .display()
             .to_string(),
@@ -1924,15 +1528,6 @@ fn io_error(operation: &str, error: &io::Error) -> Error {
         ErrorCause::new(error.to_string())
             .with_code(format!("{:?}", error.kind())),
     )
-}
-
-fn hash(bytes: &[u8]) -> u64 {
-    let mut value = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in bytes {
-        value ^= u64::from(*byte);
-        value = value.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    value
 }
 
 fn effective_uid() -> u32 {

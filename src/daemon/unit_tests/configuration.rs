@@ -86,16 +86,20 @@ static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 fn persistence() -> (Arc<PersistenceStore>, PathBuf) {
     let sequence = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!(
+    let root = std::env::temp_dir().join(format!(
         "zyri-configuration-{}-{sequence}",
         std::process::id()
     ));
-    let _ = fs::remove_dir_all(&path);
-    let (store, loaded) =
-        PersistenceStore::open(path.clone(), zyri_ipc::RestorePolicy::Degraded)
-            .expect("persistence store");
+    let _ = fs::remove_dir_all(&root);
+    let (store, loaded) = PersistenceStore::open_with_config_directory(
+        root.join("state"),
+        Some(root.join("config")),
+        root.join("runtime"),
+        zyri_ipc::RestorePolicy::Degraded,
+    )
+    .expect("persistence store");
     assert!(loaded.is_none());
-    (store, path)
+    (store, root)
 }
 
 fn configuration(
@@ -389,23 +393,34 @@ fn wifi_rollback_marks_probe_only_networks_absent() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn absent_and_udev_pending_profiles_are_visible_without_jobs() {
     let sequence = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!(
+    let root = std::env::temp_dir().join(format!(
         "zyri-boot-status-{}-{sequence}",
         std::process::id()
     ));
+    let state = root.join("state");
+    let config = root.join("config");
+    let runtime = root.join("runtime");
     let desired = crate::test_support::ethernet_state("lan", "eth0");
-    let (store, _) =
-        PersistenceStore::open(path.clone(), zyri_ipc::RestorePolicy::Degraded)
-            .expect("persistence");
+    let (store, _) = PersistenceStore::open_with_config_directory(
+        state.clone(),
+        Some(config.clone()),
+        runtime.clone(),
+        zyri_ipc::RestorePolicy::Degraded,
+    )
+    .expect("persistence");
     store
-        .commit(
-            None,
-            &crate::persistence::LoadedConfiguration::new(1, desired.clone()),
-        )
+        .commit(&crate::persistence::LoadedConfiguration::new(
+            1,
+            desired.clone(),
+        ))
         .expect("persist desired state");
-    let (persistence, loaded) =
-        PersistenceStore::open(path.clone(), zyri_ipc::RestorePolicy::Degraded)
-            .expect("reload persistence");
+    let (persistence, loaded) = PersistenceStore::open_with_config_directory(
+        state,
+        Some(config),
+        runtime,
+        zyri_ipc::RestorePolicy::Degraded,
+    )
+    .expect("reload persistence");
     let observation =
         Arc::new(ObservationService::start().await.expect("observer"));
     let service = Arc::new(ConfigurationService::new(
@@ -439,7 +454,7 @@ async fn absent_and_udev_pending_profiles_are_visible_without_jobs() {
         zyri_ipc::BootActivationState::Applying
             | zyri_ipc::BootActivationState::Failed
     ));
-    fs::remove_dir_all(path).expect("remove state directory");
+    fs::remove_dir_all(root).expect("remove state directory");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
