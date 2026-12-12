@@ -53,13 +53,11 @@ CLI_ALLOWED_PACKAGES = {
     "zyri",
     "zyri-derive",
     "zyri-ipc",
-    "zyri-schema",
 }
 DAEMON_REQUIRED_PACKAGES = {
     "zyri",
     "zyri-ipc",
     "zyri-netconf",
-    "zyri-schema",
 }
 # `syn` 3 is required by current serde/tokio/futures macros, while
 # `zerocopy-derive` still requires `syn` 2. Both are proc-macro build

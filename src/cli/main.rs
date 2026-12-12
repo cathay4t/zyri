@@ -13,15 +13,14 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use zyri::{Error, ErrorCode, ErrorContext, Retryability};
+use zyri::{
+    Error, ErrorCode, ErrorContext, Interface, Interfaces, NetworkState,
+    NetworkStateSection, NipartWaitOnline, Retryability, RouteEntry,
+    RouteRuleEntry, RouteRules, merge_network_states,
+};
 use zyri_ipc::{
     ApplyOptions, Client, Command, DEFAULT_REQUEST_DEADLINE_MS, JobId,
     JobState, MAX_FRAME_BYTES, MAX_REQUEST_DEADLINE_MS, ReplyPayload,
-};
-use zyri_schema::{
-    Interface, NetworkState, NetworkStateSection, NipartWaitOnline, RouteEntry,
-    RouteRuleEntry, RouteRules, from_yaml, merge_network_states,
-    network_state_section_to_yaml, network_state_to_yaml,
 };
 
 const DEFAULT_JOB_DEADLINE_MS: u64 = 30_000;
@@ -260,12 +259,14 @@ fn wait_online(
     };
     let config = match configuration_yaml {
         Some(configuration_yaml) => {
-            let state: NetworkState = from_yaml(configuration_yaml.as_bytes())
-                .map_err(|error| {
-                    invalid_argument(format!(
-                        "parse saved configuration for wait-online: {error}"
-                    ))
-                })?;
+            let state: NetworkState =
+                NetworkState::from_yaml(configuration_yaml.as_bytes())
+                    .map_err(|error| {
+                        invalid_argument(format!(
+                            "parse saved configuration for wait-online: \
+                             {error}"
+                        ))
+                    })?;
             state.wait_online.unwrap_or_default()
         }
         None => NipartWaitOnline::default(),
@@ -290,12 +291,14 @@ fn wait_online(
                 "daemon returned an unexpected running state reply",
             ));
         };
-        let state: NetworkState =
-            from_yaml(state_yaml.as_bytes()).map_err(|error| {
-                invalid_argument(format!(
-                    "parse running state for wait-online: {error}"
-                ))
-            })?;
+        let state: NetworkState = NetworkState::from_yaml(
+            state_yaml.as_bytes(),
+        )
+        .map_err(|error| {
+            invalid_argument(format!(
+                "parse running state for wait-online: {error}"
+            ))
+        })?;
         if config.is_met(&state) {
             println!("Network is online");
             return Ok(());
@@ -917,7 +920,7 @@ fn render_edit(
     }
 
     let edit_state = filter_edit_state(&saved_state, name)?.redacted();
-    let original_yaml = network_state_to_yaml(&edit_state)?;
+    let original_yaml = edit_state.to_yaml()?;
     let edit_path = create_edit_file(&original_yaml)?;
     let editor = select_editor();
     let editor_name = editor.to_string_lossy();
@@ -954,28 +957,28 @@ fn render_edit(
         return Ok(());
     }
 
-    let edited_state =
-        match from_yaml::<NetworkState>(edited_content.as_bytes()) {
-            Ok(state) => state,
-            Err(error) => {
-                log::error!(target: "zyri", "Failed to parse YAML: {error}");
-                log::info!(
-                    target: "zyri",
-                    "Your edited configuration is preserved at: {}",
-                    edit_path.display()
-                );
-                return Err(invalid_argument(format!(
-                    "invalid edited YAML: {error}"
-                )));
-            }
-        };
+    let edited_state = match NetworkState::from_yaml(edited_content.as_bytes())
+    {
+        Ok(state) => state,
+        Err(error) => {
+            log::error!(target: "zyri", "Failed to parse YAML: {error}");
+            log::info!(
+                target: "zyri",
+                "Your edited configuration is preserved at: {}",
+                edit_path.display()
+            );
+            return Err(invalid_argument(format!(
+                "invalid edited YAML: {error}"
+            )));
+        }
+    };
     if edited_state == edit_state || edited_state.is_empty() {
         std::fs::remove_file(&edit_path).ok();
         println!("Nothing changed");
         return Ok(());
     }
 
-    let configuration_yaml = match network_state_to_yaml(&edited_state) {
+    let configuration_yaml = match edited_state.to_yaml() {
         Ok(yaml) => yaml,
         Err(error) => {
             preserve_edit_file(
@@ -1081,7 +1084,7 @@ fn render_diff(mut diff: NetworkState) -> Result<(), Error> {
     if diff.is_diff_empty() {
         println!("Nothing changed");
     } else {
-        println!("Changed state:\n---\n{}", network_state_to_yaml(&diff)?);
+        println!("Changed state:\n---\n{}", diff.to_yaml()?);
     }
     Ok(())
 }
@@ -1115,10 +1118,7 @@ fn render_iface_action(
     if diff.is_diff_empty() {
         println!("Interface {name} is {action}");
     } else {
-        println!(
-            "Interface {name} is {action}:\n---\n{}",
-            network_state_to_yaml(&diff)?
-        );
+        println!("Interface {name} is {action}:\n---\n{}", diff.to_yaml()?);
     }
     Ok(())
 }
@@ -1396,13 +1396,13 @@ fn desired_state(payload: ReplyPayload) -> Result<NetworkState, Error> {
 }
 
 fn parse_state_yaml(yaml: &str, what: &str) -> Result<NetworkState, Error> {
-    from_yaml(yaml.as_bytes()).map_err(|error| {
+    NetworkState::from_yaml(yaml.as_bytes()).map_err(|error| {
         invalid_argument(format!("parse daemon {what} YAML: {error}"))
     })
 }
 
 fn print_state_yaml(state: &NetworkState) -> Result<(), Error> {
-    print!("{}", network_state_to_yaml(state)?);
+    print!("{}", state.to_yaml()?);
     Ok(())
 }
 
@@ -1415,7 +1415,7 @@ fn print_section(
         ShowSection::Route => NetworkStateSection::Route,
         ShowSection::RouteRules => NetworkStateSection::RouteRules,
     };
-    print!("{}", network_state_section_to_yaml(state, section)?);
+    print!("{}", state.section_to_yaml(section)?);
     Ok(())
 }
 
@@ -1471,7 +1471,7 @@ fn filter_state_with_interfaces(
         routes,
         route_rules,
         dns_resolver: None,
-        interfaces: zyri_schema::Interfaces::from_vec(interfaces),
+        interfaces: Interfaces::from_vec(interfaces),
     }
 }
 
@@ -1666,20 +1666,21 @@ fn load_apply_configuration(
     }
     let mut merged = None;
     for (file, configuration) in configurations {
-        let state = from_yaml::<NetworkState>(configuration.as_bytes())
-            .map_err(|error| {
+        let state = NetworkState::from_yaml(configuration.as_bytes()).map_err(
+            |error| {
                 invalid_argument(format!(
                     "parse configuration {}: {error}",
                     file.display()
                 ))
-            })?;
+            },
+        )?;
         merged = Some(match merged {
             Some(base) => merge_network_states(base, state)?,
             None => state,
         });
     }
     let merged = merged.expect("at least one configuration");
-    Ok((network_state_to_yaml(&merged)?, job_deadline_ms))
+    Ok((merged.to_yaml()?, job_deadline_ms))
 }
 
 fn wait_for_job(

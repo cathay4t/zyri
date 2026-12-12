@@ -10,9 +10,9 @@ use std::{
 
 use rstest::rstest;
 use zyri::{
-    InterfaceAutoConnect, BaseInterface, Dhcp4Config, EthernetInterface, Interface,
-    InterfaceState, IpPrefix, InterfaceIpv4, InterfaceIpv6, InterfaceLinkState, RouterAdvertisementFacts,
-    plan_ipv6_kernel_state, ra_kernel_state,
+    BaseInterface, Dhcp4Config, EthernetInterface, Interface,
+    InterfaceAutoConnect, InterfaceIpv4, InterfaceIpv6, InterfaceLinkState,
+    InterfaceState, IpPrefix, RouterAdvertisementFacts,
 };
 use zyri_integ_tests::support::{NetworkNamespace, TestRuntime, netns};
 use zyri_netconf::{
@@ -20,6 +20,7 @@ use zyri_netconf::{
     Ipv6Host, NetworkExecutor, ObserverConfig, ObserverHandle, RaClient,
     RaSolicitRequest,
 };
+use zyrid::{plan_ipv6_kernel_state, ra_kernel_state};
 
 const CLIENT: &str = "m09c0";
 const SERVER: &str = "m09s0";

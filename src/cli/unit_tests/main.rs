@@ -2,9 +2,8 @@
 
 use std::{ffi::OsString, os::unix::fs::PermissionsExt};
 
-use zyri::HIDE_SECRET_STR;
+use zyri::{HIDE_SECRET_STR, NetworkState};
 use zyri_ipc::{Command, MAX_REQUEST_DEADLINE_MS};
-use zyri_schema::{NetworkState, from_yaml, network_state_to_yaml};
 
 use super::{
     DEFAULT_JOB_DEADLINE_MS, OutputMode, ShowQuery, ShowSection, ShowSelection,
@@ -264,7 +263,7 @@ fn down_requires_a_name_and_starts_a_deactivation_job() {
 
 #[test]
 fn edit_filter_keeps_selected_interface_routes_and_rules() {
-    let state = from_yaml::<NetworkState>(
+    let state = NetworkState::from_yaml(
         br#"version: 1
 interfaces:
 - name: eth0
@@ -328,7 +327,7 @@ route-rules:
 
 #[test]
 fn edit_filter_matches_profile_name_and_rejects_missing_names() {
-    let state = from_yaml::<NetworkState>(
+    let state = NetworkState::from_yaml(
         br#"version: 1
 interfaces:
 - name: eth0
@@ -356,7 +355,7 @@ interfaces:
 
 #[test]
 fn edit_filter_includes_wifi_profiles_for_a_phy() {
-    let state = from_yaml::<NetworkState>(
+    let state = NetworkState::from_yaml(
         br#"version: 1
 interfaces:
 - name: wlan0
@@ -397,7 +396,7 @@ interfaces:
 #[test]
 fn edit_yaml_never_contains_a_saved_wifi_password() {
     let secret = "correct horse battery staple";
-    let state = from_yaml::<NetworkState>(
+    let state = NetworkState::from_yaml(
         format!(
             r#"version: 1
 interfaces:
@@ -415,8 +414,7 @@ interfaces:
     let edit_state = filter_edit_state(&state, "HomeWiFi")
         .expect("filtered state")
         .redacted();
-    let yaml =
-        network_state_to_yaml(&edit_state).expect("serialize edit state");
+    let yaml = edit_state.to_yaml().expect("serialize edit state");
 
     assert!(!yaml.contains(secret), "{yaml}");
     assert!(yaml.contains(HIDE_SECRET_STR), "{yaml}");
@@ -424,7 +422,7 @@ interfaces:
 
 #[test]
 fn edit_filter_falls_back_to_wifi_profiles_bound_to_a_phy() {
-    let state = from_yaml::<NetworkState>(
+    let state = NetworkState::from_yaml(
         br#"version: 1
 interfaces:
 - name: HomeWiFi

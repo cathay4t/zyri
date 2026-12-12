@@ -51,8 +51,9 @@ fn non_root_show_config_redacts_wifi_passphrases() {
     let root_yaml = visible_configuration(true, Some(desired.clone()))
         .expect("root configuration")
         .expect("root YAML");
-    let root: zyri_schema::NetworkState =
-        zyri_schema::from_yaml(root_yaml.as_bytes()).expect("parse root YAML");
+    let root: zyri::NetworkState =
+        zyri::NetworkState::from_yaml(root_yaml.as_bytes())
+            .expect("parse root YAML");
     let root_wifi = root
         .interfaces
         .iter()
@@ -62,8 +63,8 @@ fn non_root_show_config_redacts_wifi_passphrases() {
     let unprivileged_yaml = visible_configuration(false, Some(desired))
         .expect("non-root configuration")
         .expect("non-root YAML");
-    let unprivileged: zyri_schema::NetworkState =
-        zyri_schema::from_yaml(unprivileged_yaml.as_bytes())
+    let unprivileged: zyri::NetworkState =
+        zyri::NetworkState::from_yaml(unprivileged_yaml.as_bytes())
             .expect("parse non-root YAML");
     let unprivileged_wifi = unprivileged
         .interfaces

@@ -20,11 +20,11 @@ env_logger.workspace = true
 libc.workspace = true
 log.workspace = true
 nix.workspace = true
+rmsd_yaml.workspace = true
 serde.workspace = true
 tokio.workspace = true
 zyri.workspace = true
 zyri-ipc = { workspace = true, features = ["async"] }
-zyri-schema.workspace = true
 zyri-netconf.workspace = true
 
 [dev-dependencies]

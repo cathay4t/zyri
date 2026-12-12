@@ -16,9 +16,9 @@ use std::{
 
 use rstest::rstest;
 use zyri::{
-    BaseInterface, Interface, InterfaceState, LoopbackInterface,
-    DnsCacheConfig, DnsResolverClient, NipartDnsFallback, NipartDnsUpstreamGroup,
-    DnsResolver, NetworkState,
+    BaseInterface, DnsCacheConfig, DnsResolver, DnsResolverClient, Interface,
+    InterfaceState, LoopbackInterface, NetworkState, NipartDnsFallback,
+    NipartDnsUpstreamGroup,
 };
 use zyri_integ_tests::support::{
     NetworkNamespace, TestDirectory, netns, test_directory,
@@ -200,7 +200,8 @@ fn apply(client: &mut Client, desired: NetworkState) {
     let job = match client
         .execute(
             Command::Apply {
-                configuration_yaml: zyri_schema::to_yaml(&desired)
+                configuration_yaml: desired
+                    .to_yaml()
                     .expect("configuration YAML"),
                 job_deadline_ms: 30_000,
                 options: zyri_ipc::ApplyOptions::default(),

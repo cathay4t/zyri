@@ -22,14 +22,15 @@ use tokio::{
     sync::{Notify, Semaphore},
     task::JoinSet,
 };
-use zyri::{Error, ErrorCode, ErrorContext, NetworkState, Retryability};
+use zyri::{
+    DnsResolver, Error, ErrorCode, ErrorContext, NetworkState, Retryability,
+};
 use zyri_ipc::{
     ClientHello, Command, ConnectionFailure, DEFAULT_SOCKET_PATH,
     FRAME_READ_POLL_INTERVAL_MS, HANDSHAKE_TIMEOUT_MS, MAX_REQUEST_DEADLINE_MS,
     Reply, ReplyPayload, Request, RestorePolicy, ServerHello, Status,
     read_frame_async_with_deadline, write_frame_async_with_deadline,
 };
-use zyri_schema::{DnsResolver, from_yaml, network_state_to_yaml};
 
 use crate::{
     access::{PeerIdentity, authorize, peer_identity},
@@ -876,18 +877,19 @@ fn process_request(context: RequestContext, request: Request) -> Reply {
                 )
                 .with_context(ErrorContext::default().with_operation("apply")))
             } else {
-                let network_state: NetworkState =
-                    match from_yaml(configuration_yaml.as_bytes()) {
-                        Ok(configuration) => configuration,
-                        Err(error) => {
-                            return Reply::error(
-                                request_id,
-                                invalid_request(format!(
-                                    "invalid YAML configuration: {error}"
-                                )),
-                            );
-                        }
-                    };
+                let network_state: NetworkState = match NetworkState::from_yaml(
+                    configuration_yaml.as_bytes(),
+                ) {
+                    Ok(configuration) => configuration,
+                    Err(error) => {
+                        return Reply::error(
+                            request_id,
+                            invalid_request(format!(
+                                "invalid YAML configuration: {error}"
+                            )),
+                        );
+                    }
+                };
                 let mut observed = match observation.cached() {
                     Some((snapshot, _)) => snapshot,
                     None => {
@@ -1006,7 +1008,8 @@ fn process_request(context: RequestContext, request: Request) -> Reply {
                         cache: None,
                     }
                 });
-            network_state_to_yaml(&state)
+            state
+                .to_yaml()
                 .map(|state_yaml| ReplyPayload::RunningState { state_yaml })
         }
         Command::WifiScan {
@@ -1170,7 +1173,7 @@ fn visible_configuration(
     } else {
         configuration.redacted()
     };
-    network_state_to_yaml(&configuration).map(Some)
+    configuration.to_yaml().map(Some)
 }
 
 fn request_timeout(operation: &str) -> Error {

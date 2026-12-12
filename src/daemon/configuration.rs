@@ -15,15 +15,16 @@ use std::{
 
 use zyri::{
     BaseInterface, Dhcp6Mode, DhcpLease4, DhcpLease6, DnsCacheDesired,
-    DnsCacheStatus, Error, ErrorCause, ErrorCode, ErrorContext,
-    EthernetInterface, Interface, InterfaceAutoConnect, InterfaceIdentifier,
-    InterfaceIpv4, InterfaceIpv6, InterfaceKind, InterfaceState, InterfaceType,
-    LinkId, LinkSelector, MAIN_ROUTE_TABLE, MergedNetworkState,
-    NetworkOperation, NetworkState, Plan, ResolverFacts, ResolverStatus,
-    ResourceLeaseKey, Retryability, RouteRuleState, RouteRules, RouteState,
-    RouterAdvertisementFacts, WifiAuthType, WifiCfgInterface, WifiConfig,
-    classify_profile, plan_apply, plan_boot_rules, plan_carrier_activation,
-    plan_dhcp4_lease, plan_link_renames, plan_profile_restore, resolve_profile,
+    DnsCacheStatus, DnsResolverClient, Error, ErrorCause, ErrorCode,
+    ErrorContext, EthernetInterface, Interface, InterfaceAutoConnect,
+    InterfaceIdentifier, InterfaceIpv4, InterfaceIpv6, InterfaceKind,
+    InterfaceState, InterfaceType, LinkId, LinkSelector, MAIN_ROUTE_TABLE,
+    MergedNetworkState, NetworkOperation, NetworkState, Plan, ResolverFacts,
+    ResolverStatus, ResourceLeaseKey, Retryability, RouteRuleState, RouteRules,
+    RouteState, RouterAdvertisementFacts, WifiAuthType, WifiCfgInterface,
+    WifiConfig, classify_profile, plan_apply, plan_boot_rules,
+    plan_carrier_activation, plan_dhcp4_lease, plan_link_renames,
+    plan_profile_restore, resolve_profile,
 };
 use zyri_ipc::{
     ApplyOptions, BootActivationState, BootActivationStatus, Dhcp4SessionState,
@@ -533,9 +534,7 @@ impl ConfigurationService {
     }
 
     /// Reads the effective resolver file for the running-state query.
-    pub(crate) fn running_dns_resolver(
-        &self,
-    ) -> Option<zyri_schema::DnsResolverClient> {
+    pub(crate) fn running_dns_resolver(&self) -> Option<DnsResolverClient> {
         let content = std::fs::read_to_string(self.resolver.path()).ok()?;
         parse_running_dns_resolver(&content)
     }
@@ -7504,9 +7503,7 @@ fn prepare_wifi_connect(
     Ok(profile_id)
 }
 
-fn parse_running_dns_resolver(
-    content: &str,
-) -> Option<zyri_schema::DnsResolverClient> {
+fn parse_running_dns_resolver(content: &str) -> Option<DnsResolverClient> {
     let mut servers = Vec::new();
     let mut search = Vec::new();
     let mut options = Vec::new();
@@ -7533,7 +7530,7 @@ fn parse_running_dns_resolver(
     if servers.is_empty() && search.is_empty() && options.is_empty() {
         None
     } else {
-        Some(zyri_schema::DnsResolverClient {
+        Some(DnsResolverClient {
             server: (!servers.is_empty()).then_some(servers),
             search: (!search.is_empty()).then_some(search),
             options: (!options.is_empty()).then_some(options),

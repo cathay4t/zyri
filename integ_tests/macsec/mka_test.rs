@@ -139,7 +139,7 @@ fn assert_macsec_config(interface: &str, replay_window: u32, encrypt: bool) {
         .build()
         .expect("runtime");
     runtime.block_on(async {
-        let (connection, mut handle, _) =
+        let (connection, handle, _) =
             nl_macsec::new_connection().expect("MACsec connection");
         tokio::spawn(connection);
         let configs = handle.get_all().await.expect("MACsec configuration");

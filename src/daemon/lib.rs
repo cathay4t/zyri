@@ -32,6 +32,7 @@ pub use capabilities::{
     validate_configuration as validate_capabilities,
 };
 pub use features::{enabled_features, version_summary};
+pub use ipv6_plan::{Ipv6KernelState, plan_ipv6_kernel_state, ra_kernel_state};
 pub use jobs::{JobManager, JobManagerConfig, RuntimeEvent};
 pub use notify::{notify_ready, notify_stopping};
 pub use server::{DEFAULT_CONFIG_DIRECTORY, Daemon, DaemonConfig, StopHandle};

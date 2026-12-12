@@ -21,7 +21,6 @@ use zyri::{
 use zyri_ipc::{
     PersistenceSource, PersistenceState, PersistenceStatus, RestorePolicy,
 };
-use zyri_schema::{NetworkState as PublicNetworkState, from_yaml, to_yaml};
 
 const STATE_FORMAT_VERSION: u16 = 1;
 const CONFIGURATION_FORMAT_VERSION: u16 = 2;
@@ -1390,12 +1389,11 @@ fn read_applied_pair(
             ));
         }
     }
-    let mut state = read_public_yaml_file::<PublicNetworkState>(&config_path)?;
+    let mut state = read_public_network_state(&config_path)?;
     let secrets_path = directory.join(secrets_name);
     match fs::symlink_metadata(&secrets_path) {
         Ok(_) => {
-            let secrets =
-                read_public_yaml_file::<PublicNetworkState>(&secrets_path)?;
+            let secrets = read_public_network_state(&secrets_path)?;
             state.merge_secrets(&secrets).map_err(|error| {
                 state_error(format!(
                     "applied secrets {} do not match {}: {error}",
@@ -1416,15 +1414,12 @@ fn read_applied_pair(
     Ok(Some(state))
 }
 
-fn read_public_yaml_file<T>(path: &Path) -> Result<T, Error>
-where
-    T: for<'de> Deserialize<'de>,
-{
+fn read_public_network_state(path: &Path) -> Result<NetworkState, Error> {
     validate_public_file(path)?;
     let bytes = fs::read(path).map_err(|error| {
         Error::from_io(format!("read applied state {}", path.display()), &error)
     })?;
-    from_yaml(&bytes).map_err(|error| {
+    NetworkState::from_yaml(&bytes).map_err(|error| {
         state_error(format!(
             "applied state {} is not valid YAML: {error}",
             path.display()
@@ -1584,7 +1579,7 @@ where
     let bytes = fs::read(path).map_err(|error| {
         Error::from_io(format!("read state file {}", path.display()), &error)
     })?;
-    from_yaml(&bytes).map_err(|error| {
+    rmsd_yaml::from_reader(bytes.as_slice()).map_err(|error| {
         state_error(format!(
             "state file {} is not valid YAML: {error}",
             path.display()
@@ -1593,7 +1588,7 @@ where
 }
 
 fn yaml_bytes<T: Serialize>(value: &T, what: &str) -> Result<Vec<u8>, Error> {
-    to_yaml(value)
+    rmsd_yaml::to_string(value)
         .map(String::into_bytes)
         .map_err(|error| state_error(format!("serialize {what}: {error}")))
 }
@@ -1613,7 +1608,7 @@ fn read_secret_snapshot(path: &Path) -> Result<SecretSnapshot, Error> {
             path.display()
         )));
     }
-    from_yaml(&bytes).map_err(|error| {
+    rmsd_yaml::from_reader(bytes.as_slice()).map_err(|error| {
         state_error(format!(
             "state file {} is not valid YAML: {error}",
             path.display()

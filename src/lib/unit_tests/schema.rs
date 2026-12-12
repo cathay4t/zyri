@@ -1,19 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::{
-    NetworkState, NipartWaitOnline, NipartWaitOnlineCondition, from_yaml,
-    merge_network_states, to_yaml,
+    NetworkState, NipartWaitOnline, NipartWaitOnlineCondition,
+    merge_network_states,
 };
 
 #[test]
 fn wait_online_uses_nipart_defaults_and_round_trips() {
-    let defaults: NetworkState = from_yaml(b"version: 1\nwait-online: {}\n")
-        .expect("parse default wait-online");
+    let defaults: NetworkState =
+        NetworkState::from_yaml(b"version: 1\nwait-online: {}\n")
+            .expect("parse default wait-online");
     let wait_online = defaults.wait_online.expect("wait-online");
     assert_eq!(wait_online.timeout_sec, 30);
     assert_eq!(wait_online.conditions, [NipartWaitOnlineCondition::Gateway]);
 
-    let state: NetworkState = from_yaml(
+    let state: NetworkState = NetworkState::from_yaml(
         br#"version: 1
 wait-online:
   timeout-sec: 45
@@ -34,7 +35,7 @@ wait-online:
         })
     );
 
-    let encoded = to_yaml(&state).expect("serialize wait-online");
+    let encoded = state.to_yaml().expect("serialize wait-online");
     assert!(encoded.contains("wait-online:\n"), "{encoded}");
     assert!(encoded.contains("timeout-sec: 45\n"), "{encoded}");
     assert!(encoded.contains("- gateway4\n"), "{encoded}");
@@ -43,7 +44,7 @@ wait-online:
 
 #[test]
 fn wait_online_is_preserved_or_replaced_by_partial_merge() {
-    let base: NetworkState = from_yaml(
+    let base: NetworkState = NetworkState::from_yaml(
         br#"version: 1
 wait-online:
   timeout-sec: 10
@@ -52,12 +53,13 @@ wait-online:
     )
     .expect("base state");
     let unrelated: NetworkState =
-        from_yaml(b"version: 1\ninterfaces: []\n").expect("fragment");
+        NetworkState::from_yaml(b"version: 1\ninterfaces: []\n")
+            .expect("fragment");
     let merged = merge_network_states(base.clone(), unrelated)
         .expect("merge unrelated fragment");
     assert_eq!(merged.wait_online, base.wait_online);
 
-    let replacement: NetworkState = from_yaml(
+    let replacement: NetworkState = NetworkState::from_yaml(
         br#"version: 1
 wait-online:
   timeout-sec: 5
@@ -108,7 +110,8 @@ interfaces:
     password: correct horse
     base-iface: wlan0
 "#;
-    let state: NetworkState = from_yaml(yaml.as_bytes()).expect("parse state");
+    let state: NetworkState =
+        NetworkState::from_yaml(yaml.as_bytes()).expect("parse state");
     assert_eq!(state.interfaces.len(), 5);
     assert_eq!(
         state
@@ -125,7 +128,7 @@ interfaces:
         state.interfaces.get("vlan10").expect("vlan").iface_type(),
         crate::InterfaceType::Vlan
     );
-    let encoded = to_yaml(&state).expect("serialize state");
+    let encoded = state.to_yaml().expect("serialize state");
     assert!(encoded.contains("type: linux-bridge\n"), "{encoded}");
     assert!(encoded.contains("type: wifi-cfg\n"), "{encoded}");
     assert!(encoded.contains("base-iface: br0\n"), "{encoded}");
@@ -133,7 +136,7 @@ interfaces:
 
 #[test]
 fn interface_fragments_merge_without_dropping_base_fields() {
-    let base: NetworkState = from_yaml(
+    let base: NetworkState = NetworkState::from_yaml(
         br#"version: 1
 interfaces:
 - name: eth0
@@ -147,7 +150,7 @@ interfaces:
 "#,
     )
     .expect("base state");
-    let fragment: NetworkState = from_yaml(
+    let fragment: NetworkState = NetworkState::from_yaml(
         br#"version: 1
 interfaces:
 - name: eth0
@@ -165,7 +168,7 @@ interfaces:
 
 #[test]
 fn dns_fragments_merge_field_by_field() {
-    let base: NetworkState = from_yaml(
+    let base: NetworkState = NetworkState::from_yaml(
         br#"version: 1
 dns-resolver:
   config:
@@ -178,7 +181,7 @@ dns-resolver:
 "#,
     )
     .expect("base DNS");
-    let fragment: NetworkState = from_yaml(
+    let fragment: NetworkState = NetworkState::from_yaml(
         br#"version: 1
 dns-resolver:
   config:
@@ -214,17 +217,18 @@ interfaces:
     password: correct horse
     base-iface: wlan0
 "#;
-    let mut state: NetworkState = from_yaml(yaml.as_bytes()).expect("parse");
+    let mut state: NetworkState =
+        NetworkState::from_yaml(yaml.as_bytes()).expect("parse");
     let secrets = state.extract_secrets();
-    let public = to_yaml(&state).expect("public YAML");
-    let hidden = to_yaml(&secrets).expect("secret YAML");
+    let public = state.to_yaml().expect("public YAML");
+    let hidden = secrets.to_yaml().expect("secret YAML");
     assert!(!public.contains("correct horse"));
     assert!(hidden.contains("correct horse"));
 
     let mut parsed: NetworkState =
-        from_yaml(public.as_bytes()).expect("parse public");
+        NetworkState::from_yaml(public.as_bytes()).expect("parse public");
     let parsed_secrets: NetworkState =
-        from_yaml(hidden.as_bytes()).expect("parse secrets");
+        NetworkState::from_yaml(hidden.as_bytes()).expect("parse secrets");
     parsed
         .merge_secrets(&parsed_secrets)
         .expect("merge secrets");
@@ -258,7 +262,8 @@ interfaces:
       tx-bytes: 2048
       protocol-version: 1
 "#;
-    let mut state: NetworkState = from_yaml(yaml.as_bytes()).expect("parse");
+    let mut state: NetworkState =
+        NetworkState::from_yaml(yaml.as_bytes()).expect("parse");
     let crate::Interface::Wireguard(wireguard) =
         state.interfaces.get("wg0").expect("wg0")
     else {

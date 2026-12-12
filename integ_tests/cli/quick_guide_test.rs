@@ -10,12 +10,12 @@ use std::{
 };
 
 use rstest::rstest;
+use zyri::NetworkState;
 use zyri_integ_tests::support::{
     Binary, NetworkNamespace, TestDirectory, netns, run_ip, test_directory,
     wait_for_socket,
 };
 use zyri_ipc::{JobState, ReplyPayload};
-use zyri_schema::NetworkState;
 use zyrid::{Daemon, DaemonConfig};
 
 struct RunningDaemon {
@@ -780,7 +780,7 @@ fn zyri_state(socket: &Path, arguments: &[&str]) -> NetworkState {
         "zyri {arguments:?} failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    zyri_schema::from_yaml(&output.stdout).unwrap_or_else(|error| {
+    NetworkState::from_yaml(&output.stdout).unwrap_or_else(|error| {
         panic!(
             "parse zyri {arguments:?} output: {error}\n{}",
             String::from_utf8_lossy(&output.stdout)

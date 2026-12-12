@@ -354,9 +354,9 @@ planner and workers
 Crate responsibilities:
 
 - `zyri-ipc`: transport contracts and opaque YAML documents.
-- `zyri-schema`: YAML encoding plus re-exports of the public schema types.
-- `zyri`: public schema model, concrete interface types, merged state,
-  validation, planning, and apply context.
+- `zyri`: public schema model, `NetworkState::from_yaml`/`to_yaml` encoding,
+  concrete interface types, merged state, validation, planning, and apply
+  context.
 - `zyri-netconf`: Linux and userspace network operations.
 - `zyri-daemon`: authoritative parsing, validation, persistence, and apply.
 - `zyri-cli`: command parsing, optional early validation, and output.
@@ -387,12 +387,13 @@ ShowRunning -> {
 Rules:
 
 - `zyri-ipc` accepts and returns UTF-8 YAML strings without parsing them.
-- YAML parse errors are reported by the schema layer, not by IPC framing.
+- YAML parse errors are reported by `NetworkState::from_yaml`, not by IPC
+  framing.
 - IPC still enforces frame-size, network-state version, deadline, and
   authorization limits.
 - Redaction happens before the daemon creates the YAML string.
-- The CLI may parse YAML for early validation or multi-file merge, using the
-  schema layer, not the IPC layer.
+- The CLI may parse YAML for early validation or multi-file merge, using
+  `NetworkState::from_yaml` and `merge_network_states`, not the IPC layer.
 - The daemon always parses and validates the final apply document.
 
 The IPC crate may use a small opaque wrapper type such as `YamlDocument`, but
@@ -403,8 +404,8 @@ it must not expose schema structs.
 Apply flow:
 
 1. The CLI reads one or more YAML files.
-2. If multiple files are supplied, the CLI parses and merges them using the
-   public schema layer.
+2. If multiple files are supplied, the CLI parses them with
+   `NetworkState::from_yaml` and merges them with `merge_network_states`.
 3. The CLI sends one YAML document to the daemon.
 4. The daemon parses it as the public `NetworkState` schema.
 5. The daemon validates schema-level constraints.
@@ -456,7 +457,8 @@ Saved configuration must be the public schema.
 - `applied.secrets.yml` uses the same schema with only secret material.
 - Journals may use an internal format, but any public recovery file must use
   the public schema.
-- Persistence code parses and serializes through the schema layer.
+- Persistence code parses and serializes public state through
+  `NetworkState::from_yaml` and `NetworkState::to_yaml`.
 - Persistent state is produced with `gen_state_for_save()`.
 
 ## Error handling
@@ -514,7 +516,7 @@ Completed:
 - Concrete `XxxInterface` types live in `src/lib/ifaces/`.
 - `MergedNetworkState` provides per-resource merged views for interfaces,
   routes, route rules, and DNS.
-- The daemon, persistence, CLI, schema crate, and tests use `NetworkState`.
+- The daemon, persistence, CLI, and tests use `NetworkState`.
 
 Remaining:
 

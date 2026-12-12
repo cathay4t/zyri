@@ -13,9 +13,9 @@ use std::{
 
 use rstest::rstest;
 use zyri::{
-    Interface, InterfaceState, IpPrefix, MAIN_ROUTE_TABLE,
-    AddressFamily, RouteEntry, RouteRuleEntry, RouteRuleState, RouteRules,
-    RouteState, Routes, NetworkState,
+    AddressFamily, Interface, InterfaceState, IpPrefix, MAIN_ROUTE_TABLE,
+    NetworkState, RouteEntry, RouteRuleEntry, RouteRuleState, RouteRules,
+    RouteState, Routes,
 };
 use zyri_integ_tests::support::{
     NetworkNamespace, TestDirectory, netns, test_directory,
@@ -24,7 +24,6 @@ use zyri_ipc::{
     Client, Command, JobId, JobState, PersistenceSource, ReplyPayload,
     RestorePolicy,
 };
-use zyri_schema::NetworkState as PublicNetworkState;
 use zyrid::{Daemon, DaemonConfig};
 
 #[rstest]
@@ -90,8 +89,8 @@ fn apply_is_transactional_and_idempotent(
         else {
             panic!("unexpected configuration reply");
         };
-        let shown: PublicNetworkState =
-            zyri_schema::from_yaml(shown_yaml.as_bytes())
+        let shown: NetworkState =
+            NetworkState::from_yaml(shown_yaml.as_bytes())
                 .expect("parse shown configuration");
         assert_eq!(revision, 1);
         assert_eq!(shown, desired);
@@ -146,14 +145,14 @@ fn apply_is_transactional_and_idempotent(
                 .expect("stale address");
         let interface = interrupted.interfaces.get_mut("loopback").unwrap();
         let ipv4 = interface.base_mut().ipv4.as_mut().expect("ipv4");
-        ipv4.addresses
-            .get_or_insert_with(Vec::new)
-            .push(zyri::InterfaceIpAddr {
+        ipv4.addresses.get_or_insert_with(Vec::new).push(
+            zyri::InterfaceIpAddr {
                 ip: stale.address,
                 prefix_length: stale.prefix_len,
                 valid_life_time: None,
                 preferred_life_time: None,
-            });
+            },
+        );
         write_pending_transaction(&state_directory, &interrupted);
         remove_managed_kernel_state();
         add_stale_transaction_state();
@@ -172,8 +171,8 @@ fn apply_is_transactional_and_idempotent(
         else {
             panic!("restarted daemon did not load configured state");
         };
-        let restored: PublicNetworkState =
-            zyri_schema::from_yaml(restored_yaml.as_bytes())
+        let restored: NetworkState =
+            NetworkState::from_yaml(restored_yaml.as_bytes())
                 .expect("parse restored configuration");
         assert_eq!(revision, 1);
         assert_eq!(restored, desired);
@@ -228,7 +227,7 @@ fn partial_route_apply_preserves_interface_configuration(
             wait_for_socket(&socket);
             let mut client = Client::connect(&socket).expect("connect client");
 
-            let initial: PublicNetworkState = zyri_schema::from_yaml(
+            let initial: NetworkState = NetworkState::from_yaml(
                 br#"
 version: 1
 interfaces:
@@ -248,7 +247,7 @@ routes:
             let job = wait_for_job(&mut client, job);
             assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
 
-            let fragment: PublicNetworkState = zyri_schema::from_yaml(
+            let fragment: NetworkState = NetworkState::from_yaml(
                 br#"
 version: 1
 routes:
@@ -280,8 +279,8 @@ routes:
             else {
                 panic!("unexpected saved configuration reply");
             };
-            let saved: PublicNetworkState =
-                zyri_schema::from_yaml(saved_yaml.as_bytes())
+            let saved: NetworkState =
+                NetworkState::from_yaml(saved_yaml.as_bytes())
                     .expect("parse saved configuration");
             let saved_interface =
                 saved.profile("papply0").expect("saved dummy");
@@ -339,7 +338,7 @@ fn up_activates_a_saved_auto_connect_false_profile(
         wait_for_socket(&socket);
         let mut client = Client::connect(&socket).expect("connect client");
 
-        let desired: PublicNetworkState = zyri_schema::from_yaml(
+        let desired: NetworkState = NetworkState::from_yaml(
             br#"
 version: 1
 interfaces:
@@ -423,8 +422,8 @@ routes:
         else {
             panic!("unexpected saved configuration reply");
         };
-        let saved: PublicNetworkState =
-            zyri_schema::from_yaml(saved_yaml.as_bytes())
+        let saved: NetworkState =
+            NetworkState::from_yaml(saved_yaml.as_bytes())
                 .expect("parse saved configuration");
         let saved_profile = saved.profile("zup-office").expect("saved profile");
         assert_eq!(
@@ -453,7 +452,7 @@ fn down_deactivates_a_saved_profile_without_persisting(
             wait_for_socket(&socket);
             let mut client = Client::connect(&socket).expect("connect client");
 
-            let desired: PublicNetworkState = zyri_schema::from_yaml(
+            let desired: NetworkState = NetworkState::from_yaml(
                 br#"
 version: 1
 interfaces:
@@ -520,8 +519,8 @@ routes:
             else {
                 panic!("unexpected saved configuration reply");
             };
-            let saved: PublicNetworkState =
-                zyri_schema::from_yaml(saved_yaml.as_bytes())
+            let saved: NetworkState =
+                NetworkState::from_yaml(saved_yaml.as_bytes())
                     .expect("parse saved configuration");
             assert_eq!(
                 saved
@@ -677,7 +676,7 @@ fn write_pending_transaction(state_directory: &Path, target: &NetworkState) {
         base_revision: 1,
         target,
     };
-    fs::write(&path, zyri_schema::to_yaml(&pending).expect("pending YAML"))
+    fs::write(&path, rmsd_yaml::to_string(&pending).expect("pending YAML"))
         .expect("write pending transaction");
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))
         .expect("set pending transaction permissions");
@@ -828,7 +827,8 @@ fn start_apply(client: &mut Client, configuration: NetworkState) -> JobId {
     match execute(
         client,
         Command::Apply {
-            configuration_yaml: zyri_schema::to_yaml(&configuration)
+            configuration_yaml: configuration
+                .to_yaml()
                 .expect("configuration YAML"),
             job_deadline_ms: 30_000,
             options: zyri_ipc::ApplyOptions::default(),

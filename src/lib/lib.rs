@@ -89,8 +89,7 @@ pub use self::{
         NETWORK_STATE_VERSION, NetworkState, NetworkStateSection, NipartDnsDoh,
         NipartDnsFallback, NipartDnsUpstreamGroup, RouteEntry, RouteRuleAction,
         RouteRuleEntry, RouteRuleState, RouteRules, RouteState, RouteType,
-        Routes, merge_network_states, network_state_section_to_yaml,
-        network_state_to_yaml,
+        Routes, merge_network_states,
     },
     observed::{
         AddressId, IpFamily, IpPrefix, LinkId, LinkSelector, LinkTransition,

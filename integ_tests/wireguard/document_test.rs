@@ -9,11 +9,11 @@ use std::{
 };
 
 use rstest::rstest;
+use zyri::{Interface, NetworkState};
 use zyri_integ_tests::support::{
     Binary, NetworkNamespace, TestDirectory, netns, test_directory,
 };
 use zyri_ipc::{Client, Command, JobId, JobState, ReplyPayload, RestorePolicy};
-use zyri_schema::{Interface, NetworkState};
 use zyrid::{Daemon, DaemonConfig};
 
 const PRIVATE_KEY: &str = "6LTHiAM4vgKEgi5vm30f/EBIEWFDmySkTc9EWCcIqEs=";
@@ -48,10 +48,9 @@ fn documented_wireguard_examples_parse() {
     let examples = yaml_examples();
     assert_eq!(examples.len(), 2, "unexpected WireGuard documentation");
     for (index, example) in examples.iter().enumerate() {
-        zyri_schema::from_yaml::<NetworkState>(example.as_bytes())
-            .unwrap_or_else(|error| {
-                panic!("WireGuard example {index} does not parse: {error}")
-            });
+        NetworkState::from_yaml(example.as_bytes()).unwrap_or_else(|error| {
+            panic!("WireGuard example {index} does not parse: {error}")
+        });
     }
 }
 
@@ -73,7 +72,7 @@ interfaces:
         prefix-length: 24
 "#
     );
-    let state = zyri_schema::from_yaml::<NetworkState>(yaml.as_bytes())
+    let state = NetworkState::from_yaml(yaml.as_bytes())
         .expect("parse WireGuard peer without endpoint");
     let error = state.validate().expect_err("endpoint must be required");
     assert!(error.to_string().contains("endpoint"), "{error}");
@@ -212,7 +211,7 @@ fn documented_host_to_host_tunnel_applies(
             ReplyPayload::RunningState { state_yaml } => state_yaml,
             reply => panic!("unexpected running state reply: {reply:?}"),
         };
-        let state = zyri_schema::from_yaml::<NetworkState>(running.as_bytes())
+        let state = NetworkState::from_yaml(running.as_bytes())
             .expect("parse running state");
         let Interface::Wireguard(interface) = state
             .interfaces
@@ -228,7 +227,7 @@ fn documented_host_to_host_tunnel_applies(
             .expect("running state has no WireGuard configuration");
         assert!(wireguard.public_key.is_some(), "{running}");
         assert!(wireguard.private_key.is_none());
-        assert!(running.contains(zyri_schema::HIDE_SECRET_STR), "{running}");
+        assert!(running.contains(zyri::HIDE_SECRET_STR), "{running}");
         assert_eq!(wireguard.listen_port, Some(51820));
         let peers = wireguard.peers.as_ref().expect("running peers");
         assert_eq!(peers.len(), 1);
@@ -266,10 +265,8 @@ fn documented_host_to_host_tunnel_applies(
         assert!(cli_yaml.contains("wireguard:"), "{cli_yaml}");
         assert!(cli_yaml.contains(PEER_KEY), "{cli_yaml}");
         assert!(!cli_yaml.contains(PRIVATE_KEY), "{cli_yaml}");
-        let cli_state = zyri_schema::from_yaml::<NetworkState>(
-            cli_output.stdout.as_slice(),
-        )
-        .expect("parse zyri show wg0 output");
+        let cli_state = NetworkState::from_yaml(cli_output.stdout.as_slice())
+            .expect("parse zyri show wg0 output");
         let Interface::Wireguard(cli_interface) = cli_state
             .interfaces
             .iter()
@@ -520,7 +517,7 @@ interfaces:
                 _ => panic!("unexpected show config reply"),
             };
             let saved: NetworkState =
-                zyri_schema::from_yaml(saved.as_bytes()).expect("parse saved");
+                NetworkState::from_yaml(saved.as_bytes()).expect("parse saved");
             let saved = saved.profile("wg-manual").expect("saved profile");
             assert_eq!(saved.base().state, zyri::InterfaceState::Up);
             assert_eq!(

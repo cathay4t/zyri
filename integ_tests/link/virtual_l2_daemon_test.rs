@@ -9,11 +9,11 @@ use std::{
 };
 
 use rstest::rstest;
+use zyri::NetworkState;
 use zyri_integ_tests::support::{
     NetworkNamespace, TestDirectory, netns, test_directory,
 };
 use zyri_ipc::{Client, Command, JobId, JobState, ReplyPayload, RestorePolicy};
-use zyri_schema::NetworkState as PublicNetworkState;
 use zyrid::{Daemon, DaemonConfig};
 
 #[rstest]
@@ -59,7 +59,7 @@ fn virtual_l2_apply_and_remove(
     });
 }
 
-fn configuration() -> PublicNetworkState {
+fn configuration() -> NetworkState {
     let yaml = r#"
 version: 1
 interfaces:
@@ -78,10 +78,10 @@ interfaces:
   veth:
     peer: m06peer
 "#;
-    zyri_schema::from_yaml(yaml.as_bytes()).expect("parse configuration")
+    NetworkState::from_yaml(yaml.as_bytes()).expect("parse configuration")
 }
 
-fn cleanup_configuration() -> PublicNetworkState {
+fn cleanup_configuration() -> NetworkState {
     let yaml = r#"
 version: 1
 interfaces:
@@ -95,22 +95,18 @@ interfaces:
   type: veth
   state: absent
 "#;
-    zyri_schema::from_yaml(yaml.as_bytes()).expect("parse cleanup")
+    NetworkState::from_yaml(yaml.as_bytes()).expect("parse cleanup")
 }
 
-fn start_apply(
-    client: &mut Client,
-    configuration: PublicNetworkState,
-) -> JobId {
+fn start_apply(client: &mut Client, configuration: NetworkState) -> JobId {
     start_public_apply(client, configuration)
 }
 
 fn start_public_apply(
     client: &mut Client,
-    configuration: PublicNetworkState,
+    configuration: NetworkState,
 ) -> JobId {
-    let configuration =
-        zyri_schema::network_state_to_yaml(&configuration).expect("YAML");
+    let configuration = configuration.to_yaml().expect("YAML");
     match client
         .execute(
             Command::Apply {

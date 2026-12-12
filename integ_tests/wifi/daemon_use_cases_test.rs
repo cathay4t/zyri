@@ -1904,7 +1904,7 @@ fn live_wifi_cfg_static_ip_is_not_persisted_as_materialized_phy(
 
             let saved = session.show_config();
             let saved_state: zyri::NetworkState =
-                zyri_schema::from_yaml(saved.as_bytes())
+                zyri::NetworkState::from_yaml(saved.as_bytes())
                     .expect("saved configuration is valid YAML");
             let wifi_cfg = saved_state
                 .interfaces

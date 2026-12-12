@@ -9,9 +9,9 @@ use std::{
 };
 
 use rstest::rstest;
+use zyri::NetworkState;
 use zyri_integ_tests::support::{Root, TestDirectory, root, test_directory};
 use zyri_ipc::{Client, Command, JobId, JobState, ReplyPayload, RestorePolicy};
-use zyri_schema::NetworkState as PublicNetworkState;
 use zyrid::{Daemon, DaemonConfig};
 
 #[rstest]
@@ -64,7 +64,7 @@ interfaces:
         );
         let job_id = start_apply(
             &mut client,
-            zyri_schema::from_yaml(cleanup.as_bytes()).expect("cleanup"),
+            NetworkState::from_yaml(cleanup.as_bytes()).expect("cleanup"),
         );
         let job = wait_for_job(&mut client, job_id);
         assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
@@ -74,7 +74,7 @@ interfaces:
     });
 }
 
-fn configuration(bridge: &str, port: &str) -> PublicNetworkState {
+fn configuration(bridge: &str, port: &str) -> NetworkState {
     let yaml = format!(
         r#"
 version: 1
@@ -90,22 +90,18 @@ interfaces:
     - name: {port}
 "#
     );
-    zyri_schema::from_yaml(yaml.as_bytes()).expect("parse configuration")
+    NetworkState::from_yaml(yaml.as_bytes()).expect("parse configuration")
 }
 
-fn start_apply(
-    client: &mut Client,
-    configuration: PublicNetworkState,
-) -> JobId {
+fn start_apply(client: &mut Client, configuration: NetworkState) -> JobId {
     start_public_apply(client, configuration)
 }
 
 fn start_public_apply(
     client: &mut Client,
-    configuration: PublicNetworkState,
+    configuration: NetworkState,
 ) -> JobId {
-    let configuration =
-        zyri_schema::network_state_to_yaml(&configuration).expect("YAML");
+    let configuration = configuration.to_yaml().expect("YAML");
     match client
         .execute(
             Command::Apply {

@@ -39,8 +39,7 @@ fn wifi_state(password: &str) -> NetworkState {
 fn wifi_password_is_hidden_from_formatting_and_public_yaml() {
     let secret = "correct horse battery staple";
     let state = wifi_state(secret);
-    let redacted_yaml =
-        crate::network_state_to_yaml(&state.redacted()).expect("redacted YAML");
+    let redacted_yaml = state.redacted().to_yaml().expect("redacted YAML");
 
     for output in [format!("{state:?}"), format!("{state}"), redacted_yaml] {
         assert!(!output.contains(secret), "{output}");
@@ -271,7 +270,7 @@ fn running_wireguard_state_reports_configuration_and_redacts_secrets() {
         }
     );
 
-    let yaml = crate::network_state_to_yaml(&state).expect("running YAML");
+    let yaml = state.to_yaml().expect("running YAML");
     assert!(!yaml.contains("device-private-key"), "{yaml}");
     assert!(!yaml.contains("peer-preshared-key"), "{yaml}");
     assert!(yaml.contains(HIDE_SECRET_STR), "{yaml}");

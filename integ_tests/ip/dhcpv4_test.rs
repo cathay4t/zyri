@@ -10,7 +10,7 @@ use std::{
 use rstest::rstest;
 use zyri::{
     BaseInterface, Dhcp4Config, ErrorCode, EthernetInterface, Interface,
-    InterfaceState, InterfaceLinkState,
+    InterfaceLinkState, InterfaceState,
 };
 use zyri_integ_tests::support::{NetworkNamespace, netns};
 use zyri_netconf::{Dhcp4Client, Dhcp4ExchangeRequest};

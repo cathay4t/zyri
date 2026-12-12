@@ -9,14 +9,13 @@ use std::{
 };
 
 use rstest::rstest;
-use zyri::ErrorCode;
+use zyri::{ErrorCode, NetworkState};
 use zyri_integ_tests::support::{
     NetworkNamespace, TestDirectory, netns, test_directory,
 };
 use zyri_ipc::{
     Client, Command, JobDetails, JobId, JobState, ReplyPayload, RestorePolicy,
 };
-use zyri_schema::NetworkState as PublicNetworkState;
 use zyrid::{Daemon, DaemonConfig};
 
 const FIRST_CAK: &str = "00112233445566778899aabbccddeeff";
@@ -45,10 +44,7 @@ fn macsec_apply_rotate_status_and_remove(
         let error = client
             .execute(
                 Command::Apply {
-                    configuration_yaml: zyri_schema::network_state_to_yaml(
-                        &invalid,
-                    )
-                    .expect("YAML"),
+                    configuration_yaml: invalid.to_yaml().expect("YAML"),
                     job_deadline_ms: 30_000,
                     options: zyri_ipc::ApplyOptions::default(),
                 },
@@ -88,7 +84,7 @@ fn macsec_apply_rotate_status_and_remove(
     });
 }
 
-fn parent_configuration() -> PublicNetworkState {
+fn parent_configuration() -> NetworkState {
     let yaml = r#"
 version: 1
 interfaces:
@@ -109,10 +105,10 @@ interfaces:
   type: macsec
   state: absent
 "#;
-    zyri_schema::from_yaml(yaml.as_bytes()).expect("parse parents")
+    NetworkState::from_yaml(yaml.as_bytes()).expect("parse parents")
 }
 
-fn configuration(cak: &str, ckn: &str) -> PublicNetworkState {
+fn configuration(cak: &str, ckn: &str) -> NetworkState {
     let yaml = format!(
         r#"
 version: 1
@@ -151,15 +147,11 @@ interfaces:
     encrypt: true
 "#
     );
-    zyri_schema::from_yaml(yaml.as_bytes()).expect("parse configuration")
+    NetworkState::from_yaml(yaml.as_bytes()).expect("parse configuration")
 }
 
-fn start_apply(
-    client: &mut Client,
-    configuration: PublicNetworkState,
-) -> JobId {
-    let configuration =
-        zyri_schema::network_state_to_yaml(&configuration).expect("YAML");
+fn start_apply(client: &mut Client, configuration: NetworkState) -> JobId {
+    let configuration = configuration.to_yaml().expect("YAML");
     match client
         .execute(
             Command::Apply {
@@ -259,8 +251,8 @@ fn assert_status_keeps_secrets(client: &mut Client, cak: &str) {
         } => configuration,
         _ => panic!("missing desired configuration"),
     };
-    let configuration: PublicNetworkState =
-        zyri_schema::from_yaml(configuration.as_bytes())
+    let configuration: NetworkState =
+        NetworkState::from_yaml(configuration.as_bytes())
             .expect("parse configuration");
     let encoded =
         serde_json::to_string(&configuration.redacted()).expect("state");

@@ -89,6 +89,11 @@ impl NetworkState {
         }
     }
 
+    /// Parses one public network-state YAML document.
+    pub fn from_yaml(value: &[u8]) -> Result<Self, rmsd_yaml::Error> {
+        rmsd_yaml::from_reader(value)
+    }
+
     /// Returns one running interface by kernel ifindex identity.
     pub fn interface_by_id(&self, id: LinkId) -> Option<&Interface> {
         self.interfaces
@@ -1958,15 +1963,47 @@ fn secret_identity(interface: &Interface) -> Interface {
     }
 }
 
-/// Serialize a network state as YAML.
-pub fn network_state_to_yaml(state: &NetworkState) -> Result<String, Error> {
-    rmsd_yaml::to_string(state).map_err(|error| {
-        Error::new(
-            ErrorCode::Internal,
-            format!("serialize network state as YAML: {error}"),
-            Retryability::Never,
-        )
-    })
+impl NetworkState {
+    /// Serializes this network state as YAML.
+    pub fn to_yaml(&self) -> Result<String, Error> {
+        rmsd_yaml::to_string(self).map_err(|error| {
+            Error::new(
+                ErrorCode::Internal,
+                format!("serialize network state as YAML: {error}"),
+                Retryability::Never,
+            )
+        })
+    }
+
+    /// Serializes only one top-level section so the output can be reused as
+    /// an apply input fragment.
+    pub fn section_to_yaml(
+        &self,
+        section: NetworkStateSection,
+    ) -> Result<String, Error> {
+        let result = match section {
+            NetworkStateSection::Dns => rmsd_yaml::to_string(&DnsSection {
+                dns_resolver: &self.dns_resolver,
+            }),
+            NetworkStateSection::Route => {
+                rmsd_yaml::to_string(&RoutesSection {
+                    routes: &self.routes,
+                })
+            }
+            NetworkStateSection::RouteRules => {
+                rmsd_yaml::to_string(&RouteRulesSection {
+                    route_rules: &self.route_rules,
+                })
+            }
+        };
+        result.map_err(|error| {
+            Error::new(
+                ErrorCode::Internal,
+                format!("serialize network-state section as YAML: {error}"),
+                Retryability::Never,
+            )
+        })
+    }
 }
 
 /// One top-level network-state section selected by `zyri show`.
@@ -1992,34 +2029,6 @@ struct RoutesSection<'a> {
 struct RouteRulesSection<'a> {
     #[serde(rename = "route-rules")]
     route_rules: &'a Option<RouteRules>,
-}
-
-/// Serializes only one top-level section so the output can be reused as an
-/// apply input fragment.
-pub fn network_state_section_to_yaml(
-    state: &NetworkState,
-    section: NetworkStateSection,
-) -> Result<String, Error> {
-    let result = match section {
-        NetworkStateSection::Dns => rmsd_yaml::to_string(&DnsSection {
-            dns_resolver: &state.dns_resolver,
-        }),
-        NetworkStateSection::Route => rmsd_yaml::to_string(&RoutesSection {
-            routes: &state.routes,
-        }),
-        NetworkStateSection::RouteRules => {
-            rmsd_yaml::to_string(&RouteRulesSection {
-                route_rules: &state.route_rules,
-            })
-        }
-    };
-    result.map_err(|error| {
-        Error::new(
-            ErrorCode::Internal,
-            format!("serialize network-state section as YAML: {error}"),
-            Retryability::Never,
-        )
-    })
 }
 
 /// Merges one desired-state fragment into another.
