@@ -16,7 +16,7 @@ use zyri::{
     Retryability,
 };
 
-use super::{ObserverConfig, Shared};
+use super::{Shared, lifecycle::ObserverConfig};
 
 const MONITOR_GROUPS: &[MulticastGroup] = &[
     MulticastGroup::Link,

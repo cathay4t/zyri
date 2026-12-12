@@ -1070,11 +1070,10 @@ fn process_request(context: RequestContext, request: Request) -> Reply {
                     }
                 }
             }
-            let results =
-                match zyri_netconf::wifi::scan(&interfaces, &hidden, dump) {
-                    Ok(results) => results,
-                    Err(error) => return Reply::error(request_id, error),
-                };
+            let results = match zyri_netconf::scan(&interfaces, &hidden, dump) {
+                Ok(results) => results,
+                Err(error) => return Reply::error(request_id, error),
+            };
             let mut active_ssids = wifi
                 .links
                 .iter()

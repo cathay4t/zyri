@@ -442,7 +442,7 @@ fn base_lease(
             return Err(status_error(status));
         }
         for address in &ia.addresses {
-            let prefix = zyri::engine::dhcp6_address_prefix(
+            let prefix = zyri::dhcp6_address_prefix(
                 address.address,
                 request.onlink_prefixes,
             );

@@ -132,7 +132,7 @@ pub struct DnsCacheDesired {
     pub udp_bind: SocketAddr,
     /// Local TCP listener address. Defaults to `udp_bind` when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) tcp_bind: Option<SocketAddr>,
+    pub tcp_bind: Option<SocketAddr>,
     /// Maximum retained cache entries. Zero disables caching but keeps
     /// forwarding active.
     #[serde(default = "default_cache_entries")]

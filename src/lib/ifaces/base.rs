@@ -171,17 +171,17 @@ pub struct Ipv4 {
     )]
     pub addresses: Option<Vec<IpAddrConfig>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) auto_gateway: Option<bool>,
+    pub auto_gateway: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) auto_dns: Option<bool>,
+    pub auto_dns: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) auto_dns_priority: Option<u32>,
+    pub auto_dns_priority: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) auto_route_metric: Option<i64>,
+    pub auto_route_metric: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) dhcp_client_id: Option<String>,
+    pub dhcp_client_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) dhcp_hostname: Option<String>,
+    pub dhcp_hostname: Option<String>,
 }
 
 impl Default for Ipv4 {
@@ -253,9 +253,9 @@ pub struct Ipv6 {
     )]
     pub addresses: Option<Vec<IpAddrConfig>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) auto_route_metric: Option<i64>,
+    pub auto_route_metric: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) dhcp_request_prefix_delegation: Option<bool>,
+    pub dhcp_request_prefix_delegation: Option<bool>,
 }
 
 impl Default for Ipv6 {
@@ -377,7 +377,7 @@ pub struct BaseInterface {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) description: Option<String>,
+    pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identifier: Option<InterfaceIdentifier>,
     #[serde(default)]

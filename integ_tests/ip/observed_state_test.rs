@@ -11,7 +11,7 @@ use std::{
 use rstest::rstest;
 use zyri::{IpPrefix, NetworkState};
 use zyri_integ_tests::support::{NetworkNamespace, TestRuntime, netns};
-use zyri_netconf::linux::{ObserverConfig, ObserverHandle};
+use zyri_netconf::{ObserverConfig, ObserverHandle};
 
 #[rstest]
 fn cached_state_contains_current_namespace_state() {

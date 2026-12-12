@@ -12,10 +12,10 @@ use rstest::rstest;
 use zyri::{
     AutoConnect, BaseInterface, Dhcp4Config, EthernetInterface, Interface,
     InterfaceState, IpPrefix, Ipv4, Ipv6, LinkState, RouterAdvertisementFacts,
-    engine::{plan_ipv6_kernel_state, ra_kernel_state},
+    plan_ipv6_kernel_state, ra_kernel_state,
 };
 use zyri_integ_tests::support::{NetworkNamespace, TestRuntime, netns};
-use zyri_netconf::linux::{
+use zyri_netconf::{
     Dhcp4Client, Dhcp4ExchangeRequest, Dhcp6Client, Dhcp6ExchangeRequest,
     Ipv6Host, NetworkExecutor, ObserverConfig, ObserverHandle, RaClient,
     RaSolicitRequest,
@@ -492,7 +492,7 @@ fn merge_facts(
     merged
 }
 
-fn execute_operations(plan: &zyri::engine::Plan) {
+fn execute_operations(plan: &zyri::Plan) {
     let executor = NetworkExecutor::new();
     for resource in &plan.resources {
         for operation in &resource.operations {

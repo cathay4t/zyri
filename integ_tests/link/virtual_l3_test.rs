@@ -8,12 +8,11 @@ use std::{
 
 use rstest::rstest;
 use zyri::{
-    InterfaceKind, IpPrefix, IpVlanMode, LinkId, VirtualLinkConfig,
-    WireguardPeer, WireguardSecret,
-    engine::{ManagedVirtualLink, NetworkOperation},
+    InterfaceKind, IpPrefix, LinkId, ManagedVirtualLink, NetworkOperation,
+    VirtualLinkConfig, VirtualLinkIpVlanMode, WireguardPeer, WireguardSecret,
 };
 use zyri_integ_tests::support::{NetworkNamespace, netns};
-use zyri_netconf::linux::NetworkExecutor;
+use zyri_netconf::NetworkExecutor;
 
 const PRIVATE_KEY: &str = "6LTHiAM4vgKEgi5vm30f/EBIEWFDmySkTc9EWCcIqEs=";
 const PEER_KEY: &str = "8bdQrVLqiw3ZoHCucNh1YfH0iCWuyStniRr8t7H24Fk=";
@@ -63,7 +62,7 @@ fn virtual_l3_and_wireguard_are_created_and_configured(
                 Some("m07base"),
                 VirtualLinkConfig::IpVlan {
                     parent: "base".to_owned(),
-                    mode: IpVlanMode::L3,
+                    mode: VirtualLinkIpVlanMode::L3,
                 },
             );
             let vrf = link(

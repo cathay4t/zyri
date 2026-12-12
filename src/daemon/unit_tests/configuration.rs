@@ -171,7 +171,7 @@ async fn carrier_activation_commit_does_not_rewrite_saved_configuration() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reconciler_materializes_wifi_cfg_l3_after_restart() {
-    use zyri::engine::{NetworkOperation, plan_profile_restore};
+    use zyri::{NetworkOperation, plan_profile_restore};
 
     let observation =
         Arc::new(ObservationService::start().await.expect("observer"));
@@ -446,7 +446,7 @@ async fn absent_and_udev_pending_profiles_are_visible_without_jobs() {
 async fn shutdown_releases_persistence_for_an_active_saved_lease() {
     use std::net::{IpAddr, Ipv4Addr};
 
-    use zyri::engine::Dhcp4SessionIdentity;
+    use zyri::Dhcp4SessionIdentity;
     use zyri_ipc::Dhcp4SessionState;
 
     use crate::dhcp::ManagedDhcp4Session;
@@ -630,7 +630,7 @@ fn missing_dhcp_lease_resources_request_replan() {
 fn saved_lease_restore_matches_durable_identity_and_ignores_expiry() {
     use std::net::{IpAddr, Ipv4Addr};
 
-    use zyri::engine::Dhcp4SessionIdentity;
+    use zyri::Dhcp4SessionIdentity;
 
     use crate::dhcp::Dhcp4Runtime;
 
@@ -786,7 +786,7 @@ fn wifi_connect_probe_removes_fallback_networks() {
     .expect("desired state");
 
     let probe = super::wifi_connect_probe(&desired, "wlan", "Second");
-    let merged = zyri::engine::MergedNetworkState::new(
+    let merged = zyri::MergedNetworkState::new(
         probe,
         NetworkState::empty(),
         Some(desired),

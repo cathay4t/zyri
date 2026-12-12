@@ -7,12 +7,12 @@ use std::{
 
 use rstest::rstest;
 use zyri::{
-    BondMode, BondOptions, BridgeOptions, InterfaceKind, LinkId,
+    InterfaceKind, LinkId, ManagedVirtualLink, NetworkOperation,
+    VirtualLinkBondMode, VirtualLinkBondOptions, VirtualLinkBridgeOptions,
     VirtualLinkConfig,
-    engine::{ManagedVirtualLink, NetworkOperation},
 };
 use zyri_integ_tests::support::{NetworkNamespace, netns};
-use zyri_netconf::linux::NetworkExecutor;
+use zyri_netconf::NetworkExecutor;
 
 fn link(
     name: &str,
@@ -47,9 +47,9 @@ fn virtual_l2_links_are_created_attached_and_deleted(netns: NetworkNamespace) {
             InterfaceKind::Bridge,
             VirtualLinkConfig::Bridge {
                 ports: Vec::new(),
-                options: BridgeOptions {
+                options: VirtualLinkBridgeOptions {
                     stp: true,
-                    ..BridgeOptions::default()
+                    ..VirtualLinkBridgeOptions::default()
                 },
             },
         );
@@ -58,10 +58,10 @@ fn virtual_l2_links_are_created_attached_and_deleted(netns: NetworkNamespace) {
             InterfaceKind::Bond,
             VirtualLinkConfig::Bond {
                 ports: Vec::new(),
-                mode: BondMode::ActiveBackup,
-                options: BondOptions {
+                mode: VirtualLinkBondMode::ActiveBackup,
+                options: VirtualLinkBondOptions {
                     miimon: Some(100),
-                    ..BondOptions::default()
+                    ..VirtualLinkBondOptions::default()
                 },
             },
         );

@@ -13,9 +13,9 @@ use std::{
 
 use rstest::rstest;
 use zyri::{
-    Interface, InterfaceState, IpFamily, IpPrefix, MAIN_ROUTE_TABLE,
-    NetworkRoute, NetworkRouteRule, NetworkRouteRules, NetworkRouteState,
-    NetworkRoutes, NetworkState, StaticRoute, StaticRule,
+    Interface, InterfaceState, IpPrefix, MAIN_ROUTE_TABLE,
+    NetworkAddressFamily, NetworkRoute, NetworkRouteRule, NetworkRouteRules,
+    NetworkRouteState, NetworkRoutes, NetworkState,
 };
 use zyri_integ_tests::support::{
     NetworkNamespace, TestDirectory, netns, test_directory,
@@ -795,27 +795,32 @@ fn configuration() -> NetworkState {
             },
         },
     )]);
-    state
-        .set_configured_routes(vec![StaticRoute {
-            profile: "loopback".to_owned(),
-            destination: Some(destination),
-            gateway: None,
-            preferred_source: None,
-            table: 100,
-            metric: Some(42),
-        }])
-        .expect("routes");
-    state.set_configured_rules(vec![StaticRule {
-        family: IpFamily::Ipv4,
-        priority: Some(4242),
-        table: 100,
-        source: Some(destination),
-        destination: None,
-        iifname: None,
-        oifname: None,
-        fwmark: None,
-        fwmask: None,
+    state.routes.config = Some(vec![NetworkRoute {
+        state: None,
+        destination: Some(destination.to_string()),
+        next_hop_interface: Some("loopback".to_owned()),
+        next_hop_address: None,
+        metric: Some(42),
+        table_id: Some(100),
+        route_type: None,
+        source: None,
     }]);
+    state.route_rules = Some(NetworkRouteRules {
+        running: None,
+        config: Some(vec![NetworkRouteRule {
+            state: None,
+            family: Some(NetworkAddressFamily::Ipv4),
+            source: Some(destination.to_string()),
+            destination: None,
+            priority: Some(4242),
+            table_id: Some(100),
+            fwmark: None,
+            fwmask: None,
+            action: None,
+            iif: None,
+            suppress_prefix_length: None,
+        }]),
+    });
     state
 }
 

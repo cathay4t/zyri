@@ -3,7 +3,7 @@
 use zyri::{WifiProfile, WifiSecurity};
 
 use super::{highest_priority_network, shuli_config};
-use crate::wifi::WifiInterfaceConfig;
+use crate::wifi::state::WifiInterfaceConfig;
 
 fn network(ssid: &str, priority: u32, hidden: bool) -> WifiProfile {
     WifiProfile {

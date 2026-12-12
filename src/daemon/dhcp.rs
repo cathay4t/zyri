@@ -3,10 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use zyri::{
+    Dhcp4GenerationTracker, Dhcp4SessionIdentity, Dhcp4SessionSelection,
     DhcpLease4, Error, Interface, LinkId,
-    engine::{
-        Dhcp4GenerationTracker, Dhcp4SessionIdentity, Dhcp4SessionSelection,
-    },
 };
 use zyri_ipc::{Dhcp4SessionState, Dhcp4SessionStatus, Dhcp4Status, JobId};
 

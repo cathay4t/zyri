@@ -64,22 +64,22 @@ pub enum InterfaceKind {
 #[serde(deny_unknown_fields)]
 pub struct StaticRoute {
     /// Logical output interface profile.
-    pub(crate) profile: String,
+    pub profile: String,
     /// Destination prefix. `None` denotes the default route.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) destination: Option<IpPrefix>,
+    pub destination: Option<IpPrefix>,
     /// Optional gateway in the destination address family.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) gateway: Option<IpAddr>,
+    pub gateway: Option<IpAddr>,
     /// Optional preferred source address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) preferred_source: Option<IpAddr>,
+    pub preferred_source: Option<IpAddr>,
     /// Routing table number.
     #[serde(default = "main_table")]
-    pub(crate) table: u32,
+    pub table: u32,
     /// Optional route metric.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) metric: Option<u32>,
+    pub metric: Option<u32>,
 }
 
 impl StaticRoute {
@@ -166,25 +166,25 @@ impl StaticRoute {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StaticRule {
-    pub(crate) family: IpFamily,
+    pub family: IpFamily,
     /// Rule priority. This must be present so the configured rule has a
     /// stable verifiable identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) priority: Option<u32>,
+    pub priority: Option<u32>,
     #[serde(default = "main_table")]
-    pub(crate) table: u32,
+    pub table: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) source: Option<IpPrefix>,
+    pub source: Option<IpPrefix>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) destination: Option<IpPrefix>,
+    pub destination: Option<IpPrefix>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) iifname: Option<String>,
+    pub iifname: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) oifname: Option<String>,
+    pub oifname: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) fwmark: Option<u32>,
+    pub fwmark: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) fwmask: Option<u32>,
+    pub fwmask: Option<u32>,
 }
 
 impl StaticRule {

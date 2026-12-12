@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use zyri::{LinkId, engine::Dhcp4SessionIdentity};
+use zyri::{Dhcp4SessionIdentity, LinkId};
 use zyri_ipc::{Dhcp4SessionState, JobId};
 
 use super::{Dhcp4Runtime, retry_delay_ms};

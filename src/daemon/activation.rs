@@ -8,8 +8,7 @@ use std::{
 };
 
 use zyri::{
-    Interface, LinkId, NetworkState,
-    engine::{ProfileBootState, classify_profile},
+    Interface, LinkId, NetworkState, ProfileBootState, classify_profile,
 };
 use zyri_ipc::ActivationMonitorStatus;
 

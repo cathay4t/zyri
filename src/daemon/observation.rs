@@ -9,7 +9,7 @@ use zyri::{
 
 /// Bridge between the control plane and Linux observation.
 pub(crate) struct ObservationService {
-    inner: Arc<zyri_netconf::linux::ObserverHandle>,
+    inner: Arc<zyri_netconf::ObserverHandle>,
 }
 
 impl ObservationService {
@@ -23,10 +23,10 @@ impl ObservationService {
     ) -> Result<Self, Error> {
         Ok(Self {
             inner: Arc::new(
-                zyri_netconf::linux::ObserverHandle::start(
-                    zyri_netconf::linux::ObserverConfig {
+                zyri_netconf::ObserverHandle::start(
+                    zyri_netconf::ObserverConfig {
                         change,
-                        ..zyri_netconf::linux::ObserverConfig::default()
+                        ..zyri_netconf::ObserverConfig::default()
                     },
                 )
                 .await?,
@@ -168,8 +168,8 @@ fn push_selector(selectors: &mut Vec<LinkSelector>, selector: LinkSelector) {
 #[cfg(test)]
 mod tests {
     use zyri::{
-        BaseInterface, InterfaceState, Interfaces, NetworkRoute, NetworkRoutes,
-        NetworkState, ifaces::veth_interface,
+        BaseInterface, Interface, InterfaceState, Interfaces, NetworkRoute,
+        NetworkRoutes, NetworkState, VethConfig, VethInterface,
     };
 
     use super::link_interest;
@@ -183,8 +183,13 @@ mod tests {
             ..BaseInterface::default()
         };
         let desired = NetworkState {
-            interfaces: Interfaces::from_vec(vec![veth_interface(
-                base, "veth1",
+            interfaces: Interfaces::from_vec(vec![Interface::Veth(
+                VethInterface {
+                    base,
+                    veth: Some(VethConfig {
+                        peer: "veth1".to_owned(),
+                    }),
+                },
             )]),
             routes: NetworkRoutes {
                 config: Some(vec![NetworkRoute {

@@ -2,7 +2,10 @@
 
 use serde_json::json;
 
-use super::{BondMode, BondOptions, InterfaceKind, VirtualLinkConfig};
+use super::{
+    InterfaceKind, VirtualLinkBondMode, VirtualLinkBondOptions,
+    VirtualLinkConfig,
+};
 use crate::{
     Interface, NetworkState,
     engine::{
@@ -86,19 +89,19 @@ fn virtual_link_types_validate_and_round_trip() {
 
     let config = VirtualLinkConfig::Bond {
         ports: vec!["port0".to_owned()],
-        mode: BondMode::ActiveBackup,
-        options: BondOptions {
+        mode: VirtualLinkBondMode::ActiveBackup,
+        options: VirtualLinkBondOptions {
             miimon: Some(100),
-            ..BondOptions::default()
+            ..VirtualLinkBondOptions::default()
         },
     };
     assert_eq!(config.kind(), InterfaceKind::Bond);
     assert!(!config.requires_recreate(&VirtualLinkConfig::Bond {
         ports: vec!["port0".to_owned()],
-        mode: BondMode::ActiveBackup,
-        options: BondOptions {
+        mode: VirtualLinkBondMode::ActiveBackup,
+        options: VirtualLinkBondOptions {
             miimon: Some(100),
-            ..BondOptions::default()
+            ..VirtualLinkBondOptions::default()
         },
     }));
 }
@@ -395,7 +398,7 @@ fn virtual_l3_types_validate_ordering_and_redaction() {
         panic!("wireguard");
     };
     wireguard.wireguard.as_mut().unwrap().peers =
-        Some(vec![crate::ifaces::WireguardPeer {
+        Some(vec![crate::WireguardPeerConfig {
             public_key: "not-a-key".to_owned(),
             preshared_key: None,
             endpoint: None,

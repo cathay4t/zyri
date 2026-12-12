@@ -3,11 +3,9 @@
 use std::collections::BTreeMap;
 
 use zyri::{
-    DhcpLease6, Error, Interface, RouterAdvertisementFacts,
-    engine::{
-        Dhcp6GenerationTracker, Ipv6KernelState, Ipv6SessionIdentity,
-        Ipv6SessionSelection, RaGenerationTracker,
-    },
+    Dhcp6GenerationTracker, DhcpLease6, Error, Interface, Ipv6KernelState,
+    Ipv6SessionIdentity, Ipv6SessionSelection, RaGenerationTracker,
+    RouterAdvertisementFacts,
 };
 use zyri_ipc::{
     Dhcp6SessionState, Dhcp6SessionStatus, Ipv6Status, JobId, RaSessionState,

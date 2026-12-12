@@ -4,9 +4,8 @@
 //! Current-network-namespace observation policy and lifecycle.
 
 mod dump;
-mod lifecycle;
+pub(crate) mod lifecycle;
 mod monitor;
 mod udev;
 
 pub(super) use lifecycle::Shared;
-pub use lifecycle::{ObserverConfig, ObserverHandle};

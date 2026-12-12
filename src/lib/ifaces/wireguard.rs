@@ -55,7 +55,7 @@ pub struct WireguardConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fwmark: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub peers: Option<Vec<WireguardPeer>>,
+    pub peers: Option<Vec<WireguardPeerConfig>>,
 }
 
 /// One WireGuard peer in public schema form.
@@ -69,7 +69,7 @@ pub struct WireguardConfig {
     JsonDisplayHideSecrets,
 )]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct WireguardPeer {
+pub struct WireguardPeerConfig {
     pub public_key: String,
     #[serde(
         default,
@@ -126,7 +126,7 @@ impl WireguardConfig {
     }
 }
 
-impl WireguardPeer {
+impl WireguardPeerConfig {
     /// Replaces the preshared key with the public redaction marker.
     pub(crate) fn hide_secrets(&mut self) {
         if self.preshared_key.is_some() {

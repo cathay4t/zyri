@@ -21,12 +21,9 @@ use rtnetlink::{
     },
 };
 use zyri::{
-    AddressId, Error, ErrorCause, ErrorCode, IpFamily, Retryability,
-    engine::{
-        ManagedRoute, ManagedRouteProtocol, ManagedRule, ManagedVirtualLink,
-        NetworkOperation,
-    },
-    parse_mac_address,
+    AddressId, Error, ErrorCause, ErrorCode, IpFamily, ManagedRoute,
+    ManagedRouteProtocol, ManagedRule, ManagedVirtualLink, NetworkOperation,
+    Retryability, parse_mac_address,
 };
 
 /// Direct rtnetlink executor for host network mutations.
@@ -274,7 +271,7 @@ async fn virtual_link_message(
         BondMode as KernelBondMode, BridgeStpState,
         IpVlanMode as KernelIpVlanMode,
     };
-    use zyri::{BondMode, IpVlanMode, VirtualLinkConfig};
+    use zyri::{VirtualLinkBondMode, VirtualLinkConfig, VirtualLinkIpVlanMode};
 
     let message = match &link.config {
         VirtualLinkConfig::Dummy => LinkDummy::new(&link.name).build(),
@@ -309,13 +306,15 @@ async fn virtual_link_message(
         }
         VirtualLinkConfig::Bond { mode, options, .. } => {
             let mode = match mode {
-                BondMode::BalanceRr => KernelBondMode::BalanceRr,
-                BondMode::ActiveBackup => KernelBondMode::ActiveBackup,
-                BondMode::BalanceXor => KernelBondMode::BalanceXor,
-                BondMode::Broadcast => KernelBondMode::Broadcast,
-                BondMode::Lacp => KernelBondMode::Ieee8023Ad,
-                BondMode::BalanceTlb => KernelBondMode::BalanceTlb,
-                BondMode::BalanceAlb => KernelBondMode::BalanceAlb,
+                VirtualLinkBondMode::BalanceRr => KernelBondMode::BalanceRr,
+                VirtualLinkBondMode::ActiveBackup => {
+                    KernelBondMode::ActiveBackup
+                }
+                VirtualLinkBondMode::BalanceXor => KernelBondMode::BalanceXor,
+                VirtualLinkBondMode::Broadcast => KernelBondMode::Broadcast,
+                VirtualLinkBondMode::Lacp => KernelBondMode::Ieee8023Ad,
+                VirtualLinkBondMode::BalanceTlb => KernelBondMode::BalanceTlb,
+                VirtualLinkBondMode::BalanceAlb => KernelBondMode::BalanceAlb,
             };
             let mut builder = LinkBond::new(&link.name).mode(mode);
             if options.use_carrier {
@@ -342,9 +341,9 @@ async fn virtual_link_message(
         VirtualLinkConfig::IpVlan { mode, .. } => {
             let parent = parent_index(handle, link).await?;
             let mode = match mode {
-                IpVlanMode::L2 => KernelIpVlanMode::L2,
-                IpVlanMode::L3 => KernelIpVlanMode::L3,
-                IpVlanMode::L3s => KernelIpVlanMode::L3S,
+                VirtualLinkIpVlanMode::L2 => KernelIpVlanMode::L2,
+                VirtualLinkIpVlanMode::L3 => KernelIpVlanMode::L3,
+                VirtualLinkIpVlanMode::L3s => KernelIpVlanMode::L3S,
             };
             LinkIpVlan::new(&link.name, parent, mode).build()
         }

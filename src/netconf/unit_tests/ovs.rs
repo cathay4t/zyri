@@ -10,8 +10,8 @@ use std::{
 
 use serde_json::{Value, json};
 use zyri::{
-    InterfaceKind, OvsBond, OvsPort, OvsVlan, OvsVlanMode, VirtualLinkConfig,
-    engine::ManagedVirtualLink,
+    InterfaceKind, ManagedVirtualLink, OvsPort, OvsVlanMode, VirtualLinkConfig,
+    VirtualLinkOvsBond, VirtualLinkOvsVlan,
 };
 
 use super::OvsClient;
@@ -70,7 +70,7 @@ fn port() -> OvsPort {
     OvsPort {
         name: "eth0".to_owned(),
         interface: Some("eth0".to_owned()),
-        vlan: Some(OvsVlan {
+        vlan: Some(VirtualLinkOvsVlan {
             tag: Some(100),
             mode: Some(OvsVlanMode::Access),
             trunks: Vec::new(),
@@ -78,7 +78,7 @@ fn port() -> OvsPort {
         external_ids: [("port-id".to_owned(), "1".to_owned())]
             .into_iter()
             .collect(),
-        bond: Some(OvsBond {
+        bond: Some(VirtualLinkOvsBond {
             mode: "balance-slb".to_owned(),
             ports: vec!["eth1".to_owned()],
             updelay: Some(10),

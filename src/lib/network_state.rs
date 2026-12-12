@@ -1530,21 +1530,21 @@ pub struct NetworkDnsResolver {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkDnsCache {
     #[serde(default)]
-    pub(crate) enabled: bool,
+    pub enabled: bool,
     #[serde(default = "default_dns_bind")]
-    pub(crate) bind: String,
+    pub bind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) max_cache_size: Option<u32>,
+    pub max_cache_size: Option<u32>,
     #[serde(default)]
-    pub(crate) load_etc_hosts: bool,
+    pub load_etc_hosts: bool,
     #[serde(default)]
-    pub(crate) auto_dns: bool,
+    pub auto_dns: bool,
     #[serde(default)]
-    pub(crate) fallback: NetworkDnsFallback,
+    pub fallback: NetworkDnsFallback,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) doh: Option<NetworkDnsDoh>,
+    pub doh: Option<NetworkDnsDoh>,
     #[serde(default)]
-    pub(crate) groups: Vec<NetworkDnsGroup>,
+    pub groups: Vec<NetworkDnsGroup>,
 }
 
 fn default_dns_bind() -> String {
@@ -1571,29 +1571,29 @@ impl Default for NetworkDnsCache {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkDnsFallback {
     #[serde(default)]
-    pub(crate) nameservers: Vec<String>,
+    pub nameservers: Vec<String>,
 }
 
 /// DNS-over-HTTPS bootstrap configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkDnsDoh {
-    pub(crate) url: String,
+    pub url: String,
 }
 
 /// Split-DNS group.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetworkDnsGroup {
-    pub(crate) name: String,
+    pub name: String,
     #[serde(default)]
-    pub(crate) domains: Vec<String>,
+    pub domains: Vec<String>,
     #[serde(default)]
-    pub(crate) nameservers: Vec<String>,
+    pub nameservers: Vec<String>,
     #[serde(default)]
-    pub(crate) disable_ipv6: bool,
+    pub disable_ipv6: bool,
     #[serde(default)]
-    pub(crate) from_dhcp: bool,
+    pub from_dhcp: bool,
 }
 
 /// Resolver-file client configuration.

@@ -23,13 +23,13 @@ pub struct BridgeConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ports: Option<Vec<BridgePort>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) options: Option<BridgeOptions>,
+    pub options: Option<BridgeOptions>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) external_ids: Option<BTreeMap<String, String>>,
+    pub external_ids: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) fail_mode: Option<String>,
+    pub fail_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) datapath_type: Option<String>,
+    pub datapath_type: Option<String>,
 }
 
 /// Bridge port entry.
@@ -50,9 +50,9 @@ pub struct BridgePort {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct OvsVlan {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) tag: Option<u16>,
+    pub tag: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) mode: Option<String>,
+    pub mode: Option<String>,
     #[serde(default)]
     pub(crate) trunks: Vec<u16>,
 }
@@ -62,7 +62,7 @@ pub struct OvsVlan {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct OvsBond {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) mode: Option<String>,
+    pub mode: Option<String>,
     #[serde(default)]
     pub(crate) ports: Vec<BridgePort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

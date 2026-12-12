@@ -14,8 +14,8 @@ use std::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zyri::{
-    Error, ErrorCode, OvsPort, OvsVlanMode, Retryability, VirtualLinkConfig,
-    engine::ManagedVirtualLink,
+    Error, ErrorCode, ManagedVirtualLink, OvsPort, OvsVlanMode, Retryability,
+    VirtualLinkConfig,
 };
 
 /// Default OVSDB server socket.

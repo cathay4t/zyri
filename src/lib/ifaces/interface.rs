@@ -6,16 +6,18 @@ use zyri_derive::JsonDisplayHideSecrets;
 use super::{
     BaseInterface, BondInterface, DummyInterface, EthernetInterface,
     IpVlanInterface, IpVlanMode, LinuxBridgeInterface, LoopbackInterface,
-    MacsecInterface, OvsBridgeInterface, UnknownInterface, VethConfig,
-    VethInterface, VlanInterface, VrfInterface, VxlanInterface,
-    WifiCfgInterface, WifiPhyInterface, WireguardInterface, base::invalid,
+    MacsecInterface, OvsBridgeInterface, UnknownInterface, VethInterface,
+    VlanInterface, VrfInterface, VxlanInterface, WifiCfgInterface,
+    WifiPhyInterface, WireguardInterface, base::invalid,
 };
 use crate::{
-    BondMode as InternalBondMode, BondOptions as InternalBondOptions,
-    BridgeOptions as InternalBridgeOptions, Error, ErrorCode, InterfaceKind,
-    IpVlanMode as InternalIpVlanMode, LinkSelector, MacsecCkn, MacsecSecret,
-    OvsBond, OvsPort, OvsVlan, OvsVlanMode, Retryability, VirtualLinkConfig,
-    WireguardPeer, WireguardSecret,
+    Error, ErrorCode, InterfaceKind, LinkSelector, MacsecCkn, MacsecSecret,
+    OvsPort, OvsVlanMode, Retryability,
+    VirtualLinkBondMode as InternalBondMode,
+    VirtualLinkBondOptions as InternalBondOptions,
+    VirtualLinkBridgeOptions as InternalBridgeOptions, VirtualLinkConfig,
+    VirtualLinkIpVlanMode as InternalIpVlanMode, VirtualLinkOvsBond,
+    VirtualLinkOvsVlan, WireguardPeer, WireguardSecret,
 };
 
 /// One kernel or userspace network interface.
@@ -190,7 +192,7 @@ impl Interface {
     }
 
     /// Returns the configured MAC address.
-    pub(crate) fn mac_address(&self) -> Option<&str> {
+    pub fn mac_address(&self) -> Option<&str> {
         self.base().mac_address.as_deref()
     }
 
@@ -602,20 +604,23 @@ fn ovs_ports(
     ports
         .iter()
         .map(|port| {
-            let bond = port.link_aggregation.as_ref().map(|bond| OvsBond {
-                mode: bond
-                    .mode
-                    .clone()
-                    .unwrap_or_else(|| "balance-slb".to_owned()),
-                ports: bond
-                    .ports
-                    .iter()
-                    .map(|member| member.name.clone())
-                    .collect(),
-                updelay: bond.updelay,
-                downdelay: bond.downdelay,
-            });
-            let vlan = port.vlan.as_ref().map(|vlan| OvsVlan {
+            let bond =
+                port.link_aggregation
+                    .as_ref()
+                    .map(|bond| VirtualLinkOvsBond {
+                        mode: bond
+                            .mode
+                            .clone()
+                            .unwrap_or_else(|| "balance-slb".to_owned()),
+                        ports: bond
+                            .ports
+                            .iter()
+                            .map(|member| member.name.clone())
+                            .collect(),
+                        updelay: bond.updelay,
+                        downdelay: bond.downdelay,
+                    });
+            let vlan = port.vlan.as_ref().map(|vlan| VirtualLinkOvsVlan {
                 tag: vlan.tag,
                 mode: vlan.mode.as_deref().map(|mode| match mode {
                     "trunk" => OvsVlanMode::Trunk,
@@ -647,20 +652,4 @@ const fn internal_bond_mode(mode: super::BondMode) -> InternalBondMode {
         super::BondMode::BalanceTlb => InternalBondMode::BalanceTlb,
         super::BondMode::BalanceAlb => InternalBondMode::BalanceAlb,
     }
-}
-
-/// Convenience constructor for a veth interface.
-pub fn veth_interface(
-    base: BaseInterface,
-    peer: impl Into<String>,
-) -> Interface {
-    Interface::Veth(VethInterface {
-        base,
-        veth: Some(VethConfig { peer: peer.into() }),
-    })
-}
-
-/// Convenience constructor for an Ethernet interface.
-pub fn ethernet_interface(base: BaseInterface) -> Interface {
-    Interface::Ethernet(EthernetInterface { base })
 }

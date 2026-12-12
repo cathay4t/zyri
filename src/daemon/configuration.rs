@@ -14,28 +14,24 @@ use std::{
 };
 
 use zyri::{
-    AutoConnect, BaseInterface, Dhcp6Mode, DhcpLease4, DhcpLease6,
-    DnsCacheDesired, DnsCacheStatus, Error, ErrorCause, ErrorCode,
-    ErrorContext, EthernetInterface, Interface, InterfaceIdentifier,
-    InterfaceKind, InterfaceState, InterfaceType, Ipv4, Ipv6, LinkId,
-    LinkSelector, MAIN_ROUTE_TABLE, NetworkRouteRules, NetworkRouteState,
-    NetworkState, ResolverFacts, ResolverStatus, Retryability,
-    RouterAdvertisementFacts, WifiAuthType, WifiCfgInterface,
-    WifiNetworkConfig,
-    engine::{
-        ActivationTracker, BootNonNicSelection, Ipv6KernelState,
-        MergedNetworkState, NetworkOperation, Plan, ResourceLeaseKey,
-        ResourceLeaseManager, SimpleHooks, TransactionAdapter,
-        TransactionHooks, boot_desired_state, classify_profile,
-        dhcp4_network_key, dhcp4_session_identity, dhcp6_iaid,
-        dhcp6_kernel_state, dhcp6_onlink_prefixes, dhcp6_session_identity,
-        execute_plan, execute_plan_without_verify, plan_apply, plan_boot_rules,
-        plan_boot_virtual_link_phase, plan_carrier_activation,
-        plan_controller_phase, plan_dhcp4_lease, plan_ipv6_kernel_state,
-        plan_link_renames, plan_profile_restore, plan_virtual_link_phase,
-        plan_wireguard_phase, ra_kernel_state, ra_session_identity,
-        resolve_profile, select_boot_non_nic_state,
-    },
+    ActivationTracker, AutoConnect, BaseInterface, BootNonNicSelection,
+    Dhcp6Mode, DhcpLease4, DhcpLease6, DnsCacheDesired, DnsCacheStatus, Error,
+    ErrorCause, ErrorCode, ErrorContext, EthernetInterface, Interface,
+    InterfaceIdentifier, InterfaceKind, InterfaceState, InterfaceType, Ipv4,
+    Ipv6, Ipv6KernelState, LinkId, LinkSelector, MAIN_ROUTE_TABLE,
+    MergedNetworkState, NetworkOperation, NetworkRouteRules, NetworkRouteState,
+    NetworkState, Plan, ResolverFacts, ResolverStatus, ResourceLeaseKey,
+    ResourceLeaseManager, Retryability, RouterAdvertisementFacts, SimpleHooks,
+    TransactionAdapter, TransactionHooks, WifiAuthType, WifiCfgInterface,
+    WifiNetworkConfig, boot_desired_state, classify_profile, dhcp4_network_key,
+    dhcp4_session_identity, dhcp6_iaid, dhcp6_kernel_state,
+    dhcp6_onlink_prefixes, dhcp6_session_identity, execute_plan,
+    execute_plan_without_verify, plan_apply, plan_boot_rules,
+    plan_boot_virtual_link_phase, plan_carrier_activation,
+    plan_controller_phase, plan_dhcp4_lease, plan_ipv6_kernel_state,
+    plan_link_renames, plan_profile_restore, plan_virtual_link_phase,
+    plan_wireguard_phase, ra_kernel_state, ra_session_identity,
+    resolve_profile, select_boot_non_nic_state,
 };
 use zyri_ipc::{
     ApplyOptions, BootActivationState, BootActivationStatus, Dhcp4SessionState,
@@ -43,8 +39,8 @@ use zyri_ipc::{
     RaSessionState,
 };
 use zyri_netconf::{
-    dns::{DnsServer, ResolverFile, ResolverSnapshot},
-    macsec::{MacsecInterfaceConfig, MacsecService},
+    DnsServer, MacsecInterfaceConfig, MacsecService, ResolverFile,
+    ResolverSnapshot,
 };
 
 use crate::{
@@ -191,7 +187,7 @@ impl CacheEnvironment {
     }
 }
 
-impl zyri_netconf::dns::DnsEnvironment for CacheEnvironment {
+impl zyri_netconf::DnsEnvironment for CacheEnvironment {
     fn resolve_interface(
         &self,
         profile: &str,
@@ -217,7 +213,7 @@ impl zyri_netconf::dns::DnsEnvironment for CacheEnvironment {
         interface: Option<&str>,
         mark: Option<u32>,
         observed: Option<&NetworkState>,
-    ) -> Result<zyri_netconf::dns::RoutePath, Error> {
+    ) -> Result<zyri_netconf::RoutePath, Error> {
         {
             let mut links = HashMap::new();
             let mut ifindex = None;
@@ -231,7 +227,7 @@ impl zyri_netconf::dns::DnsEnvironment for CacheEnvironment {
                 }
             }
             if interface.is_some() && ifindex.is_none() {
-                return Ok(zyri_netconf::dns::RoutePath::Unreachable {
+                return Ok(zyri_netconf::RoutePath::Unreachable {
                     family: zyri::IpFamily::of(address),
                     reason: format!(
                         "interface {interface:?} is not present in the \
@@ -239,9 +235,7 @@ impl zyri_netconf::dns::DnsEnvironment for CacheEnvironment {
                     ),
                 });
             }
-            zyri_netconf::linux::lookup_route_path(
-                address, ifindex, mark, &links,
-            )
+            zyri_netconf::lookup_route_path(address, ifindex, mark, &links)
         }
     }
 }
@@ -259,7 +253,7 @@ pub(crate) struct ConfigurationService {
     leases: ResourceLeaseManager,
     activation: Mutex<ActivationTracker>,
     activation_monitors: Mutex<ActivationMonitorRegistry>,
-    executor: zyri_netconf::linux::NetworkExecutor,
+    executor: zyri_netconf::NetworkExecutor,
     boot: Mutex<BootRuntime>,
     dhcp: Mutex<Dhcp4Runtime>,
     ipv6: Mutex<Ipv6Runtime>,
@@ -304,7 +298,7 @@ impl ConfigurationService {
             activation_monitors: Mutex::new(
                 ActivationMonitorRegistry::default(),
             ),
-            executor: zyri_netconf::linux::NetworkExecutor::new(),
+            executor: zyri_netconf::NetworkExecutor::new(),
             boot: Mutex::new(BootRuntime::default()),
             dhcp: Mutex::new(Dhcp4Runtime::default()),
             ipv6: Mutex::new(Ipv6Runtime::default()),
@@ -467,8 +461,8 @@ impl ConfigurationService {
 
     /// Returns current Open vSwitch bridge and port status.
     pub(crate) fn ovs_status(&self) -> zyri_ipc::OvsStatus {
-        match zyri_netconf::ovs::OvsClient::connect(std::path::Path::new(
-            zyri_netconf::ovs::DEFAULT_OVSDB_SOCKET,
+        match zyri_netconf::OvsClient::connect(std::path::Path::new(
+            zyri_netconf::DEFAULT_OVSDB_SOCKET,
         )) {
             Ok(mut client) => match client.bridges() {
                 Ok(bridges) => zyri_ipc::OvsStatus {
@@ -587,7 +581,7 @@ impl ConfigurationService {
             match DnsServer::start(
                 config,
                 Arc::clone(&self.dns_environment)
-                    as Arc<dyn zyri_netconf::dns::DnsEnvironment>,
+                    as Arc<dyn zyri_netconf::DnsEnvironment>,
                 observed.cloned(),
             ) {
                 Ok(server) => {
@@ -602,7 +596,7 @@ impl ConfigurationService {
                         match DnsServer::start(
                             old_config,
                             Arc::clone(&self.dns_environment)
-                                as Arc<dyn zyri_netconf::dns::DnsEnvironment>,
+                                as Arc<dyn zyri_netconf::DnsEnvironment>,
                             observed.cloned(),
                         ) {
                             Ok(server) => {
@@ -647,7 +641,7 @@ impl ConfigurationService {
             match DnsServer::start(
                 &old_config,
                 Arc::clone(&self.dns_environment)
-                    as Arc<dyn zyri_netconf::dns::DnsEnvironment>,
+                    as Arc<dyn zyri_netconf::DnsEnvironment>,
                 observed,
             ) {
                 Ok(server) => {
@@ -2311,12 +2305,11 @@ impl ConfigurationService {
                 state.routes.config.get_or_insert_default().extend(routes);
             }
             if !rules.is_empty() {
-                let section = state.route_rules.get_or_insert_with(|| {
-                    NetworkRouteRules {
+                let section =
+                    state.route_rules.get_or_insert(NetworkRouteRules {
                         running: None,
                         config: None,
-                    }
-                });
+                    });
                 section.config.get_or_insert_default().extend(rules);
             }
         }
@@ -2718,7 +2711,7 @@ impl ConfigurationService {
         let mut active_rule_profiles = BTreeSet::new();
         for profile in desired.profiles() {
             let readiness = classify_profile(profile, snapshot);
-            if readiness.state == zyri::engine::ProfileBootState::Ready {
+            if readiness.state == zyri::ProfileBootState::Ready {
                 let carrier = readiness
                     .link
                     .and_then(|link| snapshot.interface_carrier(link))
@@ -4081,7 +4074,7 @@ impl ConfigurationService {
                 let link = current_link
                     .cloned()
                     .unwrap_or_else(|| link_placeholder(&lease));
-                let identity = zyri::engine::Dhcp4SessionIdentity {
+                let identity = zyri::Dhcp4SessionIdentity {
                     profile: profile.clone(),
                     link: link.link_id(),
                     network_key: lease.network_key.clone(),
@@ -4365,7 +4358,7 @@ impl ConfigurationService {
                 let link = current_link
                     .cloned()
                     .unwrap_or_else(|| link_placeholder6(&lease));
-                let identity = zyri::engine::Ipv6SessionIdentity {
+                let identity = zyri::Ipv6SessionIdentity {
                     profile: profile.clone(),
                     link: link.link_id(),
                     network_key: lease.network_key.clone(),
@@ -4568,7 +4561,7 @@ impl ConfigurationService {
         });
         let mut received_advertisement = request.kind == Ipv6JobKind::RaApply;
         if request.kind == Ipv6JobKind::RaSolicit {
-            zyri_netconf::linux::Ipv6Host::new()
+            zyri_netconf::Ipv6Host::new()
                 .disable_kernel_autoconf(&live_link)
                 .map_err(|error| with_job(error, context.id()))?;
             let source = link_local_address(&observed, live_link.link_id())
@@ -4580,9 +4573,9 @@ impl ConfigurationService {
                     )
                 })?;
             context.stage("solicit")?;
-            let advertisements = zyri_netconf::linux::RaClient::new()
+            let advertisements = zyri_netconf::RaClient::new()
                 .solicit(
-                    zyri_netconf::linux::RaSolicitRequest {
+                    zyri_netconf::RaSolicitRequest {
                         profile: profile.profile_id(),
                         link: &live_link,
                         network_key: &request.identity.network_key,
@@ -4763,9 +4756,9 @@ impl ConfigurationService {
                     .get(profile.profile_id())
                     .map_or(0, |session| session.dad_retry);
                 Some(
-                    zyri_netconf::linux::Dhcp6Client::new()
+                    zyri_netconf::Dhcp6Client::new()
                         .exchange(
-                            zyri_netconf::linux::Dhcp6ExchangeRequest {
+                            zyri_netconf::Dhcp6ExchangeRequest {
                                 profile: profile.profile_id(),
                                 link,
                                 network_key: &request.identity.network_key,
@@ -4813,10 +4806,12 @@ impl ConfigurationService {
                         && dhcp4_network_key(link)
                             .is_ok_and(|key| key == lease.network_key)
                     {
-                        let _ = zyri_netconf::linux::Dhcp6Client::new()
-                            .release(link, lease, context.deadline(), || {
-                                context.is_cancelled()
-                            });
+                        let _ = zyri_netconf::Dhcp6Client::new().release(
+                            link,
+                            lease,
+                            context.deadline(),
+                            || context.is_cancelled(),
+                        );
                     }
                 }
                 None
@@ -4922,7 +4917,7 @@ impl ConfigurationService {
                     self.find_dad_failed(context, operation_link, &addresses)
                 && let std::net::IpAddr::V6(address) = address.address
             {
-                let _ = zyri_netconf::linux::Dhcp6Client::new().decline(
+                let _ = zyri_netconf::Dhcp6Client::new().decline(
                     link,
                     lease,
                     address,
@@ -5451,10 +5446,12 @@ impl ConfigurationService {
                         && dhcp4_network_key(link)
                             .is_ok_and(|key| key == lease.network_key)
                     {
-                        let _ = zyri_netconf::linux::Dhcp4Client::new()
-                            .release(link, lease, context.deadline(), || {
-                                context.is_cancelled()
-                            });
+                        let _ = zyri_netconf::Dhcp4Client::new().release(
+                            link,
+                            lease,
+                            context.deadline(),
+                            || context.is_cancelled(),
+                        );
                     }
                 }
                 None
@@ -5566,8 +5563,8 @@ impl ConfigurationService {
                 Retryability::Never,
             )
         })?;
-        zyri_netconf::linux::Dhcp4Client::new().exchange(
-            zyri_netconf::linux::Dhcp4ExchangeRequest {
+        zyri_netconf::Dhcp4Client::new().exchange(
+            zyri_netconf::Dhcp4ExchangeRequest {
                 profile: profile.profile_id(),
                 link: &request.link,
                 config,
@@ -5847,7 +5844,7 @@ impl ConfigurationService {
                 && dhcp4_network_key(link)
                     .is_ok_and(|key| key == lease.network_key)
             {
-                let _ = zyri_netconf::linux::Dhcp4Client::new().release(
+                let _ = zyri_netconf::Dhcp4Client::new().release(
                     link,
                     &lease,
                     Instant::now() + Duration::from_secs(2),
@@ -5976,7 +5973,7 @@ impl ConfigurationService {
                 && dhcp4_network_key(link)
                     .is_ok_and(|key| key == lease.network_key)
             {
-                let _ = zyri_netconf::linux::Dhcp6Client::new().release(
+                let _ = zyri_netconf::Dhcp6Client::new().release(
                     link,
                     &lease,
                     Instant::now() + Duration::from_secs(2),
@@ -6405,7 +6402,7 @@ fn reconcile_dhcp6_session(
 
 fn restored_saved_dhcp6_lease(
     runtime: &Ipv6Runtime,
-    identity: &zyri::engine::Ipv6SessionIdentity,
+    identity: &zyri::Ipv6SessionIdentity,
     link: LinkId,
     now_unix_ms: u64,
 ) -> Option<DhcpLease6> {
@@ -6423,7 +6420,7 @@ fn restored_saved_dhcp6_lease(
 
 fn expired_saved_dhcp6_lease(
     runtime: &Ipv6Runtime,
-    identity: &zyri::engine::Ipv6SessionIdentity,
+    identity: &zyri::Ipv6SessionIdentity,
     link: LinkId,
     now_unix_ms: u64,
 ) -> Option<DhcpLease6> {
@@ -6554,7 +6551,7 @@ fn dhcp4_lease_needs_replan(
 
 fn restored_saved_dhcp4_lease(
     runtime: &Dhcp4Runtime,
-    identity: &zyri::engine::Dhcp4SessionIdentity,
+    identity: &zyri::Dhcp4SessionIdentity,
     link: LinkId,
     now_unix_ms: u64,
 ) -> Option<DhcpLease4> {
@@ -6572,7 +6569,7 @@ fn restored_saved_dhcp4_lease(
 
 fn expired_saved_dhcp4_lease(
     runtime: &Dhcp4Runtime,
-    identity: &zyri::engine::Dhcp4SessionIdentity,
+    identity: &zyri::Dhcp4SessionIdentity,
     link: LinkId,
     now_unix_ms: u64,
 ) -> Option<DhcpLease4> {
@@ -6658,19 +6655,15 @@ fn consider_unix_deadline(
 
 fn boot_status(
     profile: &zyri::Interface,
-    state: zyri::engine::ProfileBootState,
+    state: zyri::ProfileBootState,
     link: Option<LinkId>,
     link_name: Option<String>,
 ) -> BootActivationStatus {
     let state = match state {
-        zyri::engine::ProfileBootState::Absent => BootActivationState::Absent,
-        zyri::engine::ProfileBootState::UdevPending => {
-            BootActivationState::UdevPending
-        }
-        zyri::engine::ProfileBootState::Ambiguous => {
-            BootActivationState::Ambiguous
-        }
-        zyri::engine::ProfileBootState::Ready => BootActivationState::Ready,
+        zyri::ProfileBootState::Absent => BootActivationState::Absent,
+        zyri::ProfileBootState::UdevPending => BootActivationState::UdevPending,
+        zyri::ProfileBootState::Ambiguous => BootActivationState::Ambiguous,
+        zyri::ProfileBootState::Ready => BootActivationState::Ready,
     };
     BootActivationStatus {
         profile: profile.profile_id().to_owned(),
@@ -6684,7 +6677,7 @@ fn boot_status(
 
 struct HostAdapter<'a> {
     observation: &'a ObservationService,
-    executor: &'a zyri_netconf::linux::NetworkExecutor,
+    executor: &'a zyri_netconf::NetworkExecutor,
 }
 
 impl TransactionAdapter for HostAdapter<'_> {

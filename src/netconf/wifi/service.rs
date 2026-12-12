@@ -21,8 +21,8 @@ use zyri::{
 };
 
 use crate::wifi::{
-    WifiInterfaceConfig, WifiLinkFacts, apply_wifi_overlay,
     config::shuli_config,
+    state::{WifiInterfaceConfig, WifiLinkFacts, apply_wifi_overlay},
 };
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);

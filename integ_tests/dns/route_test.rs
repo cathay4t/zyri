@@ -7,8 +7,7 @@ use std::{
 use rstest::rstest;
 use zyri_integ_tests::support::{NetworkNamespace, TestRuntime, netns};
 use zyri_netconf::{
-    dns::RoutePath,
-    linux::{ObserverConfig, ObserverHandle, lookup_route_path},
+    ObserverConfig, ObserverHandle, RoutePath, lookup_route_path,
 };
 
 const DESTINATION: &str = "192.0.2.53";

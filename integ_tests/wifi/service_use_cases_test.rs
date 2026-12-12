@@ -12,7 +12,7 @@ use rstest::rstest;
 use shuli_ap::ApConfig;
 use zyri::{ErrorCode, WifiProfile, WifiSecurity};
 use zyri_integ_tests::support::{Root, root};
-use zyri_netconf::wifi::{WifiInterfaceConfig, WifiService};
+use zyri_netconf::{WifiInterfaceConfig, WifiService};
 
 #[path = "common.rs"]
 mod common;

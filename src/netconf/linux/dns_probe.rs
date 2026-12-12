@@ -15,7 +15,7 @@ use rtnetlink::{
 };
 use zyri::{Error, ErrorCode, ErrorContext, IpFamily, LinkId, Retryability};
 
-use crate::dns::RoutePath;
+use crate::dns::route::RoutePath;
 
 const ROUTE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 

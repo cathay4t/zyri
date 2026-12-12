@@ -5,7 +5,7 @@ use std::cmp::Reverse;
 use shuli_wifi::{NetworkConfig, WifiConfig};
 use zyri::{WifiProfile, parse_mac_address};
 
-use crate::wifi::WifiInterfaceConfig;
+use crate::wifi::state::WifiInterfaceConfig;
 
 /// Converts one Zyri Wi-Fi interface policy into shuli's runtime config.
 ///

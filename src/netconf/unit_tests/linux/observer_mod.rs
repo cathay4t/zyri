@@ -3,8 +3,8 @@
 use std::{sync::Arc, time::Duration};
 
 use zyri::{
-    BaseInterface, ErrorCode, Interface, LinkSelector, NetworkState,
-    ObservationFacet, ObservationSource, ifaces::ethernet_interface,
+    BaseInterface, ErrorCode, EthernetInterface, Interface, LinkSelector,
+    NetworkState, ObservationFacet, ObservationSource,
 };
 
 use super::{ObservationPhase, ObserverConfig, ObserverHandle, Shared};
@@ -109,13 +109,17 @@ fn observed_ethernet_with_carrier(
     mac: &str,
     carrier: bool,
 ) -> NetworkState {
-    NetworkState::from_interfaces(vec![ethernet_interface(BaseInterface {
-        name: name.to_owned(),
-        ifindex,
-        permanent_mac_address: Some(mac.to_owned()),
-        carrier,
-        ..BaseInterface::default()
-    })])
+    NetworkState::from_interfaces(vec![Interface::Ethernet(
+        EthernetInterface {
+            base: BaseInterface {
+                name: name.to_owned(),
+                ifindex,
+                permanent_mac_address: Some(mac.to_owned()),
+                carrier,
+                ..BaseInterface::default()
+            },
+        },
+    )])
 }
 
 fn observed_ethernet(ifindex: u32, name: &str, mac: &str) -> NetworkState {
@@ -255,15 +259,19 @@ fn carrier_transitions_are_coalesced_by_link() {
 fn filtered_reconciliation_view_keeps_only_managed_links() {
     let shared = Arc::new(Shared::new(ObserverConfig::default()));
     shared.publish(NetworkState::from_interfaces(vec![
-        ethernet_interface(BaseInterface {
-            name: "eth0".to_owned(),
-            ifindex: 7,
-            ..BaseInterface::default()
+        Interface::Ethernet(EthernetInterface {
+            base: BaseInterface {
+                name: "eth0".to_owned(),
+                ifindex: 7,
+                ..BaseInterface::default()
+            },
         }),
-        ethernet_interface(BaseInterface {
-            name: "eth1".to_owned(),
-            ifindex: 8,
-            ..BaseInterface::default()
+        Interface::Ethernet(EthernetInterface {
+            base: BaseInterface {
+                name: "eth1".to_owned(),
+                ifindex: 8,
+                ..BaseInterface::default()
+            },
         }),
     ]));
     shared.set_link_interest(Some(vec![LinkSelector::Name("eth1".to_owned())]));

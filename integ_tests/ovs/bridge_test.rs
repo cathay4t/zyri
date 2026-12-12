@@ -3,11 +3,9 @@
 use std::{process::Command, thread, time::Duration};
 
 use rstest::rstest;
-use zyri::{
-    InterfaceKind, OvsPort, VirtualLinkConfig, engine::ManagedVirtualLink,
-};
+use zyri::{InterfaceKind, ManagedVirtualLink, OvsPort, VirtualLinkConfig};
 use zyri_integ_tests::support::{Root, root};
-use zyri_netconf::ovs::OvsClient;
+use zyri_netconf::OvsClient;
 
 #[rstest]
 fn ovs_bridge_and_port_lifecycle(root: Root) {
@@ -22,7 +20,7 @@ fn ovs_bridge_and_port_lifecycle(root: Root) {
                 .success()
         );
         let mut client = OvsClient::connect(std::path::Path::new(
-            zyri_netconf::ovs::DEFAULT_OVSDB_SOCKET,
+            zyri_netconf::DEFAULT_OVSDB_SOCKET,
         ))
         .expect("connect OVSDB");
         let link = ManagedVirtualLink {

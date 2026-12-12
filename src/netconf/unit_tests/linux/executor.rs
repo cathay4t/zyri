@@ -5,10 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use zyri::{
-    AddressId, IpFamily, LinkId,
-    engine::{ManagedRule, NetworkOperation},
-};
+use zyri::{AddressId, IpFamily, LinkId, ManagedRule, NetworkOperation};
 
 use super::{
     ManagedRouteProtocol, NetworkExecutor, address_message, route_message,
@@ -33,7 +30,7 @@ fn address_deletion_message_has_index_address_and_prefix() {
 
 #[test]
 fn ipv4_default_route_message_has_gateway_table_and_metric() {
-    let route = zyri::engine::ManagedRoute {
+    let route = zyri::ManagedRoute {
         link: link(),
         link_name: "eth0".to_owned(),
         family: IpFamily::Ipv4,
@@ -61,7 +58,7 @@ fn ipv4_default_route_message_has_gateway_table_and_metric() {
 
 #[test]
 fn dhcp_route_message_uses_the_dhcp_kernel_protocol() {
-    let route = zyri::engine::ManagedRoute {
+    let route = zyri::ManagedRoute {
         link: link(),
         link_name: "eth0".to_owned(),
         family: IpFamily::Ipv4,

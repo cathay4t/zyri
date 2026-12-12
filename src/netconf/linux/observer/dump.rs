@@ -30,7 +30,7 @@ use zyri::{
     NetworkRoute, NetworkRouteRule, NetworkRouteRules, NetworkRoutes,
     NetworkState, UnknownInterface, VethInterface, VlanInterface, VrfInterface,
     VxlanInterface, WifiPhyInterface, WireguardConfig, WireguardInterface,
-    WireguardIpAddress, ifaces::WireguardPeer,
+    WireguardIpAddress, WireguardPeerConfig,
 };
 
 use super::{Shared, lifecycle::ObservationPhase, udev};
@@ -665,11 +665,11 @@ fn wireguard_observation_from_parsed(
 
 fn wireguard_peer_observation_from_parsed(
     peer: nl_wireguard::WireguardPeerParsed,
-) -> Result<WireguardPeer, String> {
+) -> Result<WireguardPeerConfig, String> {
     let public_key = peer
         .public_key
         .ok_or_else(|| "missing public key".to_owned())?;
-    Ok(WireguardPeer {
+    Ok(WireguardPeerConfig {
         public_key,
         preshared_key: peer.preshared_key,
         endpoint: peer.endpoint,

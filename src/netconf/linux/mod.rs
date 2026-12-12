@@ -3,16 +3,8 @@
 #![deny(unsafe_code)]
 //! Linux host integration boundary.
 
-mod dhcp;
-mod dns_probe;
-mod executor;
-mod ipv6;
-mod observer;
-
-pub use dhcp::{Dhcp4Client, Dhcp4ExchangeRequest};
-pub use dns_probe::lookup_route_path;
-pub use executor::NetworkExecutor;
-pub use ipv6::{
-    Dhcp6Client, Dhcp6ExchangeRequest, Ipv6Host, RaClient, RaSolicitRequest,
-};
-pub use observer::{ObserverConfig, ObserverHandle};
+pub(crate) mod dhcp;
+pub(crate) mod dns_probe;
+pub(crate) mod executor;
+pub(crate) mod ipv6;
+pub(crate) mod observer;

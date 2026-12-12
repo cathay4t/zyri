@@ -30,21 +30,24 @@ pub enum VirtualLinkConfig {
         #[serde(default)]
         ports: Vec<String>,
         #[serde(default)]
-        options: BridgeOptions,
+        options: VirtualLinkBridgeOptions,
     },
     /// A Linux bonding controller and its ports.
     Bond {
         #[serde(default)]
         ports: Vec<String>,
-        mode: BondMode,
+        mode: VirtualLinkBondMode,
         #[serde(default)]
-        options: BondOptions,
+        options: VirtualLinkBondOptions,
     },
     /// An 802.1Q VLAN interface.
     Vlan { id: u16, parent: String },
     /// An IPVLAN interface.
     #[serde(rename = "ipvlan")]
-    IpVlan { parent: String, mode: IpVlanMode },
+    IpVlan {
+        parent: String,
+        mode: VirtualLinkIpVlanMode,
+    },
     /// A VRF routing table device.
     Vrf { table: u32 },
     /// A VXLAN tunnel interface.
@@ -203,17 +206,17 @@ pub struct OvsPort {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interface: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vlan: Option<OvsVlan>,
+    pub vlan: Option<VirtualLinkOvsVlan>,
     #[serde(default)]
     pub external_ids: std::collections::BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bond: Option<OvsBond>,
+    pub bond: Option<VirtualLinkOvsBond>,
 }
 
 /// OVS port VLAN policy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct OvsVlan {
+pub struct VirtualLinkOvsVlan {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -235,7 +238,7 @@ pub enum OvsVlanMode {
 /// OVS port bond policy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct OvsBond {
+pub struct VirtualLinkOvsBond {
     #[serde(default = "default_ovs_bond_mode")]
     pub mode: String,
     #[serde(default)]
@@ -257,7 +260,7 @@ const fn default_vxlan_port() -> u16 {
 /// IPVLAN forwarding mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum IpVlanMode {
+pub enum VirtualLinkIpVlanMode {
     L2,
     L3,
     L3s,
@@ -276,7 +279,7 @@ impl fmt::Debug for WireguardSecret {
 
 impl WireguardSecret {
     /// Validates and stores a base64-encoded 32-byte WireGuard key.
-    pub(crate) fn new(value: impl Into<String>) -> Result<Self, Error> {
+    pub fn new(value: impl Into<String>) -> Result<Self, Error> {
         let value = value.into();
         validate_wireguard_key(&value)?;
         Ok(Self(value))
@@ -709,7 +712,7 @@ impl VirtualLinkDesired {
     Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
 #[serde(deny_unknown_fields)]
-pub struct BridgeOptions {
+pub struct VirtualLinkBridgeOptions {
     #[serde(default)]
     pub stp: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -728,7 +731,7 @@ pub struct BridgeOptions {
     pub multicast_snooping: bool,
 }
 
-impl BridgeOptions {
+impl VirtualLinkBridgeOptions {
     fn validate(&self) -> Result<(), Error> {
         if let Some(priority) = self.priority
             && !(MIN_BRIDGE_PRIORITY..=MAX_BRIDGE_PRIORITY).contains(&priority)
@@ -755,7 +758,7 @@ impl BridgeOptions {
 /// Linux bonding mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum BondMode {
+pub enum VirtualLinkBondMode {
     BalanceRr,
     ActiveBackup,
     BalanceXor,
@@ -771,7 +774,7 @@ pub enum BondMode {
     Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
 #[serde(deny_unknown_fields)]
-pub struct BondOptions {
+pub struct VirtualLinkBondOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub miimon: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -784,7 +787,7 @@ pub struct BondOptions {
     pub use_carrier: bool,
 }
 
-impl BondOptions {
+impl VirtualLinkBondOptions {
     fn validate(&self) -> Result<(), Error> {
         if self.miimon == Some(0)
             && (self.updelay.is_some() || self.downdelay.is_some())

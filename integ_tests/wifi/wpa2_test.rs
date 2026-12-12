@@ -20,7 +20,7 @@ use rstest::rstest;
 use shuli_ap::{ApConfig, ApDaemon, BssConfig, RadioConfig, SecurityConfig};
 use zyri::{ErrorCode, WifiProfile, WifiSecurity};
 use zyri_integ_tests::support::{Root, root};
-use zyri_netconf::wifi::{WifiInterfaceConfig, WifiLinkFacts, WifiService};
+use zyri_netconf::{WifiInterfaceConfig, WifiLinkFacts, WifiService};
 
 const PROFILE: &str = "wlan";
 const CLIENT_WAIT: Duration = Duration::from_secs(60);

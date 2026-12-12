@@ -168,8 +168,8 @@ fn facts(
     state: WifiLinkState,
     rfkill: zyri::WifiRfkillState,
     error: Option<zyri::Error>,
-) -> zyri_netconf::wifi::WifiLinkFacts {
-    zyri_netconf::wifi::WifiLinkFacts {
+) -> zyri_netconf::WifiLinkFacts {
+    zyri_netconf::WifiLinkFacts {
         interface: "wlan0".to_owned(),
         enabled: true,
         state,

@@ -218,7 +218,7 @@ fn running_wireguard_state_reports_configuration_and_redacts_secrets() {
                 private_key: Some("device-private-key".to_owned()),
                 listen_port: Some(51820),
                 fwmark: Some(7),
-                peers: Some(vec![crate::ifaces::WireguardPeer {
+                peers: Some(vec![crate::WireguardPeerConfig {
                     public_key: "peer-public-key".to_owned(),
                     preshared_key: Some("peer-preshared-key".to_owned()),
                     endpoint: Some(

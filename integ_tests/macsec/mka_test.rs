@@ -8,9 +8,7 @@ use std::{
 
 use rstest::rstest;
 use zyri_integ_tests::support::{NetworkNamespace, netns};
-use zyri_netconf::macsec::{
-    MacsecInterfaceConfig, MacsecRuntimeStatus, MacsecService,
-};
+use zyri_netconf::{MacsecInterfaceConfig, MacsecRuntimeStatus, MacsecService};
 
 const FIRST_CAK: [u8; 16] = [0x11; 16];
 const ROTATED_CAK: [u8; 16] = [0x33; 16];

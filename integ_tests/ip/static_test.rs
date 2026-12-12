@@ -8,11 +8,11 @@ use std::{
 
 use rstest::rstest;
 use zyri::{
-    AddressId, IpFamily, IpPrefix, LinkId,
-    engine::{ManagedRoute, ManagedRule, NetworkOperation},
+    AddressId, IpFamily, IpPrefix, LinkId, ManagedRoute, ManagedRule,
+    NetworkOperation,
 };
 use zyri_integ_tests::support::{NetworkNamespace, netns};
-use zyri_netconf::linux::NetworkExecutor;
+use zyri_netconf::NetworkExecutor;
 
 const LINK: &str = "m04d0";
 
@@ -69,7 +69,7 @@ fn static_ipv4_ipv6_links_addresses_routes_and_rules(netns: NetworkNamespace) {
             preferred_source: None,
             table: 100,
             metric: Some(42),
-            protocol: zyri::engine::ManagedRouteProtocol::Static,
+            protocol: zyri::ManagedRouteProtocol::Static,
             lifetime_seconds: None,
         };
         let ipv6_route = ManagedRoute {
@@ -89,7 +89,7 @@ fn static_ipv4_ipv6_links_addresses_routes_and_rules(netns: NetworkNamespace) {
             preferred_source: None,
             table: 100,
             metric: Some(42),
-            protocol: zyri::engine::ManagedRouteProtocol::Static,
+            protocol: zyri::ManagedRouteProtocol::Static,
             lifetime_seconds: None,
         };
         executor

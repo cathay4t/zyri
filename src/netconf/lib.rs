@@ -3,9 +3,36 @@
 #![deny(unsafe_code)]
 //! Network observation and apply adapters for Zyri.
 
-pub mod dns;
-pub mod ipsec;
-pub mod linux;
-pub mod macsec;
-pub mod ovs;
-pub mod wifi;
+mod dns;
+mod ipsec;
+mod linux;
+mod macsec;
+mod ovs;
+mod wifi;
+
+pub use self::{
+    dns::{
+        resolver::{RESOLVER_MARKER, ResolverFile, ResolverSnapshot},
+        route::{DnsEnvironment, RoutePath},
+        server::{DnsServer, DnsServerOptions},
+    },
+    linux::{
+        dhcp::{Dhcp4Client, Dhcp4ExchangeRequest},
+        dns_probe::lookup_route_path,
+        executor::NetworkExecutor,
+        ipv6::{
+            dhcp6::{Dhcp6Client, Dhcp6ExchangeRequest},
+            host::Ipv6Host,
+            ra::{RaClient, RaSolicitRequest},
+        },
+        observer::lifecycle::{ObserverConfig, ObserverHandle},
+    },
+    macsec::{MacsecInterfaceConfig, MacsecRuntimeStatus, MacsecService},
+    ovs::{DEFAULT_OVSDB_SOCKET, OvsBridgeStatus, OvsClient, OvsPortStatus},
+    wifi::{
+        config::{highest_priority_network, shuli_config},
+        scan::scan,
+        service::{WifiService, WifiSnapshot, map_shuli_error},
+        state::{WifiInterfaceConfig, WifiLinkFacts, apply_wifi_overlay},
+    },
+};

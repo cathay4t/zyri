@@ -5,10 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use zyri::{
     Error, ErrorCode, ErrorContext, Interface, InterfaceIdentifier,
     InterfaceKind, LinkSelector, NetworkState, Retryability, WifiLinkState,
-    engine::classify_profile,
+    classify_profile,
 };
 use zyri_ipc::{WifiLinkStatus, WifiStatus};
-use zyri_netconf::wifi::{WifiInterfaceConfig, WifiLinkFacts, WifiService};
+use zyri_netconf::{WifiInterfaceConfig, WifiLinkFacts, WifiService};
 
 /// Owns the optional shuli client and the last applied interface policy.
 pub(crate) struct WifiManager {

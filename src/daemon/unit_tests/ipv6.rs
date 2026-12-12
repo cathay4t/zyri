@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use zyri::{LinkId, engine::Ipv6SessionIdentity};
+use zyri::{Ipv6SessionIdentity, LinkId};
 use zyri_ipc::{Dhcp6SessionState, RaSessionState};
 
 use super::Ipv6Runtime;

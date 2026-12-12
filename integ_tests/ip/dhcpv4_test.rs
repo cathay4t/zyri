@@ -13,7 +13,7 @@ use zyri::{
     InterfaceState, LinkState,
 };
 use zyri_integ_tests::support::{NetworkNamespace, netns};
-use zyri_netconf::linux::{Dhcp4Client, Dhcp4ExchangeRequest};
+use zyri_netconf::{Dhcp4Client, Dhcp4ExchangeRequest};
 
 const CLIENT: &str = "m08c0";
 const SERVER: &str = "m08s0";
