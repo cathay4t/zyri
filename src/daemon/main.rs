@@ -22,7 +22,7 @@ fn init_logging() {
     let filters = std::env::var("RUST_LOG")
         .ok()
         .filter(|filters| !filters.trim().is_empty())
-        .unwrap_or_else(|| "info".to_owned());
+        .unwrap_or_else(|| "debug".to_owned());
     let mut builder = env_logger::Builder::new();
     builder.parse_filters(&filters);
     // The YAML parser traces raw input before zyri can redact it.

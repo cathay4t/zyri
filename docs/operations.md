@@ -185,8 +185,8 @@ The journal correlates apply records with the job and configuration revision
 without logging secret material.
 
 Logging uses the `log` crate and writes to standard error. The default level
-is `info`; set `RUST_LOG` to select another level, for example
-`RUST_LOG=debug` or `RUST_LOG=trace`. Trace records include the complete
+is `debug`; set `RUST_LOG` to select another level, for example
+`RUST_LOG=info` or `RUST_LOG=trace`. Trace records include the complete
 control-plane request and reply YAML after passwords, WireGuard keys, and
 MACsec CAK/CKN values have been replaced. The underlying YAML parser's trace
 logs are disabled because they can contain unredacted input.
