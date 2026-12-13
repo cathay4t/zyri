@@ -378,6 +378,10 @@ including detailed authentication types:
   rejected rather than joined insecurely.
 - A saved profile reconnects after a daemon restart when its PHY and AP are
   available.
+- After a Wi-Fi disconnect, the `wifi-phy` IP is kept for a short grace period
+  so a brief reconnect can reuse it. If the link stays disconnected or
+  reconnects to a different SSID, the old IP state is purged and the matching
+  profile's IP configuration is applied again.
 - If an AP appears later, a saved profile remains queued for activation and
   connects when the PHY observes it.
 - `wifi off` disables all Wi-Fi activity without deleting profiles. `wifi on`

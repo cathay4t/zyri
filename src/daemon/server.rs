@@ -461,6 +461,11 @@ impl Daemon {
                 "the configuration reconciler panicked"
             );
         }
+        // Finish every detached job before protocol shutdown walks the
+        // kernel state. Otherwise a still-running apply can hold a link
+        // lease while DHCP/IPv6 cleanup tries to acquire the same resource.
+        self.manager.cancel_all_and_wait(JOB_SHUTDOWN_TIMEOUT);
+        self.manager.shutdown(JOB_SHUTDOWN_TIMEOUT).await;
         let shutdown_configuration = Arc::clone(&configuration);
         let shutdown_manager = Arc::clone(&self.manager);
         tokio::task::spawn_blocking(move || {
@@ -475,7 +480,6 @@ impl Daemon {
                 Retryability::Never,
             )
         })??;
-        self.manager.shutdown(JOB_SHUTDOWN_TIMEOUT).await;
         observation.shutdown(OBSERVER_SHUTDOWN_TIMEOUT).await;
         configuration.shutdown_wifi();
         configuration.shutdown_macsec();

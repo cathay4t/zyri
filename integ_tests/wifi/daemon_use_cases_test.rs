@@ -1399,6 +1399,71 @@ fn live_up_wifi_cfg_starts_dhcp_on_bound_phy(
 }
 
 #[rstest]
+fn live_wifi_disconnect_purges_ip_after_grace_and_restores_on_reconnect(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run(
+        "live_wifi_disconnect_purges_ip_after_grace_and_restores_on_reconnect",
+        || {
+            let hwsim = Hwsim::start(2);
+            let client = hwsim.client().name.clone();
+            let ap_config = || ApConfig {
+                control_socket: None,
+                radios: vec![ap_radio(
+                    hwsim.ap(0),
+                    1,
+                    vec![wpa2_bss(SSID, PSK)],
+                )],
+            };
+            let mut ap = ApHandle::start(ap_config());
+            wait_for_scan_ready(&client, SSID);
+
+            let directory = test_directory.path();
+            let socket = directory.join("control.sock");
+            let state_directory = directory.join("state");
+            let resolver = directory.join("resolv.conf");
+            let mut daemon =
+                DaemonHandle::start(&socket, &state_directory, &resolver);
+            wait_for_socket(&socket);
+            let session = Session::new(&socket);
+
+            session.apply(&static_ipv4_configuration(&client));
+            wait_for_wifi(&session, SSID);
+            wait_for_address(&client, STATIC_ADDRESS);
+            session.wait_for_no_running_jobs();
+
+            // Sleep/resume can leave the old address behind when the AP
+            // disappears. The wifi-phy must drop it after the disconnect
+            // grace period even while no new SSID is connected.
+            ap.stop();
+            wait_for("Wi-Fi to disconnect", common::WAIT, || {
+                connected_ssid(&client).is_none()
+            });
+            wait_for(
+                "the disconnected wifi-phy IP to be purged after grace",
+                common::WAIT,
+                || {
+                    !interface_addresses(&client)
+                        .contains(STATIC_ADDRESS)
+                },
+            );
+
+            let ap = ApHandle::start(ap_config());
+            wait_for_wifi(&session, SSID);
+            wait_for_address(&client, STATIC_ADDRESS);
+            session.wait_for_no_running_jobs();
+
+            session.apply(EMPTY_CONFIGURATION);
+            session.wait_for_no_running_jobs();
+            daemon.stop();
+            drop(ap);
+            drop(hwsim);
+        },
+    );
+}
+
+#[rstest]
 fn live_dhcpv4_ssid_switch_purges_previous_lease(
     root: Root,
     test_directory: TestDirectory,
@@ -1529,8 +1594,11 @@ fn live_wifi_cfg_profile_switch_purges_previous_dhcp(
         );
         wait_for_address_prefix(&client, DHCP_A_PREFIX);
         wait_for_dhcp_bound(&session, &client);
+        session.wait_for_no_running_jobs();
 
-        session.apply(EMPTY_CONFIGURATION);
+        // Let the post-switch reconciliation settle before shutdown.
+        thread::sleep(Duration::from_secs(2));
+        session.wait_for_no_running_jobs();
         daemon.stop();
         dnsmasq.stop();
         drop(ap);

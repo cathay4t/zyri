@@ -14,17 +14,18 @@ use std::{
 };
 
 use zyri::{
-    BaseInterface, Dhcp6Mode, DhcpLease4, DhcpLease6, DnsCacheDesired,
-    DnsCacheStatus, DnsResolverClient, Error, ErrorCause, ErrorCode,
-    ErrorContext, EthernetInterface, Interface, InterfaceAutoConnect,
-    InterfaceIdentifier, InterfaceIpv4, InterfaceIpv6, InterfaceKind,
-    InterfaceState, InterfaceType, LinkId, LinkSelector, MAIN_ROUTE_TABLE,
+    AddressId, BaseInterface, Dhcp6Mode, DhcpLease4, DhcpLease6,
+    DnsCacheDesired, DnsCacheStatus, DnsResolverClient, Error, ErrorCause,
+    ErrorCode, ErrorContext, EthernetInterface, Interface,
+    InterfaceAutoConnect, InterfaceIdentifier, InterfaceIpv4, InterfaceIpv6,
+    InterfaceKind, InterfaceState, InterfaceType, IpFamily, IpPrefix, LinkId,
+    LinkSelector, MAIN_ROUTE_TABLE, ManagedRoute, ManagedRouteProtocol,
     MergedNetworkState, NetworkOperation, NetworkState, NipartInterface, Plan,
-    ResolverFacts, ResolverStatus, ResourceLeaseKey, Retryability,
-    RouteRuleState, RouteRules, RouteState, RouterAdvertisementFacts,
-    WifiAuthType, WifiCfgInterface, WifiConfig, classify_profile, plan_apply,
-    plan_boot_rules, plan_carrier_activation, plan_dhcp4_lease,
-    plan_link_renames, plan_profile_restore, resolve_profile,
+    PlannedOperation, ResolverFacts, ResolverStatus, ResourceLeaseKey,
+    ResourcePlan, Retryability, RouteRuleState, RouteRules, RouteState,
+    RouterAdvertisementFacts, WifiAuthType, WifiCfgInterface, WifiConfig,
+    classify_profile, plan_apply, plan_boot_rules, plan_carrier_activation,
+    plan_dhcp4_lease, plan_link_renames, plan_profile_restore, resolve_profile,
 };
 use zyri_ipc::{
     ApplyOptions, BootActivationState, BootActivationStatus, Dhcp4SessionState,
@@ -77,6 +78,7 @@ use crate::{
 
 const RECOVERY_AUDIT_INTERVAL: Duration = Duration::from_secs(64);
 const MIN_RECONCILE_DELAY: Duration = Duration::from_millis(10);
+const WIFI_DISCONNECT_PURGE_GRACE: Duration = Duration::from_secs(3);
 const LARGE_CONFIGURATION_INTERFACE_WARNING: usize = 1000;
 const BOOT_JOB_DEADLINE_MS: u64 = 30_000;
 const BOOT_NON_NIC_RESOURCE: &str = "boot non-NIC state";
@@ -104,6 +106,32 @@ struct CommittedState {
 struct WifiL3Attempt {
     ssid: String,
     signature: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct WifiLinkRuntime {
+    last_ssid: Option<String>,
+    needs_purge: bool,
+    needs_l3_reapply: bool,
+    purge_deadline: Option<Instant>,
+    purge_in_flight: bool,
+    l3_retry_deadline: Option<Instant>,
+}
+
+#[derive(Debug, Default)]
+struct WifiPurgeDecision {
+    purge_links: BTreeSet<LinkId>,
+    disconnected_links: BTreeSet<LinkId>,
+    l3_blocked_links: BTreeSet<LinkId>,
+}
+
+#[derive(Debug, Clone)]
+struct ManagedWifiPhy {
+    link: LinkId,
+    interface: Interface,
+    observed_name: String,
+    ssid: Option<String>,
+    has_l3: bool,
 }
 
 #[derive(Debug, Default)]
@@ -273,6 +301,7 @@ pub(crate) struct ConfigurationService {
     ipv6: Mutex<Ipv6Runtime>,
     wifi: Mutex<WifiManager>,
     wifi_l3: Mutex<BTreeMap<LinkId, WifiL3Attempt>>,
+    wifi_links: Mutex<BTreeMap<LinkId, WifiLinkRuntime>>,
     macsec: Mutex<MacsecService>,
     resolver: ResolverFile,
     resolver_lock: Mutex<()>,
@@ -318,6 +347,7 @@ impl ConfigurationService {
             ipv6: Mutex::new(Ipv6Runtime::default()),
             wifi: Mutex::new(WifiManager::new()),
             wifi_l3: Mutex::new(BTreeMap::new()),
+            wifi_links: Mutex::new(BTreeMap::new()),
             macsec: Mutex::new(
                 MacsecService::start(Vec::new())
                     .expect("empty MACsec service starts without workers"),
@@ -1264,6 +1294,23 @@ impl ConfigurationService {
                     now_unix_ms,
                     Some(lease.expires_at_unix_ms),
                 );
+            }
+        }
+
+        {
+            let runtime = self
+                .wifi_links
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for state in runtime.values() {
+                if !state.purge_in_flight
+                    && let Some(deadline) = state.purge_deadline
+                {
+                    next = next.min(deadline);
+                }
+                if let Some(deadline) = state.l3_retry_deadline {
+                    next = next.min(deadline);
+                }
             }
         }
 
@@ -2216,6 +2263,10 @@ impl ConfigurationService {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear();
+            self.wifi_links
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
             return Ok(());
         };
 
@@ -2258,6 +2309,45 @@ impl ConfigurationService {
             source.interfaces.as_mut_slice()[index] = source_cfg;
         }
         source.bind_wifi_profiles(Some(snapshot));
+
+        let now = Instant::now();
+        let managed =
+            managed_wifi_phys(&source, runtime_desired.as_ref(), snapshot);
+        let decision = {
+            let mut runtime = self
+                .wifi_links
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            update_wifi_link_runtime(&managed, &mut runtime, now)
+        };
+        let purge_links = decision.purge_links;
+        let disconnected_purge_links = decision.disconnected_links;
+        let l3_blocked_links = decision.l3_blocked_links;
+        let l3_backoff_links = {
+            let runtime = self
+                .wifi_links
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            managed
+                .iter()
+                .filter_map(|phy| {
+                    runtime.get(&phy.link).and_then(|state| {
+                        state
+                            .l3_retry_deadline
+                            .filter(|deadline| now < *deadline)
+                            .map(|_| phy.link)
+                    })
+                })
+                .collect::<BTreeSet<_>>()
+        };
+        let purge_state = (!purge_links.is_empty()).then(|| {
+            wifi_phy_purge_state(
+                &managed,
+                &purge_links,
+                snapshot,
+                source.version,
+            )
+        });
         source.project_connected_wifi_profiles(snapshot);
 
         let mut state = NetworkState::empty();
@@ -2275,6 +2365,11 @@ impl ConfigurationService {
             let Some(link) = connected_wifi_link(cfg, snapshot) else {
                 continue;
             };
+            if l3_blocked_links.contains(&link.link_id())
+                || l3_backoff_links.contains(&link.link_id())
+            {
+                continue;
+            }
             let Some(base) = wifi.base_iface.as_deref() else {
                 continue;
             };
@@ -2329,18 +2424,20 @@ impl ConfigurationService {
             }
         }
 
-        let pending = {
+        if !purge_links.is_empty() {
             let mut attempts = self
                 .wifi_l3
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            attempts.retain(|link, attempt| {
-                current.iter().any(|(current_link, ssid, signature)| {
-                    current_link == link
-                        && ssid == &attempt.ssid
-                        && *signature == attempt.signature
-                })
-            });
+            for link in &purge_links {
+                attempts.remove(link);
+            }
+        }
+        let pending = {
+            let attempts = self
+                .wifi_l3
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             current
                 .iter()
                 .filter(|(link, ssid, signature)| {
@@ -2357,15 +2454,28 @@ impl ConfigurationService {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .explicitly_applied_revision
             == Some(revision);
-        if pending.is_empty() || !explicitly_applied {
+        let reapply_after_purge = {
+            let runtime = self
+                .wifi_links
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.iter().any(|(link, _, _)| {
+                runtime
+                    .get(link)
+                    .is_some_and(|state| state.needs_l3_reapply)
+            })
+        };
+        let apply_l3 =
+            !pending.is_empty() && (explicitly_applied || reapply_after_purge);
+        if purge_links.is_empty() && !apply_l3 {
             return Ok(());
         }
-        {
+        if apply_l3 {
             let mut attempts = self
                 .wifi_l3
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (link, ssid, signature) in &pending {
+            for (link, ssid, signature) in &current {
                 attempts.insert(
                     *link,
                     WifiL3Attempt {
@@ -2375,35 +2485,175 @@ impl ConfigurationService {
                 );
             }
         }
+
         let service = Arc::clone(self);
-        let keys = current;
-        manager
-            .start_job(30_000, APPLY_JOB_STAGES, move |context| {
-                let result = service.apply(
-                    context,
-                    &state,
-                    ApplyOptions {
-                        memory_only: true,
-                        ..ApplyOptions::default()
-                    },
-                );
+        let keys = if apply_l3 { current } else { Vec::new() };
+        let keys_for_cleanup = keys.clone();
+        let keys_for_purge_failure = keys.clone();
+        let managed_for_job = managed.clone();
+        let purge_links_for_job = purge_links.clone();
+        let purge_links_for_cleanup = purge_links.clone();
+        let disconnected_for_job = disconnected_purge_links;
+        let l3_state = apply_l3.then_some(state);
+        let started =
+            manager.start_job(30_000, APPLY_JOB_STAGES, move |context| {
+                if let Some(purge_state) = purge_state {
+                    if let Err(error) = service.apply(
+                        context,
+                        &purge_state,
+                        ApplyOptions {
+                            memory_only: true,
+                            ..ApplyOptions::default()
+                        },
+                    ) {
+                        cleanup_wifi_purge_failure(
+                            &service,
+                            &purge_links_for_job,
+                            &keys_for_purge_failure,
+                        );
+                        return Err(error);
+                    }
+                    let snapshot = match service.fresh(context.deadline()) {
+                        Ok(snapshot) => snapshot,
+                        Err(error) => {
+                            cleanup_wifi_purge_failure(
+                                &service,
+                                &purge_links_for_job,
+                                &keys_for_purge_failure,
+                            );
+                            return Err(error);
+                        }
+                    };
+                    let address_plan = wifi_phy_address_purge_plan(
+                        &managed_for_job,
+                        &purge_links_for_job,
+                        &snapshot,
+                    );
+                    if !address_plan.is_empty() {
+                        let adapter = HostAdapter {
+                            observation: &service.observation,
+                            executor: &service.executor,
+                        };
+                        let hooks = JobContextHooks { context };
+                        if let Err(error) = execute_plan_without_verify(
+                            &address_plan,
+                            &adapter,
+                            &service.leases,
+                            &hooks,
+                            || Ok(()),
+                        ) {
+                            cleanup_wifi_purge_failure(
+                                &service,
+                                &purge_links_for_job,
+                                &keys_for_purge_failure,
+                            );
+                            return Err(error);
+                        }
+                    }
+                }
+
+                let result = if let Some(l3_state) = l3_state {
+                    service.apply(
+                        context,
+                        &l3_state,
+                        ApplyOptions {
+                            memory_only: true,
+                            ..ApplyOptions::default()
+                        },
+                    )
+                } else {
+                    Ok(())
+                };
+
+                {
+                    let mut runtime = service
+                        .wifi_links
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for link in &purge_links_for_job {
+                        if let Some(state) = runtime.get_mut(link) {
+                            state.purge_in_flight = false;
+                            if result.is_ok() {
+                                state.needs_purge = false;
+                                state.needs_l3_reapply = true;
+                                state.purge_deadline = None;
+                                if disconnected_for_job.contains(link) {
+                                    state.last_ssid = None;
+                                }
+                            } else {
+                                state.purge_deadline = Some(
+                                    Instant::now()
+                                        + WIFI_DISCONNECT_PURGE_GRACE,
+                                );
+                            }
+                        }
+                    }
+                }
+
                 let mut attempts = service
                     .wifi_l3
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut reapply = result.is_ok().then(|| {
+                    service
+                        .wifi_links
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                });
                 for (link, ssid, signature) in keys {
                     if result.is_ok() {
                         attempts
                             .insert(link, WifiL3Attempt { ssid, signature });
-                    } else if attempts.get(&link).is_some_and(|attempt| {
-                        attempt.ssid == ssid && attempt.signature == signature
-                    }) {
-                        attempts.remove(&link);
+                        if let Some(runtime) = reapply.as_mut()
+                            && let Some(state) = runtime.get_mut(&link)
+                        {
+                            state.needs_l3_reapply = false;
+                            state.l3_retry_deadline = None;
+                        }
+                    } else {
+                        if attempts.get(&link).is_some_and(|attempt| {
+                            attempt.ssid == ssid
+                                && attempt.signature == signature
+                        }) {
+                            attempts.remove(&link);
+                        }
+                        let mut runtime = service
+                            .wifi_links
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if let Some(state) = runtime.get_mut(&link) {
+                            state.l3_retry_deadline = Some(
+                                Instant::now() + WIFI_DISCONNECT_PURGE_GRACE,
+                            );
+                        }
                     }
                 }
                 result
-            })
-            .map(|_| ())
+            });
+        if started.is_err() {
+            let mut runtime = self
+                .wifi_links
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for link in &purge_links_for_cleanup {
+                if let Some(state) = runtime.get_mut(link) {
+                    state.purge_in_flight = false;
+                }
+            }
+            drop(runtime);
+            let mut attempts = self
+                .wifi_l3
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (link, ssid, signature) in keys_for_cleanup {
+                if attempts.get(&link).is_some_and(|attempt| {
+                    attempt.ssid == ssid && attempt.signature == signature
+                }) {
+                    attempts.remove(&link);
+                }
+            }
+        }
+        started.map(|_| ())
     }
 
     fn reconcile_wifi_desired(
@@ -7009,6 +7259,381 @@ fn rule_targets_wifi_cfg(rule: &zyri::RouteRuleEntry, cfg: &Interface) -> bool {
     rule.iif
         .as_deref()
         .is_some_and(|target| wifi_cfg_matches_route_name(cfg, target))
+}
+
+fn wifi_phy_address_purge_plan(
+    managed: &[ManagedWifiPhy],
+    purge_links: &BTreeSet<LinkId>,
+    snapshot: &NetworkState,
+) -> Plan {
+    let mut resources = Vec::new();
+    for phy in managed.iter().filter(|phy| purge_links.contains(&phy.link)) {
+        let Some(observed) = snapshot.interface_by_id(phy.link) else {
+            continue;
+        };
+        let mut resource = ResourcePlan::new(
+            zyri::ResourceLeaseKey::Link(phy.link),
+            Some(phy.interface.profile_id().to_owned()),
+        );
+        let base = observed.base();
+        for route in snapshot
+            .routes
+            .running
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter(|route| {
+                route.next_hop_interface.as_deref()
+                    == Some(phy.observed_name.as_str())
+            })
+        {
+            let Some(family) = observed_route_family(route) else {
+                continue;
+            };
+            let managed_route = ManagedRoute {
+                link: phy.link,
+                link_name: phy.observed_name.clone(),
+                family,
+                destination: route
+                    .destination
+                    .as_deref()
+                    .and_then(parse_route_prefix),
+                gateway: route
+                    .next_hop_address
+                    .as_deref()
+                    .and_then(parse_route_gateway),
+                preferred_source: route
+                    .source
+                    .as_deref()
+                    .and_then(|value| value.parse().ok()),
+                table: route.table_id.unwrap_or(MAIN_ROUTE_TABLE),
+                metric: route
+                    .metric
+                    .and_then(|metric| u32::try_from(metric).ok()),
+                protocol: ManagedRouteProtocol::Static,
+                lifetime_seconds: None,
+            };
+            resource.operations.push(PlannedOperation::new(
+                NetworkOperation::RemoveRoute(managed_route.clone()),
+                NetworkOperation::AddRoute(managed_route),
+            ));
+        }
+        for address in base
+            .ipv4
+            .as_ref()
+            .and_then(|ipv4| ipv4.addresses.as_ref())
+            .into_iter()
+            .flatten()
+        {
+            let id = AddressId {
+                link: phy.link,
+                address: address.ip,
+                prefix_len: address.prefix_length,
+            };
+            resource.operations.push(PlannedOperation::new(
+                NetworkOperation::RemoveAddress(id.clone()),
+                NetworkOperation::AddAddress(id),
+            ));
+        }
+        for address in base
+            .ipv6
+            .as_ref()
+            .and_then(|ipv6| ipv6.addresses.as_ref())
+            .into_iter()
+            .flatten()
+            .filter(|address| {
+                !matches!(address.ip, IpAddr::V6(ip) if ip.is_unicast_link_local())
+            })
+        {
+            let id = AddressId {
+                link: phy.link,
+                address: address.ip,
+                prefix_len: address.prefix_length,
+            };
+            resource.operations.push(PlannedOperation::new(
+                NetworkOperation::RemoveAddress(id.clone()),
+                NetworkOperation::AddAddress(id),
+            ));
+        }
+        if !resource.operations.is_empty() {
+            resources.push(resource);
+        }
+    }
+    Plan { resources }
+}
+
+fn observed_route_family(route: &zyri::RouteEntry) -> Option<IpFamily> {
+    route
+        .destination
+        .as_deref()
+        .and_then(parse_route_prefix)
+        .map(IpPrefix::family)
+        .or_else(|| {
+            route
+                .next_hop_address
+                .as_deref()
+                .and_then(parse_route_gateway)
+                .map(IpFamily::of)
+        })
+        .or_else(|| {
+            route
+                .source
+                .as_deref()
+                .and_then(|value| value.parse::<IpAddr>().ok())
+                .map(IpFamily::of)
+        })
+}
+
+fn parse_route_prefix(value: &str) -> Option<IpPrefix> {
+    let (address, prefix_len) = value.split_once('/')?;
+    IpPrefix::new(address.parse().ok()?, prefix_len.parse().ok()?).ok()
+}
+
+fn parse_route_gateway(value: &str) -> Option<IpAddr> {
+    value
+        .parse::<IpAddr>()
+        .ok()
+        .filter(|address| !address.is_unspecified())
+}
+
+fn cleanup_wifi_purge_failure(
+    service: &ConfigurationService,
+    links: &BTreeSet<LinkId>,
+    keys: &[(LinkId, String, u64)],
+) {
+    let mut runtime = service
+        .wifi_links
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for link in links {
+        if let Some(state) = runtime.get_mut(link) {
+            state.purge_in_flight = false;
+            state.purge_deadline =
+                Some(Instant::now() + WIFI_DISCONNECT_PURGE_GRACE);
+        }
+    }
+    drop(runtime);
+    let mut attempts = service
+        .wifi_l3
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (link, ssid, signature) in keys {
+        if attempts.get(link).is_some_and(|attempt| {
+            attempt.ssid == *ssid && attempt.signature == *signature
+        }) {
+            attempts.remove(link);
+        }
+    }
+}
+
+fn update_wifi_link_runtime(
+    managed: &[ManagedWifiPhy],
+    runtime: &mut BTreeMap<LinkId, WifiLinkRuntime>,
+    now: Instant,
+) -> WifiPurgeDecision {
+    let present = managed.iter().map(|phy| phy.link).collect::<BTreeSet<_>>();
+    runtime
+        .retain(|link, state| present.contains(link) || state.purge_in_flight);
+
+    let mut decision = WifiPurgeDecision::default();
+    for phy in managed {
+        let state = runtime.entry(phy.link).or_default();
+        if let Some(ssid) = phy.ssid.as_deref() {
+            let changed = state
+                .last_ssid
+                .as_deref()
+                .is_some_and(|previous| previous != ssid);
+            if changed {
+                state.needs_purge = true;
+                state.needs_l3_reapply = true;
+            }
+            if !state.needs_purge {
+                state.purge_deadline = None;
+            }
+            state.last_ssid = Some(ssid.to_owned());
+        } else if (state.last_ssid.is_some() || phy.has_l3)
+            && !state.needs_purge
+            && state.purge_deadline.is_none()
+        {
+            state.purge_deadline = Some(now + WIFI_DISCONNECT_PURGE_GRACE);
+        }
+
+        if state.purge_deadline.is_some_and(|deadline| now >= deadline) {
+            state.needs_purge = true;
+            state.purge_deadline = None;
+        }
+        if state.needs_purge
+            && !state.purge_in_flight
+            && state.purge_deadline.is_none_or(|deadline| now >= deadline)
+        {
+            state.purge_deadline = None;
+            state.purge_in_flight = true;
+            decision.purge_links.insert(phy.link);
+            if phy.ssid.is_none() {
+                decision.disconnected_links.insert(phy.link);
+            }
+        }
+    }
+    for phy in managed {
+        if runtime.get(&phy.link).is_some_and(|state| {
+            state.needs_purge && !decision.purge_links.contains(&phy.link)
+                || state.purge_in_flight
+                    && !decision.purge_links.contains(&phy.link)
+        }) {
+            decision.l3_blocked_links.insert(phy.link);
+        }
+    }
+    decision
+}
+
+fn managed_wifi_phys(
+    source: &NetworkState,
+    runtime_desired: Option<&NetworkState>,
+    snapshot: &NetworkState,
+) -> Vec<ManagedWifiPhy> {
+    let mut profile_ids = BTreeSet::new();
+    for cfg in source.interfaces.wifi_profiles() {
+        if !cfg.up() {
+            continue;
+        }
+        if runtime_desired.is_some_and(|desired| {
+            desired
+                .interfaces
+                .wifi_cfg(cfg.profile_id())
+                .is_some_and(|runtime| !runtime.up())
+        }) {
+            continue;
+        }
+        let Some(base) = cfg.wifi().and_then(|wifi| wifi.base_iface.as_deref())
+        else {
+            continue;
+        };
+        if let Some(phy) = source.profile(base)
+            && phy.iface_type() == InterfaceType::WifiPhy
+        {
+            profile_ids.insert(phy.profile_id().to_owned());
+        }
+    }
+    for profile in source.profiles() {
+        if profile.iface_type() == InterfaceType::WifiPhy
+            && profile.up()
+            && profile.wifi().is_some()
+        {
+            profile_ids.insert(profile.profile_id().to_owned());
+        }
+    }
+
+    let mut managed = Vec::new();
+    for profile_id in profile_ids {
+        let Some(profile) = source.profile(&profile_id) else {
+            continue;
+        };
+        let Some(observed) = observed_wifi_phy(profile, snapshot) else {
+            continue;
+        };
+        let ssid = observed
+            .wifi()
+            .filter(|wifi| {
+                wifi.state == Some(zyri::WifiState::Completed)
+                    && !wifi.ssid.is_empty()
+            })
+            .map(|wifi| wifi.ssid.clone());
+        managed.push(ManagedWifiPhy {
+            link: observed.link_id(),
+            interface: profile.clone(),
+            observed_name: observed.name().to_owned(),
+            ssid,
+            has_l3: wifi_phy_has_l3(observed, snapshot),
+        });
+    }
+    managed
+}
+
+fn observed_wifi_phy<'a>(
+    profile: &Interface,
+    snapshot: &'a NetworkState,
+) -> Option<&'a Interface> {
+    let selector = profile.selector().ok()?;
+    snapshot.interfaces.iter().find(|interface| {
+        interface.iface_type() == InterfaceType::WifiPhy
+            && selector.matches(interface)
+    })
+}
+
+fn wifi_phy_has_l3(observed: &Interface, snapshot: &NetworkState) -> bool {
+    let base = observed.base();
+    let has_ipv4 = base
+        .ipv4
+        .as_ref()
+        .and_then(|ipv4| ipv4.addresses.as_ref())
+        .is_some_and(|addresses| !addresses.is_empty());
+    let has_ipv6 = base
+        .ipv6
+        .as_ref()
+        .and_then(|ipv6| ipv6.addresses.as_ref())
+        .is_some_and(|addresses| {
+            addresses.iter().any(|address| {
+                !matches!(address.ip, IpAddr::V6(ip) if ip.is_unicast_link_local())
+            })
+        });
+    let has_routes = snapshot
+        .routes
+        .running
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .any(|route| {
+            route.next_hop_interface.as_deref() == Some(observed.name())
+        });
+    has_ipv4 || has_ipv6 || has_routes
+}
+
+fn wifi_phy_purge_state(
+    managed: &[ManagedWifiPhy],
+    purge_links: &BTreeSet<LinkId>,
+    snapshot: &NetworkState,
+    version: u32,
+) -> NetworkState {
+    let mut state = NetworkState::empty();
+    state.version = version;
+    let mut routes = Vec::new();
+    for phy in managed.iter().filter(|phy| purge_links.contains(&phy.link)) {
+        let mut interface = phy.interface.clone();
+        interface.base_mut().state = InterfaceState::Up;
+        interface.base_mut().ipv4 = Some(InterfaceIpv4 {
+            enabled: Some(false),
+            dhcp: Some(false),
+            addresses: Some(Vec::new()),
+            ..InterfaceIpv4::default()
+        });
+        interface.base_mut().ipv6 = Some(InterfaceIpv6 {
+            enabled: Some(true),
+            dhcp: Some(false),
+            autoconf: Some(false),
+            addresses: Some(Vec::new()),
+            ..InterfaceIpv6::default()
+        });
+        state.interfaces.push(interface);
+        for route in snapshot
+            .routes
+            .running
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter(|route| {
+                route.next_hop_interface.as_deref()
+                    == Some(phy.observed_name.as_str())
+            })
+        {
+            let mut route = route.clone();
+            route.state = Some(RouteState::Absent);
+            if !routes.contains(&route) {
+                routes.push(route);
+            }
+        }
+    }
+    state.routes.config = (!routes.is_empty()).then_some(routes);
+    state
 }
 
 fn wifi_l3_signature(

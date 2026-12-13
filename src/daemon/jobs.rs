@@ -301,6 +301,28 @@ impl JobManager {
         Ok(())
     }
 
+    /// Cancels every non-terminal job and waits for running workers so their
+    /// resource leases are released before shutdown cleanup starts.
+    pub(crate) fn cancel_all_and_wait(&self, timeout: Duration) {
+        for job in self.list() {
+            if job.state.is_terminal() {
+                continue;
+            }
+            let running = job.state == JobState::Running;
+            let _ = self.cancel(job.id);
+            if running
+                && let Err(error) = self.wait_worker(job.id, timeout)
+                && error.code() != ErrorCode::NotFound
+            {
+                log::warn!(
+                    target: "zyrid",
+                    "job {} did not stop before shutdown: {error}",
+                    job.id
+                );
+            }
+        }
+    }
+
     /// Stops accepting work and waits for bounded worker shutdown.
     pub(crate) async fn shutdown(&self, timeout: Duration) {
         self.shared.shutting_down.store(true, Ordering::Release);

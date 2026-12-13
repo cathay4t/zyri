@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
+    collections::BTreeMap,
     fs,
     path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use zyri::{
@@ -1075,4 +1077,283 @@ fn down_state_drops_a_wifi_cfg_network_from_the_phy_policy() {
     let target = desired.interfaces.iter().next().expect("target profile");
     assert_eq!(target.base().state, InterfaceState::Down);
     assert!(desired.wifi_for_profile("wlan0").is_none());
+}
+
+fn managed_wifi(
+    ifindex: u32,
+    ssid: Option<&str>,
+    has_l3: bool,
+) -> super::ManagedWifiPhy {
+    super::ManagedWifiPhy {
+        link: LinkId::new(ifindex),
+        interface: live_wifi("wlan0", ifindex),
+        observed_name: "wlan0".to_owned(),
+        ssid: ssid.map(str::to_owned),
+        has_l3,
+    }
+}
+
+#[test]
+fn wifi_disconnect_waits_for_grace_before_ip_purge() {
+    use super::{
+        WIFI_DISCONNECT_PURGE_GRACE, WifiLinkRuntime, update_wifi_link_runtime,
+    };
+
+    let phy = managed_wifi(7, None, true);
+    let mut runtime = BTreeMap::<LinkId, WifiLinkRuntime>::new();
+    let now = Instant::now();
+
+    let decision =
+        update_wifi_link_runtime(std::slice::from_ref(&phy), &mut runtime, now);
+    assert!(decision.purge_links.is_empty());
+    assert!(!decision.l3_blocked_links.contains(&LinkId::new(7)));
+    assert_eq!(
+        runtime[&LinkId::new(7)].purge_deadline,
+        Some(now + WIFI_DISCONNECT_PURGE_GRACE)
+    );
+
+    let decision = update_wifi_link_runtime(
+        std::slice::from_ref(&phy),
+        &mut runtime,
+        now + WIFI_DISCONNECT_PURGE_GRACE / 2,
+    );
+    assert!(decision.purge_links.is_empty());
+
+    let decision = update_wifi_link_runtime(
+        std::slice::from_ref(&phy),
+        &mut runtime,
+        now + WIFI_DISCONNECT_PURGE_GRACE,
+    );
+    assert_eq!(
+        decision.purge_links,
+        std::collections::BTreeSet::from([LinkId::new(7)])
+    );
+    assert_eq!(
+        decision.disconnected_links,
+        std::collections::BTreeSet::from([LinkId::new(7)])
+    );
+    assert!(!decision.l3_blocked_links.contains(&LinkId::new(7)));
+
+    let decision = update_wifi_link_runtime(
+        &[phy],
+        &mut runtime,
+        now + WIFI_DISCONNECT_PURGE_GRACE,
+    );
+    assert!(decision.purge_links.is_empty());
+    assert!(decision.l3_blocked_links.contains(&LinkId::new(7)));
+}
+
+#[test]
+fn wifi_reconnect_to_same_ssid_cancels_disconnect_purge() {
+    use super::{
+        WIFI_DISCONNECT_PURGE_GRACE, WifiLinkRuntime, update_wifi_link_runtime,
+    };
+
+    let disconnected = managed_wifi(7, None, true);
+    let mut runtime = BTreeMap::<LinkId, WifiLinkRuntime>::new();
+    let now = Instant::now();
+    let _ = update_wifi_link_runtime(&[disconnected], &mut runtime, now);
+    assert!(
+        update_wifi_link_runtime(
+            &[managed_wifi(7, Some("Home"), true)],
+            &mut runtime,
+            now + WIFI_DISCONNECT_PURGE_GRACE / 2,
+        )
+        .purge_links
+        .is_empty()
+    );
+    let decision = update_wifi_link_runtime(
+        &[managed_wifi(7, Some("Home"), true)],
+        &mut runtime,
+        now + WIFI_DISCONNECT_PURGE_GRACE * 2,
+    );
+    assert!(decision.purge_links.is_empty());
+    assert!(decision.disconnected_links.is_empty());
+}
+
+#[test]
+fn wifi_ssid_change_purges_previous_ip_before_reconfiguration() {
+    use super::{WifiLinkRuntime, update_wifi_link_runtime};
+
+    let mut runtime = BTreeMap::<LinkId, WifiLinkRuntime>::new();
+    let now = Instant::now();
+    let decision = update_wifi_link_runtime(
+        &[managed_wifi(7, Some("Home"), true)],
+        &mut runtime,
+        now,
+    );
+    assert!(decision.purge_links.is_empty());
+
+    let decision = update_wifi_link_runtime(
+        &[managed_wifi(7, Some("Office"), true)],
+        &mut runtime,
+        now + std::time::Duration::from_millis(1),
+    );
+    assert_eq!(
+        decision.purge_links,
+        std::collections::BTreeSet::from([LinkId::new(7)])
+    );
+    assert!(decision.disconnected_links.is_empty());
+    assert!(
+        !decision.l3_blocked_links.contains(&LinkId::new(7)),
+        "the new SSID L3 must be applied in the same job after the purge"
+    );
+}
+
+#[test]
+fn wifi_purge_state_clears_ip_and_running_routes() {
+    let managed = vec![managed_wifi(7, None, true)];
+    let mut observed =
+        crate::test_support::running_state(vec![live_wifi("wlan0", 7)]);
+    observed.routes.running = Some(vec![zyri::RouteEntry {
+        state: None,
+        destination: Some("0.0.0.0/0".to_owned()),
+        next_hop_interface: Some("wlan0".to_owned()),
+        next_hop_address: Some("192.0.2.1".to_owned()),
+        metric: Some(100),
+        table_id: Some(254),
+        route_type: None,
+        source: None,
+    }]);
+    let purge = super::wifi_phy_purge_state(
+        &managed,
+        &std::collections::BTreeSet::from([LinkId::new(7)]),
+        &observed,
+        1,
+    );
+    let phy = purge.interfaces.iter().next().expect("purge PHY");
+    let ipv4 = phy.base().ipv4.as_ref().expect("IPv4 purge");
+    assert_eq!(ipv4.enabled, Some(false));
+    assert_eq!(ipv4.dhcp, Some(false));
+    assert!(ipv4.addresses.as_ref().is_some_and(Vec::is_empty));
+    let ipv6 = phy.base().ipv6.as_ref().expect("IPv6 purge");
+    assert_eq!(ipv6.enabled, Some(true));
+    assert_eq!(ipv6.autoconf, Some(false));
+    assert!(ipv6.addresses.as_ref().is_some_and(Vec::is_empty));
+    let route = purge
+        .routes
+        .config
+        .as_deref()
+        .and_then(|routes| routes.first())
+        .expect("running route purge");
+    assert_eq!(route.state, Some(zyri::RouteState::Absent));
+}
+
+#[test]
+fn wifi_address_purge_plan_removes_observed_unicast_addresses_and_routes() {
+    let managed = vec![managed_wifi(7, None, true)];
+    let mut observed =
+        crate::test_support::running_state(vec![live_wifi("wlan0", 7)]);
+    let phy = observed
+        .interfaces
+        .iter_mut()
+        .next()
+        .expect("observed Wi-Fi PHY");
+    phy.base_mut().ipv4 = Some(zyri::InterfaceIpv4 {
+        enabled: Some(true),
+        dhcp: Some(true),
+        addresses: Some(vec![zyri::InterfaceIpAddr {
+            ip: "192.0.2.5".parse().expect("IPv4"),
+            prefix_length: 24,
+            valid_life_time: None,
+            preferred_life_time: None,
+        }]),
+        ..zyri::InterfaceIpv4::default()
+    });
+    phy.base_mut().ipv6 = Some(zyri::InterfaceIpv6 {
+        enabled: Some(true),
+        autoconf: Some(true),
+        addresses: Some(vec![
+            zyri::InterfaceIpAddr {
+                ip: "fe80::1".parse().expect("link-local"),
+                prefix_length: 64,
+                valid_life_time: None,
+                preferred_life_time: None,
+            },
+            zyri::InterfaceIpAddr {
+                ip: "2001:db8::5".parse().expect("global IPv6"),
+                prefix_length: 64,
+                valid_life_time: None,
+                preferred_life_time: None,
+            },
+        ]),
+        ..zyri::InterfaceIpv6::default()
+    });
+    observed.routes.running = Some(vec![zyri::RouteEntry {
+        state: None,
+        destination: Some("0.0.0.0/0".to_owned()),
+        next_hop_interface: Some("wlan0".to_owned()),
+        next_hop_address: Some("192.0.2.1".to_owned()),
+        metric: Some(100),
+        table_id: Some(254),
+        route_type: None,
+        source: None,
+    }]);
+
+    let plan = super::wifi_phy_address_purge_plan(
+        &managed,
+        &std::collections::BTreeSet::from([LinkId::new(7)]),
+        &observed,
+    );
+    let operations = &plan.resources[0].operations;
+    let removed_addresses = operations
+        .iter()
+        .filter_map(|operation| match &operation.operation {
+            zyri::NetworkOperation::RemoveAddress(id) => {
+                Some(id.address.to_string())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        removed_addresses,
+        vec!["192.0.2.5".to_owned(), "2001:db8::5".to_owned()]
+    );
+    assert!(operations.iter().any(|operation| matches!(
+        &operation.operation,
+        zyri::NetworkOperation::RemoveRoute(route)
+            if route.link == LinkId::new(7)
+                && route.gateway
+                    == Some("192.0.2.1".parse().expect("gateway"))
+    )));
+}
+
+#[test]
+fn wifi_purge_retry_backoff_is_not_cleared_by_reconnect() {
+    use super::{
+        WIFI_DISCONNECT_PURGE_GRACE, WifiLinkRuntime, update_wifi_link_runtime,
+    };
+
+    let now = Instant::now();
+    let link = LinkId::new(7);
+    let mut runtime = BTreeMap::<LinkId, WifiLinkRuntime>::new();
+    runtime.insert(
+        link,
+        WifiLinkRuntime {
+            last_ssid: Some("Home".to_owned()),
+            needs_purge: true,
+            needs_l3_reapply: true,
+            purge_deadline: Some(now + WIFI_DISCONNECT_PURGE_GRACE),
+            purge_in_flight: false,
+            l3_retry_deadline: None,
+        },
+    );
+
+    let decision = update_wifi_link_runtime(
+        &[managed_wifi(7, Some("Home"), true)],
+        &mut runtime,
+        now + Duration::from_secs(1),
+    );
+    assert!(decision.purge_links.is_empty());
+    assert!(decision.l3_blocked_links.contains(&link));
+
+    let decision = update_wifi_link_runtime(
+        &[managed_wifi(7, Some("Home"), true)],
+        &mut runtime,
+        now + WIFI_DISCONNECT_PURGE_GRACE,
+    );
+    assert_eq!(
+        decision.purge_links,
+        std::collections::BTreeSet::from([link])
+    );
 }
