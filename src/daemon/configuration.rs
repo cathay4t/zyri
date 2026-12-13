@@ -134,11 +134,23 @@ struct ManagedWifiPhy {
     has_l3: bool,
 }
 
+/// Backoff for one failed boot resource attempt.
+///
+/// The attempt stays in `BootRuntime::attempted` while this delay is active,
+/// so the terminal-job reconciliation event cannot immediately spawn the same
+/// failing job again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BootRetry {
+    attempts: u32,
+    retry_at: Option<Instant>,
+}
+
 #[derive(Debug, Default)]
 struct BootRuntime {
     statuses: Vec<BootActivationStatus>,
     active: BTreeSet<ResourceLeaseKey>,
     attempted: BTreeSet<(ResourceLeaseKey, u64, u64)>,
+    retries: BTreeMap<(ResourceLeaseKey, u64, u64), BootRetry>,
     jobs: BTreeMap<ResourceLeaseKey, JobId>,
     completed_states: BTreeMap<ResourceLeaseKey, BootActivationState>,
     errors: BTreeMap<String, Error>,
@@ -1316,6 +1328,18 @@ impl ConfigurationService {
         }
 
         if let Some(deadline) = self
+            .boot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retries
+            .values()
+            .filter_map(|retry| retry.retry_at)
+            .min()
+        {
+            next = next.min(deadline);
+        }
+
+        if let Some(deadline) = self
             .activation_monitors
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1941,6 +1965,9 @@ impl ConfigurationService {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         boot.statuses.clear();
         boot.attempted.retain(|(_, attempted_revision, _)| {
+            *attempted_revision == revision
+        });
+        boot.retries.retain(|(_, attempted_revision, _), _| {
             *attempted_revision == revision
         });
         boot.jobs.clear();
@@ -3479,23 +3506,17 @@ impl ConfigurationService {
         })?;
         let lease = resource.lease;
         let metadata = BootResourceMetadata { lease, ..metadata };
+        let attempt = (lease, revision, metadata.generation);
         {
             let mut boot = self
                 .boot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if boot.active.contains(&lease)
-                || boot.attempted.contains(&(
-                    lease,
-                    revision,
-                    metadata.generation,
-                ))
-            {
+            if !boot_attempt_allowed(&boot, lease, &attempt, Instant::now()) {
                 return Ok(());
             }
             boot.active.insert(lease);
-            boot.attempted
-                .insert((lease, revision, metadata.generation));
+            boot.attempted.insert(attempt);
         }
         let service = Arc::clone(self);
         let finish_metadata = metadata.clone();
@@ -3528,11 +3549,8 @@ impl ConfigurationService {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 boot.active.remove(&metadata.lease);
-                boot.attempted.remove(&(
-                    metadata.lease,
-                    revision,
-                    metadata.generation,
-                ));
+                boot.attempted.remove(&attempt);
+                boot.retries.remove(&attempt);
                 Err(error)
             }
         }
@@ -3572,23 +3590,29 @@ impl ConfigurationService {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .revision;
+        let attempt = (metadata.lease, revision, metadata.generation);
         if current_revision != revision {
-            boot.attempted.remove(&(
-                metadata.lease,
-                revision,
-                metadata.generation,
-            ));
+            boot.attempted.remove(&attempt);
+            boot.retries.remove(&attempt);
             return;
         }
         let succeeded = error.is_none();
         if let Some(error) = error {
+            let attempts = boot
+                .retries
+                .get(&attempt)
+                .map_or(1, |retry| retry.attempts.saturating_add(1));
+            boot.retries.insert(
+                attempt,
+                boot_retry_after(
+                    error.retryability(),
+                    attempts,
+                    Instant::now(),
+                ),
+            );
             boot.errors.insert(metadata.resource_name.clone(), error);
-            boot.attempted.remove(&(
-                metadata.lease,
-                revision,
-                metadata.generation,
-            ));
         } else {
+            boot.retries.remove(&attempt);
             boot.errors.remove(&metadata.resource_name);
             boot.completed_states.insert(
                 metadata.lease,
@@ -7061,6 +7085,40 @@ impl TransactionHooks for JobHooks<'_> {
     fn owner(&self) -> u64 {
         self.context.id().get()
     }
+}
+
+fn boot_attempt_allowed(
+    boot: &BootRuntime,
+    lease: ResourceLeaseKey,
+    attempt: &(ResourceLeaseKey, u64, u64),
+    now: Instant,
+) -> bool {
+    if boot.active.contains(&lease) {
+        return false;
+    }
+    if boot.attempted.contains(attempt) {
+        return boot
+            .retries
+            .get(attempt)
+            .is_some_and(|retry| boot_retry_due(retry, now));
+    }
+    true
+}
+
+fn boot_retry_after(
+    retryability: Retryability,
+    attempts: u32,
+    now: Instant,
+) -> BootRetry {
+    BootRetry {
+        attempts,
+        retry_at: (retryability != Retryability::Never)
+            .then(|| now + Duration::from_millis(retry_delay_ms(attempts))),
+    }
+}
+
+fn boot_retry_due(retry: &BootRetry, now: Instant) -> bool {
+    retry.retry_at.is_some_and(|deadline| now >= deadline)
 }
 
 fn macsec_configs(

@@ -995,6 +995,79 @@ fn up_state_prioritizes_the_requested_wifi_profile_over_saved_fallbacks() {
 }
 
 #[test]
+fn boot_retry_backoff_prevents_tight_retry_loops() {
+    use std::time::{Duration, Instant};
+
+    use zyri::{Error, ErrorCode, LinkId, ResourceLeaseKey, Retryability};
+
+    use super::{
+        BootRetry, BootRuntime, boot_attempt_allowed, boot_retry_after,
+        boot_retry_due,
+    };
+
+    let now = Instant::now();
+    let lease = ResourceLeaseKey::Link(LinkId::new(4));
+    let attempt = (lease, 1, 1);
+    let mut boot = BootRuntime::default();
+    assert!(boot_attempt_allowed(&boot, lease, &attempt, now));
+    boot.attempted.insert(attempt);
+    assert!(
+        !boot_attempt_allowed(&boot, lease, &attempt, now),
+        "a completed attempt without a retry must remain suppressed"
+    );
+    let retry = boot_retry_after(Retryability::AfterDelay, 1, now);
+    assert_eq!(retry.retry_at, Some(now + Duration::from_millis(2_000)));
+    assert!(!boot_retry_due(&retry, now));
+    assert!(!boot_retry_due(&retry, now + Duration::from_millis(1_999)));
+    assert!(boot_retry_due(&retry, now + Duration::from_millis(2_000)));
+
+    let capped = boot_retry_after(Retryability::AfterDelay, 32, now);
+    assert_eq!(
+        capped.retry_at,
+        Some(now + Duration::from_secs(60)),
+        "boot retries must be bounded"
+    );
+
+    let permanent = Error::new(
+        ErrorCode::InvalidRequest,
+        "invalid saved profile",
+        Retryability::Never,
+    );
+    let permanent_retry = boot_retry_after(permanent.retryability(), 1, now);
+    assert_eq!(
+        permanent_retry,
+        BootRetry {
+            attempts: 1,
+            retry_at: None,
+        }
+    );
+    boot.retries.insert(attempt, permanent_retry);
+    assert!(
+        !boot_attempt_allowed(
+            &boot,
+            lease,
+            &attempt,
+            now + Duration::from_secs(60)
+        ),
+        "a non-retryable failure must not be retried in a tight loop"
+    );
+
+    boot.retries.insert(attempt, retry);
+    assert!(!boot_attempt_allowed(
+        &boot,
+        lease,
+        &attempt,
+        now + Duration::from_millis(1_999)
+    ));
+    assert!(boot_attempt_allowed(
+        &boot,
+        lease,
+        &attempt,
+        now + Duration::from_millis(2_000)
+    ));
+}
+
+#[test]
 fn wifi_conflict_message_has_no_alignment_padding() {
     let error = super::ConfigurationService::wifi_associated_elsewhere_error(
         "wlan0",
