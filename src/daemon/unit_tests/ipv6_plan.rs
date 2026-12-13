@@ -6,8 +6,8 @@ use zyri::{
     Dhcp6Address, Dhcp6Mode, DhcpLease6, Interface, InterfaceKind, IpFamily,
     IpPrefix, Ipv6Config, LinkId, LinkSelector, ManagedRoute,
     ManagedRouteProtocol, NetworkExpectation, NetworkOperation, NetworkState,
-    RaDnsServer, RaMtu, RaPreference, RaPrefix, RaRouter, RaSearchDomain,
-    RouteEntry, RouterAdvertisementFacts, dhcp6_address_prefix,
+    RaDnsServer, RaMtu, RaPreference, RaPrefix, RaRoute, RaRouter,
+    RaSearchDomain, RouteEntry, RouterAdvertisementFacts, dhcp6_address_prefix,
 };
 
 use super::{
@@ -146,6 +146,70 @@ fn router_state_selects_the_best_default_router_and_applies_mtu() {
     assert!(plan.resources[0].expectations().iter().any(|expectation| {
         matches!(expectation, NetworkExpectation::LinkMtu { mtu: 1400, .. })
     }));
+}
+
+#[test]
+fn router_state_collapses_routes_with_the_same_destination_and_metric() {
+    let destination =
+        IpPrefix::new(IpAddr::V6("2001:db8:2::".parse().expect("prefix")), 64)
+            .expect("prefix");
+    let mut facts = facts();
+    facts.routes = vec![
+        RaRoute {
+            destination,
+            gateway: "fe80::1".parse().expect("gateway"),
+            preference: RaPreference::Medium,
+            expires_at_unix_ms: 100_000,
+        },
+        RaRoute {
+            destination,
+            gateway: "fe80::2".parse().expect("gateway"),
+            preference: RaPreference::Medium,
+            expires_at_unix_ms: 90_000,
+        },
+    ];
+
+    let state =
+        ra_kernel_state(&profile(), &observed_link(), Some(&facts), 0, 10_000);
+    let advertised = state
+        .routes
+        .iter()
+        .filter(|route| route.destination.is_some())
+        .collect::<Vec<_>>();
+    assert_eq!(advertised.len(), 1);
+    assert_eq!(
+        advertised[0].gateway,
+        Some(IpAddr::V6("fe80::1".parse().expect("gateway")))
+    );
+    assert_eq!(advertised[0].metric, Some(1124));
+    let plan =
+        plan_ipv6_kernel_state(&profile(), None, Some(&state), &snapshot())
+            .expect("plan");
+    let route_operations = plan.resources[0]
+        .operations
+        .iter()
+        .filter(|operation| {
+            matches!(
+                &operation.operation,
+                NetworkOperation::AddRoute(route)
+                    if route.destination.is_some()
+            )
+        })
+        .count();
+    assert_eq!(route_operations, 1);
+
+    // Different preferences use different metrics, so both routes can coexist.
+    facts.routes[0].preference = RaPreference::High;
+    let state =
+        ra_kernel_state(&profile(), &observed_link(), Some(&facts), 0, 10_000);
+    let advertised = state
+        .routes
+        .iter()
+        .filter(|route| route.destination.is_some())
+        .collect::<Vec<_>>();
+    assert_eq!(advertised.len(), 2);
+    assert_eq!(advertised[0].metric, Some(1024));
+    assert_eq!(advertised[1].metric, Some(1124));
 }
 
 #[test]

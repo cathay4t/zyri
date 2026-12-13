@@ -5,15 +5,36 @@ use std::{
     time::{Duration, Instant},
 };
 
-use zyri::{AddressId, IpFamily, LinkId, ManagedRule, NetworkOperation};
+use zyri::{
+    AddressId, Error, ErrorCause, ErrorCode, IpFamily, LinkId, ManagedRule,
+    NetworkOperation, Retryability,
+};
 
 use super::{
-    ManagedRouteProtocol, NetworkExecutor, address_message, route_message,
-    rule_message,
+    ManagedRouteProtocol, NetworkExecutor, address_message, ignore_missing,
+    route_message, rule_message,
 };
 
 fn link() -> LinkId {
     LinkId::new(7)
+}
+
+#[test]
+fn esrch_is_treated_as_missing_for_delete_operations() {
+    let error = Error::new(
+        ErrorCode::Io,
+        "rtnetlink mutation failed: Received a netlink error message No such \
+         process (os error 3)",
+        Retryability::AfterDelay,
+    )
+    .with_cause(
+        ErrorCause::new(
+            "rtnetlink mutation failed: Received a netlink error message No \
+             such process (os error 3)",
+        )
+        .with_code("netlink.esrch"),
+    );
+    assert!(ignore_missing(error).is_ok());
 }
 
 #[test]

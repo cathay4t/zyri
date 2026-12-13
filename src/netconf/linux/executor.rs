@@ -820,6 +820,7 @@ fn netlink_error(error: rtnetlink::Error) -> Error {
                     (ErrorCode::PermissionDenied, Retryability::Never, "eperm")
                 }
                 2 => (ErrorCode::NotFound, Retryability::Never, "enoent"),
+                3 => (ErrorCode::Io, Retryability::AfterDelay, "esrch"),
                 17 => (
                     ErrorCode::AlreadyExists,
                     Retryability::AfterExternalChange,
@@ -856,7 +857,9 @@ fn timeout_error() -> Error {
 }
 
 fn ignore_missing(error: Error) -> Result<(), Error> {
-    if error.code() == ErrorCode::NotFound {
+    if error.code() == ErrorCode::NotFound
+        || error.cause().and_then(ErrorCause::code) == Some("netlink.esrch")
+    {
         Ok(())
     } else {
         Err(error)

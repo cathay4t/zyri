@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     net::{IpAddr, Ipv6Addr},
 };
 
@@ -282,10 +282,38 @@ pub fn ra_kernel_state(
             )),
         });
     }
+    // Multiple routers on the same link may advertise the same prefix. A
+    // kernel route is keyed by destination and metric, so only one gateway
+    // can be installed for each such key; installing both makes verification
+    // oscillate and rollback fail with ESRCH. Keep the longest-lived route
+    // and use the gateway address as a deterministic tie-break.
+    let mut selected_routes: BTreeMap<(IpAddr, u8, u32), &zyri::RaRoute> =
+        BTreeMap::new();
     for route in &facts.routes {
         if route.expires_at_unix_ms <= now_unix_ms {
             continue;
         }
+        let metric = config
+            .route_metric
+            .saturating_add(route.preference.metric_offset());
+        let key = (
+            route.destination.address,
+            route.destination.prefix_len,
+            metric,
+        );
+        let replace = match selected_routes.get(&key) {
+            None => true,
+            Some(current) => {
+                route.expires_at_unix_ms > current.expires_at_unix_ms
+                    || (route.expires_at_unix_ms == current.expires_at_unix_ms
+                        && route.gateway < current.gateway)
+            }
+        };
+        if replace {
+            selected_routes.insert(key, route);
+        }
+    }
+    for route in selected_routes.into_values() {
         state.routes.push(ManagedRoute {
             link: link.link_id(),
             link_name: link.name().to_owned(),
