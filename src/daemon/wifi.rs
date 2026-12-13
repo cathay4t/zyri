@@ -90,6 +90,37 @@ impl WifiManager {
         Ok(())
     }
 
+    /// Forces a fresh association when an explicit activation targets an
+    /// SSID other than the currently linked one.
+    ///
+    /// shuli intentionally keeps a live connection when a network-list update
+    /// still contains that SSID, even if another SSID became preferred.
+    /// Nipart's forced `up` clears and restores the network list to start a
+    /// fresh selection; removing and re-adding the interface here has the
+    /// same effect with the requested profile at the highest priority.
+    pub(crate) fn reconnect_if_not_associated(
+        &self,
+        profile: &str,
+        ssid: &str,
+    ) -> Result<(), Error> {
+        let Some(config) =
+            self.configs.iter().find(|config| config.profile == profile)
+        else {
+            return Ok(());
+        };
+        let Some(service) = self.service.as_ref() else {
+            return Ok(());
+        };
+        let linked = service
+            .link(&config.interface)
+            .and_then(|facts| facts.observed)
+            .map(|observed| observed.ssid);
+        if !wifi_ssid_needs_reconnect(linked.as_deref(), ssid) {
+            return Ok(());
+        }
+        service.retry(&config.interface)
+    }
+
     /// Applies the current Wi-Fi association overlay to an observed snapshot.
     pub(crate) fn overlay(&self, snapshot: &mut NetworkState) {
         if let Some(service) = self.service.as_ref() {
@@ -279,6 +310,10 @@ impl WifiManager {
         }
         self.configs.clear();
     }
+}
+
+fn wifi_ssid_needs_reconnect(linked: Option<&str>, ssid: &str) -> bool {
+    linked != Some(ssid)
 }
 
 fn network_keys(configs: &[WifiInterfaceConfig]) -> BTreeSet<(String, String)> {

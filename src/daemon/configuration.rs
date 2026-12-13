@@ -913,6 +913,7 @@ impl ConfigurationService {
             )?;
             if let Some((profile, ssid)) = wifi_wait {
                 context.stage("connect")?;
+                service.reconnect_wifi_if_not_associated(&profile, &ssid)?;
                 service.wait_wifi_connected(context, &profile, &ssid)?;
             }
             Ok(())
@@ -2111,6 +2112,19 @@ impl ConfigurationService {
             .is_enabled()
     }
 
+    /// Starts a fresh association for an explicit Wi-Fi profile activation
+    /// when the PHY is currently linked to a different SSID.
+    fn reconnect_wifi_if_not_associated(
+        &self,
+        profile: &str,
+        ssid: &str,
+    ) -> Result<(), Error> {
+        self.wifi
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reconnect_if_not_associated(profile, ssid)
+    }
+
     /// Starts one Wi-Fi connect transaction that persists the network on
     /// success and rolls back the previous configuration on failure.
     pub(crate) fn start_wifi_connect(
@@ -2222,19 +2236,8 @@ impl ConfigurationService {
                         }
                     };
                     if first_seen.elapsed() >= Duration::from_secs(3) {
-                        return Err(Error::new(
-                            ErrorCode::Conflict,
-                            format!(
-                                    "Wi-Fi profile {profile:?} is associated \
-                                     with                                  \
-                                     {other:?} while waiting for {ssid:?}"
-                                ),
-                            Retryability::AfterExternalChange,
-                        )
-                        .with_context(
-                            ErrorContext::default()
-                                .with_operation("wifi_connect")
-                                .with_profile(profile),
+                        return Err(Self::wifi_associated_elsewhere_error(
+                            profile, &other, ssid,
                         ));
                     }
                 }
@@ -2242,6 +2245,28 @@ impl ConfigurationService {
             }
             thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    /// Builds the error returned when an explicit Wi-Fi activation settled
+    /// on another configured SSID.
+    fn wifi_associated_elsewhere_error(
+        profile: &str,
+        other: &str,
+        ssid: &str,
+    ) -> Error {
+        Error::new(
+            ErrorCode::Conflict,
+            format!(
+                "Wi-Fi profile {profile:?} is associated with {other:?} while \
+                 waiting for {ssid:?}"
+            ),
+            Retryability::AfterExternalChange,
+        )
+        .with_context(
+            ErrorContext::default()
+                .with_operation("wifi_connect")
+                .with_profile(profile),
+        )
     }
 
     /// Applies the saved `wifi-cfg` layer-3 intent after the Wi-Fi link

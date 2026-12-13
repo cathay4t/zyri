@@ -1443,10 +1443,7 @@ fn live_wifi_disconnect_purges_ip_after_grace_and_restores_on_reconnect(
             wait_for(
                 "the disconnected wifi-phy IP to be purged after grace",
                 common::WAIT,
-                || {
-                    !interface_addresses(&client)
-                        .contains(STATIC_ADDRESS)
-                },
+                || !interface_addresses(&client).contains(STATIC_ADDRESS),
             );
 
             let ap = ApHandle::start(ap_config());
@@ -2389,6 +2386,66 @@ fn live_up_and_down_wifi_cfg_profile(
             connected_ssid(&client).as_deref(),
             Some(connected.as_str()),
             "`up` returned before associating with {connected}"
+        );
+
+        session.apply(EMPTY_CONFIGURATION);
+        daemon.stop();
+        drop(ap);
+        drop(hwsim);
+    });
+}
+
+#[rstest]
+fn live_up_switches_from_the_connected_saved_profile(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run("live_up_switches_from_the_connected_saved_profile", || {
+        let hwsim = Hwsim::start(3);
+        let client = hwsim.client().name.clone();
+        let ap = ApHandle::start(ApConfig {
+            control_socket: None,
+            radios: vec![
+                ap_radio(hwsim.ap(0), 1, vec![wpa2_bss(PRIORITY_SSID, PSK)]),
+                ap_radio(hwsim.ap(1), 6, vec![open_bss(FALLBACK_SSID)]),
+            ],
+        });
+        wait_for_scan_ready(&client, PRIORITY_SSID);
+        wait_for_scan_ready(&client, FALLBACK_SSID);
+
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let resolver = directory.join("resolv.conf");
+        let mut daemon =
+            DaemonHandle::start(&socket, &state_directory, &resolver);
+        wait_for_socket(&socket);
+        let session = Session::new(&socket);
+
+        // The last wifi-cfg entry is preferred, so the saved policy starts
+        // on PRIORITY_SSID while FALLBACK_SSID remains a reachable fallback.
+        session.apply(&wifi_cfg_networks(
+            &client,
+            &[
+                (FALLBACK_SSID, None, false),
+                (PRIORITY_SSID, Some(PSK), false),
+            ],
+        ));
+        wait_for_wifi(&session, PRIORITY_SSID);
+        assert_eq!(connected_ssid(&client).as_deref(), Some(PRIORITY_SSID));
+
+        // Explicitly activating an already saved network must leave the
+        // current link even though shuli keeps connections whose SSID stays
+        // in the updated network list.
+        let job = session
+            .up(FALLBACK_SSID, 60_000)
+            .expect("start Wi-Fi profile activation");
+        let job = session.wait_job_terminal(job.id, Duration::from_secs(120));
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        wait_for(
+            "the explicitly activated SSID to become connected",
+            common::WAIT,
+            || connected_ssid(&client).as_deref() == Some(FALLBACK_SSID),
         );
 
         session.apply(EMPTY_CONFIGURATION);

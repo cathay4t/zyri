@@ -321,3 +321,12 @@ fn newly_applied_wifi_cfg_network_is_preferred_over_saved_networks() {
         .expect("old network");
     assert!(new.priority > old.priority);
 }
+
+#[test]
+fn explicit_activation_reconnects_unless_already_linked() {
+    use super::wifi_ssid_needs_reconnect;
+
+    assert!(wifi_ssid_needs_reconnect(None, "Home"));
+    assert!(wifi_ssid_needs_reconnect(Some("Office"), "Home"));
+    assert!(!wifi_ssid_needs_reconnect(Some("Home"), "Home"));
+}

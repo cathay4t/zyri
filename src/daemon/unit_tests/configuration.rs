@@ -945,6 +945,70 @@ fn up_state_for_a_wifi_profile_includes_its_phy() {
 }
 
 #[test]
+fn up_state_prioritizes_the_requested_wifi_profile_over_saved_fallbacks() {
+    let saved = crate::test_support::state(serde_json::json!({
+        "version": 1,
+        "interfaces": [
+            {
+                "name": "wlan0",
+                "type": "wifi-phy",
+                "state": "up"
+            },
+            {
+                "name": "Gris-X9",
+                "type": "wifi-cfg",
+                "state": "up",
+                "wifi": {
+                    "ssid": "Gris-X9",
+                    "base-iface": "wlan0"
+                }
+            },
+            {
+                "name": "Gris-WIFI6",
+                "type": "wifi-cfg",
+                "state": "up",
+                "wifi": {
+                    "ssid": "Gris-WIFI6",
+                    "base-iface": "wlan0"
+                }
+            }
+        ]
+    }));
+
+    let profile =
+        super::find_saved_profile(&saved, "Gris-WIFI6").expect("SSID");
+    let desired = super::up_state_for_profile(&saved, profile);
+    let wifi = desired.wifi_for_profile("wlan0").expect("Wi-Fi PHY policy");
+    assert_eq!(
+        wifi.networks
+            .iter()
+            .map(|network| network.ssid.as_str())
+            .collect::<Vec<_>>(),
+        ["Gris-X9", "Gris-WIFI6"]
+    );
+    let fallback = &wifi.networks[0];
+    let target = &wifi.networks[1];
+    assert!(
+        target.priority > fallback.priority,
+        "the explicitly activated profile must win scan selection"
+    );
+}
+
+#[test]
+fn wifi_conflict_message_has_no_alignment_padding() {
+    let error = super::ConfigurationService::wifi_associated_elsewhere_error(
+        "wlan0",
+        "Gris-X9",
+        "Gris-WIFI6",
+    );
+    assert_eq!(
+        error.message(),
+        "Wi-Fi profile \"wlan0\" is associated with \"Gris-X9\" while waiting \
+         for \"Gris-WIFI6\""
+    );
+}
+
+#[test]
 fn down_state_downs_a_physical_profile_and_purges_l3() {
     let saved = crate::test_support::state(serde_json::json!({
         "version": 1,
