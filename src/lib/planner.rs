@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    net::IpAddr,
+};
 
 use crate::{
     AddressId, Dhcp4Route, DhcpLease4, Error, ErrorCode, ErrorContext,
@@ -658,6 +661,7 @@ pub fn plan_apply(
             });
             plan_addresses(
                 &[],
+                None,
                 Some(previous_profile),
                 old_link,
                 observed,
@@ -1249,6 +1253,7 @@ fn plan_profile(
     let addresses = profile.addresses();
     plan_addresses(
         &addresses,
+        Some(profile),
         previous_profile,
         link,
         observed,
@@ -1384,6 +1389,7 @@ fn plan_link_rename(
 
 fn plan_addresses(
     desired_addresses: &[IpPrefix],
+    desired_profile: Option<&Interface>,
     previous_profile: Option<&Interface>,
     link: LiveLink<'_>,
     observed: &NetworkState,
@@ -1395,6 +1401,54 @@ fn plan_addresses(
     let previous_addresses = previous_profile
         .map(Interface::addresses)
         .unwrap_or_default();
+    let desired_autoconf = desired_profile
+        .and_then(|profile| profile.ipv6_config())
+        .is_some_and(|config| config.ra);
+    let previous_autoconf = previous_profile
+        .and_then(|profile| profile.ipv6_config())
+        .is_some_and(|config| config.ra);
+    let mut removed = HashSet::new();
+
+    // Match nipart: when switching between kernel autoconf and static IP,
+    // purge non-link-local IPv6 addresses so the kernel can re-learn SLAAC
+    // state from the next router advertisement.
+    if include_additions
+        && desired_autoconf != previous_autoconf
+        && let Some(observed_link) = link_by_id(observed, link.id)
+        && let Some(ipv6) = observed_link.interface.base().ipv6.as_ref()
+    {
+        for address in ipv6.addresses.as_deref().unwrap_or_default() {
+            let IpAddr::V6(ip) = address.ip else {
+                continue;
+            };
+            if ip.is_unicast_link_local() {
+                continue;
+            }
+            let Some(prefix) =
+                IpPrefix::new(address.ip, address.prefix_length).ok()
+            else {
+                continue;
+            };
+            if desired_addresses.contains(&prefix) {
+                continue;
+            }
+            let id = AddressId {
+                link: link.id,
+                address: address.ip,
+                prefix_len: address.prefix_length,
+            };
+            if !address_present(observed, &id) || !removed.insert(id.clone()) {
+                continue;
+            }
+            group.operations.push(PlannedOperation::new(
+                NetworkOperation::RemoveAddress(id.clone()),
+                NetworkOperation::AddAddress(id.clone()),
+            ));
+            group
+                .expectations
+                .push(NetworkExpectation::Address { id, present: false });
+        }
+    }
 
     for old in &previous_addresses {
         if desired_addresses.contains(old) {
@@ -1405,7 +1459,7 @@ fn plan_addresses(
             address: old.address,
             prefix_len: old.prefix_len,
         };
-        if address_present(observed, &id) {
+        if address_present(observed, &id) && removed.insert(id.clone()) {
             group.operations.push(PlannedOperation::new(
                 NetworkOperation::RemoveAddress(id.clone()),
                 NetworkOperation::AddAddress(id.clone()),
@@ -1617,7 +1671,7 @@ fn plan_removed_profiles(
         let group = groups.entry(lease).or_insert_with(|| {
             ResourcePlan::new(lease, Some(profile.profile_id().to_owned()))
         });
-        plan_addresses(&[], Some(profile), link, observed, group, false);
+        plan_addresses(&[], None, Some(profile), link, observed, group, false);
         plan_routes(
             desired,
             Some(previous),

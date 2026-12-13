@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use super::{
     NetworkExpectation, NetworkOperation, ProfileBootState, classify_profile,
@@ -9,10 +9,10 @@ use super::{
     plan_profile_restore, verify_plan,
 };
 use crate::{
-    Dhcp4Config, Dhcp4Route, DhcpLease4, Interface, InterfaceKind,
-    InterfaceState, IpFamily, IpPrefix, LinkId, LinkSelector, NetworkState,
-    RouteEntry, StaticRoute, StaticRule, WifiConfig, WifiDesired, WifiProfile,
-    WifiSecurity, WifiState,
+    Dhcp4Config, Dhcp4Route, Dhcp6Mode, DhcpLease4, Interface, InterfaceIpAddr,
+    InterfaceIpv6, InterfaceKind, InterfaceState, IpFamily, IpPrefix,
+    Ipv6Config, LinkId, LinkSelector, NetworkState, RouteEntry, StaticRoute,
+    StaticRule, WifiConfig, WifiDesired, WifiProfile, WifiSecurity, WifiState,
     tests::support::{interface, live_interface, running_state, state},
 };
 
@@ -51,6 +51,40 @@ fn add_test_address(
             valid_life_time: None,
             preferred_life_time: None,
         });
+}
+
+fn add_test_ipv6_address(
+    state: &mut NetworkState,
+    name: &str,
+    address: IpAddr,
+    prefix_length: u8,
+    valid_life_time: Option<&str>,
+) {
+    let interface = state.interfaces.get_mut(name).expect("test interface");
+    let ipv6 = interface
+        .base_mut()
+        .ipv6
+        .get_or_insert_with(|| InterfaceIpv6 {
+            enabled: Some(true),
+            ..InterfaceIpv6::default()
+        });
+    ipv6.addresses
+        .get_or_insert_with(Vec::new)
+        .push(InterfaceIpAddr {
+            ip: address,
+            prefix_length,
+            valid_life_time: valid_life_time.map(str::to_owned),
+            preferred_life_time: valid_life_time.map(str::to_owned),
+        });
+}
+
+fn ipv6_autoconf() -> Ipv6Config {
+    Ipv6Config {
+        ra: true,
+        dhcp6: Dhcp6Mode::Off,
+        request_prefix_delegation: false,
+        route_metric: 1024,
+    }
 }
 
 fn add_test_route(
@@ -631,6 +665,136 @@ fn selector_change_cleans_the_previous_link_before_using_the_new_one() {
             )
         })
     }));
+}
+
+#[test]
+fn autoconf_to_static_purges_slaac_addresses() {
+    let previous = state(
+        vec![interface(
+            "lan",
+            LinkSelector::Name("eth0".to_owned()),
+            InterfaceKind::Ethernet,
+            true,
+            true,
+            None,
+            None,
+            Vec::new(),
+            None,
+            Some(ipv6_autoconf()),
+        )],
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    let static_address = IpPrefix::new(
+        IpAddr::V6("2001:db8::10".parse::<Ipv6Addr>().expect("address")),
+        64,
+    )
+    .expect("prefix");
+    let desired = state(
+        vec![interface(
+            "lan",
+            LinkSelector::Name("eth0".to_owned()),
+            InterfaceKind::Ethernet,
+            true,
+            true,
+            None,
+            None,
+            vec![static_address],
+            None,
+            None,
+        )],
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    let link_local =
+        IpAddr::V6("fe80::1".parse::<Ipv6Addr>().expect("link-local"));
+    let slaac =
+        IpAddr::V6("2001:db8::abcd".parse::<Ipv6Addr>().expect("SLAAC"));
+    let mut observed = snapshot(true);
+    add_test_ipv6_address(&mut observed, "eth0", link_local, 64, None);
+    add_test_ipv6_address(&mut observed, "eth0", slaac, 64, Some("600sec"));
+
+    let plan = plan_apply(&desired, Some(&previous), &observed).expect("plan");
+    let removed = plan
+        .resources
+        .iter()
+        .flat_map(|resource| resource.operations.iter())
+        .filter_map(|operation| match &operation.operation {
+            NetworkOperation::RemoveAddress(id) => Some(id.address),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(removed.contains(&slaac));
+    assert!(!removed.contains(&link_local));
+}
+
+#[test]
+fn static_to_autoconf_purges_observed_slaac_addresses() {
+    let static_address = IpPrefix::new(
+        IpAddr::V6("2001:db8::10".parse::<Ipv6Addr>().expect("address")),
+        64,
+    )
+    .expect("prefix");
+    let previous = state(
+        vec![interface(
+            "lan",
+            LinkSelector::Name("eth0".to_owned()),
+            InterfaceKind::Ethernet,
+            true,
+            true,
+            None,
+            None,
+            vec![static_address],
+            None,
+            None,
+        )],
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    let desired = state(
+        vec![interface(
+            "lan",
+            LinkSelector::Name("eth0".to_owned()),
+            InterfaceKind::Ethernet,
+            true,
+            true,
+            None,
+            None,
+            Vec::new(),
+            None,
+            Some(ipv6_autoconf()),
+        )],
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    let slaac =
+        IpAddr::V6("2001:db8::abcd".parse::<Ipv6Addr>().expect("SLAAC"));
+    let mut observed = snapshot(true);
+    add_test_ipv6_address(
+        &mut observed,
+        "eth0",
+        static_address.address,
+        static_address.prefix_len,
+        None,
+    );
+    add_test_ipv6_address(&mut observed, "eth0", slaac, 64, Some("600sec"));
+
+    let plan = plan_apply(&desired, Some(&previous), &observed).expect("plan");
+    let removed = plan
+        .resources
+        .iter()
+        .flat_map(|resource| resource.operations.iter())
+        .filter_map(|operation| match &operation.operation {
+            NetworkOperation::RemoveAddress(id) => Some(id.address),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(removed.contains(&static_address.address));
+    assert!(removed.contains(&slaac));
 }
 
 fn dhcp_profile() -> Interface {

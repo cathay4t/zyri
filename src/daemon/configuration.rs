@@ -85,6 +85,10 @@ const BOOT_NON_NIC_RESOURCE: &str = "boot non-NIC state";
 const DHCP4_JOB_DEADLINE_MS: u64 = 20_000;
 const IPV6_RA_JOB_DEADLINE_MS: u64 = 20_000;
 const DHCP6_JOB_DEADLINE_MS: u64 = 20_000;
+// Match nipart: the kernel owns RA/SLAAC. Keep the userspace RA workers
+// compiled until rollback ownership handling is implemented, but do not
+// schedule them.
+const KERNEL_HANDLES_RA: bool = true;
 const IPV6_RA_JOB_STAGES: &[&str] = &[
     "queued", "prepare", "solicit", "execute", "verify", "dad", "persist",
     "finalize", "complete",
@@ -1350,6 +1354,59 @@ impl ConfigurationService {
         next.saturating_duration_since(now).max(MIN_RECONCILE_DELAY)
     }
 
+    /// Applies nipart's kernel-owned IPv6 autoconf policy.
+    ///
+    /// When `ipv6.autoconf` is true, enable IPv6 and set `accept_ra=2` before
+    /// the address plan runs. The kernel then performs router discovery,
+    /// SLAAC, and RA route installation. Deliberately do nothing when
+    /// autoconf is false, matching nipart; the address plan handles the mode
+    /// transition.
+    fn apply_kernel_autoconf_policy(
+        &self,
+        desired: &NetworkState,
+        observed: &NetworkState,
+    ) -> Result<(), Error> {
+        for profile in desired.profiles() {
+            if !profile.up() {
+                continue;
+            }
+            let Some(config) = profile.ipv6_config() else {
+                continue;
+            };
+            if !config.ra {
+                continue;
+            }
+            let link_name = profile
+                .wifi()
+                .and_then(|wifi| wifi.base_iface.as_deref())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| {
+                    let name = profile.base().kernel_iface_name.as_str();
+                    if name.is_empty() {
+                        profile.name()
+                    } else {
+                        name
+                    }
+                });
+            let Some(link) = observed.interface_by_name(link_name) else {
+                log::debug!(
+                    target: "zyrid",
+                    "deferring kernel IPv6 autoconf on {link_name}: \
+                     link is absent"
+                );
+                continue;
+            };
+            let host = zyri_netconf::Ipv6Host::new();
+            host.enable_ipv6(link)?;
+            host.enable_autoconf(link)?;
+            log::debug!(
+                target: "zyrid",
+                "enabled kernel IPv6 autoconf on {link_name}"
+            );
+        }
+        Ok(())
+    }
+
     fn apply(
         self: &Arc<Self>,
         context: &JobContext,
@@ -1391,6 +1448,8 @@ impl ConfigurationService {
             .without_absent_profiles();
         let mut runtime_desired = resolved_desired.clone();
         runtime_desired.bind_wifi_profiles(Some(&observed));
+        self.apply_kernel_autoconf_policy(&runtime_desired, &observed)
+            .map_err(|error| with_job(error, context.id()))?;
         let aux_state = preliminary_merged.gen_aux_state();
         let desired = &aux_state.desired;
         let aux_apply = &aux_state.apply;
@@ -4532,7 +4591,7 @@ impl ConfigurationService {
                         continue;
                     }
                 };
-                if config.ra {
+                if config.ra && !KERNEL_HANDLES_RA {
                     reconcile_ra_session(
                         &mut runtime,
                         profile,
@@ -4875,9 +4934,6 @@ impl ConfigurationService {
         });
         let mut received_advertisement = request.kind == Ipv6JobKind::RaApply;
         if request.kind == Ipv6JobKind::RaSolicit {
-            zyri_netconf::Ipv6Host::new()
-                .disable_kernel_autoconf(&live_link)
-                .map_err(|error| with_job(error, context.id()))?;
             let source = link_local_address(&observed, live_link.link_id())
                 .ok_or_else(|| {
                     Error::new(
