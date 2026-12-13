@@ -355,6 +355,42 @@ fn carrier_down_still_cleans_up_l3_resources_removed_from_network_state() {
 }
 
 #[test]
+fn l3_removal_plans_routes_before_addresses() {
+    let previous = desired();
+    let mut desired = previous.clone();
+    clear_l3(&mut desired, "lan");
+    let mut observed = snapshot(true);
+    add_test_address(&mut observed, "eth0", address().address, 24);
+    add_test_route(&mut observed, "0.0.0.0/0", "192.0.2.1", 254, None);
+
+    let plan = plan_apply(&desired, Some(&previous), &observed)
+        .expect("L3 removal plan");
+    let operations = plan
+        .resources
+        .iter()
+        .flat_map(|resource| &resource.operations)
+        .map(|planned| &planned.operation)
+        .collect::<Vec<_>>();
+    let route_index = operations
+        .iter()
+        .position(|operation| {
+            matches!(operation, NetworkOperation::RemoveRoute(_))
+        })
+        .expect("route removal");
+    let address_index = operations
+        .iter()
+        .position(|operation| {
+            matches!(operation, NetworkOperation::RemoveAddress(_))
+        })
+        .expect("address removal");
+    assert!(
+        route_index < address_index,
+        "routes must be removed before their addresses so rollback restores \
+         the address first: {operations:?}"
+    );
+}
+
+#[test]
 fn mac_identifier_with_kernel_name_plans_a_rename() {
     let desired: NetworkState = serde_json::from_value(serde_json::json!({
         "version": 1,

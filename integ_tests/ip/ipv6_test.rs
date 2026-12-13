@@ -17,7 +17,7 @@ use zyri::{
 use zyri_integ_tests::support::{NetworkNamespace, TestRuntime, netns};
 use zyri_netconf::{
     Dhcp4Client, Dhcp4ExchangeRequest, Dhcp6Client, Dhcp6ExchangeRequest,
-    Ipv6Host, NetworkExecutor, ObserverConfig, ObserverHandle, RaClient,
+    NetworkExecutor, ObserverConfig, ObserverHandle, RaClient,
     RaSolicitRequest,
 };
 use zyrid::{plan_ipv6_kernel_state, ra_kernel_state};
@@ -68,9 +68,6 @@ fn live_router_advertisement_slaac_and_router_lifetime(
                     link
                 })
                 .unwrap_or_else(observed_link);
-            Ipv6Host::new()
-                .disable_kernel_autoconf(&link)
-                .expect("disable kernel autoconf");
             let advertisements = RaClient::new()
                 .solicit(
                     RaSolicitRequest {

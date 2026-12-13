@@ -163,19 +163,30 @@ async fn execute_with_handle(
                 .or_else(ignore_missing)
         }
         NetworkOperation::AddRoute(route) => {
-            let message = route_message(route)?;
+            let message = route_message(route, route_protocol(route.protocol))?;
             // Dynamic routes refresh their remaining lifetime on every RA or
             // lease renewal. Use replace semantics so a still-present kernel
-            // route is updated instead of failing with EEXIST.
+            // route is updated instead of failing with EEXIST. Static routes
+            // keep add semantics so the planner's conflict checks remain
+            // authoritative, while an existing identical route is idempotent.
             let request = if route.protocol == ManagedRouteProtocol::Static {
                 handle.route().add(message)
             } else {
                 handle.route().replace(message)
             };
-            request.execute().await.map_err(netlink_error)
+            request
+                .execute()
+                .await
+                .map_err(netlink_error)
+                .or_else(ignore_existing)
         }
         NetworkOperation::RemoveRoute(route) => {
-            let message = route_message(route)?;
+            // The route may be owned by the kernel, RA, DHCP, or another
+            // daemon. The kernel matches RTM_DELROUTE on the protocol field,
+            // so a delete carrying this plan's assumed protocol can silently
+            // miss the route. Leave the protocol unspecified to delete the
+            // running route that the planner matched by its other attributes.
+            let message = route_message(route, RouteProtocol::Unspec)?;
             handle
                 .route()
                 .del(message)
@@ -685,13 +696,14 @@ const fn route_protocol(protocol: ManagedRouteProtocol) -> RouteProtocol {
 
 fn route_message(
     route: &ManagedRoute,
+    protocol: RouteProtocol,
 ) -> Result<rtnetlink::packet_route::route::RouteMessage, Error> {
     let message = match (route.family, route.destination, route.gateway) {
         (IpFamily::Ipv4, destination, gateway) => {
             let mut builder = RouteMessageBuilder::<Ipv4Addr>::new()
                 .output_interface(route.link.ifindex)
                 .table_id(route.table)
-                .protocol(route_protocol(route.protocol))
+                .protocol(protocol)
                 .scope(RouteScope::Universe)
                 .kind(RouteType::Unicast);
             if let Some(destination) = destination {
@@ -724,7 +736,7 @@ fn route_message(
             let mut builder = RouteMessageBuilder::<Ipv6Addr>::new()
                 .output_interface(route.link.ifindex)
                 .table_id(route.table)
-                .protocol(route_protocol(route.protocol))
+                .protocol(protocol)
                 .scope(RouteScope::Universe)
                 .kind(RouteType::Unicast);
             if let Some(destination) = destination {
@@ -854,6 +866,16 @@ fn timeout_error() -> Error {
         "network mutation exceeded its deadline",
         Retryability::AfterDelay,
     )
+}
+
+fn ignore_existing(error: Error) -> Result<(), Error> {
+    if error.code() == ErrorCode::AlreadyExists
+        || error.cause().and_then(ErrorCause::code) == Some("netlink.eexist")
+    {
+        Ok(())
+    } else {
+        Err(error)
+    }
 }
 
 fn ignore_missing(error: Error) -> Result<(), Error> {

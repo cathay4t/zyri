@@ -24,8 +24,9 @@ use zyri::{
     PlannedOperation, ResolverFacts, ResolverStatus, ResourceLeaseKey,
     ResourcePlan, Retryability, RouteRuleState, RouteRules, RouteState,
     RouterAdvertisementFacts, WifiAuthType, WifiCfgInterface, WifiConfig,
-    classify_profile, plan_apply, plan_boot_rules, plan_carrier_activation,
-    plan_dhcp4_lease, plan_link_renames, plan_profile_restore, resolve_profile,
+    WifiState, classify_profile, plan_apply, plan_boot_rules,
+    plan_carrier_activation, plan_dhcp4_lease, plan_link_renames,
+    plan_profile_restore, resolve_profile,
 };
 use zyri_ipc::{
     ApplyOptions, BootActivationState, BootActivationStatus, Dhcp4SessionState,
@@ -135,6 +136,7 @@ struct ManagedWifiPhy {
     interface: Interface,
     observed_name: String,
     ssid: Option<String>,
+    wifi_state: Option<WifiState>,
     has_l3: bool,
 }
 
@@ -7590,7 +7592,8 @@ fn update_wifi_link_runtime(
                 state.purge_deadline = None;
             }
             state.last_ssid = Some(ssid.to_owned());
-        } else if (state.last_ssid.is_some() || phy.has_l3)
+        } else if phy.wifi_state == Some(WifiState::Disconnected)
+            && (state.last_ssid.is_some() || phy.has_l3)
             && !state.needs_purge
             && state.purge_deadline.is_none()
         {
@@ -7670,6 +7673,7 @@ fn managed_wifi_phys(
         let Some(observed) = observed_wifi_phy(profile, snapshot) else {
             continue;
         };
+        let wifi_state = observed.wifi().and_then(|wifi| wifi.state);
         let ssid = observed
             .wifi()
             .filter(|wifi| {
@@ -7682,6 +7686,7 @@ fn managed_wifi_phys(
             interface: profile.clone(),
             observed_name: observed.name().to_owned(),
             ssid,
+            wifi_state,
             has_l3: wifi_phy_has_l3(observed, snapshot),
         });
     }

@@ -178,6 +178,97 @@ fn static_ipv4_ipv6_links_addresses_routes_and_rules(netns: NetworkNamespace) {
     });
 }
 
+#[rstest]
+fn route_delete_matches_routes_owned_by_other_kernel_protocols(
+    netns: NetworkNamespace,
+) {
+    netns.run(
+        "route_delete_matches_routes_owned_by_other_kernel_protocols",
+        || {
+            run_ip(&["link", "add", LINK, "type", "dummy"]);
+            run_ip(&["link", "set", LINK, "up"]);
+            run_ip(&[
+                "-6",
+                "route",
+                "add",
+                "2001:db8:99::/64",
+                "dev",
+                LINK,
+                "table",
+                "100",
+                "proto",
+                "ra",
+            ]);
+            let link = LinkId::new(ifindex(LINK));
+            let route = ManagedRoute {
+                link,
+                link_name: LINK.to_owned(),
+                family: IpFamily::Ipv6,
+                destination: Some(
+                    IpPrefix::new(
+                        IpAddr::V6(
+                            "2001:db8:99::"
+                                .parse::<Ipv6Addr>()
+                                .expect("IPv6 route"),
+                        ),
+                        64,
+                    )
+                    .expect("IPv6 prefix"),
+                ),
+                gateway: None,
+                preferred_source: None,
+                table: 100,
+                metric: None,
+                protocol: zyri::ManagedRouteProtocol::Static,
+                lifetime_seconds: None,
+            };
+            NetworkExecutor::new()
+                .execute(
+                    &NetworkOperation::RemoveRoute(route),
+                    Instant::now() + Duration::from_secs(3),
+                )
+                .expect("remove kernel-owned route");
+            assert!(
+                !command_output("ip", &["-6", "route", "show", "table", "100"])
+                    .contains("2001:db8:99::/64")
+            );
+        },
+    );
+}
+
+#[rstest]
+fn adding_an_existing_static_route_is_idempotent(netns: NetworkNamespace) {
+    netns.run("adding_an_existing_static_route_is_idempotent", || {
+        run_ip(&["link", "add", LINK, "type", "dummy"]);
+        run_ip(&["link", "set", LINK, "up"]);
+        let link = LinkId::new(ifindex(LINK));
+        let route = ManagedRoute {
+            link,
+            link_name: LINK.to_owned(),
+            family: IpFamily::Ipv4,
+            destination: Some(
+                IpPrefix::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 0)), 24)
+                    .expect("IPv4 route"),
+            ),
+            gateway: None,
+            preferred_source: None,
+            table: 100,
+            metric: Some(42),
+            protocol: zyri::ManagedRouteProtocol::Static,
+            lifetime_seconds: None,
+        };
+        let executor = NetworkExecutor::new();
+        for _ in 0..2 {
+            executor
+                .execute(
+                    &NetworkOperation::AddRoute(route.clone()),
+                    Instant::now() + Duration::from_secs(3),
+                )
+                .expect("idempotent static route add");
+        }
+    });
+}
+
 fn run_ip(arguments: &[&str]) {
     let status = Command::new("ip")
         .args(arguments)

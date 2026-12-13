@@ -11,8 +11,8 @@ use zyri::{
 };
 
 use super::{
-    ManagedRouteProtocol, NetworkExecutor, address_message, ignore_missing,
-    route_message, rule_message,
+    ManagedRouteProtocol, NetworkExecutor, address_message, ignore_existing,
+    ignore_missing, route_message, rule_message,
 };
 
 fn link() -> LinkId {
@@ -63,7 +63,8 @@ fn ipv4_default_route_message_has_gateway_table_and_metric() {
         protocol: ManagedRouteProtocol::Static,
         lifetime_seconds: None,
     };
-    let message = route_message(&route).expect("route message");
+    let message = route_message(&route, super::route_protocol(route.protocol))
+        .expect("route message");
     assert_eq!(message.header.table, 100);
     assert_eq!(
         message.header.protocol,
@@ -91,11 +92,58 @@ fn dhcp_route_message_uses_the_dhcp_kernel_protocol() {
         protocol: ManagedRouteProtocol::Dhcp,
         lifetime_seconds: None,
     };
-    let message = route_message(&route).expect("DHCP route message");
+    let message = route_message(&route, super::route_protocol(route.protocol))
+        .expect("DHCP route message");
     assert_eq!(
         message.header.protocol,
         rtnetlink::packet_route::route::RouteProtocol::Dhcp
     );
+}
+
+#[test]
+fn route_delete_message_does_not_filter_on_an_assumed_protocol() {
+    let route = zyri::ManagedRoute {
+        link: link(),
+        link_name: "eth0".to_owned(),
+        family: IpFamily::Ipv6,
+        destination: Some(
+            zyri::IpPrefix::new("2001:db8::".parse().expect("address"), 64)
+                .expect("prefix"),
+        ),
+        gateway: None,
+        preferred_source: None,
+        table: 254,
+        metric: Some(256),
+        protocol: ManagedRouteProtocol::Static,
+        lifetime_seconds: None,
+    };
+    let message = route_message(
+        &route,
+        rtnetlink::packet_route::route::RouteProtocol::Unspec,
+    )
+    .expect("route delete message");
+    assert_eq!(
+        message.header.protocol,
+        rtnetlink::packet_route::route::RouteProtocol::Unspec
+    );
+}
+
+#[test]
+fn eexist_is_treated_as_an_idempotent_route_add() {
+    let error = Error::new(
+        ErrorCode::AlreadyExists,
+        "rtnetlink mutation failed: Received a netlink error message File \
+         exists (os error 17)",
+        Retryability::AfterExternalChange,
+    )
+    .with_cause(
+        ErrorCause::new(
+            "rtnetlink mutation failed: Received a netlink error message File \
+             exists (os error 17)",
+        )
+        .with_code("netlink.eexist"),
+    );
+    assert!(ignore_existing(error).is_ok());
 }
 
 #[test]

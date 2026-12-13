@@ -1221,11 +1221,26 @@ fn managed_wifi(
     ssid: Option<&str>,
     has_l3: bool,
 ) -> super::ManagedWifiPhy {
+    let wifi_state = if ssid.is_some() {
+        zyri::WifiState::Completed
+    } else {
+        zyri::WifiState::Disconnected
+    };
+    managed_wifi_in_state(ifindex, ssid, has_l3, Some(wifi_state))
+}
+
+fn managed_wifi_in_state(
+    ifindex: u32,
+    ssid: Option<&str>,
+    has_l3: bool,
+    wifi_state: Option<zyri::WifiState>,
+) -> super::ManagedWifiPhy {
     super::ManagedWifiPhy {
         link: LinkId::new(ifindex),
         interface: live_wifi("wlan0", ifindex),
         observed_name: "wlan0".to_owned(),
         ssid: ssid.map(str::to_owned),
+        wifi_state,
         has_l3,
     }
 }
@@ -1278,6 +1293,42 @@ fn wifi_disconnect_waits_for_grace_before_ip_purge() {
     );
     assert!(decision.purge_links.is_empty());
     assert!(decision.l3_blocked_links.contains(&LinkId::new(7)));
+}
+
+#[test]
+fn wifi_connecting_with_stale_l3_does_not_schedule_a_purge() {
+    use super::{
+        WIFI_DISCONNECT_PURGE_GRACE, WifiLinkRuntime, update_wifi_link_runtime,
+    };
+
+    let mut runtime = BTreeMap::<LinkId, WifiLinkRuntime>::new();
+    let now = Instant::now();
+    for state in [
+        zyri::WifiState::Scanning,
+        zyri::WifiState::Connecting,
+        zyri::WifiState::Unknown,
+    ] {
+        let phy = managed_wifi_in_state(7, None, true, Some(state));
+        let decision = update_wifi_link_runtime(&[phy], &mut runtime, now);
+        assert!(decision.purge_links.is_empty());
+        assert!(
+            runtime[&LinkId::new(7)].purge_deadline.is_none(),
+            "{state:?} must not start the disconnect purge timer"
+        );
+    }
+
+    let phy = managed_wifi_in_state(
+        7,
+        None,
+        true,
+        Some(zyri::WifiState::Disconnected),
+    );
+    let decision = update_wifi_link_runtime(&[phy], &mut runtime, now);
+    assert!(decision.purge_links.is_empty());
+    assert_eq!(
+        runtime[&LinkId::new(7)].purge_deadline,
+        Some(now + WIFI_DISCONNECT_PURGE_GRACE)
+    );
 }
 
 #[test]

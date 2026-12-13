@@ -659,6 +659,13 @@ pub fn plan_apply(
             let group = groups.entry(lease).or_insert_with(|| {
                 ResourcePlan::new(lease, Some(profile.profile_id().to_owned()))
             });
+            plan_all_previous_routes(
+                previous,
+                previous_profile,
+                old_link,
+                observed,
+                group,
+            )?;
             plan_addresses(
                 &[],
                 None,
@@ -668,13 +675,6 @@ pub fn plan_apply(
                 group,
                 false,
             );
-            plan_all_previous_routes(
-                previous,
-                previous_profile,
-                old_link,
-                observed,
-                group,
-            )?;
         }
     }
 
@@ -1250,6 +1250,9 @@ fn plan_profile(
     }
     let previous_profile =
         previous.and_then(|state| state.profile(profile.profile_id()));
+    // Remove routes before their addresses. The transaction rolls operations
+    // back in reverse order, so this also restores addresses before routes.
+    plan_previous_routes(desired, previous, profile, link, observed, group)?;
     let addresses = profile.addresses();
     plan_addresses(
         &addresses,
@@ -1260,9 +1263,9 @@ fn plan_profile(
         group,
         include_l3,
     );
-    plan_routes(
-        desired, previous, profile, link, observed, group, include_l3,
-    )?;
+    if include_l3 {
+        plan_desired_routes(desired, profile, link, observed, group)?;
+    }
     Ok(())
 }
 
@@ -1491,14 +1494,13 @@ fn plan_addresses(
     }
 }
 
-fn plan_routes(
+fn plan_previous_routes(
     desired: &NetworkState,
     previous: Option<&NetworkState>,
     profile: &Interface,
     link: LiveLink<'_>,
     observed: &NetworkState,
     group: &mut ResourcePlan,
-    include_additions: bool,
 ) -> Result<(), Error> {
     let desired_routes = desired.configured_routes()?;
     let current_routes = desired_routes
@@ -1550,13 +1552,24 @@ fn plan_routes(
             });
         }
     }
+    Ok(())
+}
 
-    if !include_additions {
-        return Ok(());
-    }
+fn plan_desired_routes(
+    desired: &NetworkState,
+    profile: &Interface,
+    link: LiveLink<'_>,
+    observed: &NetworkState,
+    group: &mut ResourcePlan,
+) -> Result<(), Error> {
+    let current_routes = desired
+        .configured_routes()?
+        .into_iter()
+        .filter(|route| route.profile == profile.profile_id())
+        .collect::<Vec<_>>();
     for route in current_routes {
         let managed =
-            ManagedRoute::from_config(profile, link.id, link.name, route)?;
+            ManagedRoute::from_config(profile, link.id, link.name, &route)?;
         if !running_routes(observed)
             .iter()
             .any(|item| managed.matches(item))
@@ -1671,16 +1684,15 @@ fn plan_removed_profiles(
         let group = groups.entry(lease).or_insert_with(|| {
             ResourcePlan::new(lease, Some(profile.profile_id().to_owned()))
         });
-        plan_addresses(&[], None, Some(profile), link, observed, group, false);
-        plan_routes(
+        plan_previous_routes(
             desired,
             Some(previous),
             profile,
             link,
             observed,
             group,
-            false,
         )?;
+        plan_addresses(&[], None, Some(profile), link, observed, group, false);
     }
     Ok(())
 }
