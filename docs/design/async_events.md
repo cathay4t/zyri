@@ -254,28 +254,33 @@ Implemented:
 - dedicated switch thread, static endpoint table, unbounded ingress and
   per-endpoint egress;
 - UUIDv6 event/task IDs and explicit source/destination routing;
-- fatal unknown and disconnected destinations;
-- typed API, link, log, DHCP and Wi-Fi payload definitions;
+- fatal unknown and disconnected destinations, with endpoint shutdown
+  acknowledgements before the commander exits;
+- typed API, link, log, DHCPv4/DHCPv6, Wi-Fi, operation and apply payloads;
 - API endpoint local pending map, timeouts, cancellation and closed-client
   reply dropping;
 - end-to-end API readiness Ping/Pong on the real control socket;
 - `TaskId::nil()` log handling through the commander to daemon stderr;
-- monitor wait registration, immediate predicate checks, hold time, 65-second
-  audit and direct endpoint-to-endpoint replies;
+- monitor wait registration, immediate predicate checks, hold time,
+  65-second audit, direct endpoint-to-endpoint replies and idle sleep/wake;
 - boot link-up wait registration and L2-only admin-up ordering;
 - shuli-confirmed Wi-Fi `LinkUp`/`LinkDown` notifications with new task IDs;
-- monitor idle sleep/wake with rtnetlink and udev resource release and a
-  60-second idle scanner.
+- one dedicated DHCPv4 endpoint thread driving all mozim clients;
+- one dedicated DHCPv6 endpoint thread driving all mozim clients;
+- direct DHCPv4/DHCPv6 status queries from the commander;
+- apply executor threads behind one global apply lock;
+- event-driven commander without a periodic reconciliation timer or the
+  legacy activation-monitor registry;
+- one boot virtual transaction with a single commit and compensation
+  boundary;
+- removal of the public job manager and job/cancel IPC commands.
 
 Remaining:
 
-- DHCPv4 single-thread endpoint and typed lease notifications;
-- DHCPv6 mozim endpoint and typed lease notifications;
-- commander DHCP start/stop/purge driven directly by Wi-Fi events;
-- apply executor thread replacing the job-manager apply path;
-- one-transaction boot virtual apply with a single rollback boundary;
-- removal of the periodic reconciler and activation-monitor registry;
-- API-correlated log relay to client sockets;
-- final removal of legacy reconciliation hints and public job APIs;
+- client-visible log relay to the waiting API connection;
+- MACsec/IPsec supervised switch workers;
+- Wi-Fi command routing through a switch endpoint;
+- DHCPv6 stateless mode support (pinned mozim has no Information-Request
+  mode);
 - deterministic event-injection tests for ordering, stale generations, link
   flaps, timeouts and shutdown.

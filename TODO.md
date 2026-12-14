@@ -7,22 +7,13 @@
 
 ## Event Switch Remaining Work
 
-- [ ] Replace the DHCPv4 job path with one dedicated thread driving all mozim
-      clients and emitting a typed lease event per update.
-- [ ] Replace the DHCPv6 job path with one dedicated mozim thread and the same
-      lease-notification task model.
-- [ ] Drive DHCP start, stop and purge directly from Wi-Fi `LinkUp`/`LinkDown`
-      events instead of the remaining reconciliation pass.
-- [ ] Replace the job-manager apply path with a newly spawned apply thread and
-      the existing global apply lock.
-- [ ] Convert boot virtual activation to one transaction ordered by
-      `up_priority` and dependency order with one rollback boundary.
-- [ ] Remove the periodic reconciler and the 1/2/4/8/16/32/64-second
-      activation-monitor registry once endpoints own their waits and timers.
 - [ ] Relay client-visible log events to the waiting API connection.
-- [ ] Remove the remaining reconciliation hints and public job/cancel APIs once
-      all producers use typed switch events directly.
-- [ ] Move MACsec and IPsec to supervised workers with generation-fenced result
-      events.
+- [ ] Move MACsec and IPsec to supervised switch workers with
+      generation-fenced result events.
+- [ ] Route Wi-Fi Configure, Control and status commands through the Wi-Fi
+      switch endpoint instead of direct manager calls.
+- [ ] Restore DHCPv6 stateless (Information-Request) support. The pinned
+      mozim release has no stateless mode, so `dhcp6: stateless` currently
+      falls back to kernel RA-provided data.
 - [ ] Add deterministic event-injection tests for ordering, stale generations,
       link flaps, timeouts and shutdown.
