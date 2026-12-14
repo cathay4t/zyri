@@ -11,11 +11,9 @@ use std::{
 use rstest::rstest;
 use zyri::{ErrorCode, NetworkState};
 use zyri_integ_tests::support::{
-    NetworkNamespace, TestDirectory, netns, test_directory,
+    NetworkNamespace, TestDirectory, apply_configuration, netns, test_directory,
 };
-use zyri_ipc::{
-    Client, Command, JobDetails, JobId, JobState, ReplyPayload, RestorePolicy,
-};
+use zyri_ipc::{Client, Command, ReplyPayload, RestorePolicy};
 use zyrid::{Daemon, DaemonConfig};
 
 const FIRST_CAK: &str = "00112233445566778899aabbccddeeff";
@@ -55,28 +53,23 @@ fn macsec_apply_rotate_status_and_remove(
         assert!(!link_exists("m14dmac0"), "invalid apply created a netdev");
         assert!(!link_exists("m14dmac1"), "invalid apply created a netdev");
 
-        let job_id =
-            start_apply(&mut client, configuration(FIRST_CAK, "6c6162"));
-        let job = wait_for_job(&mut client, job_id);
-        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        apply_configuration(&mut client, &configuration(FIRST_CAK, "6c6162"))
+            .expect("apply");
         assert!(link_exists("m14dmac0"), "missing m14dmac0");
         assert!(link_exists("m14dmac1"), "missing m14dmac1");
         wait_for_connected(&mut client, 2);
         assert_status_keeps_secrets(&mut client, FIRST_CAK);
 
         // Key rotation restarts both workers and re-establishes MKA.
-        let job_id =
-            start_apply(&mut client, configuration(ROTATED_CAK, "6c6162"));
-        let job = wait_for_job(&mut client, job_id);
-        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        apply_configuration(&mut client, &configuration(ROTATED_CAK, "6c6162"))
+            .expect("apply");
         wait_for_connected(&mut client, 2);
         assert_status_keeps_secrets(&mut client, ROTATED_CAK);
 
         // Removing the MACsec configuration stops the workers and deletes the
         // netdevs while the parent veth profiles stay configured.
-        let job_id = start_apply(&mut client, parent_configuration());
-        let job = wait_for_job(&mut client, job_id);
-        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        apply_configuration(&mut client, &parent_configuration())
+            .expect("apply");
         wait_for_removed(&mut client);
 
         stop.store(true, Ordering::Release);
@@ -148,34 +141,6 @@ interfaces:
 "#
     );
     NetworkState::from_yaml(yaml.as_bytes()).expect("parse configuration")
-}
-
-fn start_apply(client: &mut Client, configuration: NetworkState) -> JobId {
-    let configuration = configuration.to_yaml().expect("YAML");
-    match client
-        .execute(
-            Command::Apply {
-                configuration_yaml: configuration,
-                job_deadline_ms: 30_000,
-                options: zyri_ipc::ApplyOptions::default(),
-            },
-            30_000,
-        )
-        .expect("apply command")
-    {
-        ReplyPayload::Job { job } => job.id,
-        _ => panic!("apply did not return a job"),
-    }
-}
-
-fn wait_for_job(client: &mut Client, job_id: JobId) -> JobDetails {
-    match client
-        .execute(Command::WaitForJob { job_id }, 30_000)
-        .expect("wait job")
-    {
-        ReplyPayload::Job { job } => job,
-        _ => panic!("wait did not return job"),
-    }
 }
 
 fn wait_for_connected(client: &mut Client, count: usize) {

@@ -18,11 +18,11 @@ use zyri::{
     RouteState, Routes,
 };
 use zyri_integ_tests::support::{
-    NetworkNamespace, TestDirectory, netns, test_directory,
+    NetworkNamespace, TestDirectory, activate_profile, apply_configuration,
+    deactivate_profile, netns, test_directory,
 };
 use zyri_ipc::{
-    Client, Command, JobId, JobState, PersistenceSource, ReplyPayload,
-    RestorePolicy,
+    Client, Command, PersistenceSource, ReplyPayload, RestorePolicy,
 };
 use zyrid::{Daemon, DaemonConfig};
 
@@ -40,13 +40,9 @@ fn apply_is_transactional_and_idempotent(
 
         let desired = configuration();
         let mut client = Client::connect(&socket).expect("connect client");
-        let missing = start_apply(&mut client, missing_configuration());
-        let missing = wait_for_job(&mut client, missing);
-        assert_eq!(missing.state, JobState::Failed);
-        assert_eq!(
-            missing.error.expect("missing-link error").code(),
-            zyri::ErrorCode::DependencyUnavailable
-        );
+        let error = apply_configuration(&mut client, &missing_configuration())
+            .expect_err("missing-link apply");
+        assert_eq!(error.code(), zyri::ErrorCode::DependencyUnavailable);
         assert_eq!(
             execute(
                 &mut client,
@@ -60,21 +56,7 @@ fn apply_is_transactional_and_idempotent(
             }
         );
 
-        let job = start_apply(&mut client, desired.clone());
-        let job = wait_for_job(&mut client, job);
-        assert_eq!(
-            job.state,
-            JobState::Succeeded,
-            "apply failed: {:?}",
-            job.error
-        );
-        assert_eq!(
-            job.stages,
-            [
-                "queued", "prepare", "execute", "verify", "rollback",
-                "finalize", "complete"
-            ]
-        );
+        apply_configuration(&mut client, &desired.clone()).expect("apply");
 
         let shown = execute(
             &mut client,
@@ -95,14 +77,7 @@ fn apply_is_transactional_and_idempotent(
         assert_eq!(revision, 1);
         assert_eq!(shown, desired);
 
-        let repeated = start_apply(&mut client, desired.clone());
-        let repeated = wait_for_job(&mut client, repeated);
-        assert_eq!(
-            repeated.state,
-            JobState::Succeeded,
-            "idempotent apply failed: {:?}",
-            repeated.error
-        );
+        apply_configuration(&mut client, &desired.clone()).expect("apply");
         let (revision, _) = match execute(
             &mut client,
             Command::ShowConfig {
@@ -186,14 +161,7 @@ fn apply_is_transactional_and_idempotent(
         );
 
         let empty = cleanup_configuration();
-        let cleanup = start_apply(&mut client, empty.clone());
-        let cleanup = wait_for_job(&mut client, cleanup);
-        assert_eq!(
-            cleanup.state,
-            JobState::Succeeded,
-            "cleanup apply failed: {:?}",
-            cleanup.error
-        );
+        apply_configuration(&mut client, &empty.clone()).expect("apply");
 
         let status = match execute(
             &mut client,
@@ -246,9 +214,7 @@ routes:
 "#,
             )
             .expect("initial partial-apply configuration");
-            let job = start_apply(&mut client, initial);
-            let job = wait_for_job(&mut client, job);
-            assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+            apply_configuration(&mut client, &initial).expect("apply");
 
             let fragment: NetworkState = NetworkState::from_yaml(
                 br#"
@@ -261,14 +227,7 @@ routes:
 "#,
             )
             .expect("route-only fragment");
-            let job = start_apply(&mut client, fragment);
-            let job = wait_for_job(&mut client, job);
-            assert_eq!(
-                job.state,
-                JobState::Succeeded,
-                "partial route apply failed: {:?}",
-                job.error
-            );
+            apply_configuration(&mut client, &fragment).expect("apply");
 
             let ReplyPayload::DesiredConfiguration {
                 configuration_yaml: Some(saved_yaml),
@@ -365,9 +324,7 @@ routes:
 "#,
         )
         .expect("auto-connect false configuration");
-        let job = start_apply(&mut client, desired);
-        let job = wait_for_job(&mut client, job);
-        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        apply_configuration(&mut client, &desired).expect("apply");
 
         // Simulate the link being administratively down after the initial
         // apply. An explicit `up` must restore it even though auto-connect is
@@ -383,14 +340,7 @@ routes:
             assert!(status.success(), "failed to run ip {arguments:?}");
         }
 
-        let job = start_up(&mut client, "zup-office");
-        let job = wait_for_job(&mut client, job);
-        assert_eq!(
-            job.state,
-            JobState::Succeeded,
-            "up failed: {:?}",
-            job.error
-        );
+        activate_profile(&mut client, "zup-office").expect("up");
 
         let status = match execute(
             &mut client,
@@ -479,18 +429,9 @@ routes:
 "#,
             )
             .expect("down configuration");
-            let job = start_apply(&mut client, desired);
-            let job = wait_for_job(&mut client, job);
-            assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+            apply_configuration(&mut client, &desired).expect("apply");
 
-            let job = start_down(&mut client, "zdn-office");
-            let job = wait_for_job(&mut client, job);
-            assert_eq!(
-                job.state,
-                JobState::Succeeded,
-                "down failed: {:?}",
-                job.error
-            );
+            deactivate_profile(&mut client, "zdn-office").expect("down");
 
             let status = match execute(
                 &mut client,
@@ -535,14 +476,7 @@ routes:
                 "down must not persist a state change"
             );
 
-            let job = start_up(&mut client, "zdn-office");
-            let job = wait_for_job(&mut client, job);
-            assert_eq!(
-                job.state,
-                JobState::Succeeded,
-                "up after down failed: {:?}",
-                job.error
-            );
+            activate_profile(&mut client, "zdn-office").expect("up");
             let status = match execute(
                 &mut client,
                 Command::Status {
@@ -829,55 +763,6 @@ fn configuration() -> NetworkState {
         }]),
     });
     state
-}
-
-fn start_apply(client: &mut Client, configuration: NetworkState) -> JobId {
-    match execute(
-        client,
-        Command::Apply {
-            configuration_yaml: configuration
-                .to_yaml()
-                .expect("configuration YAML"),
-            job_deadline_ms: 30_000,
-            options: zyri_ipc::ApplyOptions::default(),
-        },
-    ) {
-        ReplyPayload::Job { job } => job.id,
-        _ => panic!("apply did not return a job"),
-    }
-}
-
-fn start_up(client: &mut Client, name: &str) -> JobId {
-    match execute(
-        client,
-        Command::Up {
-            name: name.to_owned(),
-            job_deadline_ms: 30_000,
-        },
-    ) {
-        ReplyPayload::Job { job } => job.id,
-        _ => panic!("up did not return a job"),
-    }
-}
-
-fn start_down(client: &mut Client, name: &str) -> JobId {
-    match execute(
-        client,
-        Command::Down {
-            name: name.to_owned(),
-            job_deadline_ms: 30_000,
-        },
-    ) {
-        ReplyPayload::Job { job } => job.id,
-        _ => panic!("down did not return a job"),
-    }
-}
-
-fn wait_for_job(client: &mut Client, job_id: JobId) -> zyri_ipc::JobDetails {
-    match execute(client, Command::WaitForJob { job_id }) {
-        ReplyPayload::Job { job } => job,
-        _ => panic!("wait did not return a job"),
-    }
 }
 
 fn execute(client: &mut Client, command: Command) -> ReplyPayload {

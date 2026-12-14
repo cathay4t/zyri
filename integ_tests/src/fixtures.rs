@@ -442,3 +442,85 @@ pub fn wait_for_path(path: &Path, timeout: Duration) {
 pub fn wait_for_socket(path: &Path) {
     wait_for_path(path, Duration::from_secs(5));
 }
+
+/// Applies a network state and waits for the terminal daemon reply.
+pub fn apply_yaml(
+    client: &mut zyri_ipc::Client,
+    yaml: &str,
+) -> Result<(), zyri::Error> {
+    match client.execute(
+        zyri_ipc::Command::Apply {
+            configuration_yaml: yaml.to_owned(),
+            job_deadline_ms: 30_000,
+            options: zyri_ipc::ApplyOptions::default(),
+        },
+        30_000,
+    )? {
+        zyri_ipc::ReplyPayload::Applied { .. } => Ok(()),
+        _ => panic!("apply returned an unexpected reply"),
+    }
+}
+
+/// Applies a network state and waits for the terminal daemon reply.
+pub fn apply_configuration(
+    client: &mut zyri_ipc::Client,
+    configuration: &zyri::NetworkState,
+) -> Result<(), zyri::Error> {
+    let yaml = configuration.to_yaml().expect("configuration YAML");
+    apply_yaml(client, &yaml)
+}
+
+/// Activates one saved profile and waits for the terminal daemon reply.
+pub fn activate_profile(
+    client: &mut zyri_ipc::Client,
+    name: &str,
+) -> Result<(), zyri::Error> {
+    match client.execute(
+        zyri_ipc::Command::Up {
+            name: name.to_owned(),
+            job_deadline_ms: 30_000,
+        },
+        30_000,
+    )? {
+        zyri_ipc::ReplyPayload::UpCompleted { .. } => Ok(()),
+        _ => panic!("up returned an unexpected reply"),
+    }
+}
+
+/// Deactivates one saved profile and waits for the terminal daemon reply.
+pub fn deactivate_profile(
+    client: &mut zyri_ipc::Client,
+    name: &str,
+) -> Result<(), zyri::Error> {
+    match client.execute(
+        zyri_ipc::Command::Down {
+            name: name.to_owned(),
+            job_deadline_ms: 30_000,
+        },
+        30_000,
+    )? {
+        zyri_ipc::ReplyPayload::DownCompleted { .. } => Ok(()),
+        _ => panic!("down returned an unexpected reply"),
+    }
+}
+
+/// Connects one Wi-Fi network and waits for the terminal daemon reply.
+pub fn connect_wifi(
+    client: &mut zyri_ipc::Client,
+    ssid: &str,
+    password: Option<&str>,
+    hidden: bool,
+) -> Result<(), zyri::Error> {
+    match client.execute(
+        zyri_ipc::Command::WifiConnect {
+            ssid: ssid.to_owned(),
+            password: password.map(str::to_owned),
+            hidden,
+            job_deadline_ms: 30_000,
+        },
+        30_000,
+    )? {
+        zyri_ipc::ReplyPayload::WifiConnectCompleted { .. } => Ok(()),
+        _ => panic!("Wi-Fi connect returned an unexpected reply"),
+    }
+}

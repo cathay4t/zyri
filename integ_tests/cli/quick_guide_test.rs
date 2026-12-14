@@ -15,7 +15,6 @@ use zyri_integ_tests::support::{
     Binary, NetworkNamespace, TestDirectory, netns, run_ip, test_directory,
     wait_for_socket,
 };
-use zyri_ipc::{JobState, ReplyPayload};
 use zyrid::{Daemon, DaemonConfig};
 
 struct RunningDaemon {
@@ -100,9 +99,7 @@ dns-resolver:
     - 192.0.2.53
 "#,
         );
-        let job =
-            zyri_apply(&socket, &[path(&host), path(&dns), "--timeout", "60s"]);
-        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        zyri_apply(&socket, &[path(&host), path(&dns), "--timeout", "60s"]);
 
         let all = zyri_state(&socket, &["show", "--all"]);
         assert!(all.routes.running.is_some());
@@ -262,9 +259,7 @@ dns-resolver:
     - 192.0.2.53
 "#,
         );
-        let job =
-            zyri_apply(&socket, &[path(&host), path(&dns), "--timeout", "60s"]);
-        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        zyri_apply(&socket, &[path(&host), path(&dns), "--timeout", "60s"]);
 
         let changed = write_config(
             directory,
@@ -335,11 +330,10 @@ interfaces:
   state: up
 "#,
         );
-        let job = zyri_apply(
+        zyri_apply(
             &socket,
             &[path(&no_verify), "--no-verify", "--timeout", "60s"],
         );
-        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
         let saved = zyri_state(&socket, &["show", "-s"]);
         assert!(
             saved
@@ -513,8 +507,7 @@ interfaces:
       prefix-length: 24
 "#,
         );
-        let job = zyri_apply(&socket, &[path(&host), "--timeout", "60s"]);
-        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        zyri_apply(&socket, &[path(&host), "--timeout", "60s"]);
 
         let editor = directory.join("edit-qg0.sh");
         fs::write(
@@ -633,8 +626,7 @@ interfaces:
     enabled: false
 "#,
         );
-        let job = zyri_apply(&socket, &[path(&config), "--timeout", "60s"]);
-        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        zyri_apply(&socket, &[path(&config), "--timeout", "60s"]);
 
         run_ip(&["link", "set", "qgup0", "down"]);
         run_ip(&["address", "flush", "dev", "qgup0"]);
@@ -703,8 +695,7 @@ interfaces:
     enabled: false
 "#,
         );
-        let job = zyri_apply(&socket, &[path(&config), "--timeout", "60s"]);
-        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        zyri_apply(&socket, &[path(&config), "--timeout", "60s"]);
 
         let output =
             zyri_output(&socket, &["down", "qgdn-office", "--timeout", "60s"]);
@@ -791,8 +782,8 @@ fn zyri_state(socket: &Path, arguments: &[&str]) -> NetworkState {
     })
 }
 
-fn zyri_apply(socket: &Path, arguments: &[&str]) -> zyri_ipc::JobDetails {
-    let mut command = vec!["apply", "--no-wait"];
+fn zyri_apply(socket: &Path, arguments: &[&str]) {
+    let mut command = vec!["apply"];
     command.extend_from_slice(arguments);
     let output = zyri_output(socket, &command);
     assert!(
@@ -800,30 +791,4 @@ fn zyri_apply(socket: &Path, arguments: &[&str]) -> zyri_ipc::JobDetails {
         "zyri {command:?} failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let job = match serde_json::from_slice::<ReplyPayload>(&output.stdout) {
-        Ok(ReplyPayload::Job { job }) => job,
-        Ok(other) => panic!("unexpected apply reply: {other:?}"),
-        Err(error) => panic!(
-            "parse apply reply: {error}\n{}",
-            String::from_utf8_lossy(&output.stdout)
-        ),
-    };
-    let job_id = job.id.to_string();
-    let output = zyri_output(
-        socket,
-        &["--timeout-ms", "30000", "job", "status", &job_id, "--wait"],
-    );
-    assert!(
-        output.status.success(),
-        "wait for apply job failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    match serde_json::from_slice::<ReplyPayload>(&output.stdout) {
-        Ok(ReplyPayload::Job { job }) => job,
-        Ok(other) => panic!("unexpected job reply: {other:?}"),
-        Err(error) => panic!(
-            "parse job reply: {error}\n{}",
-            String::from_utf8_lossy(&output.stdout)
-        ),
-    }
 }

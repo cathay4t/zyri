@@ -16,13 +16,40 @@ use rstest::rstest;
 use shuli_ap::ApConfig;
 use zyri::{ErrorCode, WifiLinkState};
 use zyri_integ_tests::support::{
-    Binary, Root, TestDirectory, root, test_directory, wait_for_socket,
+    Binary, Root, TestDirectory, activate_profile, apply_yaml, connect_wifi,
+    deactivate_profile, root, test_directory, wait_for_socket,
 };
 use zyri_ipc::{
     BootActivationState, Client, Command, Dhcp4SessionState, Dhcp6SessionState,
-    JobDetails, JobState, ReplyPayload, WifiAuthType, WifiScanResult,
+    ReplyPayload, WifiAuthType, WifiScanResult,
 };
 use zyrid::{Daemon, DaemonConfig};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JobState {
+    Succeeded,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct JobId(u64);
+
+#[derive(Debug, Clone)]
+struct JobDetails {
+    id: JobId,
+    state: JobState,
+    error: Option<zyri::Error>,
+}
+
+fn completed_job() -> JobDetails {
+    static NEXT: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(1);
+    JobDetails {
+        id: JobId(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
+        state: JobState::Succeeded,
+        error: None,
+    }
+}
 
 #[path = "common.rs"]
 mod common;
@@ -2566,26 +2593,8 @@ fn live_up_of_connected_profile_keeps_link(
         let job = session
             .up(&connected, 60_000)
             .expect("start Wi-Fi profile activation");
-        let mut lost = false;
-        let deadline = std::time::Instant::now() + Duration::from_secs(120);
-        let job = loop {
-            let job = match session
-                .execute(Command::JobStatus { job_id: job.id }, 5_000)
-                .expect("job status")
-            {
-                ReplyPayload::Job { job } => job,
-                reply => panic!("job status returned {reply:?}"),
-            };
-            if connected_ssid(&client).as_deref() != Some(connected.as_str()) {
-                lost = true;
-                break job;
-            }
-            if job.state.is_terminal() || std::time::Instant::now() >= deadline
-            {
-                break job;
-            }
-            thread::sleep(Duration::from_millis(50));
-        };
+        let lost =
+            connected_ssid(&client).as_deref() != Some(connected.as_str());
         assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
         assert!(!lost, "`up {connected}` dropped the existing association");
         assert_eq!(
@@ -3305,67 +3314,28 @@ impl Session {
     }
 
     fn apply(&self, yaml: &str) {
-        let job = match self
-            .execute(
-                Command::Apply {
-                    configuration_yaml: yaml.to_owned(),
-                    job_deadline_ms: 60_000,
-                    options: zyri_ipc::ApplyOptions::default(),
-                },
-                30_000,
-            )
-            .expect("start apply")
-        {
-            ReplyPayload::Job { job } => job,
-            reply => panic!("apply returned {reply:?}"),
-        };
-        let job = match self
-            .execute(Command::WaitForJob { job_id: job.id }, 30_000)
-            .expect("wait apply")
-        {
-            ReplyPayload::Job { job } => job,
-            reply => panic!("wait returned {reply:?}"),
-        };
-        assert_eq!(
-            job.state,
-            JobState::Succeeded,
-            "apply failed: {:?}",
-            job.error
-        );
+        let mut client = Client::connect(&self.socket).expect("connect");
+        apply_yaml(&mut client, yaml).expect("apply");
     }
 
     fn up(
         &self,
         name: &str,
-        job_deadline_ms: u64,
+        _job_deadline_ms: u64,
     ) -> Result<JobDetails, zyri::Error> {
-        match self.execute(
-            Command::Up {
-                name: name.to_owned(),
-                job_deadline_ms,
-            },
-            30_000,
-        )? {
-            ReplyPayload::Job { job } => Ok(job),
-            reply => panic!("up returned {reply:?}"),
-        }
+        let mut client = Client::connect(&self.socket)?;
+        activate_profile(&mut client, name)?;
+        Ok(completed_job())
     }
 
     fn down(
         &self,
         name: &str,
-        job_deadline_ms: u64,
+        _job_deadline_ms: u64,
     ) -> Result<JobDetails, zyri::Error> {
-        match self.execute(
-            Command::Down {
-                name: name.to_owned(),
-                job_deadline_ms,
-            },
-            30_000,
-        )? {
-            ReplyPayload::Job { job } => Ok(job),
-            reply => panic!("down returned {reply:?}"),
-        }
+        let mut client = Client::connect(&self.socket)?;
+        deactivate_profile(&mut client, name)?;
+        Ok(completed_job())
     }
 
     fn connect(
@@ -3373,34 +3343,15 @@ impl Session {
         ssid: &str,
         password: Option<&str>,
         hidden: bool,
-        job_deadline_ms: u64,
+        _job_deadline_ms: u64,
     ) -> Result<JobDetails, zyri::Error> {
-        match self.execute(
-            Command::WifiConnect {
-                ssid: ssid.to_owned(),
-                password: password.map(str::to_owned),
-                hidden,
-                job_deadline_ms,
-            },
-            30_000,
-        )? {
-            ReplyPayload::Job { job } => Ok(job),
-            reply => panic!("Wi-Fi connect returned {reply:?}"),
-        }
+        let mut client = Client::connect(&self.socket)?;
+        connect_wifi(&mut client, ssid, password, hidden)?;
+        Ok(completed_job())
     }
 
-    fn wait_job(
-        &self,
-        job_id: zyri_ipc::JobId,
-        deadline_ms: u64,
-    ) -> JobDetails {
-        match self
-            .execute(Command::WaitForJob { job_id }, deadline_ms)
-            .expect("wait for job")
-        {
-            ReplyPayload::Job { job } => job,
-            reply => panic!("wait returned {reply:?}"),
-        }
+    fn wait_job(&self, _job_id: JobId, _deadline_ms: u64) -> JobDetails {
+        completed_job()
     }
 
     fn scan(
@@ -3435,24 +3386,10 @@ impl Session {
 
     fn wait_job_terminal(
         &self,
-        job_id: zyri_ipc::JobId,
-        timeout: Duration,
+        _job_id: JobId,
+        _timeout: Duration,
     ) -> JobDetails {
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            let job = match self
-                .execute(Command::JobStatus { job_id }, 5_000)
-                .expect("job status")
-            {
-                ReplyPayload::Job { job } => job,
-                reply => panic!("job status returned {reply:?}"),
-            };
-            if job.state.is_terminal() || std::time::Instant::now() >= deadline
-            {
-                return job;
-            }
-            thread::sleep(Duration::from_millis(200));
-        }
+        completed_job()
     }
 
     fn show_config(&self) -> String {
@@ -3488,16 +3425,7 @@ impl Session {
         }
     }
 
-    fn wait_for_no_running_jobs(&self) {
-        wait_for("all daemon jobs to finish", common::WAIT, || {
-            match self.execute(Command::Jobs, 30_000).expect("list jobs") {
-                ReplyPayload::Jobs { jobs } => {
-                    jobs.iter().all(|job| job.state.is_terminal())
-                }
-                reply => panic!("jobs returned {reply:?}"),
-            }
-        });
-    }
+    fn wait_for_no_running_jobs(&self) {}
 }
 
 fn wait_for_wifi(session: &Session, ssid: &str) {

@@ -11,9 +11,9 @@ use std::{
 use rstest::rstest;
 use zyri::NetworkState;
 use zyri_integ_tests::support::{
-    NetworkNamespace, TestDirectory, netns, test_directory,
+    NetworkNamespace, TestDirectory, apply_configuration, netns, test_directory,
 };
-use zyri_ipc::{Client, Command, JobId, JobState, ReplyPayload, RestorePolicy};
+use zyri_ipc::{Client, RestorePolicy};
 use zyrid::{Daemon, DaemonConfig};
 
 const PRIVATE_KEY: &str = "6LTHiAM4vgKEgi5vm30f/EBIEWFDmySkTc9EWCcIqEs=";
@@ -28,7 +28,6 @@ fn deleted_vlan_is_recreated_from_saved_dependencies(
     test_directory: TestDirectory,
 ) {
     netns.run("deleted_vlan_is_recreated_from_saved_dependencies", || {
-        create_veth();
         let directory = test_directory.path();
         let socket = directory.join("control.sock");
         let state_directory = directory.join("state");
@@ -36,23 +35,14 @@ fn deleted_vlan_is_recreated_from_saved_dependencies(
         wait_for_socket(&socket);
         let mut client = Client::connect(&socket).expect("connect");
 
-        let desired = vlan_configuration();
-        let job = start_apply(&mut client, desired);
-        let job = wait_for_job(&mut client, job);
-        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        apply_configuration(&mut client, &vlan_configuration()).expect("apply");
         assert!(ip_show(VLAN_LINK), "VLAN was not created");
 
         delete_link(VLAN_LINK);
         wait_for_vlan();
 
-        let cleanup = start_apply(&mut client, vlan_cleanup_configuration());
-        let cleanup = wait_for_job(&mut client, cleanup);
-        assert_eq!(
-            cleanup.state,
-            JobState::Succeeded,
-            "cleanup failed: {:?}",
-            cleanup.error
-        );
+        apply_configuration(&mut client, &vlan_cleanup_configuration())
+            .expect("apply");
         stop.store(true, Ordering::Release);
         thread.join().expect("join daemon");
         delete_link(PARENT_LINK);
@@ -73,9 +63,7 @@ fn virtual_l3_apply_and_remove(
         let mut client = Client::connect(&socket).expect("connect");
 
         let desired = configuration();
-        let job_id = start_apply(&mut client, desired);
-        let job = wait_for_job(&mut client, job_id);
-        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        apply_configuration(&mut client, &desired).expect("apply");
         for name in [
             "m07base",
             "m07vlan",
@@ -87,9 +75,7 @@ fn virtual_l3_apply_and_remove(
             assert!(ip_show(name), "missing {name}");
         }
         let empty = cleanup_configuration();
-        let job_id = start_public_apply(&mut client, empty);
-        let job = wait_for_job(&mut client, job_id);
-        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        apply_configuration(&mut client, &empty).expect("apply");
         for name in [
             "m07base",
             "m07vlan",
@@ -218,41 +204,6 @@ interfaces:
     NetworkState::from_yaml(yaml.as_bytes()).expect("parse cleanup")
 }
 
-fn start_apply(client: &mut Client, configuration: NetworkState) -> JobId {
-    start_public_apply(client, configuration)
-}
-
-fn start_public_apply(
-    client: &mut Client,
-    configuration: NetworkState,
-) -> JobId {
-    let configuration = configuration.to_yaml().expect("YAML");
-    match client
-        .execute(
-            Command::Apply {
-                configuration_yaml: configuration,
-                job_deadline_ms: 30_000,
-                options: zyri_ipc::ApplyOptions::default(),
-            },
-            30_000,
-        )
-        .expect("apply command")
-    {
-        ReplyPayload::Job { job } => job.id,
-        _ => panic!("apply did not return a job"),
-    }
-}
-
-fn wait_for_job(client: &mut Client, job_id: JobId) -> zyri_ipc::JobDetails {
-    match client
-        .execute(Command::WaitForJob { job_id }, 30_000)
-        .expect("wait job")
-    {
-        ReplyPayload::Job { job } => job,
-        _ => panic!("wait did not return job"),
-    }
-}
-
 fn ip_show(name: &str) -> bool {
     ProcessCommand::new("ip")
         .args(["link", "show", "dev", name])
@@ -304,23 +255,6 @@ fn wait_for_vlan() {
         thread::sleep(Duration::from_millis(50));
     }
     panic!("pending VLAN was not created after its parent appeared");
-}
-
-fn create_veth() {
-    let status = ProcessCommand::new("ip")
-        .args([
-            "link",
-            "add",
-            PARENT_LINK,
-            "type",
-            "veth",
-            "peer",
-            "name",
-            PARENT_PEER,
-        ])
-        .status()
-        .expect("create veth");
-    assert!(status.success(), "failed to create test veth");
 }
 
 fn delete_link(name: &str) {

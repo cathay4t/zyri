@@ -11,9 +11,10 @@ use std::{
 use rstest::rstest;
 use zyri::{Interface, NetworkState};
 use zyri_integ_tests::support::{
-    Binary, NetworkNamespace, TestDirectory, netns, test_directory,
+    Binary, NetworkNamespace, TestDirectory, activate_profile, apply_yaml,
+    deactivate_profile, netns, test_directory,
 };
-use zyri_ipc::{Client, Command, JobId, JobState, ReplyPayload, RestorePolicy};
+use zyri_ipc::{Client, Command, ReplyPayload, RestorePolicy};
 use zyrid::{Daemon, DaemonConfig};
 
 const PRIVATE_KEY: &str = "6LTHiAM4vgKEgi5vm30f/EBIEWFDmySkTc9EWCcIqEs=";
@@ -121,9 +122,7 @@ interfaces:
       protocol-version: 1
 "#
         );
-        let job = start_apply(&mut client, &fixture);
-        let job = wait_for_job(&mut client, job);
-        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        apply_yaml(&mut client, &fixture).expect("apply");
         assert!(ip_show("wg0"), "nipart fixture did not create wg0");
         let addresses =
             command_output("ip", &["-4", "addr", "show", "dev", "wg0"]);
@@ -167,14 +166,7 @@ interfaces:
         assert!(!shown.contains("protocol-version"), "{shown}");
         assert!(!shown.contains("public-key: JKoss"), "{shown}");
 
-        let cleanup = start_apply(&mut client, CLEANUP_YAML);
-        let cleanup = wait_for_job(&mut client, cleanup);
-        assert_eq!(
-            cleanup.state,
-            JobState::Succeeded,
-            "cleanup failed: {:?}",
-            cleanup.error
-        );
+        apply_yaml(&mut client, CLEANUP_YAML).expect("apply");
         stop.store(true, Ordering::Release);
         daemon_thread.join().expect("daemon lifecycle");
     });
@@ -193,9 +185,7 @@ fn documented_host_to_host_tunnel_applies(
         wait_for_socket(&socket);
         let mut client = Client::connect(&socket).expect("connect");
 
-        let job = start_apply(&mut client, yaml_examples()[0]);
-        let job = wait_for_job(&mut client, job);
-        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        apply_yaml(&mut client, yaml_examples()[0]).expect("apply");
         assert!(ip_show("wg0"), "documented tunnel was not created");
         let addresses =
             command_output("ip", &["-4", "addr", "show", "dev", "wg0"]);
@@ -312,14 +302,7 @@ fn documented_host_to_host_tunnel_applies(
             assert_eq!(allowed_ips[0].prefix_length, 24);
         });
 
-        let cleanup = start_apply(&mut client, CLEANUP_YAML);
-        let cleanup = wait_for_job(&mut client, cleanup);
-        assert_eq!(
-            cleanup.state,
-            JobState::Succeeded,
-            "cleanup failed: {:?}",
-            cleanup.error
-        );
+        apply_yaml(&mut client, CLEANUP_YAML).expect("apply");
         assert!(!ip_show("wg0"), "documented tunnel was not removed");
 
         stop.store(true, Ordering::Release);
@@ -360,9 +343,7 @@ interfaces:
         prefix-length: 24
 "#
             );
-            let job = start_apply(&mut client, &initial);
-            let job = wait_for_job(&mut client, job);
-            assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+            apply_yaml(&mut client, &initial).expect("apply");
 
             let mtu_only = format!(
                 r#"
@@ -383,9 +364,7 @@ interfaces:
         prefix-length: 24
 "#
             );
-            let job = start_apply(&mut client, &mtu_only);
-            let job = wait_for_job(&mut client, job);
-            assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+            apply_yaml(&mut client, &mtu_only).expect("apply");
 
             let changed = format!(
                 r#"
@@ -405,9 +384,7 @@ interfaces:
         prefix-length: 24
 "#
             );
-            let job = start_apply(&mut client, &changed);
-            let job = wait_for_job(&mut client, job);
-            assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+            apply_yaml(&mut client, &changed).expect("apply");
 
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -428,14 +405,7 @@ interfaces:
                 );
             });
 
-            let cleanup = start_apply(&mut client, CLEANUP_YAML);
-            let cleanup = wait_for_job(&mut client, cleanup);
-            assert_eq!(
-                cleanup.state,
-                JobState::Succeeded,
-                "cleanup failed: {:?}",
-                cleanup.error
-            );
+            apply_yaml(&mut client, CLEANUP_YAML).expect("apply");
             stop.store(true, Ordering::Release);
             daemon_thread.join().expect("daemon lifecycle");
         },
@@ -486,19 +456,10 @@ interfaces:
         prefix-length: 24
 "#
             );
-            let job = start_apply(&mut client, &desired);
-            let job = wait_for_job(&mut client, job);
-            assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+            apply_yaml(&mut client, &desired).expect("apply");
             assert_wireguard_runtime();
 
-            let job = start_down(&mut client, "wg-manual");
-            let job = wait_for_job(&mut client, job);
-            assert_eq!(
-                job.state,
-                JobState::Succeeded,
-                "down failed: {:?}",
-                job.error
-            );
+            deactivate_profile(&mut client, "wg-manual").expect("down");
             assert!(!ip_show("wg0"), "down left wg0 in runtime state");
 
             let saved = match client
@@ -525,25 +486,11 @@ interfaces:
                 Some(zyri::InterfaceAutoConnect::Bool(false))
             );
 
-            let job = start_up(&mut client, "wg-manual");
-            let job = wait_for_job(&mut client, job);
-            assert_eq!(
-                job.state,
-                JobState::Succeeded,
-                "up failed: {:?}",
-                job.error
-            );
+            activate_profile(&mut client, "wg-manual").expect("up");
             assert!(ip_show("wg0"), "up did not recreate wg0");
             assert_wireguard_runtime();
 
-            let cleanup = start_apply(&mut client, CLEANUP_YAML);
-            let cleanup = wait_for_job(&mut client, cleanup);
-            assert_eq!(
-                cleanup.state,
-                JobState::Succeeded,
-                "cleanup failed: {:?}",
-                cleanup.error
-            );
+            apply_yaml(&mut client, CLEANUP_YAML).expect("apply");
             stop.store(true, Ordering::Release);
             daemon_thread.join().expect("daemon lifecycle");
         },
@@ -593,9 +540,7 @@ interfaces:
         prefix-length: 24
 "#
             );
-            let job = start_apply(&mut client, &desired);
-            let job = wait_for_job(&mut client, job);
-            assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+            apply_yaml(&mut client, &desired).expect("apply");
             assert_wireguard_runtime();
 
             drop(client);
@@ -614,14 +559,7 @@ interfaces:
             assert_wireguard_runtime();
 
             let mut client = Client::connect(&socket).expect("reconnect");
-            let cleanup = start_apply(&mut client, CLEANUP_YAML);
-            let cleanup = wait_for_job(&mut client, cleanup);
-            assert_eq!(
-                cleanup.state,
-                JobState::Succeeded,
-                "cleanup failed: {:?}",
-                cleanup.error
-            );
+            apply_yaml(&mut client, CLEANUP_YAML).expect("apply");
             stop.store(true, Ordering::Release);
             daemon_thread.join().expect("daemon lifecycle");
         },
@@ -732,9 +670,7 @@ interfaces:
         prefix-length: 24
 "#
         );
-        let job = start_apply(&mut client, &initial);
-        let job = wait_for_job(&mut client, job);
-        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        apply_yaml(&mut client, &initial).expect("apply");
 
         let without_peers = format!(
             r#"
@@ -748,9 +684,7 @@ interfaces:
     listen-port: 51821
 "#
         );
-        let job = start_apply(&mut client, &without_peers);
-        let job = wait_for_job(&mut client, job);
-        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        apply_yaml(&mut client, &without_peers).expect("apply");
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -791,14 +725,7 @@ interfaces:
         };
         assert!(shown.contains(PEER_KEY), "{shown}");
 
-        let cleanup = start_apply(&mut client, CLEANUP_YAML);
-        let cleanup = wait_for_job(&mut client, cleanup);
-        assert_eq!(
-            cleanup.state,
-            JobState::Succeeded,
-            "cleanup failed: {:?}",
-            cleanup.error
-        );
+        apply_yaml(&mut client, CLEANUP_YAML).expect("apply");
         stop.store(true, Ordering::Release);
         daemon_thread.join().expect("daemon lifecycle");
     });
@@ -836,9 +763,7 @@ interfaces:
         prefix-length: 24
 "#
         );
-        let job = start_apply(&mut client, &initial);
-        let job = wait_for_job(&mut client, job);
-        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        apply_yaml(&mut client, &initial).expect("apply");
 
         let redacted = format!(
             r#"
@@ -859,9 +784,7 @@ interfaces:
         prefix-length: 24
 "#
         );
-        let job = start_apply(&mut client, &redacted);
-        let job = wait_for_job(&mut client, job);
-        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        apply_yaml(&mut client, &redacted).expect("apply");
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -897,14 +820,7 @@ interfaces:
         assert!(shown.contains(PRIVATE_KEY), "{shown}");
         assert!(shown.contains(PRESHARED_KEY), "{shown}");
 
-        let cleanup = start_apply(&mut client, CLEANUP_YAML);
-        let cleanup = wait_for_job(&mut client, cleanup);
-        assert_eq!(
-            cleanup.state,
-            JobState::Succeeded,
-            "cleanup failed: {:?}",
-            cleanup.error
-        );
+        apply_yaml(&mut client, CLEANUP_YAML).expect("apply");
         stop.store(true, Ordering::Release);
         daemon_thread.join().expect("daemon lifecycle");
     });
@@ -937,9 +853,7 @@ interfaces:
     listen-port: 51820
 "#
             );
-            let job = start_apply(&mut client, &initial);
-            let job = wait_for_job(&mut client, job);
-            assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+            apply_yaml(&mut client, &initial).expect("apply");
             assert!(ip_show("wg0"), "initial apply did not create wg0");
 
             let status = ProcessCommand::new("ip")
@@ -956,9 +870,7 @@ interfaces:
   type: wireguard
   state: absent
 "#;
-            let job = start_apply(&mut client, absent);
-            let job = wait_for_job(&mut client, job);
-            assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+            apply_yaml(&mut client, absent).expect("apply");
 
             let shown = match client
                 .execute(
@@ -980,9 +892,7 @@ interfaces:
                 "saved config still has wg0: {shown}"
             );
 
-            let job = start_apply(&mut client, absent);
-            let job = wait_for_job(&mut client, job);
-            assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+            apply_yaml(&mut client, absent).expect("apply");
 
             stop.store(true, Ordering::Release);
             daemon_thread.join().expect("daemon lifecycle");
@@ -1015,9 +925,7 @@ interfaces:
     listen-port: 51820
 "#
         );
-        let job = start_apply(&mut client, &initial);
-        let job = wait_for_job(&mut client, job);
-        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        apply_yaml(&mut client, &initial).expect("apply");
 
         let shown = match client
             .execute(
@@ -1037,9 +945,7 @@ interfaces:
         assert!(!shown.contains(PRIVATE_KEY), "{shown}");
         assert!(shown.contains("<_hidden_>"), "{shown}");
 
-        let job = start_apply(&mut client, &shown);
-        let job = wait_for_job(&mut client, job);
-        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        apply_yaml(&mut client, &shown).expect("apply");
 
         let shown = match client
             .execute(
@@ -1058,76 +964,10 @@ interfaces:
         };
         assert!(shown.contains(PRIVATE_KEY), "{shown}");
 
-        let cleanup = start_apply(&mut client, CLEANUP_YAML);
-        let cleanup = wait_for_job(&mut client, cleanup);
-        assert_eq!(
-            cleanup.state,
-            JobState::Succeeded,
-            "cleanup failed: {:?}",
-            cleanup.error
-        );
+        apply_yaml(&mut client, CLEANUP_YAML).expect("apply");
         stop.store(true, Ordering::Release);
         daemon_thread.join().expect("daemon lifecycle");
     });
-}
-
-fn start_apply(client: &mut Client, yaml: &str) -> JobId {
-    match client
-        .execute(
-            Command::Apply {
-                configuration_yaml: yaml.to_owned(),
-                job_deadline_ms: 30_000,
-                options: zyri_ipc::ApplyOptions::default(),
-            },
-            30_000,
-        )
-        .expect("apply command")
-    {
-        ReplyPayload::Job { job } => job.id,
-        _ => panic!("apply did not return a job"),
-    }
-}
-
-fn start_up(client: &mut Client, name: &str) -> JobId {
-    match client
-        .execute(
-            Command::Up {
-                name: name.to_owned(),
-                job_deadline_ms: 30_000,
-            },
-            30_000,
-        )
-        .expect("up command")
-    {
-        ReplyPayload::Job { job } => job.id,
-        _ => panic!("up did not return a job"),
-    }
-}
-
-fn start_down(client: &mut Client, name: &str) -> JobId {
-    match client
-        .execute(
-            Command::Down {
-                name: name.to_owned(),
-                job_deadline_ms: 30_000,
-            },
-            30_000,
-        )
-        .expect("down command")
-    {
-        ReplyPayload::Job { job } => job.id,
-        _ => panic!("down did not return a job"),
-    }
-}
-
-fn wait_for_job(client: &mut Client, job_id: JobId) -> zyri_ipc::JobDetails {
-    match client
-        .execute(Command::WaitForJob { job_id }, 30_000)
-        .expect("wait job")
-    {
-        ReplyPayload::Job { job } => job,
-        _ => panic!("wait did not return job"),
-    }
 }
 
 fn start_daemon(

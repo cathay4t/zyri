@@ -10,8 +10,10 @@ use std::{
 
 use rstest::rstest;
 use zyri::NetworkState;
-use zyri_integ_tests::support::{Root, TestDirectory, root, test_directory};
-use zyri_ipc::{Client, Command, JobId, JobState, ReplyPayload, RestorePolicy};
+use zyri_integ_tests::support::{
+    Root, TestDirectory, apply_configuration, root, test_directory,
+};
+use zyri_ipc::{Client, Command, ReplyPayload, RestorePolicy};
 use zyrid::{Daemon, DaemonConfig};
 
 #[rstest]
@@ -27,9 +29,8 @@ fn ovs_bridge_apply_and_remove(root: Root, test_directory: TestDirectory) {
         wait_for_socket(&socket);
         let mut client = Client::connect(&socket).expect("connect");
 
-        let job_id = start_apply(&mut client, configuration(&bridge, &port));
-        let job = wait_for_job(&mut client, job_id);
-        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        apply_configuration(&mut client, &configuration(&bridge, &port))
+            .expect("apply");
         assert!(ip_show(&bridge));
         assert!(ip_show(&port));
         let ReplyPayload::Status { status } = client
@@ -62,12 +63,11 @@ interfaces:
   state: absent
 "#
         );
-        let job_id = start_apply(
+        apply_configuration(
             &mut client,
-            NetworkState::from_yaml(cleanup.as_bytes()).expect("cleanup"),
-        );
-        let job = wait_for_job(&mut client, job_id);
-        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+            &NetworkState::from_yaml(cleanup.as_bytes()).expect("cleanup"),
+        )
+        .expect("apply");
         assert!(!ip_show(&bridge));
         stop.store(true, Ordering::Release);
         thread.join().expect("join daemon");
@@ -91,41 +91,6 @@ interfaces:
 "#
     );
     NetworkState::from_yaml(yaml.as_bytes()).expect("parse configuration")
-}
-
-fn start_apply(client: &mut Client, configuration: NetworkState) -> JobId {
-    start_public_apply(client, configuration)
-}
-
-fn start_public_apply(
-    client: &mut Client,
-    configuration: NetworkState,
-) -> JobId {
-    let configuration = configuration.to_yaml().expect("YAML");
-    match client
-        .execute(
-            Command::Apply {
-                configuration_yaml: configuration,
-                job_deadline_ms: 30_000,
-                options: zyri_ipc::ApplyOptions::default(),
-            },
-            30_000,
-        )
-        .expect("apply command")
-    {
-        ReplyPayload::Job { job } => job.id,
-        _ => panic!("apply did not return a job"),
-    }
-}
-
-fn wait_for_job(client: &mut Client, job_id: JobId) -> zyri_ipc::JobDetails {
-    match client
-        .execute(Command::WaitForJob { job_id }, 30_000)
-        .expect("wait job")
-    {
-        ReplyPayload::Job { job } => job,
-        _ => panic!("wait did not return job"),
-    }
 }
 
 fn ip_show(name: &str) -> bool {

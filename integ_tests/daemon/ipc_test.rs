@@ -2,10 +2,10 @@
 
 use std::{
     io::Write,
-    os::unix::net::UnixStream,
+    os::unix::net::{UnixDatagram, UnixStream},
     path::{Path, PathBuf},
     process::{Command as ProcessCommand, Stdio},
-    sync::{Arc, atomic::Ordering},
+    sync::atomic::Ordering,
     thread,
     time::{Duration, Instant},
 };
@@ -14,7 +14,7 @@ use rstest::rstest;
 use zyri::ErrorCode;
 use zyri_integ_tests::support::{Binary, TestDirectory, test_directory};
 use zyri_ipc::{
-    Client, ClientHello, Command, ConnectionFailure, JobState, MAX_FRAME_BYTES,
+    Client, ClientHello, Command, ConnectionFailure, MAX_FRAME_BYTES,
     ReplyPayload, ReplyResult, Request, RequestId, ServerHello, read_frame,
     write_frame,
 };
@@ -25,7 +25,6 @@ struct RunningDaemon {
     socket: PathBuf,
     stop: zyrid::StopHandle,
     thread: Option<thread::JoinHandle<()>>,
-    daemon: Arc<zyrid::JobManager>,
 }
 
 impl RunningDaemon {
@@ -48,24 +47,28 @@ impl RunningDaemon {
                 ),
                 resolver_path: directory.join("resolv.conf"),
                 restore_policy: zyri_ipc::RestorePolicy::Degraded,
-                job_workers: 2,
-                job_queue_capacity: 8,
-                event_capacity: 16,
                 max_clients,
             },
             vec!["test".to_owned()],
         )
         .expect("bind daemon");
         let stop = daemon.stop_handle();
-        let jobs = Arc::clone(daemon.jobs());
+        let ready = daemon.readiness_handle();
         let thread = thread::spawn(move || daemon.run().expect("run daemon"));
         wait_for_path(&socket, Duration::from_secs(2));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready.is_ready() {
+            assert!(
+                Instant::now() < deadline,
+                "daemon did not become API-ready"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
         Self {
             _directory: directory,
             socket,
             stop,
             thread: Some(thread),
-            daemon: jobs,
         }
     }
 }
@@ -169,10 +172,6 @@ fn client_commands_and_non_root_redaction_work(test_directory: TestDirectory) {
             .expect("capabilities"),
         ReplyPayload::Capabilities { .. }
     ));
-    assert!(matches!(
-        client.execute(Command::Jobs, 1_000).expect("jobs"),
-        ReplyPayload::Jobs { .. }
-    ));
 }
 
 #[rstest]
@@ -244,71 +243,6 @@ fn oversized_malformed_and_truncated_frames_fail_cleanly(
 }
 
 #[rstest]
-fn request_deadline_times_out_without_cancelling_job(
-    test_directory: TestDirectory,
-) {
-    let daemon = start_daemon(test_directory);
-    let job = daemon
-        .daemon
-        .start_control_job(40, 2_000)
-        .expect("start detached job");
-    let mut client = Client::connect(&daemon.socket).expect("connect");
-
-    let error = client
-        .execute(Command::WaitForJob { job_id: job.id }, 20)
-        .expect_err("wait should time out");
-    assert_eq!(error.code(), ErrorCode::Timeout);
-
-    let completed = daemon
-        .daemon
-        .wait(job.id, Duration::from_secs(2))
-        .expect("job remains detached");
-    assert_eq!(completed.state, zyri_ipc::JobState::Succeeded);
-}
-
-#[rstest]
-fn client_disconnect_detaches_running_job(test_directory: TestDirectory) {
-    let daemon = start_daemon(test_directory);
-    let job = daemon
-        .daemon
-        .start_control_job(35, 2_000)
-        .expect("start job");
-    let mut client = Client::connect(&daemon.socket).expect("connect");
-    let list = client.execute(Command::Jobs, 1_000).expect("jobs");
-    assert!(matches!(list, ReplyPayload::Jobs { .. }));
-    drop(client);
-
-    let completed = daemon
-        .daemon
-        .wait(job.id, Duration::from_secs(2))
-        .expect("job completed after disconnect");
-    assert_eq!(completed.state, zyri_ipc::JobState::Succeeded);
-}
-
-#[rstest]
-fn daemon_stop_interrupts_active_wait(test_directory: TestDirectory) {
-    let daemon = start_daemon(test_directory);
-    let job = daemon
-        .daemon
-        .start_control_job(500, 5_000)
-        .expect("start long job");
-    let mut client = Client::connect(&daemon.socket).expect("connect waiter");
-    let started = Instant::now();
-    let waiter = thread::spawn(move || {
-        client.execute(Command::WaitForJob { job_id: job.id }, 5_000)
-    });
-    thread::sleep(Duration::from_millis(50));
-
-    daemon.stop.store(true, Ordering::Release);
-    let error = waiter
-        .join()
-        .expect("join waiter")
-        .expect_err("stopping daemon must cancel wait");
-    assert!(matches!(error.code(), ErrorCode::Cancelled | ErrorCode::Io));
-    assert!(started.elapsed() < Duration::from_secs(1));
-}
-
-#[rstest]
 fn raw_request_ids_are_echoed_and_zero_is_rejected(
     test_directory: TestDirectory,
 ) {
@@ -351,6 +285,11 @@ fn shutdown_signal_stops_foreground_daemon_and_removes_socket(
     let state_directory = directory.join("state");
     let config_directory = directory.join("config");
     let binary = Binary::Zyrid.path();
+    let notify_path = directory.join("notify.sock");
+    let notify = UnixDatagram::bind(&notify_path).expect("bind notify socket");
+    notify
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set notify timeout");
     let mut child = ProcessCommand::new(binary)
         .args([
             "--socket",
@@ -360,10 +299,14 @@ fn shutdown_signal_stops_foreground_daemon_and_removes_socket(
             "--config-dir",
             config_directory.to_str().expect("UTF-8 config directory"),
         ])
+        .env("NOTIFY_SOCKET", &notify_path)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn zyrid");
+    let mut ready = [0_u8; 64];
+    let length = notify.recv(&mut ready).expect("receive READY=1");
+    assert_eq!(&ready[..length], b"READY=1");
     wait_for_path(&socket, Duration::from_secs(3));
 
     // SAFETY: the PID belongs to the child process created above and the
@@ -403,33 +346,6 @@ fn root_peer_probe_child() {
     assert_ne!(status.secret_material.serialized(), "[redacted]");
     assert_eq!(status.secret_material.serialized().len(), 64);
 
-    let started = client
-        .execute(
-            Command::StartControlJob {
-                stage_delay_ms: 500,
-                job_deadline_ms: 5_000,
-            },
-            1_000,
-        )
-        .expect("root start job");
-    let ReplyPayload::Job { job } = started else {
-        panic!("unexpected start job payload");
-    };
-    let current = client
-        .execute(Command::JobStatus { job_id: job.id }, 1_000)
-        .expect("root job status");
-    let ReplyPayload::Job { job: current } = current else {
-        panic!("unexpected job status payload");
-    };
-    assert_eq!(current.id, job.id);
-    assert!(!current.state.is_terminal());
-    let cancelled = client
-        .execute(Command::Cancel { job_id: job.id }, 1_000)
-        .expect("root cancel");
-    let ReplyPayload::Job { job } = cancelled else {
-        panic!("unexpected cancel payload");
-    };
-    assert_eq!(job.state, JobState::Cancelled);
     assert!(matches!(
         client
             .execute(Command::Capabilities, 1_000)

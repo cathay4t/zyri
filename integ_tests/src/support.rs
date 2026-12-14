@@ -4,7 +4,8 @@
 
 pub use crate::fixtures::{
     Binary, ChildGuard, DummyLink, NamespaceGuard, NetworkNamespace, Root,
-    TestDirectory, TestRuntime, VethPair, command_output, effective_uid,
-    ifindex, netns, root, run_ip, test_directory, wait_for_path,
-    wait_for_socket,
+    TestDirectory, TestRuntime, VethPair, activate_profile,
+    apply_configuration, apply_yaml, command_output, connect_wifi,
+    deactivate_profile, effective_uid, ifindex, netns, root, run_ip,
+    test_directory, wait_for_path, wait_for_socket,
 };

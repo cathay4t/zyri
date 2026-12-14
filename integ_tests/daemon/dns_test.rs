@@ -21,9 +21,9 @@ use zyri::{
     NipartDnsUpstreamGroup,
 };
 use zyri_integ_tests::support::{
-    NetworkNamespace, TestDirectory, netns, test_directory,
+    NetworkNamespace, TestDirectory, apply_configuration, netns, test_directory,
 };
-use zyri_ipc::{Client, Command, JobState, ReplyPayload};
+use zyri_ipc::{Client, Command, ReplyPayload};
 use zyrid::{Daemon, DaemonConfig};
 
 #[rstest]
@@ -200,35 +200,7 @@ fn cache_config(upstream: SocketAddr) -> DnsCacheConfig {
 }
 
 fn apply(client: &mut Client, desired: NetworkState) {
-    let job = match client
-        .execute(
-            Command::Apply {
-                configuration_yaml: desired
-                    .to_yaml()
-                    .expect("configuration YAML"),
-                job_deadline_ms: 30_000,
-                options: zyri_ipc::ApplyOptions::default(),
-            },
-            30_000,
-        )
-        .expect("start apply")
-    {
-        ReplyPayload::Job { job } => job,
-        _ => panic!("apply did not return a job"),
-    };
-    let job = match client
-        .execute(Command::WaitForJob { job_id: job.id }, 30_000)
-        .expect("wait for apply")
-    {
-        ReplyPayload::Job { job } => job,
-        _ => panic!("wait did not return a job"),
-    };
-    assert_eq!(
-        job.state,
-        JobState::Succeeded,
-        "apply failed: {:?}",
-        job.error
-    );
+    apply_configuration(client, &desired).expect("apply");
 }
 
 fn status_of(client: &mut Client) -> zyri_ipc::Status {
