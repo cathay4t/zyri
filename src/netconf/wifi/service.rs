@@ -27,11 +27,39 @@ use crate::wifi::{
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// One authoritative shuli association state change.
+#[derive(Debug, Clone)]
+pub struct WifiStateChange {
+    /// Kernel interface name. Empty means the event stream lagged or lost a
+    /// specific interface identity; consumers should refresh their view.
+    pub interface: String,
+    /// Logical profile that owns the interface, when known.
+    pub profile: Option<String>,
+    /// Shuli snapshot revision. Zero means an unknown or lagged event.
+    pub revision: u64,
+    /// Whether shuli reports a completed association.
+    pub connected: bool,
+    /// SSID reported by shuli for a completed association.
+    pub ssid: Option<String>,
+    /// Latest per-interface shuli error, when known.
+    pub error: Option<Error>,
+}
+
+impl WifiStateChange {
+    fn refresh() -> Self {
+        Self {
+            interface: String::new(),
+            profile: None,
+            revision: 0,
+            connected: false,
+            ssid: None,
+            error: None,
+        }
+    }
+}
+
 /// Non-blocking notification hook for shuli state changes.
-///
-/// The value is the shuli state revision. Zero means the event stream lagged
-/// or delivered a non-state event, so the consumer should refresh state.
-pub type WifiEventSink = Arc<dyn Fn(u64) + Send + Sync + 'static>;
+pub type WifiEventSink = Arc<dyn Fn(WifiStateChange) + Send + Sync + 'static>;
 
 /// A one-shot Wi-Fi status result returned by an on-demand shuli query.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -261,28 +289,23 @@ fn run_worker(
         };
         if let Some(event_sink) = event_sink {
             let mut subscription = client.subscribe();
-            if let Some(revision) = subscription
-                .initial()
-                .iter()
-                .filter(|state| state.link == LinkStatus::Connected)
-                .map(|state| state.revision)
-                .max()
-            {
-                event_sink(revision);
+            for state in subscription.initial() {
+                publish_shuli_state(&event_sink, &shared, state);
             }
+            let sink = Arc::clone(&event_sink);
+            let sink_shared = Arc::clone(&shared);
             tokio::spawn(async move {
                 while let Some(event) = subscription.recv().await {
-                    let generation = match event {
+                    match event {
                         Ok(event) => match event.as_ref() {
                             WifiSubscriptionEvent::InterfaceAdded { state }
                             | WifiSubscriptionEvent::StateChanged { state } => {
-                                state.revision
+                                publish_shuli_state(&sink, &sink_shared, state);
                             }
-                            _ => 0,
+                            _ => sink(WifiStateChange::refresh()),
                         },
-                        Err(_lag) => 0,
-                    };
-                    event_sink(generation);
+                        Err(_lag) => sink(WifiStateChange::refresh()),
+                    }
                 }
             });
         }
@@ -440,6 +463,37 @@ fn publish_handles(
     shared.configs = configs.clone();
     shared.interfaces = managed.clone();
     shared.errors = errors.clone();
+}
+
+fn publish_shuli_state(
+    sink: &WifiEventSink,
+    shared: &Arc<RwLock<ManagedWifi>>,
+    state: &InterfaceState,
+) {
+    let interface = state.name.to_string();
+    let profile = shared
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .configs
+        .get(&interface)
+        .map(|config| config.profile.clone());
+    let ssid = state
+        .current_link
+        .as_ref()
+        .map(|link| link.ssid.clone())
+        .filter(|ssid| !ssid.is_empty());
+    let error = state
+        .last_error
+        .as_ref()
+        .map(|error| map_shuli_error(&interface, error.clone()));
+    sink(WifiStateChange {
+        interface,
+        profile,
+        revision: state.revision,
+        connected: state.link == LinkStatus::Connected,
+        ssid,
+        error,
+    });
 }
 
 fn build_facts(
