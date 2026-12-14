@@ -259,6 +259,35 @@ pub(crate) enum WifiEvent {
     },
 }
 
+/// Progress or terminal result of one apply operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OperationEvent {
+    Progress { operation: u64, stage: String },
+    Completed {
+        operation: u64,
+        result: Result<(), zyri::Error>,
+    },
+    Cancelled { operation: u64 },
+}
+
+/// Work submitted to the apply executor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ApplyEvent {
+    Apply {
+        desired: Box<zyri::NetworkState>,
+        options: zyri_ipc::ApplyOptions,
+    },
+    Up {
+        name: String,
+        snapshot: Box<zyri::NetworkState>,
+    },
+    Down {
+        name: String,
+        snapshot: Box<zyri::NetworkState>,
+    },
+    Cancel,
+}
+
 /// Diagnostic line carried by a log event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LogEvent {
@@ -280,6 +309,8 @@ pub(crate) enum EventPayload {
     Dhcp4(Dhcp4Event),
     Dhcp6(Dhcp6Event),
     Wifi(WifiEvent),
+    Operation(OperationEvent),
+    Apply(ApplyEvent),
     Log(LogEvent),
     Ping {
         nonce: u64,

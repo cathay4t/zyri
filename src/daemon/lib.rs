@@ -3,6 +3,7 @@
 //! Foreground `zyrid` control plane and lifecycle support.
 
 mod access;
+mod apply_endpoint;
 mod activation;
 mod boot;
 mod capabilities;
@@ -21,6 +22,7 @@ pub(crate) mod logging;
 mod monitor;
 mod notify;
 mod observation;
+mod operation;
 mod persistence;
 mod resume;
 mod server;

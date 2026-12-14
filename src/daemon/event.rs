@@ -20,9 +20,9 @@ pub(crate) use crate::switch::ReconcileKind;
 use crate::{
     access::PeerIdentity,
     switch::{
-        self, Dhcp4Event, Dhcp6Event, Endpoint, Event, EventClass, EventId,
-        EventPayload, LinkEvent, LogEvent, Switch, SwitchCounters, TaskId,
-        WifiEvent,
+        self, ApplyEvent, Dhcp4Event, Dhcp6Event, Endpoint, Event, EventClass,
+        EventId, EventPayload, LinkEvent, LogEvent, OperationEvent, Switch,
+        SwitchCounters, TaskId, WifiEvent,
     },
 };
 
@@ -265,6 +265,85 @@ impl EventSender {
             generation,
             class,
             EventPayload::Dhcp6(event),
+        ));
+    }
+
+    /// Submits work to the apply executor.
+    pub(crate) fn send_apply(
+        &self,
+        task_id: TaskId,
+        generation: u64,
+        timeout: Option<Duration>,
+        event: ApplyEvent,
+    ) {
+        self.send_event(Event::new(
+            EventId::new(),
+            task_id,
+            self.endpoint,
+            Endpoint::Apply,
+            timeout,
+            generation,
+            EventClass::Request,
+            EventPayload::Apply(event),
+        ));
+    }
+
+    /// Cancels one submitted apply task.
+    pub(crate) fn cancel_apply(&self, task_id: TaskId) {
+        self.send_event(Event::new(
+            EventId::new(),
+            task_id,
+            self.endpoint,
+            Endpoint::Apply,
+            None,
+            0,
+            EventClass::Notification,
+            EventPayload::Apply(ApplyEvent::Cancel),
+        ));
+    }
+
+    /// Replies with the terminal apply result.
+    pub(crate) fn reply_operation(
+        &self,
+        dst: Endpoint,
+        task_id: TaskId,
+        generation: u64,
+        operation: u64,
+        result: Result<(), zyri::Error>,
+    ) {
+        self.send_event(Event::new(
+            EventId::new(),
+            task_id,
+            self.endpoint,
+            dst,
+            None,
+            generation,
+            EventClass::Reply,
+            EventPayload::Operation(OperationEvent::Completed {
+                operation,
+                result,
+            }),
+        ));
+    }
+
+    /// Publishes operation progress or cancellation.
+    pub(crate) fn notify_operation(
+        &self,
+        dst: Endpoint,
+        task_id: TaskId,
+        generation: u64,
+        class: EventClass,
+        event: OperationEvent,
+    ) {
+        self.send_event(Event::new(
+            EventId::new(),
+            task_id,
+            self.endpoint,
+            dst,
+            None,
+            generation,
+            class,
+            EventPayload::Operation(event),
         ));
     }
 
@@ -520,6 +599,8 @@ fn reconcile_event(event: Event) -> Option<ReconcileEvent> {
         | EventPayload::Dhcp6(_)
         | EventPayload::Wifi(_)
         | EventPayload::Log(_)
+        | EventPayload::Operation(_)
+        | EventPayload::Apply(_)
         | EventPayload::Ping { .. }
         | EventPayload::Pong { .. }
         | EventPayload::StopSwitch => return None,

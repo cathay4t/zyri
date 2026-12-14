@@ -39,6 +39,7 @@ use crate::{
     event::{EventBus, EventReceiver, EventSender},
     jobs::{JobManager, JobManagerConfig},
     observation::ObservationService,
+    operation::PendingOperations,
     persistence::PersistenceStore,
     switch::{
         ApiEvent, Endpoint, Event, EventClass, EventPayload, TaskId, WifiEvent,
@@ -142,6 +143,7 @@ pub struct Daemon {
     manager: Arc<JobManager>,
     events: Option<EventReceiver>,
     api_events: Option<EventReceiver>,
+    apply_events: Option<EventReceiver>,
     event_bus: EventBus,
     observation: Option<Arc<ObservationService>>,
     configuration: Option<Arc<ConfigurationService>>,
@@ -172,6 +174,7 @@ impl Daemon {
         let mut event_bus = EventBus::new();
         let events = Some(event_bus.take_receiver(Endpoint::Commander));
         let api_events = Some(event_bus.take_receiver(Endpoint::Api));
+        let apply_events = Some(event_bus.take_receiver(Endpoint::Apply));
         let manager = Arc::new(JobManager::try_new(JobManagerConfig {
             worker_count: config.job_workers,
             queue_capacity: config.job_queue_capacity,
@@ -248,6 +251,7 @@ impl Daemon {
             manager,
             events,
             api_events,
+            apply_events,
             event_bus,
             observation: None,
             configuration: None,
@@ -371,6 +375,15 @@ impl Daemon {
             }
         })));
         self.configuration = Some(Arc::clone(&configuration));
+        let apply_events = self
+            .apply_events
+            .take()
+            .expect("apply event receiver is owned by the daemon");
+        let apply_handle = crate::apply_endpoint::start_apply_endpoint(
+            apply_events,
+            self.event_bus.sender(Endpoint::Apply),
+            Arc::clone(&configuration),
+        );
         let startup_configuration = Arc::clone(&configuration);
         tokio::task::spawn_blocking(move || -> Result<(), Error> {
             startup_configuration.validate_capabilities()?;
@@ -393,10 +406,12 @@ impl Daemon {
             .events
             .take()
             .expect("event ingress is owned by the daemon");
+        let operations = Arc::new(PendingOperations::default());
         let reconciler = configuration.start_reconciler(
             Arc::clone(&self.manager),
             events,
             self.event_bus.sender(Endpoint::Commander),
+            Arc::clone(&operations),
             DaemonPolicy {
                 features: Arc::clone(&self.features),
                 privileged: self.privileged,
@@ -530,6 +545,23 @@ impl Daemon {
                 Retryability::Never,
             )
         })??;
+        self.event_bus
+            .sender(Endpoint::Apply)
+            .shutdown_to(Endpoint::Apply);
+        match tokio::time::timeout(OBSERVER_SHUTDOWN_TIMEOUT, apply_handle)
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => log::warn!(
+                target: "zyrid",
+                "apply endpoint task failed during shutdown: {error}"
+            ),
+            Err(_) => log::warn!(
+                target: "zyrid",
+                "apply endpoint did not stop within \
+                 {OBSERVER_SHUTDOWN_TIMEOUT:?}; aborting"
+            ),
+        }
         self.event_bus
             .sender(Endpoint::Monitor)
             .shutdown_to(Endpoint::Monitor);

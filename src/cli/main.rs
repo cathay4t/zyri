@@ -130,11 +130,11 @@ fn run() -> Result<(), Error> {
             render_show(&query, &mut client, payload, deadline_ms)
         }
         OutputMode::Apply { wait, memory_only } => {
-            let ReplyPayload::Job { job } = &payload else {
+            if !matches!(payload, ReplyPayload::Applied { .. }) {
                 return Err(invalid_argument(
                     "daemon returned an unexpected apply reply",
                 ));
-            };
+            }
             if !wait {
                 let json =
                     zyri_ipc::to_json_pretty(&payload).map_err(|error| {
@@ -142,15 +142,6 @@ fn run() -> Result<(), Error> {
                     })?;
                 println!("{json}");
                 return Ok(());
-            }
-            if job.state != JobState::Succeeded {
-                return Err(job.error.clone().unwrap_or_else(|| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        format!("apply job ended in state {:?}", job.state),
-                        Retryability::AfterExternalChange,
-                    )
-                }));
             }
             let post = query_state(&mut client, deadline_ms, !memory_only)?;
             render_diff(
@@ -453,9 +444,6 @@ fn parse_args(
             let (configuration, job_deadline_ms) =
                 load_apply_configuration(&files, job_deadline_ms)?;
             let wait = !matches.get_flag("no-wait");
-            if wait {
-                wait_after_start = Some(job_deadline_ms);
-            }
             let memory_only = matches.get_flag("memory-only");
             output_mode = OutputMode::Apply { wait, memory_only };
             Command::Apply {
@@ -477,7 +465,6 @@ fn parse_args(
                 .copied()
                 .unwrap_or(DEFAULT_IFACE_ACTION_DEADLINE_MS);
             output_mode = OutputMode::Up { name: name.clone() };
-            wait_after_start = Some(job_deadline_ms);
             Command::Up {
                 name,
                 job_deadline_ms,
@@ -493,7 +480,6 @@ fn parse_args(
                 .copied()
                 .unwrap_or(DEFAULT_IFACE_ACTION_DEADLINE_MS);
             output_mode = OutputMode::Down { name: name.clone() };
-            wait_after_start = Some(job_deadline_ms);
             Command::Down {
                 name,
                 job_deadline_ms,
@@ -1010,45 +996,11 @@ fn render_edit(
                 error,
             );
         })?;
-    let ReplyPayload::Job { job } = reply else {
+    if !matches!(reply, ReplyPayload::Applied { .. }) {
         std::fs::remove_file(&edit_path).ok();
         return Err(invalid_argument(
             "daemon returned an unexpected apply reply",
         ));
-    };
-    let job = if job.state.is_terminal() {
-        job
-    } else {
-        let reply =
-            match wait_for_job(&mut apply_client, job.id, job_deadline_ms) {
-                Ok(reply) => reply,
-                Err(error) => {
-                    preserve_edit_file(
-                        &edit_path,
-                        "Failed to wait for apply job",
-                        &error,
-                    );
-                    return Err(error);
-                }
-            };
-        let ReplyPayload::Job { job } = reply else {
-            std::fs::remove_file(&edit_path).ok();
-            return Err(invalid_argument(
-                "daemon returned an unexpected wait reply",
-            ));
-        };
-        job
-    };
-    if job.state != JobState::Succeeded {
-        let error = job.error.unwrap_or_else(|| {
-            Error::new(
-                ErrorCode::Internal,
-                format!("apply job ended in state {:?}", job.state),
-                Retryability::AfterExternalChange,
-            )
-        });
-        preserve_edit_file(&edit_path, "Failed to apply network state", &error);
-        return Err(error);
     }
 
     let post_state = query_state(&mut apply_client, deadline_ms, true)?;
@@ -1097,19 +1049,15 @@ fn render_iface_action(
     deadline_ms: u64,
     pre_state: Option<&NetworkState>,
 ) -> Result<(), Error> {
-    let ReplyPayload::Job { job } = payload else {
+    let completed = match &payload {
+        ReplyPayload::UpCompleted { .. } => action == "up",
+        ReplyPayload::DownCompleted { .. } => action == "down",
+        _ => false,
+    };
+    if !completed {
         return Err(invalid_argument(format!(
             "daemon returned an unexpected {action} reply"
         )));
-    };
-    if job.state != JobState::Succeeded {
-        return Err(job.error.unwrap_or_else(|| {
-            Error::new(
-                ErrorCode::Internal,
-                format!("{action} job ended in state {:?}", job.state),
-                Retryability::AfterExternalChange,
-            )
-        }));
     }
     let post = query_state(client, deadline_ms, false)?;
     let mut diff =

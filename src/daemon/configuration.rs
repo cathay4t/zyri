@@ -66,9 +66,13 @@ use crate::{
     },
     leases::ResourceLeaseManager,
     observation::ObservationService,
+    operation::{OperationContext, PendingOperations},
     persistence::{LoadedConfiguration, PendingTransaction, PersistenceStore},
     resume::ResumeMonitor,
-    switch::{ApiEvent, Event, EventPayload, LinkEvent, LogEvent, TaskId},
+    switch::{
+        ApiEvent, Event, EventPayload, LinkEvent, LogEvent, OperationEvent,
+        TaskId,
+    },
     transaction::{
         SimpleHooks, TransactionAdapter, TransactionHooks, execute_plan,
         execute_plan_without_verify,
@@ -841,6 +845,37 @@ impl ConfigurationService {
         Ok(())
     }
 
+    /// Validates and applies a configuration on the caller's operation
+    /// context.
+    pub(crate) fn apply_direct(
+        self: &Arc<Self>,
+        context: &dyn OperationContext,
+        configuration: NetworkState,
+        options: ApplyOptions,
+    ) -> Result<(), Error> {
+        configuration.validate()?;
+        if configuration.profiles().count()
+            > LARGE_CONFIGURATION_INTERFACE_WARNING
+        {
+            let interface_count = configuration.profiles().count().to_string();
+            crate::logging::warn(
+                "apply_large_configuration",
+                &[("interfaces", &interface_count)],
+            );
+        }
+        crate::capabilities::validate_configuration(
+            &configuration,
+            &crate::enabled_features(),
+        )?;
+        log::debug!(
+            target: "zyrid",
+            "accepted apply request with {} profile(s), memory_only={}",
+            configuration.profiles().count(),
+            options.memory_only
+        );
+        self.apply(context, &configuration, options)
+    }
+
     /// Validates and enqueues an asynchronous apply transaction.
     pub(crate) fn start_apply(
         self: &Arc<Self>,
@@ -871,8 +906,59 @@ impl ConfigurationService {
         );
         let service = Arc::clone(self);
         manager.start_job(job_deadline_ms, APPLY_JOB_STAGES, move |context| {
-            service.apply(context, &configuration, options)
+            service.apply_direct(context, configuration, options)
         })
+    }
+
+    /// Activates one saved profile on the caller's operation context.
+    pub(crate) fn up_direct(
+        self: &Arc<Self>,
+        context: &dyn OperationContext,
+        name: &str,
+        snapshot: &NetworkState,
+    ) -> Result<(), Error> {
+        let (_, saved) = self.show_saved();
+        let Some(mut saved) = saved else {
+            return Err(up_error(
+                ErrorCode::NotFound,
+                "no saved configuration is available",
+                name,
+            ));
+        };
+        saved.bind_wifi_profiles(Some(snapshot));
+        let profile = find_saved_profile(&saved, name).ok_or_else(|| {
+            up_error(
+                ErrorCode::NotFound,
+                format!(
+                    "No interface or profile '{name}' found in saved state"
+                ),
+                name,
+            )
+        })?;
+        let desired = up_state_for_profile(&saved, profile);
+        let wifi_wait = wifi_activation_target(&saved, profile);
+        if wifi_wait.is_some() && !self.wifi_enabled() {
+            return Err(up_error(ErrorCode::Conflict, "WIFI is off", name));
+        }
+        desired.validate()?;
+        crate::capabilities::validate_configuration(
+            &desired,
+            &crate::enabled_features(),
+        )?;
+        self.apply(
+            context,
+            &desired,
+            ApplyOptions {
+                memory_only: true,
+                ..ApplyOptions::default()
+            },
+        )?;
+        if let Some((profile, ssid)) = wifi_wait {
+            context.stage("connect")?;
+            self.reconnect_wifi_if_not_associated(&profile, &ssid)?;
+            self.wait_wifi_connected(context, &profile, &ssid)?;
+        }
+        Ok(())
     }
 
     /// Validates and enqueues a one-time activation of one saved profile.
@@ -943,6 +1029,47 @@ impl ConfigurationService {
         })
     }
 
+    /// Deactivates one saved profile on the caller's operation context.
+    pub(crate) fn down_direct(
+        self: &Arc<Self>,
+        context: &dyn OperationContext,
+        name: &str,
+        snapshot: &NetworkState,
+    ) -> Result<(), Error> {
+        let (_, saved) = self.show_saved();
+        let Some(mut saved) = saved else {
+            return Err(down_error(
+                ErrorCode::NotFound,
+                "no saved configuration is available",
+                name,
+            ));
+        };
+        saved.bind_wifi_profiles(Some(snapshot));
+        let profile = find_saved_profile(&saved, name).ok_or_else(|| {
+            down_error(
+                ErrorCode::NotFound,
+                format!(
+                    "No interface or profile '{name}' found in saved state"
+                ),
+                name,
+            )
+        })?;
+        let desired = down_state_for_profile(&saved, profile);
+        desired.validate()?;
+        crate::capabilities::validate_configuration(
+            &desired,
+            &crate::enabled_features(),
+        )?;
+        self.apply(
+            context,
+            &desired,
+            ApplyOptions {
+                memory_only: true,
+                ..ApplyOptions::default()
+            },
+        )
+    }
+
     /// Validates and enqueues a one-time deactivation of one saved profile.
     ///
     /// This mirrors nipart's `down` action: physical profiles are set down
@@ -1005,6 +1132,7 @@ impl ConfigurationService {
         manager: Arc<JobManager>,
         mut events: EventReceiver,
         to_switch: EventSender,
+        operations: Arc<PendingOperations>,
         policy: DaemonPolicy,
         epoch: Instant,
         stop: Arc<AtomicBool>,
@@ -1053,7 +1181,13 @@ impl ConfigurationService {
                 }
                 for event in batch {
                     dispatch_commander_event(
-                        &service, &manager, &to_switch, &policy, epoch, &stop,
+                        &service,
+                        &manager,
+                        &to_switch,
+                        &operations,
+                        &policy,
+                        epoch,
+                        &stop,
                         event,
                     );
                 }
@@ -1428,7 +1562,7 @@ impl ConfigurationService {
 
     fn apply(
         self: &Arc<Self>,
-        context: &JobContext,
+        context: &dyn OperationContext,
         desired: &NetworkState,
         options: ApplyOptions,
     ) -> Result<(), Error> {
@@ -1440,7 +1574,7 @@ impl ConfigurationService {
         context.check_active("prepare")?;
         let mut observed = self
             .fresh(context.deadline())
-            .map_err(|error| with_job(error, context.id()))?;
+            .map_err(|error| with_operation(error, context.id()))?;
         let (base_revision, previous) = self.show();
         let (_, saved_previous) = self.show_saved();
         let mut resolved_desired = desired.clone();
@@ -1459,7 +1593,7 @@ impl ConfigurationService {
         ) {
             Ok(merged) => merged,
             Err(error) => {
-                return Err(with_job(error, context.id()));
+                return Err(with_operation(error, context.id()));
             }
         };
         let committed_desired = preliminary_merged
@@ -1468,19 +1602,19 @@ impl ConfigurationService {
         let mut runtime_desired = resolved_desired.clone();
         runtime_desired.bind_wifi_profiles(Some(&observed));
         self.apply_kernel_autoconf_policy(&runtime_desired, &observed)
-            .map_err(|error| with_job(error, context.id()))?;
+            .map_err(|error| with_operation(error, context.id()))?;
         let aux_state = preliminary_merged.gen_aux_state();
         let desired = &aux_state.desired;
         let aux_apply = &aux_state.apply;
         let aux_previous = aux_state.previous.as_ref();
         let committed_desired = &committed_desired;
-        let job_id = context.id().to_string();
+        let operation_id = context.id().to_string();
         let base_revision_text = base_revision.to_string();
         crate::logging::info(
             "apply_start",
-            &[("job_id", &job_id), ("revision", &base_revision_text)],
+            &[("operation_id", &operation_id), ("revision", &base_revision_text)],
         );
-        let transaction_id = context.id().get();
+        let transaction_id = context.id();
         let journal_transaction = saved_previous.as_ref()
             != Some(committed_desired)
             && !options.memory_only;
@@ -1491,7 +1625,7 @@ impl ConfigurationService {
                     base_revision,
                     committed_desired,
                 )
-                .map_err(|error| with_job(error, context.id()))?;
+                .map_err(|error| with_operation(error, context.id()))?;
         }
         let mut compensation = Vec::new();
         let rename_plan = match plan_link_renames(&resolved_desired, &observed)
@@ -1504,7 +1638,7 @@ impl ConfigurationService {
                         self.persistence.finish_transaction(transaction_id),
                     );
                 }
-                return Err(with_job(error, context.id()));
+                return Err(with_operation(error, context.id()));
             }
         };
         if !rename_plan.is_empty() {
@@ -1515,7 +1649,7 @@ impl ConfigurationService {
                         self.persistence.finish_transaction(transaction_id),
                     );
                 }
-                return Err(with_job(error, context.id()));
+                return Err(with_operation(error, context.id()));
             }
             compensation.push(rename_plan);
             observed = match self.reobserve_after_link_change(context) {
@@ -1531,7 +1665,7 @@ impl ConfigurationService {
                             self.persistence.finish_transaction(transaction_id),
                         );
                     }
-                    return Err(with_job(error, context.id()));
+                    return Err(with_operation(error, context.id()));
                 }
             };
         }
@@ -1549,7 +1683,7 @@ impl ConfigurationService {
                             self.persistence.finish_transaction(transaction_id),
                         );
                     }
-                    return Err(with_job(error, context.id()));
+                    return Err(with_operation(error, context.id()));
                 }
             };
         if !link_plan.is_empty() {
@@ -1560,7 +1694,7 @@ impl ConfigurationService {
                         self.persistence.finish_transaction(transaction_id),
                     );
                 }
-                return Err(with_job(error, context.id()));
+                return Err(with_operation(error, context.id()));
             }
             compensation.push(link_plan);
             observed = match self.reobserve_after_link_change(context) {
@@ -1576,7 +1710,7 @@ impl ConfigurationService {
                             self.persistence.finish_transaction(transaction_id),
                         );
                     }
-                    return Err(with_job(error, context.id()));
+                    return Err(with_operation(error, context.id()));
                 }
             };
         }
@@ -1593,7 +1727,7 @@ impl ConfigurationService {
                         self.persistence.finish_transaction(transaction_id),
                     );
                 }
-                return Err(with_job(error, context.id()));
+                return Err(with_operation(error, context.id()));
             }
         };
         if !controller_plan.is_empty() {
@@ -1609,7 +1743,7 @@ impl ConfigurationService {
                         self.persistence.finish_transaction(transaction_id),
                     );
                 }
-                return Err(with_job(error, context.id()));
+                return Err(with_operation(error, context.id()));
             }
             compensation.push(controller_plan);
             observed = match self.reobserve_after_link_change(context) {
@@ -1625,7 +1759,7 @@ impl ConfigurationService {
                             self.persistence.finish_transaction(transaction_id),
                         );
                     }
-                    return Err(with_job(error, context.id()));
+                    return Err(with_operation(error, context.id()));
                 }
             };
         }
@@ -1647,7 +1781,7 @@ impl ConfigurationService {
                         self.persistence.finish_transaction(transaction_id),
                     );
                 }
-                return Err(with_job(error, context.id()));
+                return Err(with_operation(error, context.id()));
             }
         };
         if !wireguard_plan.is_empty() {
@@ -1663,7 +1797,7 @@ impl ConfigurationService {
                         self.persistence.finish_transaction(transaction_id),
                     );
                 }
-                return Err(with_job(error, context.id()));
+                return Err(with_operation(error, context.id()));
             }
             compensation.push(wireguard_plan);
             observed = match self.reobserve_after_link_change(context) {
@@ -1679,17 +1813,17 @@ impl ConfigurationService {
                             self.persistence.finish_transaction(transaction_id),
                         );
                     }
-                    return Err(with_job(error, context.id()));
+                    return Err(with_operation(error, context.id()));
                 }
             };
         }
         if preliminary_merged.aux_touches_macsec() {
             let synced = self
                 .sync_macsec(committed_desired, &observed)
-                .map_err(|error| with_job(error, context.id()))
+                .map_err(|error| with_operation(error, context.id()))
                 .and_then(|()| {
                     self.fresh_macsec(context, committed_desired)
-                        .map_err(|error| with_job(error, context.id()))
+                        .map_err(|error| with_operation(error, context.id()))
                 });
             match synced {
                 Ok(snapshot) => observed = snapshot,
@@ -1725,7 +1859,7 @@ impl ConfigurationService {
                         self.persistence.finish_transaction(transaction_id),
                     );
                 }
-                return Err(with_job(error, context.id()));
+                return Err(with_operation(error, context.id()));
             }
         };
         let plan = match merged.plan() {
@@ -1741,7 +1875,7 @@ impl ConfigurationService {
                         self.persistence.finish_transaction(transaction_id),
                     );
                 }
-                return Err(with_job(error, context.id()));
+                return Err(with_operation(error, context.id()));
             }
         };
         let dns_rollback =
@@ -1758,14 +1892,14 @@ impl ConfigurationService {
                             self.persistence.finish_transaction(transaction_id),
                         );
                     }
-                    return Err(with_job(error, context.id()));
+                    return Err(with_operation(error, context.id()));
                 }
             };
         let adapter = HostAdapter {
             observation: &self.observation,
             executor: &self.executor,
         };
-        let hooks = JobHooks { context };
+        let hooks = OperationHooks { context };
         let mut result = if options.no_verify {
             execute_plan_without_verify(
                 &plan,
@@ -1792,7 +1926,7 @@ impl ConfigurationService {
             })
         }
         .map(|_| ())
-        .map_err(|error| with_job(error, context.id()));
+        .map_err(|error| with_operation(error, context.id()));
         if result.is_err()
             && let Err(error) = self.compensate_plans(context, &compensation)
         {
@@ -1816,13 +1950,13 @@ impl ConfigurationService {
                 let committed_revision = self.show().0.to_string();
                 crate::logging::info(
                     "apply_commit",
-                    &[("job_id", &job_id), ("revision", &committed_revision)],
+                    &[("operation_id", &operation_id), ("revision", &committed_revision)],
                 );
             }
             Err(error) => crate::logging::error(
                 "apply_failed",
                 &[
-                    ("job_id", &job_id),
+                    ("operation_id", &operation_id),
                     ("revision", &base_revision_text),
                     ("error_code", error.code().as_str()),
                     ("error", &error.to_string()),
@@ -1843,7 +1977,7 @@ impl ConfigurationService {
 
     fn execute_aux_plan(
         &self,
-        context: &JobContext,
+        context: &dyn OperationContext,
         plan: &Plan,
     ) -> Result<(), Error> {
         let adapter = HostAdapter {
@@ -1854,7 +1988,7 @@ impl ConfigurationService {
             plan,
             &adapter,
             &self.leases,
-            &JobContextHooks { context },
+            &OperationHooks { context },
             || Ok(()),
         )
         .map(|_| ())
@@ -1862,7 +1996,7 @@ impl ConfigurationService {
 
     fn fresh_macsec(
         &self,
-        context: &JobContext,
+        context: &dyn OperationContext,
         desired: &NetworkState,
     ) -> Result<NetworkState, Error> {
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -1908,7 +2042,7 @@ impl ConfigurationService {
 
     fn reobserve_after_link_change(
         &self,
-        context: &JobContext,
+        context: &dyn OperationContext,
     ) -> Result<NetworkState, Error> {
         context.check_active("verify")?;
         let mut snapshot = self.fresh(context.deadline())?;
@@ -1918,7 +2052,7 @@ impl ConfigurationService {
 
     fn compensate_plans(
         &self,
-        context: &JobContext,
+        context: &dyn OperationContext,
         plans: &[Plan],
     ) -> Result<(), Error> {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1943,7 +2077,7 @@ impl ConfigurationService {
                 ErrorContext::default()
                     .with_operation("rollback")
                     .with_profile("virtual-links")
-                    .with_job_id(context.id().to_string()),
+                    .with_transaction_id(context.id().to_string()),
             )
             .with_cause(ErrorCause::new(
                 failures
@@ -2241,6 +2375,50 @@ impl ConfigurationService {
             .reconnect_if_not_associated(profile, ssid)
     }
 
+    /// Runs one explicit Wi-Fi connect on the caller's operation context.
+    pub(crate) fn wifi_connect_direct(
+        self: &Arc<Self>,
+        context: &dyn OperationContext,
+        ssid: String,
+        password: Option<String>,
+        hidden: bool,
+        snapshot: &NetworkState,
+    ) -> Result<(), Error> {
+        let (_, previous) = self.show();
+        let mut desired = previous.clone().unwrap_or_default();
+        let profile = prepare_wifi_connect(
+            &mut desired,
+            snapshot,
+            &ssid,
+            password,
+            hidden,
+        )?;
+        desired.validate()?;
+        let probe = wifi_connect_probe(&desired, &profile, &ssid);
+        let probe_options = ApplyOptions {
+            memory_only: true,
+            ..ApplyOptions::default()
+        };
+        self.apply(context, &probe, probe_options)?;
+        context.stage("connect")?;
+        if let Err(error) = self.wait_wifi_connected(context, &profile, &ssid)
+        {
+            let rollback =
+                wifi_connect_rollback_state(previous.as_ref(), &probe);
+            let _ = self.apply(context, &rollback, ApplyOptions::default());
+            return Err(error);
+        }
+        if let Err(error) =
+            self.apply(context, &desired, ApplyOptions::default())
+        {
+            let rollback =
+                wifi_connect_rollback_state(previous.as_ref(), &desired);
+            let _ = self.apply(context, &rollback, ApplyOptions::default());
+            return Err(error);
+        }
+        self.wait_wifi_connected(context, &profile, &ssid)
+    }
+
     /// Starts one Wi-Fi connect transaction that persists the network on
     /// success and rolls back the previous configuration on failure.
     pub(crate) fn start_wifi_connect(
@@ -2313,7 +2491,7 @@ impl ConfigurationService {
 
     fn wait_wifi_connected(
         &self,
-        context: &JobContext,
+        context: &dyn OperationContext,
         profile: &str,
         ssid: &str,
     ) -> Result<(), Error> {
@@ -2675,7 +2853,7 @@ impl ConfigurationService {
                             observation: &service.observation,
                             executor: &service.executor,
                         };
-                        let hooks = JobContextHooks { context };
+                        let hooks = OperationHooks { context };
                         if let Err(error) = execute_plan_without_verify(
                             &address_plan,
                             &adapter,
@@ -3651,13 +3829,13 @@ impl ConfigurationService {
 
     fn restore_boot_virtuals(
         &self,
-        context: &JobContext,
+        context: &dyn OperationContext,
         revision: u64,
         selection: &BootNonNicSelection,
     ) -> Result<(), Error> {
         let observed = self.fresh(context.deadline())?;
         let observed = self.apply_boot_non_nic_state(
-            &JobContextHooks { context },
+            &OperationHooks { context },
             revision,
             selection,
             observed,
@@ -3763,7 +3941,7 @@ impl ConfigurationService {
 
     fn restore_boot_resource(
         &self,
-        context: &JobContext,
+        context: &dyn OperationContext,
         plan: &Plan,
         revision: u64,
     ) -> Result<(), Error> {
@@ -3771,12 +3949,12 @@ impl ConfigurationService {
             observation: &self.observation,
             executor: &self.executor,
         };
-        let hooks = JobHooks { context };
+        let hooks = OperationHooks { context };
         execute_plan(plan, &adapter, &self.leases, &hooks, || {
             self.commit_activation(revision)
         })
         .map(|_| ())
-        .map_err(|error| with_job(error, context.id()))
+        .map_err(|error| with_operation(error, context.id()))
     }
 
     fn finish_boot_resource(
@@ -3934,7 +4112,7 @@ impl ConfigurationService {
 
     fn activate_carrier(
         self: &Arc<Self>,
-        context: &JobContext,
+        context: &dyn OperationContext,
         desired: &NetworkState,
         revision: u64,
         link: LinkId,
@@ -3943,10 +4121,10 @@ impl ConfigurationService {
         context.check_active("prepare")?;
         let observed = self
             .fresh(context.deadline())
-            .map_err(|error| with_job(error, context.id()))?;
+            .map_err(|error| with_operation(error, context.id()))?;
         let plan =
             plan_carrier_activation(desired, Some(desired), &observed, link)
-                .map_err(|error| with_job(error, context.id()))?;
+                .map_err(|error| with_operation(error, context.id()))?;
         let Some(plan) = plan else {
             self.activation
                 .lock()
@@ -3958,12 +4136,12 @@ impl ConfigurationService {
             observation: &self.observation,
             executor: &self.executor,
         };
-        let hooks = JobHooks { context };
+        let hooks = OperationHooks { context };
         execute_plan(&plan, &adapter, &self.leases, &hooks, || {
             self.commit_activation(revision)
         })
         .map(|_| ())
-        .map_err(|error| with_job(error, context.id()))
+        .map_err(|error| with_operation(error, context.id()))
     }
 
     fn commit_activation(&self, revision: u64) -> Result<(), Error> {
@@ -4674,7 +4852,7 @@ impl ConfigurationService {
 
     fn find_dad_failed(
         &self,
-        context: &JobContext,
+        context: &dyn OperationContext,
         link: LinkId,
         addresses: &[zyri::AddressId],
     ) -> Option<zyri::AddressId> {
@@ -4990,7 +5168,7 @@ impl ConfigurationService {
 
     fn run_ipv6_job(
         self: &Arc<Self>,
-        context: &JobContext,
+        context: &dyn OperationContext,
         request: &Ipv6JobRequest,
     ) -> Result<(), Error> {
         match request.kind {
@@ -5003,14 +5181,14 @@ impl ConfigurationService {
 
     fn run_ra_job(
         self: &Arc<Self>,
-        context: &JobContext,
+        context: &dyn OperationContext,
         request: &Ipv6JobRequest,
     ) -> Result<(), Error> {
         context.stage("prepare")?;
         context.check_active("prepare")?;
         let observed = self
             .fresh(context.deadline())
-            .map_err(|error| with_job(error, context.id()))?;
+            .map_err(|error| with_operation(error, context.id()))?;
         if !self.ipv6_request_is_current(request)
             || (!request.kind.is_ra()
                 || !self.ipv6_request_matches_current(request, &observed))
@@ -5034,17 +5212,17 @@ impl ConfigurationService {
             let previous = request.previous_kernel.as_ref();
             let plan =
                 plan_ipv6_kernel_state(&profile, previous, None, &observed)
-                    .map_err(|error| with_job(error, context.id()))?;
+                    .map_err(|error| with_operation(error, context.id()))?;
             let adapter = HostAdapter {
                 observation: &self.observation,
                 executor: &self.executor,
             };
-            let hooks = JobHooks { context };
+            let hooks = OperationHooks { context };
             return execute_plan(&plan, &adapter, &self.leases, &hooks, || {
                 self.commit_ra_state(request, None, None, None)
             })
             .map(|_| ())
-            .map_err(|error| with_job(error, context.id()));
+            .map_err(|error| with_operation(error, context.id()));
         }
         let (_, desired) = self.reconciler_desired(&observed);
         let profile = desired
@@ -5123,14 +5301,14 @@ impl ConfigurationService {
                     context.deadline(),
                     || context.is_cancelled(),
                 )
-                .map_err(|error| with_job(error, context.id()))?;
+                .map_err(|error| with_operation(error, context.id()))?;
             let now = unix_time_ms();
             let mut changed = false;
             for advertisement in advertisements {
                 received_advertisement = true;
                 changed |= merged
                     .merge(advertisement, now)
-                    .map_err(|error| with_job(error, context.id()))?;
+                    .map_err(|error| with_operation(error, context.id()))?;
             }
             changed |= merged.prune(now);
             if !changed
@@ -5168,7 +5346,7 @@ impl ConfigurationService {
             Some(&next_kernel),
             &observed,
         )
-        .map_err(|error| with_job(error, context.id()))?;
+        .map_err(|error| with_operation(error, context.id()))?;
         let next_solicit = if request.kind == Ipv6JobKind::RaSolicit
             && !received_advertisement
         {
@@ -5180,7 +5358,7 @@ impl ConfigurationService {
             observation: &self.observation,
             executor: &self.executor,
         };
-        let hooks = JobHooks { context };
+        let hooks = OperationHooks { context };
         let merged_for_commit = merged.clone();
         let kernel_for_commit = next_kernel.clone();
         execute_plan(&plan, &adapter, &self.leases, &hooks, || {
@@ -5191,7 +5369,7 @@ impl ConfigurationService {
                 Some(next_solicit),
             )
         })
-        .map_err(|error| with_job(error, context.id()))?;
+        .map_err(|error| with_operation(error, context.id()))?;
         let addresses = next_kernel
             .addresses
             .iter()
@@ -5203,14 +5381,14 @@ impl ConfigurationService {
 
     fn run_dhcp6_job(
         self: &Arc<Self>,
-        context: &JobContext,
+        context: &dyn OperationContext,
         request: &Ipv6JobRequest,
     ) -> Result<(), Error> {
         context.stage("prepare")?;
         context.check_active("prepare")?;
         let observed = self
             .fresh(context.deadline())
-            .map_err(|error| with_job(error, context.id()))?;
+            .map_err(|error| with_operation(error, context.id()))?;
         if !self.ipv6_request_is_current(request)
             || !self.ipv6_request_matches_current(request, &observed)
         {
@@ -5322,7 +5500,7 @@ impl ConfigurationService {
                             context.deadline(),
                             || context.is_cancelled(),
                         )
-                        .map_err(|error| with_job(error, context.id()))?,
+                        .map_err(|error| with_operation(error, context.id()))?,
                 )
             }
             Ipv6JobKind::Dhcp6Replan => {
@@ -5374,7 +5552,7 @@ impl ConfigurationService {
         }
         let observed = self
             .fresh(context.deadline())
-            .map_err(|error| with_job(error, context.id()))?;
+            .map_err(|error| with_operation(error, context.id()))?;
         if !self.ipv6_request_matches_current(request, &observed) {
             return Err(Error::new(
                 ErrorCode::Cancelled,
@@ -5401,12 +5579,12 @@ impl ConfigurationService {
             next_kernel.as_ref(),
             &observed,
         )
-        .map_err(|error| with_job(error, context.id()))?;
+        .map_err(|error| with_operation(error, context.id()))?;
         let adapter = HostAdapter {
             observation: &self.observation,
             executor: &self.executor,
         };
-        let hooks = JobHooks { context };
+        let hooks = OperationHooks { context };
         let previous_persisted =
             self.persist_pending_dhcp6_lease(request, next_lease.as_ref())?;
         let lease_for_commit = next_lease.clone();
@@ -5436,7 +5614,7 @@ impl ConfigurationService {
                      {restore_error}"
                 ))));
             }
-            return Err(with_job(error, context.id()));
+            return Err(with_operation(error, context.id()));
         }
         let addresses = next_kernel
             .as_ref()
@@ -5785,7 +5963,7 @@ impl ConfigurationService {
 
     fn wait_dad(
         &self,
-        context: &JobContext,
+        context: &dyn OperationContext,
         link: LinkId,
         addresses: &[zyri::AddressId],
     ) -> Result<(), Error> {
@@ -5800,7 +5978,7 @@ impl ConfigurationService {
                 .min(Instant::now() + Duration::from_secs(5));
             let observed = self
                 .fresh(deadline)
-                .map_err(|error| with_job(error, context.id()))?;
+                .map_err(|error| with_operation(error, context.id()))?;
             let mut pending = false;
             for id in addresses {
                 if !observed.interface_has_address(
@@ -5863,14 +6041,14 @@ impl ConfigurationService {
 
     fn run_dhcp4_job(
         self: &Arc<Self>,
-        context: &JobContext,
+        context: &dyn OperationContext,
         request: &Dhcp4JobRequest,
     ) -> Result<(), Error> {
         context.stage("prepare")?;
         context.check_active("prepare")?;
         let observed = self
             .fresh(context.deadline())
-            .map_err(|error| with_job(error, context.id()))?;
+            .map_err(|error| with_operation(error, context.id()))?;
         if !self.dhcp_generation_is_current(request)
             || !self.dhcp_request_matches_current(request, &observed)
         {
@@ -5917,34 +6095,34 @@ impl ConfigurationService {
         {
             let cleanup =
                 plan_dhcp4_lease(&profile, Some(lease), None, &observed)
-                    .map_err(|error| with_job(error, context.id()))?;
+                    .map_err(|error| with_operation(error, context.id()))?;
             let adapter = HostAdapter {
                 observation: &self.observation,
                 executor: &self.executor,
             };
-            let hooks = JobHooks { context };
+            let hooks = OperationHooks { context };
             execute_plan(&cleanup, &adapter, &self.leases, &hooks, || {
                 context.stage("persist")?;
                 self.commit_dhcp4_state(request, None)
             })
-            .map_err(|error| with_job(error, context.id()))?;
+            .map_err(|error| with_operation(error, context.id()))?;
         }
         if matches!(request.kind, Dhcp4JobKind::Renew | Dhcp4JobKind::Rebind)
             && let Some(lease) = request.cleanup.as_ref()
         {
             let repair =
                 plan_dhcp4_lease(&profile, Some(lease), Some(lease), &observed)
-                    .map_err(|error| with_job(error, context.id()))?;
+                    .map_err(|error| with_operation(error, context.id()))?;
             let adapter = HostAdapter {
                 observation: &self.observation,
                 executor: &self.executor,
             };
-            let hooks = JobHooks { context };
+            let hooks = OperationHooks { context };
             execute_plan(&repair, &adapter, &self.leases, &hooks, || {
                 context.stage("persist")?;
                 self.commit_dhcp4_state(request, Some(lease))
             })
-            .map_err(|error| with_job(error, context.id()))?;
+            .map_err(|error| with_operation(error, context.id()))?;
         }
 
         let next = match request.kind {
@@ -6011,7 +6189,7 @@ impl ConfigurationService {
         }
         let observed = self
             .fresh(context.deadline())
-            .map_err(|error| with_job(error, context.id()))?;
+            .map_err(|error| with_operation(error, context.id()))?;
         if !self.dhcp_request_matches_current(request, &observed) {
             return Err(Error::new(
                 ErrorCode::Cancelled,
@@ -6040,12 +6218,12 @@ impl ConfigurationService {
             next.as_ref(),
             &observed,
         )
-        .map_err(|error| with_job(error, context.id()))?;
+        .map_err(|error| with_operation(error, context.id()))?;
         let adapter = HostAdapter {
             observation: &self.observation,
             executor: &self.executor,
         };
-        let hooks = JobHooks { context };
+        let hooks = OperationHooks { context };
         let previous_persisted =
             self.persist_pending_dhcp_lease(request, next.as_ref())?;
         let result =
@@ -6071,14 +6249,14 @@ impl ConfigurationService {
                          error: {restore_error}"
                     ))));
                 }
-                Err(with_job(error, context.id()))
+                Err(with_operation(error, context.id()))
             }
         }
     }
 
     fn exchange_dhcp4(
         &self,
-        context: &JobContext,
+        context: &dyn OperationContext,
         request: &Dhcp4JobRequest,
         observed: &NetworkState,
     ) -> Result<DhcpLease4, Error> {
@@ -7310,11 +7488,11 @@ impl TransactionAdapter for HostAdapter<'_> {
     }
 }
 
-struct JobContextHooks<'a> {
-    context: &'a JobContext,
+struct OperationHooks<'a> {
+    context: &'a dyn OperationContext,
 }
 
-impl TransactionHooks for JobContextHooks<'_> {
+impl TransactionHooks for OperationHooks<'_> {
     fn stage(&self, stage: &str) -> Result<(), Error> {
         self.context.stage(stage)
     }
@@ -7328,29 +7506,7 @@ impl TransactionHooks for JobContextHooks<'_> {
     }
 
     fn owner(&self) -> u64 {
-        self.context.id().get()
-    }
-}
-
-struct JobHooks<'a> {
-    context: &'a JobContext,
-}
-
-impl TransactionHooks for JobHooks<'_> {
-    fn stage(&self, stage: &str) -> Result<(), Error> {
-        self.context.stage(stage)
-    }
-
-    fn is_cancelled(&self) -> bool {
-        self.context.is_cancelled()
-    }
-
-    fn deadline(&self) -> Instant {
-        self.context.deadline()
-    }
-
-    fn owner(&self) -> u64 {
-        self.context.id().get()
+        self.context.id()
     }
 }
 
@@ -8533,6 +8689,12 @@ fn parse_running_dns_resolver(content: &str) -> Option<DnsResolverClient> {
     }
 }
 
+fn with_operation(error: Error, operation_id: u64) -> Error {
+    error.with_context(
+        ErrorContext::default().with_transaction_id(operation_id.to_string()),
+    )
+}
+
 fn warn_on_error<T>(operation: &str, result: Result<T, Error>) {
     if let Err(error) = result {
         log::warn!(target: "zyrid", "{operation} failed: {error}");
@@ -8561,6 +8723,7 @@ fn dispatch_commander_event(
     service: &Arc<ConfigurationService>,
     manager: &Arc<JobManager>,
     to_switch: &EventSender,
+    operations: &Arc<PendingOperations>,
     policy: &DaemonPolicy,
     epoch: Instant,
     stop: &Arc<AtomicBool>,
@@ -8577,6 +8740,7 @@ fn dispatch_commander_event(
                 observation: Arc::clone(&service.observation),
                 configuration: Arc::clone(service),
                 event_tx: to_switch.clone(),
+                operations: Arc::clone(operations),
                 policy: policy.clone(),
                 epoch,
                 received_at,
@@ -8604,6 +8768,9 @@ fn dispatch_commander_event(
         EventPayload::Log(log_event) => {
             write_log_event(event.task_id, &log_event);
         }
+        EventPayload::Operation(OperationEvent::Completed { result, .. }) => {
+            operations.complete(event.task_id, result);
+        }
         EventPayload::Ping { .. }
         | EventPayload::Pong { .. }
         | EventPayload::StopSwitch => {}
@@ -8611,6 +8778,9 @@ fn dispatch_commander_event(
         | EventPayload::Dhcp4(_)
         | EventPayload::Dhcp6(_)
         | EventPayload::Wifi(_)
+        | EventPayload::Operation(OperationEvent::Progress { .. })
+        | EventPayload::Operation(OperationEvent::Cancelled { .. })
+        | EventPayload::Apply(_)
         | EventPayload::Reconcile(_)
         | EventPayload::Shutdown => {}
     }

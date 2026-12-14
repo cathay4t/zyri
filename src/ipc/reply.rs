@@ -64,6 +64,15 @@ pub enum ReplyPayload {
     Job {
         job: JobDetails,
     },
+    Applied {
+        revision: u64,
+    },
+    UpCompleted {
+        name: String,
+    },
+    DownCompleted {
+        name: String,
+    },
     DesiredConfiguration {
         revision: u64,
         configuration_yaml: Option<String>,

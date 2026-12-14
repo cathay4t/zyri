@@ -23,6 +23,8 @@ use crate::{
     event::EventSender,
     jobs::JobManager,
     observation::ObservationService,
+    operation::PendingOperations,
+    switch::{ApplyEvent, TaskId},
 };
 
 /// Policy facts needed to authorize and describe control requests.
@@ -39,6 +41,7 @@ pub(crate) struct RequestContext {
     pub(crate) observation: Arc<ObservationService>,
     pub(crate) configuration: Arc<ConfigurationService>,
     pub(crate) event_tx: EventSender,
+    pub(crate) operations: Arc<PendingOperations>,
     pub(crate) policy: DaemonPolicy,
     pub(crate) epoch: Instant,
     pub(crate) received_at: Instant,
@@ -56,6 +59,7 @@ pub(crate) fn process_request(
         observation,
         configuration,
         event_tx,
+        operations,
         policy,
         epoch,
         received_at,
@@ -247,28 +251,23 @@ pub(crate) fn process_request(
                         );
                     }
                 };
-                let mut observed = match observation.cached() {
-                    Some((snapshot, _)) => snapshot,
-                    None => {
-                        let remaining = request_deadline
-                            .saturating_duration_since(Instant::now());
-                        match observation.fresh(remaining) {
-                            Ok((snapshot, _)) => snapshot,
-                            Err(error) => {
-                                return Reply::error(request_id, error);
-                            }
-                        }
-                    }
-                };
-                configuration.overlay_wifi(&mut observed);
-                configuration
-                    .start_apply(
-                        &manager,
-                        network_state,
-                        job_deadline_ms,
+                let deadline = request_deadline.min(
+                    Instant::now()
+                        + Duration::from_millis(job_deadline_ms),
+                );
+                submit_operation(
+                    &event_tx,
+                    &operations,
+                    deadline,
+                    ApplyEvent::Apply {
+                        desired: Box::new(network_state),
                         options,
-                    )
-                    .map(|job| ReplyPayload::Job { job })
+                    },
+                    "apply",
+                )
+                .map(|()| ReplyPayload::Applied {
+                    revision: configuration.show().0,
+                })
             }
         }
         Command::Up {
@@ -298,9 +297,21 @@ pub(crate) fn process_request(
                     }
                 };
                 configuration.overlay_wifi(&mut observed);
-                configuration
-                    .start_up(&manager, &name, job_deadline_ms, &observed)
-                    .map(|job| ReplyPayload::Job { job })
+                let deadline = request_deadline.min(
+                    Instant::now()
+                        + Duration::from_millis(job_deadline_ms),
+                );
+                submit_operation(
+                    &event_tx,
+                    &operations,
+                    deadline,
+                    ApplyEvent::Up {
+                        name: name.clone(),
+                        snapshot: Box::new(observed),
+                    },
+                    "up",
+                )
+                .map(|()| ReplyPayload::UpCompleted { name })
             }
         }
         Command::Down {
@@ -330,9 +341,21 @@ pub(crate) fn process_request(
                     }
                 };
                 configuration.overlay_wifi(&mut observed);
-                configuration
-                    .start_down(&manager, &name, job_deadline_ms, &observed)
-                    .map(|job| ReplyPayload::Job { job })
+                let deadline = request_deadline.min(
+                    Instant::now()
+                        + Duration::from_millis(job_deadline_ms),
+                );
+                submit_operation(
+                    &event_tx,
+                    &operations,
+                    deadline,
+                    ApplyEvent::Down {
+                        name: name.clone(),
+                        snapshot: Box::new(observed),
+                    },
+                    "down",
+                )
+                .map(|()| ReplyPayload::DownCompleted { name })
             }
         }
         Command::ShowConfig { include_secrets } => {
@@ -515,6 +538,30 @@ pub(crate) fn process_request(
     match result {
         Ok(payload) => Reply::success(request_id, payload),
         Err(error) => Reply::error(request_id, error),
+    }
+}
+
+fn submit_operation(
+    event_tx: &EventSender,
+    operations: &PendingOperations,
+    deadline: Instant,
+    event: ApplyEvent,
+    operation: &'static str,
+) -> Result<(), Error> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(request_timeout(operation));
+    }
+    let task_id = TaskId::new();
+    let waiter = operations.register(task_id);
+    event_tx.send_apply(task_id, 0, Some(remaining), event);
+    match waiter.wait(deadline) {
+        Ok(result) => result,
+        Err(()) => {
+            operations.remove(task_id);
+            event_tx.cancel_apply(task_id);
+            Err(request_timeout(operation))
+        }
     }
 }
 
