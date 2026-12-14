@@ -196,15 +196,43 @@ pub(crate) enum LinkEvent {
     },
 }
 
+/// Desired long-lived DHCPv4 session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Dhcp4SessionSpec {
+    pub profile: String,
+    pub link: zyri::Interface,
+    pub config: zyri::Dhcp4Config,
+    pub network_key: String,
+    pub profile_generation: u64,
+    pub generation: u64,
+    pub previous_lease: Option<DhcpLease4>,
+}
+
 /// DHCPv4 session and lease events.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
 pub(crate) enum Dhcp4Event {
+    Sync {
+        sessions: Vec<Dhcp4SessionSpec>,
+    },
+    Release {
+        profile: String,
+    },
+    Query,
+    Status(Box<zyri_ipc::Dhcp4Status>),
     SessionStarted {
         profile: String,
         link: LinkId,
     },
-    LeaseChanged(Box<DhcpLease4>),
+    LeaseChanged {
+        previous: Option<Box<DhcpLease4>>,
+        lease: Box<DhcpLease4>,
+    },
+    LeaseExpired {
+        profile: String,
+        link: LinkId,
+        lease: Box<DhcpLease4>,
+    },
     SessionStopped {
         profile: String,
         link: LinkId,

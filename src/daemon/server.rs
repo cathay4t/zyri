@@ -144,6 +144,7 @@ pub struct Daemon {
     events: Option<EventReceiver>,
     api_events: Option<EventReceiver>,
     apply_events: Option<EventReceiver>,
+    dhcp4_events: Option<EventReceiver>,
     event_bus: EventBus,
     observation: Option<Arc<ObservationService>>,
     configuration: Option<Arc<ConfigurationService>>,
@@ -175,6 +176,7 @@ impl Daemon {
         let events = Some(event_bus.take_receiver(Endpoint::Commander));
         let api_events = Some(event_bus.take_receiver(Endpoint::Api));
         let apply_events = Some(event_bus.take_receiver(Endpoint::Apply));
+        let dhcp4_events = Some(event_bus.take_receiver(Endpoint::Dhcp4));
         let manager = Arc::new(JobManager::try_new(JobManagerConfig {
             worker_count: config.job_workers,
             queue_capacity: config.job_queue_capacity,
@@ -252,6 +254,7 @@ impl Daemon {
             events,
             api_events,
             apply_events,
+            dhcp4_events,
             event_bus,
             observation: None,
             configuration: None,
@@ -383,6 +386,14 @@ impl Daemon {
             apply_events,
             self.event_bus.sender(Endpoint::Apply),
             Arc::clone(&configuration),
+        );
+        let dhcp4_events = self
+            .dhcp4_events
+            .take()
+            .expect("DHCPv4 event receiver is owned by the daemon");
+        let dhcp4_handle = crate::dhcp4_endpoint::start_dhcp4_endpoint(
+            dhcp4_events,
+            self.event_bus.sender(Endpoint::Dhcp4),
         );
         let startup_configuration = Arc::clone(&configuration);
         tokio::task::spawn_blocking(move || -> Result<(), Error> {
@@ -545,6 +556,30 @@ impl Daemon {
                 Retryability::Never,
             )
         })??;
+        self.event_bus
+            .sender(Endpoint::Dhcp4)
+            .shutdown_to(Endpoint::Dhcp4);
+        match tokio::time::timeout(
+            OBSERVER_SHUTDOWN_TIMEOUT,
+            tokio::task::spawn_blocking(move || dhcp4_handle.join()),
+        )
+        .await
+        {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(_))) => log::warn!(
+                target: "zyrid",
+                "DHCPv4 endpoint thread panicked during shutdown"
+            ),
+            Ok(Err(error)) => log::warn!(
+                target: "zyrid",
+                "DHCPv4 endpoint join task failed during shutdown: {error}"
+            ),
+            Err(_) => log::warn!(
+                target: "zyrid",
+                "DHCPv4 endpoint did not stop within \
+                 {OBSERVER_SHUTDOWN_TIMEOUT:?}"
+            ),
+        }
         self.event_bus
             .sender(Endpoint::Apply)
             .shutdown_to(Endpoint::Apply);

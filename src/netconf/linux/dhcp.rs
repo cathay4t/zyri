@@ -29,6 +29,88 @@ pub struct Dhcp4ExchangeRequest<'a> {
     pub previous: Option<&'a DhcpLease4>,
 }
 
+/// Owned input for one long-lived DHCPv4 session.
+#[derive(Debug, Clone)]
+pub struct Dhcp4SessionConfig {
+    pub profile: String,
+    pub link: Interface,
+    pub config: Dhcp4Config,
+    pub network_key: String,
+    pub profile_generation: u64,
+    pub previous: Option<DhcpLease4>,
+    pub timeout_sec: u32,
+}
+
+/// One long-lived DHCPv4 client session.
+pub struct Dhcp4Session {
+    client: DhcpV4Client,
+    config: Dhcp4SessionConfig,
+    last_lease: Option<DhcpV4Lease>,
+}
+
+impl Dhcp4Session {
+    pub async fn start(config: Dhcp4SessionConfig) -> Result<Self, Error> {
+        let mut mozim = mozim_config(&config.link, &config.config)?;
+        mozim.set_timeout_sec(config.timeout_sec);
+        let previous = config
+            .previous
+            .as_ref()
+            .map(mozim_lease_from_saved)
+            .transpose()?;
+        let client = DhcpV4Client::init(mozim, previous)
+            .await
+            .map_err(|error| mozim_error("start DHCPv4 session", error))?;
+        Ok(Self {
+            client,
+            config,
+            last_lease: None,
+        })
+    }
+
+    /// Waits for the next acquired, renewed or rebound lease.
+    pub async fn next(&mut self) -> Result<DhcpLease4, Error> {
+        loop {
+            match self
+                .client
+                .run()
+                .await
+                .map_err(|error| mozim_error("run DHCPv4 session", error))?
+            {
+                DhcpV4State::Done(lease) => {
+                    self.last_lease = Some(lease.as_ref().clone());
+                    return lease_from_mozim(
+                        &self.request_view(),
+                        &lease,
+                        unix_time_ms(),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub async fn release(&mut self) -> Result<(), Error> {
+        let Some(lease) = self.last_lease.as_ref() else {
+            return Ok(());
+        };
+        self.client
+            .release(lease)
+            .await
+            .map_err(|error| mozim_error("release DHCPv4 lease", error))
+    }
+
+    fn request_view(&self) -> Dhcp4ExchangeRequest<'_> {
+        Dhcp4ExchangeRequest {
+            profile: &self.config.profile,
+            link: &self.config.link,
+            config: &self.config.config,
+            network_key: &self.config.network_key,
+            profile_generation: self.config.profile_generation,
+            previous: self.config.previous.as_ref(),
+        }
+    }
+}
+
 /// DHCPv4 client backed by mozim.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Dhcp4Client;

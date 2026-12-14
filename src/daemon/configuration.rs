@@ -1331,12 +1331,15 @@ impl ConfigurationService {
                             "auto-connect reconciliation failed: {error}"
                         );
                     }
-                    if let Err(error) =
-                        service.reconcile_dhcp(&manager, snapshot, &fence_links)
-                    {
+                    let revision = service.show().0;
+                    if let Err(error) = service.sync_dhcp4_sessions(
+                        snapshot,
+                        revision,
+                        &to_switch,
+                    ) {
                         log::warn!(
                             target: "zyrid",
-                            "DHCP reconciliation failed: {error}"
+                            "DHCPv4 endpoint sync failed: {error}"
                         );
                     }
                     if let Err(error) =
@@ -4339,6 +4342,201 @@ impl ConfigurationService {
             runtime.loaded = true;
         }
         Ok(())
+    }
+
+    /// Records that the DHCPv4 endpoint started a session.
+    pub(crate) fn note_dhcp4_session_started(
+        &self,
+        profile: &str,
+        link: LinkId,
+        generation: u64,
+    ) {
+        let mut runtime = self
+            .dhcp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(session) = runtime.sessions.get_mut(profile) {
+            session.generation = generation;
+            if session.identity.link != link {
+                session.identity.link = link;
+            }
+            session.state = Dhcp4SessionState::Discovering;
+            session.error = None;
+        }
+    }
+
+    /// Records one DHCPv4 endpoint failure for status reporting.
+    pub(crate) fn note_dhcp4_failure(
+        &self,
+        profile: &str,
+        error: Error,
+        generation: u64,
+    ) {
+        let mut runtime = self
+            .dhcp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(session) = runtime.sessions.get_mut(profile) {
+            session.generation = generation;
+            session.state = Dhcp4SessionState::Failed;
+            session.error = Some(error);
+            session.attempts = session.attempts.saturating_add(1);
+        }
+    }
+
+    /// Records that a DHCPv4 endpoint session stopped.
+    pub(crate) fn note_dhcp4_session_stopped(
+        &self,
+        profile: &str,
+        generation: u64,
+    ) {
+        let mut runtime = self
+            .dhcp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(session) = runtime.sessions.get_mut(profile) {
+            session.generation = generation;
+            session.state = Dhcp4SessionState::Stopped;
+        }
+    }
+
+    /// Replaces the DHCPv4 endpoint session set with the current intent.
+    pub(crate) fn sync_dhcp4_sessions(
+        &self,
+        snapshot: &NetworkState,
+        revision: u64,
+        to_switch: &EventSender,
+    ) -> Result<(), Error> {
+        self.load_dhcp4_leases()?;
+        let (_, desired) = self.reconciler_desired(snapshot);
+        let Some(desired) = desired else {
+            to_switch.sync_dhcp4(
+                crate::switch::Endpoint::Dhcp4,
+                revision,
+                crate::switch::EventClass::Notification,
+                TaskId::new(),
+                Vec::new(),
+            );
+            return Ok(());
+        };
+        let mut specs = Vec::new();
+        {
+            let mut runtime = self
+                .dhcp
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for profile in desired.profiles() {
+                let Some(config) = profile.dhcp4() else {
+                    continue;
+                };
+                let Ok(link) = resolve_profile(profile, snapshot) else {
+                    continue;
+                };
+                let Ok(identity) =
+                    dhcp4_session_identity(profile, link.interface)
+                else {
+                    continue;
+                };
+                let selection = runtime.select(identity.clone());
+                let previous = runtime
+                    .sessions
+                    .get(profile.profile_id())
+                    .and_then(|session| session.lease.clone())
+                    .or_else(|| {
+                        runtime.persisted.get(profile.profile_id()).cloned()
+                    })
+                    .filter(|lease| {
+                        lease.profile == identity.profile
+                            && lease.network_key == identity.network_key
+                            && lease.profile_generation
+                                == identity.profile_generation
+                    });
+                specs.push(crate::switch::Dhcp4SessionSpec {
+                    profile: profile.profile_id().to_owned(),
+                    link: link.interface.clone(),
+                    config: config.clone(),
+                    network_key: identity.network_key,
+                    profile_generation: identity.profile_generation,
+                    generation: selection.generation,
+                    previous_lease: previous,
+                });
+            }
+        }
+        to_switch.sync_dhcp4(
+            crate::switch::Endpoint::Dhcp4,
+            revision,
+            crate::switch::EventClass::Notification,
+            TaskId::new(),
+            specs,
+        );
+        Ok(())
+    }
+
+    /// Applies one lease reported by the DHCPv4 endpoint.
+    pub(crate) fn apply_dhcp4_lease(
+        self: &Arc<Self>,
+        lease: DhcpLease4,
+        previous: Option<DhcpLease4>,
+        generation: u64,
+        context: &dyn OperationContext,
+    ) -> Result<(), Error> {
+        let request = Dhcp4JobRequest {
+            identity: Dhcp4SessionIdentity {
+                profile: lease.profile.clone(),
+                link: lease.link,
+                network_key: lease.network_key.clone(),
+                profile_generation: lease.profile_generation,
+            },
+            generation,
+            kind: Dhcp4JobKind::Restore,
+            link: zyri::Interface::Dummy(zyri::DummyInterface {
+                base: BaseInterface {
+                    name: format!("dhcp-{}", lease.link),
+                    ..BaseInterface::default()
+                },
+            }),
+            previous: None,
+            cleanup: previous,
+            restore: Some(lease),
+        };
+        let _gate = self
+            .apply_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.run_dhcp4_job(context, &request)
+    }
+
+    /// Withdraws one expired DHCPv4 lease reported by the endpoint.
+    pub(crate) fn withdraw_dhcp4_lease(
+        self: &Arc<Self>,
+        lease: DhcpLease4,
+        generation: u64,
+        context: &dyn OperationContext,
+    ) -> Result<(), Error> {
+        let request = Dhcp4JobRequest {
+            identity: Dhcp4SessionIdentity {
+                profile: lease.profile.clone(),
+                link: lease.link,
+                network_key: lease.network_key.clone(),
+                profile_generation: lease.profile_generation,
+            },
+            generation,
+            kind: Dhcp4JobKind::Expire,
+            link: zyri::Interface::Dummy(zyri::DummyInterface {
+                base: BaseInterface {
+                    name: format!("dhcp-{}", lease.link),
+                    ..BaseInterface::default()
+                },
+            }),
+            previous: None,
+            cleanup: Some(lease),
+            restore: None,
+        };
+        let _gate = self
+            .apply_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.run_dhcp4_job(context, &request)
     }
 
     fn reconcile_dhcp(
@@ -8729,10 +8927,10 @@ fn dispatch_commander_event(
     stop: &Arc<AtomicBool>,
     event: Event,
 ) {
+    let task_id = event.task_id;
+    let generation = event.generation;
     match event.payload {
         EventPayload::Api(ApiEvent::Request { request, peer }) => {
-            let task_id = event.task_id;
-            let generation = event.generation;
             let received_at = event.observed_at;
             let context = RequestContext {
                 peer,
@@ -8766,16 +8964,25 @@ fn dispatch_commander_event(
             );
         }
         EventPayload::Log(log_event) => {
-            write_log_event(event.task_id, &log_event);
+            write_log_event(task_id, &log_event);
         }
         EventPayload::Operation(OperationEvent::Completed { result, .. }) => {
-            operations.complete(event.task_id, result);
+            operations.complete(task_id, result);
+            to_switch.notify_observation(generation);
         }
         EventPayload::Ping { .. }
         | EventPayload::Pong { .. }
         | EventPayload::StopSwitch => {}
+        EventPayload::Dhcp4(event) => {
+            dispatch_dhcp4_event(
+                service,
+                to_switch,
+                task_id,
+                generation,
+                event,
+            );
+        }
         EventPayload::Link(_)
-        | EventPayload::Dhcp4(_)
         | EventPayload::Dhcp6(_)
         | EventPayload::Wifi(_)
         | EventPayload::Operation(OperationEvent::Progress { .. })
@@ -8783,6 +8990,81 @@ fn dispatch_commander_event(
         | EventPayload::Apply(_)
         | EventPayload::Reconcile(_)
         | EventPayload::Shutdown => {}
+    }
+}
+
+fn dispatch_dhcp4_event(
+    service: &Arc<ConfigurationService>,
+    to_switch: &EventSender,
+    task_id: TaskId,
+    generation: u64,
+    event: crate::switch::Dhcp4Event,
+) {
+    use crate::switch::Dhcp4Event;
+
+    match event {
+        Dhcp4Event::LeaseChanged { previous, lease } => {
+            let service = Arc::clone(service);
+            let to_switch = to_switch.clone();
+            tokio::task::spawn_blocking(move || {
+                let operation = crate::operation::OperationHandle::new(
+                    crate::operation::next_operation_id(),
+                    task_id,
+                    generation,
+                    Instant::now() + Duration::from_secs(20),
+                    to_switch,
+                );
+                if let Err(error) = service.apply_dhcp4_lease(
+                    *lease,
+                    previous.map(|lease| *lease),
+                    generation,
+                    &operation,
+                ) {
+                    log::warn!(
+                        target: "zyrid",
+                        "failed to apply a DHCPv4 lease notification: \
+                         {error}"
+                    );
+                }
+            });
+        }
+        Dhcp4Event::LeaseExpired { lease, .. } => {
+            let service = Arc::clone(service);
+            let to_switch = to_switch.clone();
+            tokio::task::spawn_blocking(move || {
+                let operation = crate::operation::OperationHandle::new(
+                    crate::operation::next_operation_id(),
+                    task_id,
+                    generation,
+                    Instant::now() + Duration::from_secs(20),
+                    to_switch,
+                );
+                if let Err(error) = service.withdraw_dhcp4_lease(
+                    *lease,
+                    generation,
+                    &operation,
+                ) {
+                    log::warn!(
+                        target: "zyrid",
+                        "failed to withdraw an expired DHCPv4 lease: \
+                         {error}"
+                    );
+                }
+            });
+        }
+        Dhcp4Event::SessionStarted { profile, link } => {
+            service.note_dhcp4_session_started(&profile, link, generation);
+        }
+        Dhcp4Event::Failed { profile, error, .. } => {
+            service.note_dhcp4_failure(&profile, error, generation);
+        }
+        Dhcp4Event::SessionStopped { profile, .. } => {
+            service.note_dhcp4_session_stopped(&profile, generation);
+        }
+        Dhcp4Event::Sync { .. }
+        | Dhcp4Event::Release { .. }
+        | Dhcp4Event::Query
+        | Dhcp4Event::Status(_) => {}
     }
 }
 

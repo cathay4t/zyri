@@ -10,7 +10,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Instant,
 };
@@ -82,6 +82,13 @@ impl OperationContext for JobContext {
     fn check_active(&self, operation: &str) -> Result<(), Error> {
         JobContext::check_active(self, operation)
     }
+}
+
+static NEXT_OPERATION_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Allocates a process-local operation identifier.
+pub(crate) fn next_operation_id() -> u64 {
+    NEXT_OPERATION_ID.fetch_add(1, Ordering::AcqRel).max(1)
 }
 
 /// Context owned by one direct apply or protocol operation.

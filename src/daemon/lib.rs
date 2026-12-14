@@ -11,6 +11,7 @@ mod carrier_activation;
 mod configuration;
 mod control;
 mod dhcp;
+mod dhcp4_endpoint;
 mod dhcp_session;
 mod event;
 mod features;

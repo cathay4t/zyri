@@ -17,7 +17,10 @@ pub use self::{
         server::{DnsServer, DnsServerOptions},
     },
     linux::{
-        dhcp::{Dhcp4Client, Dhcp4ExchangeRequest},
+        dhcp::{
+            Dhcp4Client, Dhcp4ExchangeRequest, Dhcp4Session,
+            Dhcp4SessionConfig,
+        },
         dns_probe::lookup_route_path,
         executor::NetworkExecutor,
         ipv6::{
