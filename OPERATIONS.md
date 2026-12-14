@@ -18,8 +18,10 @@ systemctl enable zyri-wait-online.service
 `zyri.service` starts after `systemd-udevd.service` and `network-pre.target`,
 before `network.target`, and deliberately does not depend on
 `systemd-udev-settle.service`. `READY=1` is sent after the control socket,
-feature workers, and initial observed snapshot are installed. A missing
-physical NIC does not block readiness.
+event switch, core endpoints and the API Ping/Pong self-check are available.
+Readiness does not wait for saved configuration to be applied, for a missing
+physical NIC, or for the network to be online. Use `zyri wait-online` when a
+service needs configured connectivity.
 
 `zyri-wait-online.service` is a one-shot unit for
 `network-online.target`. It starts `zyri wait-online`, which reads the saved

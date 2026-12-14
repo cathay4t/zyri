@@ -16,7 +16,7 @@ Zyri has a single control plane and a built-in network engine:
 +-------------+                           |                             |
                                           |  IPC / authorization        |
                                           |  configuration store        |
-                                          |  job manager                |
+                                          |  event switch               |
                                           |  observers and workers      |
                                           +--------------+--------------+
                                                          |
@@ -41,7 +41,8 @@ The `zyrid` daemon:
 
 - owns the durable desired-state configuration;
 - authorizes non-root reads and root-only mutations;
-- validates and schedules apply jobs;
+- routes typed events through one dedicated event switch thread;
+- validates and schedules apply work under one global apply lock;
 - applies kernel and resolver changes through built-in workers;
 - observes links, addresses, routes, udev events, and Wi-Fi state;
 - verifies the result and commits or rolls back the transaction;
@@ -82,10 +83,12 @@ The packaged service starts `zyrid` with:
   --config-dir /etc/zyri --socket /run/zyri/zyri.sock
 ```
 
-The service becomes ready after the control socket, workers, and initial
-observed snapshot are available. A physical NIC that appears later does not
-block readiness. Boot activation status reports interfaces that are waiting
-for udev, carrier, or a device to appear.
+The service becomes ready after the control socket, event switch, core
+endpoints and the API Ping/Pong self-check are available. Readiness does not
+wait for saved configuration to be applied, for a physical NIC, or for the
+network to be online. Boot activation starts asynchronously after `READY=1`.
+Boot activation status reports interfaces that are waiting for udev, carrier,
+or a device to appear.
 
 ## No plugins
 

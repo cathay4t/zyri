@@ -25,7 +25,8 @@ single daemon, `zyrid`, and one command-line client, `zyri`.
 - Root privileges and the capabilities listed in `OPERATIONS.md` are required
   for mutation.
 - The systemd unit uses readiness notification after the control socket,
-  observers, and initial snapshot are available.
+  event switch, API self-check, and initial observation are available. Boot
+  activation and protocol work continue asynchronously after readiness.
 - Physical NICs may appear after the service becomes ready; `wait-online` and
   boot activation status report their progress.
 
