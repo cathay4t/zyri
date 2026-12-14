@@ -244,15 +244,44 @@ pub(crate) enum Dhcp4Event {
     },
 }
 
+/// Desired long-lived DHCPv6 session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Dhcp6SessionSpec {
+    pub profile: String,
+    pub link: zyri::Interface,
+    pub network_key: String,
+    pub profile_generation: u64,
+    pub generation: u64,
+    pub iaid: u32,
+    pub request_prefix_delegation: bool,
+    pub previous_lease: Option<DhcpLease6>,
+}
+
 /// DHCPv6 session and lease events.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
 pub(crate) enum Dhcp6Event {
+    Sync {
+        sessions: Vec<Dhcp6SessionSpec>,
+    },
+    Release {
+        profile: String,
+    },
+    Query,
+    Status(Box<zyri_ipc::Ipv6Status>),
     SessionStarted {
         profile: String,
         link: LinkId,
     },
-    LeaseChanged(Box<DhcpLease6>),
+    LeaseChanged {
+        previous: Option<Box<DhcpLease6>>,
+        lease: Box<DhcpLease6>,
+    },
+    LeaseExpired {
+        profile: String,
+        link: LinkId,
+        lease: Box<DhcpLease6>,
+    },
     SessionStopped {
         profile: String,
         link: LinkId,

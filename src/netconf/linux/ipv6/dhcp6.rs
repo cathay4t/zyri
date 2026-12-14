@@ -3,11 +3,16 @@
 use std::{
     fs::File,
     io::{self, Read},
-    net::{Ipv6Addr, SocketAddrV6, UdpSocket},
+    net::{IpAddr, Ipv6Addr, SocketAddrV6, UdpSocket},
     os::fd::AsFd,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use mozim::{
+    DhcpV6Client, DhcpV6Config as MozimDhcp6Config, DhcpV6Duid, DhcpV6IaType,
+    DhcpV6Lease, DhcpV6Mode as MozimDhcp6Mode, DhcpV6State,
+    ErrorKind as MozimV6ErrorKind,
+};
 use nix::{
     errno::Errno,
     poll::{PollFd, PollFlags, PollTimeout, poll},
@@ -1143,6 +1148,248 @@ fn unix_time_ms() -> u64 {
         .map_or(0, |duration| {
             u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
         })
+}
+
+/// Owned input for one long-lived DHCPv6 session.
+#[derive(Debug, Clone)]
+pub struct Dhcp6SessionConfig {
+    pub profile: String,
+    pub link: Interface,
+    pub network_key: String,
+    pub profile_generation: u64,
+    pub iaid: u32,
+    pub request_prefix_delegation: bool,
+    pub previous: Option<DhcpLease6>,
+    pub timeout_sec: u32,
+}
+
+/// One long-lived DHCPv6 client session backed by mozim.
+pub struct Dhcp6Session {
+    client: DhcpV6Client,
+    config: Dhcp6SessionConfig,
+    last_lease: Option<DhcpV6Lease>,
+}
+
+impl Dhcp6Session {
+    pub async fn start(config: Dhcp6SessionConfig) -> Result<Self, Error> {
+        let mozim = mozim6_config(&config)?;
+        let previous = config
+            .previous
+            .as_ref()
+            .map(|lease| mozim6_lease_from_saved(lease, &config))
+            .transpose()?;
+        let client = DhcpV6Client::init(mozim, previous)
+            .await
+            .map_err(|error| mozim6_error("start DHCPv6 session", error))?;
+        Ok(Self {
+            client,
+            config,
+            last_lease: None,
+        })
+    }
+
+    pub async fn next(&mut self) -> Result<DhcpLease6, Error> {
+        loop {
+            match self
+                .client
+                .run()
+                .await
+                .map_err(|error| mozim6_error("run DHCPv6 session", error))?
+            {
+                DhcpV6State::Done(lease) => {
+                    self.last_lease = Some(lease.as_ref().clone());
+                    return lease6_from_mozim(&self.config, &lease);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub async fn release(&mut self) -> Result<(), Error> {
+        let Some(lease) = self.last_lease.as_ref() else {
+            return Ok(());
+        };
+        self.client
+            .release(lease)
+            .await
+            .map_err(|error| mozim6_error("release DHCPv6 lease", error))
+    }
+}
+
+fn mozim6_config(
+    config: &Dhcp6SessionConfig,
+) -> Result<MozimDhcp6Config, Error> {
+    if config.link.base().ifindex == 0 {
+        return Err(invalid("DHCPv6 cannot use an interface with index zero"));
+    }
+    let mode = if config.request_prefix_delegation {
+        MozimDhcp6Mode::PrefixDelegation(0)
+    } else {
+        MozimDhcp6Mode::NonTemporaryAddresses
+    };
+    let mut mozim = MozimDhcp6Config::new(config.link.name(), mode);
+    mozim
+        .set_iface_index(config.link.base().ifindex)
+        .set_iaid(config.iaid)
+        .set_timeout_sec(config.timeout_sec);
+    if let Some(mac) = config.link.base().mac_address.as_deref() {
+        let mac = zyri::parse_mac_address(mac)?;
+        mozim.set_duid_by_iface_mac(&mac);
+    }
+    Ok(mozim)
+}
+
+fn lease6_from_mozim(
+    config: &Dhcp6SessionConfig,
+    lease: &DhcpV6Lease,
+) -> Result<DhcpLease6, Error> {
+    let now = unix_time_ms();
+    let duration = lease.valid_time_sec.max(1);
+    let t1 = lease.t1_sec.clamp(1, duration);
+    let t2 = lease.t2_sec.clamp(t1, duration);
+    let preferred_until = now.saturating_add(
+        u64::from(lease.preferred_time_sec).saturating_mul(1000),
+    );
+    let valid_until =
+        now.saturating_add(u64::from(duration).saturating_mul(1000));
+    let prefix = IpPrefix::new(IpAddr::V6(lease.address), lease.prefix_len)?;
+    let (addresses, delegated_prefixes) =
+        if lease.ia_type == Some(DhcpV6IaType::PrefixDelegation) {
+            (
+                Vec::new(),
+                vec![Dhcp6DelegatedPrefix {
+                    prefix,
+                    preferred_until_unix_ms: preferred_until,
+                    valid_until_unix_ms: valid_until,
+                }],
+            )
+        } else {
+            (
+                vec![Dhcp6Address {
+                    address: prefix,
+                    preferred_until_unix_ms: preferred_until,
+                    valid_until_unix_ms: valid_until,
+                }],
+                Vec::new(),
+            )
+        };
+    let lease = DhcpLease6 {
+        profile: config.profile.clone(),
+        link: config.link.link_id(),
+        network_key: config.network_key.clone(),
+        profile_generation: config.profile_generation,
+        iaid: config.iaid,
+        server_duid: hex(&lease.srv_duid.to_bytes()),
+        addresses,
+        delegated_prefixes,
+        dns_servers: lease.dns_srvs.clone(),
+        search_domains: lease.domain_list.clone(),
+        renewed_at_unix_ms: now,
+        renew_at_unix_ms: now.saturating_add(u64::from(t1) * 1000),
+        rebind_at_unix_ms: now.saturating_add(u64::from(t2) * 1000),
+        expires_at_unix_ms: now.saturating_add(u64::from(duration) * 1000),
+    };
+    lease.validate()?;
+    Ok(lease)
+}
+
+fn mozim6_lease_from_saved(
+    lease: &DhcpLease6,
+    config: &Dhcp6SessionConfig,
+) -> Result<DhcpV6Lease, Error> {
+    lease.validate()?;
+    let (address, prefix_len, ia_type) =
+        if let Some(prefix) = lease.delegated_prefixes.first() {
+            (
+                ipv6(prefix.prefix.address)?,
+                prefix.prefix.prefix_len,
+                DhcpV6IaType::PrefixDelegation,
+            )
+        } else if let Some(address) = lease.addresses.first() {
+            (
+                ipv6(address.address.address)?,
+                address.address.prefix_len,
+                DhcpV6IaType::NonTemporaryAddresses,
+            )
+        } else {
+            return Err(invalid("DHCPv6 lease has no address or prefix"));
+        };
+    let mut saved = DhcpV6Lease::default();
+    saved.address = address;
+    saved.prefix_len = prefix_len;
+    saved.iaid = config.iaid;
+    saved.ia_type = Some(ia_type);
+    saved.t1_sec = u32::try_from(
+        lease
+            .renew_at_unix_ms
+            .saturating_sub(lease.renewed_at_unix_ms)
+            / 1000,
+    )
+    .unwrap_or(u32::MAX)
+    .max(1);
+    saved.t2_sec = u32::try_from(
+        lease
+            .rebind_at_unix_ms
+            .saturating_sub(lease.renewed_at_unix_ms)
+            / 1000,
+    )
+    .unwrap_or(u32::MAX)
+    .max(saved.t1_sec.saturating_add(1));
+    saved.valid_time_sec = u32::try_from(
+        lease
+            .expires_at_unix_ms
+            .saturating_sub(lease.renewed_at_unix_ms)
+            / 1000,
+    )
+    .unwrap_or(u32::MAX)
+    .max(saved.t2_sec.saturating_add(1));
+    saved.preferred_time_sec = saved.valid_time_sec;
+    saved.srv_duid = DhcpV6Duid::from_bytes(&unhex(&lease.server_duid)?);
+    saved.cli_duid = DhcpV6Duid::from_bytes(&[]);
+    saved.dns_srvs = lease.dns_servers.clone();
+    saved.domain_list = lease.search_domains.clone();
+    Ok(saved)
+}
+
+fn mozim6_error(operation: &str, error: mozim::DhcpError) -> Error {
+    let code = match error.kind() {
+        MozimV6ErrorKind::Timeout => ErrorCode::Timeout,
+        MozimV6ErrorKind::InvalidArgument
+        | MozimV6ErrorKind::InvalidDhcpMessage => ErrorCode::InvalidRequest,
+        _ => ErrorCode::DependencyUnavailable,
+    };
+    Error::new(code, format!("{operation}: {error}"), Retryability::AfterDelay)
+}
+
+fn invalid(message: impl Into<String>) -> Error {
+    Error::new(ErrorCode::InvalidRequest, message, Retryability::Never)
+}
+
+fn ipv6(address: IpAddr) -> Result<Ipv6Addr, Error> {
+    match address {
+        IpAddr::V6(address) => Ok(address),
+        IpAddr::V4(_) => Err(invalid("expected an IPv6 address")),
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn unhex(value: &str) -> Result<Vec<u8>, Error> {
+    if !value.len().is_multiple_of(2) {
+        return Err(invalid("invalid hexadecimal DUID"));
+    }
+    value
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|chunk| {
+            std::str::from_utf8(chunk)
+                .ok()
+                .and_then(|text| u8::from_str_radix(text, 16).ok())
+                .ok_or_else(|| invalid("invalid hexadecimal DUID"))
+        })
+        .collect()
 }
 
 #[cfg(test)]

@@ -236,6 +236,8 @@ impl MonitorEndpoint {
             | EventPayload::Dhcp4(_)
             | EventPayload::Dhcp6(_)
             | EventPayload::Wifi(_)
+            | EventPayload::Operation(_)
+            | EventPayload::Apply(_)
             | EventPayload::Log(_)
             | EventPayload::Reconcile(_)
             | EventPayload::Ping { .. }

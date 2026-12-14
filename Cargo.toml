@@ -24,7 +24,7 @@ futures-channel = "0.3"
 futures-util = "0.3"
 libc = "0.2"
 log = "0.4"
-mozim = { version = "0.3.4", default-features = false }
+mozim = { version = "0.3.4", path = "../mozim", default-features = false }
 mudz = { version = "0.1.0", path = "../mudz/src/lib", default-features = false }
 nix = { version = "0.32", features = ["net", "poll", "socket", "time", "uio", "user"] }
 quote = "1.0"

@@ -24,7 +24,10 @@ pub use self::{
         dns_probe::lookup_route_path,
         executor::NetworkExecutor,
         ipv6::{
-            dhcp6::{Dhcp6Client, Dhcp6ExchangeRequest},
+            dhcp6::{
+                Dhcp6Client, Dhcp6ExchangeRequest, Dhcp6Session,
+                Dhcp6SessionConfig,
+            },
             host::Ipv6Host,
             ra::{RaClient, RaSolicitRequest},
         },

@@ -20,9 +20,10 @@ pub(crate) use crate::switch::ReconcileKind;
 use crate::{
     access::PeerIdentity,
     switch::{
-        self, ApplyEvent, Dhcp4Event, Dhcp4SessionSpec, Dhcp6Event, Endpoint,
-        Event, EventClass, EventId, EventPayload, LinkEvent, LogEvent,
-        OperationEvent, Switch, SwitchCounters, TaskId, WifiEvent,
+        self, ApplyEvent, Dhcp4Event, Dhcp4SessionSpec, Dhcp6Event,
+        Dhcp6SessionSpec, Endpoint, Event, EventClass, EventId, EventPayload,
+        LinkEvent, LogEvent, OperationEvent, Switch, SwitchCounters, TaskId,
+        WifiEvent,
     },
 };
 
@@ -263,8 +264,25 @@ impl EventSender {
         ));
     }
 
+    /// Replaces the desired DHCPv6 session set.
+    pub(crate) fn sync_dhcp6(
+        &self,
+        dst: Endpoint,
+        generation: u64,
+        class: EventClass,
+        task_id: TaskId,
+        sessions: Vec<Dhcp6SessionSpec>,
+    ) {
+        self.notify_dhcp6(
+            dst,
+            task_id,
+            generation,
+            class,
+            Dhcp6Event::Sync { sessions },
+        );
+    }
+
     /// Publishes a DHCPv6 lease or session event.
-    #[allow(dead_code)]
     pub(crate) fn notify_dhcp6(
         &self,
         dst: Endpoint,

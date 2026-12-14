@@ -145,6 +145,7 @@ pub struct Daemon {
     api_events: Option<EventReceiver>,
     apply_events: Option<EventReceiver>,
     dhcp4_events: Option<EventReceiver>,
+    dhcp6_events: Option<EventReceiver>,
     event_bus: EventBus,
     observation: Option<Arc<ObservationService>>,
     configuration: Option<Arc<ConfigurationService>>,
@@ -177,6 +178,7 @@ impl Daemon {
         let api_events = Some(event_bus.take_receiver(Endpoint::Api));
         let apply_events = Some(event_bus.take_receiver(Endpoint::Apply));
         let dhcp4_events = Some(event_bus.take_receiver(Endpoint::Dhcp4));
+        let dhcp6_events = Some(event_bus.take_receiver(Endpoint::Dhcp6));
         let manager = Arc::new(JobManager::try_new(JobManagerConfig {
             worker_count: config.job_workers,
             queue_capacity: config.job_queue_capacity,
@@ -255,6 +257,7 @@ impl Daemon {
             api_events,
             apply_events,
             dhcp4_events,
+            dhcp6_events,
             event_bus,
             observation: None,
             configuration: None,
@@ -394,6 +397,14 @@ impl Daemon {
         let dhcp4_handle = crate::dhcp4_endpoint::start_dhcp4_endpoint(
             dhcp4_events,
             self.event_bus.sender(Endpoint::Dhcp4),
+        );
+        let dhcp6_events = self
+            .dhcp6_events
+            .take()
+            .expect("DHCPv6 event receiver is owned by the daemon");
+        let dhcp6_handle = crate::dhcp6_endpoint::start_dhcp6_endpoint(
+            dhcp6_events,
+            self.event_bus.sender(Endpoint::Dhcp6),
         );
         let startup_configuration = Arc::clone(&configuration);
         tokio::task::spawn_blocking(move || -> Result<(), Error> {
@@ -577,6 +588,30 @@ impl Daemon {
             Err(_) => log::warn!(
                 target: "zyrid",
                 "DHCPv4 endpoint did not stop within \
+                 {OBSERVER_SHUTDOWN_TIMEOUT:?}"
+            ),
+        }
+        self.event_bus
+            .sender(Endpoint::Dhcp6)
+            .shutdown_to(Endpoint::Dhcp6);
+        match tokio::time::timeout(
+            OBSERVER_SHUTDOWN_TIMEOUT,
+            tokio::task::spawn_blocking(move || dhcp6_handle.join()),
+        )
+        .await
+        {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(_))) => log::warn!(
+                target: "zyrid",
+                "DHCPv6 endpoint thread panicked during shutdown"
+            ),
+            Ok(Err(error)) => log::warn!(
+                target: "zyrid",
+                "DHCPv6 endpoint join task failed during shutdown: {error}"
+            ),
+            Err(_) => log::warn!(
+                target: "zyrid",
+                "DHCPv6 endpoint did not stop within \
                  {OBSERVER_SHUTDOWN_TIMEOUT:?}"
             ),
         }

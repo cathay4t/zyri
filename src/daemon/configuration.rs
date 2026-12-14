@@ -1342,12 +1342,14 @@ impl ConfigurationService {
                             "DHCPv4 endpoint sync failed: {error}"
                         );
                     }
-                    if let Err(error) =
-                        service.reconcile_ipv6(&manager, snapshot)
-                    {
+                    if let Err(error) = service.sync_dhcp6_sessions(
+                        snapshot,
+                        revision,
+                        &to_switch,
+                    ) {
                         log::warn!(
                             target: "zyrid",
-                            "IPv6 reconciliation failed: {error}"
+                            "DHCPv6 endpoint sync failed: {error}"
                         );
                     }
                     service.reconcile_dns(snapshot);
@@ -4397,6 +4399,234 @@ impl ConfigurationService {
         if let Some(session) = runtime.sessions.get_mut(profile) {
             session.generation = generation;
             session.state = Dhcp4SessionState::Stopped;
+        }
+    }
+
+    /// Replaces the DHCPv6 endpoint session set with the current intent.
+    pub(crate) fn sync_dhcp6_sessions(
+        &self,
+        snapshot: &NetworkState,
+        revision: u64,
+        to_switch: &EventSender,
+    ) -> Result<(), Error> {
+        self.load_dhcp6_leases()?;
+        let (_, desired) = self.reconciler_desired(snapshot);
+        let Some(desired) = desired else {
+            to_switch.sync_dhcp6(
+                crate::switch::Endpoint::Dhcp6,
+                revision,
+                crate::switch::EventClass::Notification,
+                TaskId::new(),
+                Vec::new(),
+            );
+            return Ok(());
+        };
+        let mut specs = Vec::new();
+        {
+            let mut runtime = self
+                .ipv6
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for profile in desired.profiles() {
+                let Some(config) = profile.ipv6_config() else {
+                    continue;
+                };
+                if config.dhcp6 != Dhcp6Mode::Stateful {
+                    continue;
+                }
+                let Ok(link) = resolve_profile(profile, snapshot) else {
+                    continue;
+                };
+                let Ok(identity) =
+                    dhcp6_session_identity(profile, link.interface)
+                else {
+                    continue;
+                };
+                let selection = runtime.select_dhcp6(identity.clone());
+                let previous = runtime
+                    .dhcp6_sessions
+                    .get(profile.profile_id())
+                    .and_then(|session| session.lease.clone())
+                    .or_else(|| {
+                        runtime.persisted.get(profile.profile_id()).cloned()
+                    })
+                    .filter(|lease| {
+                        lease.profile == identity.profile
+                            && lease.network_key == identity.network_key
+                            && lease.profile_generation
+                                == identity.profile_generation
+                    });
+                let iaid = previous.as_ref().map_or_else(
+                    || {
+                        dhcp6_iaid(
+                            profile.profile_id(),
+                            &identity.network_key,
+                            0,
+                        )
+                    },
+                    |lease| lease.iaid,
+                );
+                specs.push(crate::switch::Dhcp6SessionSpec {
+                    profile: profile.profile_id().to_owned(),
+                    link: link.interface.clone(),
+                    network_key: identity.network_key,
+                    profile_generation: identity.profile_generation,
+                    generation: selection.generation,
+                    iaid,
+                    request_prefix_delegation: config
+                        .request_prefix_delegation,
+                    previous_lease: previous,
+                });
+            }
+        }
+        to_switch.sync_dhcp6(
+            crate::switch::Endpoint::Dhcp6,
+            revision,
+            crate::switch::EventClass::Notification,
+            TaskId::new(),
+            specs,
+        );
+        Ok(())
+    }
+
+    /// Applies one lease reported by the DHCPv6 endpoint.
+    pub(crate) fn apply_dhcp6_lease(
+        self: &Arc<Self>,
+        lease: DhcpLease6,
+        previous: Option<DhcpLease6>,
+        generation: u64,
+        context: &dyn OperationContext,
+    ) -> Result<(), Error> {
+        let identity = Ipv6SessionIdentity {
+            profile: lease.profile.clone(),
+            link: lease.link,
+            network_key: lease.network_key.clone(),
+            profile_generation: lease.profile_generation,
+        };
+        let previous_kernel = self
+            .ipv6
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .dhcp6_sessions
+            .get(&identity.profile)
+            .and_then(|session| session.kernel.clone());
+        let request = Ipv6JobRequest {
+            token: 0,
+            identity,
+            generation,
+            kind: Ipv6JobKind::Dhcp6Restore,
+            link: zyri::Interface::Dummy(zyri::DummyInterface {
+                base: BaseInterface {
+                    name: format!("dhcp6-{}", lease.link),
+                    ..BaseInterface::default()
+                },
+            }),
+            facts: None,
+            previous_kernel,
+            previous_lease: previous,
+            cleanup_lease: None,
+            restore_lease: Some(lease),
+        };
+        let _gate = self
+            .apply_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.run_dhcp6_job(context, &request)
+    }
+
+    /// Withdraws one expired DHCPv6 lease reported by the endpoint.
+    pub(crate) fn withdraw_dhcp6_lease(
+        self: &Arc<Self>,
+        lease: DhcpLease6,
+        generation: u64,
+        context: &dyn OperationContext,
+    ) -> Result<(), Error> {
+        let identity = Ipv6SessionIdentity {
+            profile: lease.profile.clone(),
+            link: lease.link,
+            network_key: lease.network_key.clone(),
+            profile_generation: lease.profile_generation,
+        };
+        let previous_kernel = self
+            .ipv6
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .dhcp6_sessions
+            .get(&identity.profile)
+            .and_then(|session| session.kernel.clone());
+        let request = Ipv6JobRequest {
+            token: 0,
+            identity,
+            generation,
+            kind: Ipv6JobKind::Dhcp6Expire,
+            link: zyri::Interface::Dummy(zyri::DummyInterface {
+                base: BaseInterface {
+                    name: format!("dhcp6-{}", lease.link),
+                    ..BaseInterface::default()
+                },
+            }),
+            facts: None,
+            previous_kernel,
+            previous_lease: None,
+            cleanup_lease: Some(lease),
+            restore_lease: None,
+        };
+        let _gate = self
+            .apply_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.run_dhcp6_job(context, &request)
+    }
+
+    /// Records that the DHCPv6 endpoint started a session.
+    pub(crate) fn note_dhcp6_session_started(
+        &self,
+        profile: &str,
+        generation: u64,
+    ) {
+        let mut runtime = self
+            .ipv6
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(session) = runtime.dhcp6_sessions.get_mut(profile) {
+            session.generation = generation;
+            session.state = Dhcp6SessionState::Soliciting;
+            session.error = None;
+        }
+    }
+
+    /// Records one DHCPv6 endpoint failure for status reporting.
+    pub(crate) fn note_dhcp6_failure(
+        &self,
+        profile: &str,
+        error: Error,
+        generation: u64,
+    ) {
+        let mut runtime = self
+            .ipv6
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(session) = runtime.dhcp6_sessions.get_mut(profile) {
+            session.generation = generation;
+            session.state = Dhcp6SessionState::Failed;
+            session.error = Some(error);
+            session.attempts = session.attempts.saturating_add(1);
+        }
+    }
+
+    /// Records that a DHCPv6 endpoint session stopped.
+    pub(crate) fn note_dhcp6_session_stopped(
+        &self,
+        profile: &str,
+        generation: u64,
+    ) {
+        let mut runtime = self
+            .ipv6
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(session) = runtime.dhcp6_sessions.get_mut(profile) {
+            session.generation = generation;
+            session.state = Dhcp6SessionState::Released;
         }
     }
 
@@ -8982,14 +9212,97 @@ fn dispatch_commander_event(
                 event,
             );
         }
+        EventPayload::Dhcp6(event) => {
+            dispatch_dhcp6_event(
+                service,
+                to_switch,
+                task_id,
+                generation,
+                event,
+            );
+        }
         EventPayload::Link(_)
-        | EventPayload::Dhcp6(_)
         | EventPayload::Wifi(_)
         | EventPayload::Operation(OperationEvent::Progress { .. })
         | EventPayload::Operation(OperationEvent::Cancelled { .. })
         | EventPayload::Apply(_)
         | EventPayload::Reconcile(_)
         | EventPayload::Shutdown => {}
+    }
+}
+
+fn dispatch_dhcp6_event(
+    service: &Arc<ConfigurationService>,
+    to_switch: &EventSender,
+    task_id: TaskId,
+    generation: u64,
+    event: crate::switch::Dhcp6Event,
+) {
+    use crate::switch::Dhcp6Event;
+
+    match event {
+        Dhcp6Event::LeaseChanged { previous, lease } => {
+            let service = Arc::clone(service);
+            let to_switch = to_switch.clone();
+            tokio::task::spawn_blocking(move || {
+                let operation = crate::operation::OperationHandle::new(
+                    crate::operation::next_operation_id(),
+                    task_id,
+                    generation,
+                    Instant::now() + Duration::from_secs(20),
+                    to_switch,
+                );
+                if let Err(error) = service.apply_dhcp6_lease(
+                    *lease,
+                    previous.map(|lease| *lease),
+                    generation,
+                    &operation,
+                ) {
+                    log::warn!(
+                        target: "zyrid",
+                        "failed to apply a DHCPv6 lease notification: \
+                         {error}"
+                    );
+                }
+            });
+        }
+        Dhcp6Event::LeaseExpired { lease, .. } => {
+            let service = Arc::clone(service);
+            let to_switch = to_switch.clone();
+            tokio::task::spawn_blocking(move || {
+                let operation = crate::operation::OperationHandle::new(
+                    crate::operation::next_operation_id(),
+                    task_id,
+                    generation,
+                    Instant::now() + Duration::from_secs(20),
+                    to_switch,
+                );
+                if let Err(error) = service.withdraw_dhcp6_lease(
+                    *lease,
+                    generation,
+                    &operation,
+                ) {
+                    log::warn!(
+                        target: "zyrid",
+                        "failed to withdraw an expired DHCPv6 lease: \
+                         {error}"
+                    );
+                }
+            });
+        }
+        Dhcp6Event::SessionStarted { profile, .. } => {
+            service.note_dhcp6_session_started(&profile, generation);
+        }
+        Dhcp6Event::Failed { profile, error, .. } => {
+            service.note_dhcp6_failure(&profile, error, generation);
+        }
+        Dhcp6Event::SessionStopped { profile, .. } => {
+            service.note_dhcp6_session_stopped(&profile, generation);
+        }
+        Dhcp6Event::Sync { .. }
+        | Dhcp6Event::Release { .. }
+        | Dhcp6Event::Query
+        | Dhcp6Event::Status(_) => {}
     }
 }
 
