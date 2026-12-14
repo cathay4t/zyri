@@ -4,15 +4,15 @@
 
 - [Service lifecycle](#service-lifecycle)
 - [Status and capabilities](#status-and-capabilities)
-- [Configuration and jobs](#configuration-and-jobs)
+- [Configuration and operations](#configuration-and-operations)
 - [Access control](#access-control)
 - [Persistence and recovery](#persistence-and-recovery)
 - [Boot activation](#boot-activation)
 - [Diagnostics](#diagnostics)
 
 Zyri runs as one daemon, `zyrid`, and one command-line client, `zyri`. This
-page covers service lifecycle, status inspection, jobs, access control, and
-recovery.
+page covers service lifecycle, status inspection, configuration operations,
+access control, and recovery.
 
 ## Service lifecycle
 
@@ -52,9 +52,9 @@ zyri capabilities
 ```
 
 `zyri ping` checks only the control connection. `zyri status` reports daemon
-version, network state version, uptime, configuration revision, queue health,
-jobs, persistence state, DHCP and IPv6 sessions, Wi-Fi state, resolver state,
-DNS cache state, and observation health.
+version, network state version, uptime, configuration revision, event-switch
+health, persistence state, DHCP and IPv6 sessions, Wi-Fi state, resolver
+state, DNS cache state, and observation health.
 
 `zyri status --fresh` queries the kernel instead of using only the cached
 observation. `zyri capabilities` reports the compiled feature groups, interface
@@ -65,31 +65,29 @@ root client can reveal saved profile secrets with `zyri show --show-secrets`.
 `zyri status --secrets` reveals only an in-memory control-plane secret
 sentinel; it does not reveal profile passwords or keys.
 
-## Configuration and jobs
+## Configuration and operations
 
 ```bash
 sudo zyri apply host.yml
 zyri show --all
 zyri show -s
 sudo zyri edit eth1
-zyri jobs
-zyri job status <job-id>
-zyri job status <job-id> --wait
-zyri cancel <job-id>
 ```
 
 An apply is a partial desired document. It is merged into the committed
-configuration, validates the effective result, schedules a job, applies changes
-in dependency order, verifies the result, and commits or rolls back. Omitted
-resources keep their saved configuration.
+configuration, validates the effective result, executes one task through the
+event switch, applies changes in dependency order, verifies the result, and
+commits or rolls back. Omitted resources keep their saved configuration.
 
-`zyri apply` and `zyri edit` print a `NetworkState` diff after a successful
-synchronous operation. Added and changed resources are shown in full; removed
-resources use `state: absent`. No-op operations print `Nothing changed`.
+`zyri apply` and `zyri edit` wait for the terminal reply and print a
+`NetworkState` diff after a successful operation. Added and changed resources
+are shown in full; removed resources use `state: absent`. No-op operations
+print `Nothing changed`.
 
-`zyri apply` runs the mutation through a job. Use `zyri jobs` and
-`zyri job status` to inspect recent jobs. A client disconnect does not cancel
-an already running job.
+There is no retained scheduler queue or status command. The request itself is
+the task, and its terminal reply is the result. `--timeout` bounds the
+operation. A client disconnect does not cancel an operation that has already
+started.
 
 ## Access control
 
@@ -101,8 +99,6 @@ zyri status
 zyri show
 zyri show --all
 zyri show -s
-zyri jobs
-zyri job status <job-id>
 zyri capabilities
 ```
 
@@ -113,7 +109,6 @@ sudo zyri apply host.yml
 sudo zyri edit eth1
 sudo zyri wifi connect ExampleNetwork
 sudo zyri wifi off
-sudo zyri cancel <job-id>
 ```
 
 Denied mutations return a typed permission error and do not change kernel or
@@ -167,7 +162,6 @@ Useful checks:
 zyri status --fresh
 zyri show --all
 zyri show -s
-zyri jobs
 ip link show
 ip address show
 ip route show
@@ -179,12 +173,12 @@ Daemon lifecycle and transaction records are written through the logger on
 standard error, for example:
 
 ```text
-[INFO  zyrid] zyrid event="apply_start" job_id="7" revision="12"
-[INFO  zyrid] zyrid event="apply_commit" job_id="7" revision="12"
+[INFO  zyrid] zyrid event="apply_start" operation_id="7" revision="12"
+[INFO  zyrid] zyrid event="apply_commit" operation_id="7" revision="12"
 ```
 
-The journal correlates apply records with the job and configuration revision
-without logging secret material.
+The journal correlates apply records with the operation and configuration
+revision without logging secret material.
 
 Logging uses the `log` crate and writes to standard error. The default level
 is `debug`; set `RUST_LOG` to select another level, for example

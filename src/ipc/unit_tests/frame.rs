@@ -61,7 +61,7 @@ fn apply_configuration_round_trips_without_generic_json() {
         deadline_ms: 500,
         command: Command::Apply {
             configuration_yaml: "version: 1\ninterfaces: []\n".to_owned(),
-            job_deadline_ms: 30_000,
+            task_deadline_ms: 30_000,
             options: ApplyOptions::default(),
         },
     };

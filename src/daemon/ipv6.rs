@@ -13,7 +13,7 @@ use crate::ipv6_plan::{
 /// Work requested from the DHCPv6 endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code, clippy::enum_variant_names)]
-pub(crate) enum Ipv6JobKind {
+pub(crate) enum Dhcp6LeaseAction {
     Dhcp6Restore,
     Dhcp6Acquire,
     Dhcp6Renew,
@@ -26,10 +26,10 @@ pub(crate) enum Ipv6JobKind {
 
 /// Lease application request used by the commander.
 #[derive(Debug, Clone)]
-pub(crate) struct Ipv6JobRequest {
+pub(crate) struct Dhcp6LeaseRequest {
     pub identity: Ipv6SessionIdentity,
     pub generation: u64,
-    pub kind: Ipv6JobKind,
+    pub kind: Dhcp6LeaseAction,
     pub previous_kernel: Option<Ipv6KernelState>,
     pub cleanup_lease: Option<DhcpLease6>,
     pub restore_lease: Option<DhcpLease6>,

@@ -160,7 +160,6 @@ fn readiness_crash_restart_and_clean_shutdown_are_observable(root: Root) {
                         "apply",
                         "--file",
                         config.to_str().expect("config path"),
-                        "--wait",
                     ])
                     .stdout(Stdio::null())
                     .status()

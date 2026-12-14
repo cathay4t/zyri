@@ -7,14 +7,14 @@ fn structured_logs_escape_untrusted_values() {
     let line = format_event(
         "apply_failed",
         &[
-            ("job_id", "17"),
+            ("task_id", "17"),
             ("profile", "bad\nname"),
             ("error", "quoted \"value\" and \\"),
         ],
     );
     assert_eq!(
         line,
-        "zyrid event=\"apply_failed\" job_id=\"17\" profile=\"bad\\nname\" \
+        "zyrid event=\"apply_failed\" task_id=\"17\" profile=\"bad\\nname\" \
          error=\"quoted \\\"value\\\" and \\\\\""
     );
     assert_eq!(line.lines().count(), 1);

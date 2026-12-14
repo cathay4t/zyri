@@ -118,7 +118,7 @@ async fn show_config_is_empty_before_first_commit() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn invalid_configuration_is_rejected_before_job_creation() {
+async fn invalid_configuration_is_rejected_before_operation_creation() {
     let observation =
         Arc::new(ObservationService::start().await.expect("observer"));
     let (persistence, path) = persistence();
@@ -405,7 +405,7 @@ fn wifi_rollback_marks_probe_only_networks_absent() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn absent_and_udev_pending_profiles_are_visible_without_jobs() {
+async fn absent_and_udev_pending_profiles_are_visible_without_operations() {
     let sequence = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!(
         "zyri-boot-status-{}-{sequence}",
@@ -1150,7 +1150,7 @@ fn wifi_ssid_change_purges_previous_ip_before_reconfiguration() {
     assert!(decision.disconnected_links.is_empty());
     assert!(
         !decision.l3_blocked_links.contains(&LinkId::new(7)),
-        "the new SSID L3 must be applied in the same job after the purge"
+        "the new SSID L3 must be applied in the same operation after the purge"
     );
 }
 

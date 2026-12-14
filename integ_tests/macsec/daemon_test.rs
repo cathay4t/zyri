@@ -43,12 +43,12 @@ fn macsec_apply_rotate_status_and_remove(
             .execute(
                 Command::Apply {
                     configuration_yaml: invalid.to_yaml().expect("YAML"),
-                    job_deadline_ms: 30_000,
+                    task_deadline_ms: 30_000,
                     options: zyri_ipc::ApplyOptions::default(),
                 },
                 30_000,
             )
-            .expect_err("invalid CAK must be rejected before a job starts");
+            .expect_err("invalid CAK must be rejected before an operation starts");
         assert_eq!(error.code(), ErrorCode::InvalidRequest);
         assert!(!link_exists("m14dmac0"), "invalid apply created a netdev");
         assert!(!link_exists("m14dmac1"), "invalid apply created a netdev");

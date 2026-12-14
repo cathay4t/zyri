@@ -104,11 +104,6 @@ pub fn command_capabilities(
         "ping".to_owned(),
         "status".to_owned(),
         "capabilities".to_owned(),
-        "jobs".to_owned(),
-        "job_status".to_owned(),
-        "wait_for_job".to_owned(),
-        "cancel".to_owned(),
-        "start_control_job".to_owned(),
         "show_config".to_owned(),
         "show_running".to_owned(),
         "status_fresh".to_owned(),
@@ -132,8 +127,8 @@ pub fn command_capabilities(
 
 /// Validates that a desired state only requests enabled capability groups.
 ///
-/// This check runs before a job is created, so an unavailable capability
-/// cannot allocate worker state or mutate the kernel.
+/// This check runs before an operation is accepted, so an unavailable
+/// capability cannot allocate worker state or mutate the kernel.
 pub fn validate_configuration(
     desired: &NetworkState,
     features: &[String],

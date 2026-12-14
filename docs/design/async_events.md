@@ -2,11 +2,11 @@
 
 ## Status
 
-The event-switch transport, API task routing, link waits and Wi-Fi association
-notifications are implemented. The periodic reconciliation pass is still the
-owner of boot activation, DHCP, RA/SLAAC, MACsec, DNS and resolver work while
-those subsystems migrate to their own endpoints. This document describes the
-target contract and marks the parts that are still transitional.
+The event-switch transport, API task routing, link waits, DHCPv4/DHCPv6
+endpoints, Wi-Fi association notifications, the apply executor and boot
+activation are implemented. MACsec/IPsec supervision, Wi-Fi command routing and
+client-visible log relay remain. This document describes the contract and marks
+the remaining work.
 
 ## Goals
 
@@ -17,6 +17,21 @@ target contract and marks the parts that are still transitional.
 - keep a stable network idle at low CPU and memory cost;
 - make routing failures fatal instead of silently falling back;
 - keep query handling independent of the apply lock.
+
+## Events, tasks and operations
+
+- An **event** is one immutable message routed by the switch. It carries an
+  event ID and a task ID.
+- A **task** is one request/reply conversation or one one-way causal
+  notification, identified by `TaskId`. A task is an identity, not a spawned
+  thread and not a retained status record.
+- An **operation** is the work an endpoint executes for a task, such as an
+  apply transaction or one DHCP lease application.
+
+The switch does not create tasks. The endpoint that starts a causal unit
+allocates the `TaskId`: the API endpoint for a client request, or a protocol
+endpoint for a one-way notification. Events carry that ID; they do not generate
+a task object.
 
 ## Topology
 
@@ -189,9 +204,8 @@ Boot activation:
 
 Step 5 starts after step 4 has recorded its ACKs or failures. It does not wait
 for physical carrier. Virtual profiles are ordered by `up_priority` and
-dependency order. The current implementation still uses the job manager for
-the boot virtual work; collapsing it to one transaction with one rollback
-boundary remains a remaining item.
+dependency order. Boot virtual work runs as one operation with one commit and
+one compensation boundary.
 
 A controller with `auto-connect: true` attaches all of its declared ports even
 when a port profile is manual. A manual port does not remove its controller and
@@ -212,19 +226,21 @@ to typed `LinkUp`/`LinkDown` notifications only after shuli reports a completed
 association, and every transition gets a new event/task UUID. The commander
 wakes the layer-3 reconciliation path on those events.
 
-DHCPv4 and DHCPv6 still run through the legacy job path. Replacing them with
-the dedicated protocol threads above is the next protocol migration.
+DHCPv4 and DHCPv6 run on their dedicated endpoint threads and report typed
+lease and session events. Lease application remains serialized under the
+global apply lock.
 
 ## Apply Execution
 
-There is no public `JobManager`-based apply model in the target design. An apply
-executor spawns a new apply thread, acquires one global apply lock, executes one
-transaction with verification and rollback, publishes progress and the final
-reply, then releases the lock.
+An apply executor owns one operation per request. It spawns a new apply
+thread, acquires one global apply lock, executes one transaction with
+verification and rollback, publishes progress and the final reply, then
+releases the lock.
 
-The global `apply_gate` already serializes applies, and queries do not take it.
-The execution path still runs through the job manager. Replacing that dispatch
-and removing the public job/cancel commands remains a remaining item.
+The global `apply_gate` serializes applies, and queries do not take it. The
+former detached-work scheduler and its public status/cancel commands have
+been removed. There is no retained work registry: each apply is correlated by
+`TaskId` and `OperationEvent`.
 
 ## Shutdown
 
@@ -273,7 +289,6 @@ Implemented:
   legacy activation-monitor registry;
 - one boot virtual transaction with a single commit and compensation
   boundary;
-- removal of the public job manager and job/cancel IPC commands.
 
 Remaining:
 

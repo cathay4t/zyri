@@ -144,7 +144,7 @@ impl fmt::Display for EventClass {
 pub(crate) enum ReconcileKind {
     Observation,
     #[cfg(test)]
-    JobActivity,
+    TaskActivity,
     #[cfg(test)]
     OperationResult,
     #[allow(dead_code)]
@@ -156,7 +156,7 @@ impl ReconcileKind {
         match self {
             Self::Observation => EventClass::Notification,
             #[cfg(test)]
-            Self::JobActivity => EventClass::Notification,
+            Self::TaskActivity => EventClass::Notification,
             #[cfg(test)]
             Self::OperationResult => EventClass::Progress,
             Self::Control => EventClass::Control,

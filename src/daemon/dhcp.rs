@@ -12,7 +12,7 @@ use crate::dhcp_session::{
 /// Work requested from the DHCPv4 endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
-pub(crate) enum Dhcp4JobKind {
+pub(crate) enum Dhcp4LeaseAction {
     Restore,
     Acquire,
     Renew,
@@ -25,10 +25,10 @@ pub(crate) enum Dhcp4JobKind {
 
 /// Lease application request used by the commander.
 #[derive(Debug, Clone)]
-pub(crate) struct Dhcp4JobRequest {
+pub(crate) struct Dhcp4LeaseRequest {
     pub identity: Dhcp4SessionIdentity,
     pub generation: u64,
-    pub kind: Dhcp4JobKind,
+    pub kind: Dhcp4LeaseAction,
     pub link: Interface,
     pub previous: Option<DhcpLease4>,
     pub cleanup: Option<DhcpLease4>,

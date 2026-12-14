@@ -27,7 +27,7 @@ fn start_bus() -> (
 async fn ingress_preserves_fifo_order_and_drains_a_batch() {
     let (bus, sender, mut receiver, handle) = start_bus();
     sender.notify_observation(1);
-    sender.notify_job_activity(2);
+    sender.notify_task_activity(2);
     assert_eq!(
         receiver
             .recv_until(Duration::from_secs(1))
@@ -40,9 +40,9 @@ async fn ingress_preserves_fifo_order_and_drains_a_batch() {
         receiver
             .recv_until(Duration::from_secs(1))
             .await
-            .expect("job event")
+            .expect("task event")
             .kind(),
-        ReconcileKind::JobActivity
+        ReconcileKind::TaskActivity
     );
     drop(sender);
     drop(bus);

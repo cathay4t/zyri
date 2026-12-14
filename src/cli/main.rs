@@ -23,9 +23,9 @@ use zyri_ipc::{
     MAX_FRAME_BYTES, MAX_REQUEST_DEADLINE_MS, ReplyPayload,
 };
 
-const DEFAULT_JOB_DEADLINE_MS: u64 = 30_000;
+const DEFAULT_TASK_DEADLINE_MS: u64 = 30_000;
 // Activation may wait for Wi-Fi association, so allow the same budget as an
-// interactive Wi-Fi connect job.
+// interactive Wi-Fi connect operation.
 const DEFAULT_IFACE_ACTION_DEADLINE_MS: u64 = 120_000;
 const DEFAULT_WIFI_CONNECT_DEADLINE_MS: u64 = 120_000;
 const WAIT_ONLINE_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -73,10 +73,7 @@ fn run() -> Result<(), Error> {
     } = options;
     let mut client = Client::connect(&socket)?;
     let apply_state_saved = match &output_mode {
-        OutputMode::Apply {
-            wait: true,
-            memory_only,
-        } => Some(!memory_only),
+        OutputMode::Apply { memory_only } => Some(!memory_only),
         _ => None,
     };
     let pre_apply_state = match apply_state_saved {
@@ -101,19 +98,11 @@ fn run() -> Result<(), Error> {
         OutputMode::Show(query) => {
             render_show(&query, &mut client, payload, deadline_ms)
         }
-        OutputMode::Apply { wait, memory_only } => {
+        OutputMode::Apply { memory_only } => {
             if !matches!(payload, ReplyPayload::Applied { .. }) {
                 return Err(invalid_argument(
                     "daemon returned an unexpected apply reply",
                 ));
-            }
-            if !wait {
-                let json =
-                    zyri_ipc::to_json_pretty(&payload).map_err(|error| {
-                        invalid_argument(format!("serialize reply: {error}"))
-                    })?;
-                println!("{json}");
-                return Ok(());
             }
             let post = query_state(&mut client, deadline_ms, !memory_only)?;
             render_diff(
@@ -142,14 +131,14 @@ fn run() -> Result<(), Error> {
         ),
         OutputMode::Edit {
             name,
-            job_deadline_ms,
+            task_deadline_ms,
         } => render_edit(
             &name,
             &mut client,
             &socket,
             payload,
             deadline_ms,
-            job_deadline_ms,
+            task_deadline_ms,
         ),
         OutputMode::WifiScan { yaml } => {
             let ReplyPayload::WifiScan {
@@ -292,10 +281,10 @@ struct Options {
 enum OutputMode {
     Json,
     Show(ShowQuery),
-    Apply { wait: bool, memory_only: bool },
+    Apply { memory_only: bool },
     Up { name: String },
     Down { name: String },
-    Edit { name: String, job_deadline_ms: u64 },
+    Edit { name: String, task_deadline_ms: u64 },
     WifiScan { yaml: bool },
     WifiControl,
     WifiConnect,
@@ -379,19 +368,18 @@ fn parse_args(
             if let Some(legacy) = matches.get_many::<PathBuf>("file-opt") {
                 files.extend(legacy.cloned());
             }
-            let job_deadline_ms = matches
+            let task_deadline_ms = matches
                 .get_one::<u64>("timeout")
                 .copied()
-                .or_else(|| matches.get_one::<u64>("job-timeout-ms").copied())
-                .unwrap_or(DEFAULT_JOB_DEADLINE_MS);
-            let (configuration, job_deadline_ms) =
-                load_apply_configuration(&files, job_deadline_ms)?;
-            let wait = !matches.get_flag("no-wait");
+                .or_else(|| matches.get_one::<u64>("task-timeout-ms").copied())
+                .unwrap_or(DEFAULT_TASK_DEADLINE_MS);
+            let (configuration, task_deadline_ms) =
+                load_apply_configuration(&files, task_deadline_ms)?;
             let memory_only = matches.get_flag("memory-only");
-            output_mode = OutputMode::Apply { wait, memory_only };
+            output_mode = OutputMode::Apply { memory_only };
             Command::Apply {
                 configuration_yaml: configuration,
-                job_deadline_ms,
+                task_deadline_ms,
                 options: ApplyOptions {
                     no_verify: matches.get_flag("no-verify"),
                     memory_only,
@@ -403,14 +391,14 @@ fn parse_args(
                 .get_one::<String>("ifname-or-profile")
                 .expect("clap requires interface or profile name")
                 .clone();
-            let job_deadline_ms = matches
+            let task_deadline_ms = matches
                 .get_one::<u64>("timeout")
                 .copied()
                 .unwrap_or(DEFAULT_IFACE_ACTION_DEADLINE_MS);
             output_mode = OutputMode::Up { name: name.clone() };
             Command::Up {
                 name,
-                job_deadline_ms,
+                task_deadline_ms,
             }
         }
         "down" => {
@@ -418,14 +406,14 @@ fn parse_args(
                 .get_one::<String>("ifname-or-profile")
                 .expect("clap requires interface or profile name")
                 .clone();
-            let job_deadline_ms = matches
+            let task_deadline_ms = matches
                 .get_one::<u64>("timeout")
                 .copied()
                 .unwrap_or(DEFAULT_IFACE_ACTION_DEADLINE_MS);
             output_mode = OutputMode::Down { name: name.clone() };
             Command::Down {
                 name,
-                job_deadline_ms,
+                task_deadline_ms,
             }
         }
         "show" => {
@@ -465,7 +453,7 @@ fn parse_args(
                 .clone();
             output_mode = OutputMode::Edit {
                 name,
-                job_deadline_ms: DEFAULT_JOB_DEADLINE_MS,
+                task_deadline_ms: DEFAULT_TASK_DEADLINE_MS,
             };
             Command::ShowConfig {
                 include_secrets: false,
@@ -494,8 +482,8 @@ fn parse_args(
                 }
             }
             Some(("connect", matches)) => {
-                let job_deadline_ms = matches
-                    .get_one::<u64>("job-timeout-ms")
+                let task_deadline_ms = matches
+                    .get_one::<u64>("task-timeout-ms")
                     .copied()
                     .unwrap_or(DEFAULT_WIFI_CONNECT_DEADLINE_MS);
                 let ssid = matches
@@ -512,7 +500,7 @@ fn parse_args(
                     ssid,
                     password,
                     hidden: matches.get_flag("hidden"),
-                    job_deadline_ms,
+                    task_deadline_ms,
                 }
             }
             Some(("off", _)) => {
@@ -637,29 +625,17 @@ fn cli() -> clap::Command {
                         .long("timeout")
                         .value_name("DURATION")
                         .value_parser(parse_duration_value)
-                        .help("Bound the apply job, for example 60s or 2m"),
+                        .help(
+                            "Bound the apply operation, for example 60s or 2m",
+                        ),
                 )
                 .arg(
-                    clap::Arg::new("wait")
-                        .long("wait")
-                        .action(clap::ArgAction::SetTrue)
-                        .hide(true)
-                        .help("Wait for the apply job to finish (default)"),
-                )
-                .arg(
-                    clap::Arg::new("no-wait")
-                        .long("no-wait")
-                        .action(clap::ArgAction::SetTrue)
-                        .conflicts_with("wait")
-                        .help("Return after the apply job is queued"),
-                )
-                .arg(
-                    clap::Arg::new("job-timeout-ms")
-                        .long("job-timeout-ms")
+                    clap::Arg::new("task-timeout-ms")
+                        .long("task-timeout-ms")
                         .value_name("N")
                         .value_parser(clap::value_parser!(u64))
                         .hide(true)
-                        .help("Apply job deadline in milliseconds"),
+                        .help("Apply task deadline in milliseconds"),
                 ),
         )
         .subcommand(
@@ -678,7 +654,8 @@ fn cli() -> clap::Command {
                         .value_name("DURATION")
                         .value_parser(parse_duration_value)
                         .help(
-                            "Bound the activation job, for example 60s or 2m",
+                            "Bound the activation operation, for example 60s \
+                             or 2m",
                         ),
                 ),
         )
@@ -698,7 +675,8 @@ fn cli() -> clap::Command {
                         .value_name("DURATION")
                         .value_parser(parse_duration_value)
                         .help(
-                            "Bound the deactivation job, for example 60s or 2m",
+                            "Bound the deactivation operation, for example \
+                             60s or 2m",
                         ),
                 ),
         )
@@ -792,7 +770,7 @@ fn render_edit(
     socket: &Path,
     payload: ReplyPayload,
     deadline_ms: u64,
-    job_deadline_ms: u64,
+    task_deadline_ms: u64,
 ) -> Result<(), Error> {
     let saved_state = desired_state(payload)?;
     let status = client.execute(
@@ -890,7 +868,7 @@ fn render_edit(
         .execute(
             Command::Apply {
                 configuration_yaml,
-                job_deadline_ms,
+                task_deadline_ms,
                 options: ApplyOptions::default(),
             },
             deadline_ms,
@@ -1158,11 +1136,11 @@ fn wifi_command() -> clap::Command {
                         .help("Mark the SSID as hidden"),
                 )
                 .arg(
-                    clap::Arg::new("job-timeout-ms")
-                        .long("job-timeout-ms")
+                    clap::Arg::new("task-timeout-ms")
+                        .long("task-timeout-ms")
                         .value_name("N")
                         .value_parser(clap::value_parser!(u64))
-                        .help("Connection job deadline in milliseconds"),
+                        .help("Connection task deadline in milliseconds"),
                 ),
         )
         .subcommand(
@@ -1465,7 +1443,7 @@ fn parse_duration_value(value: &str) -> Result<u64, String> {
 
 fn load_apply_configuration(
     files: &[PathBuf],
-    job_deadline_ms: u64,
+    task_deadline_ms: u64,
 ) -> Result<(String, u64), Error> {
     if files.is_empty() {
         return Err(invalid_argument("apply requires a YAML file"));
@@ -1509,7 +1487,7 @@ fn load_apply_configuration(
     if configurations.len() == 1 {
         return Ok((
             configurations.pop().expect("one configuration").1,
-            job_deadline_ms,
+            task_deadline_ms,
         ));
     }
     let mut merged = None;
@@ -1528,7 +1506,7 @@ fn load_apply_configuration(
         });
     }
     let merged = merged.expect("at least one configuration");
-    Ok((merged.to_yaml()?, job_deadline_ms))
+    Ok((merged.to_yaml()?, task_deadline_ms))
 }
 
 fn getpass() -> Result<String, Error> {

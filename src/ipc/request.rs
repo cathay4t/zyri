@@ -62,7 +62,7 @@ pub enum Command {
     Apply {
         /// Opaque public YAML network state.
         configuration_yaml: String,
-        job_deadline_ms: u64,
+        task_deadline_ms: u64,
         #[serde(default)]
         options: ApplyOptions,
     },
@@ -70,13 +70,13 @@ pub enum Command {
     /// configuration.
     Up {
         name: String,
-        job_deadline_ms: u64,
+        task_deadline_ms: u64,
     },
     /// Deactivates one saved interface or profile without changing the
     /// durable configuration.
     Down {
         name: String,
-        job_deadline_ms: u64,
+        task_deadline_ms: u64,
     },
     /// Returns the current durable desired configuration.
     ShowConfig {
@@ -105,7 +105,7 @@ pub enum Command {
         password: Option<String>,
         #[serde(default)]
         hidden: bool,
-        job_deadline_ms: u64,
+        task_deadline_ms: u64,
     },
 }
 

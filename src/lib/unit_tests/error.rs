@@ -63,7 +63,7 @@ fn error_round_trips_with_context_and_cause() {
         .with_profile("office")
         .with_resource_id("resolver-main")
         .with_transaction_id("txn-42")
-        .with_job_id("job-7");
+        .with_task_id("task-7");
     let error = Error::new(
         ErrorCode::Conflict,
         "resolver file changed concurrently",
@@ -83,7 +83,7 @@ fn error_round_trips_with_context_and_cause() {
         serde_json::from_str(&json).expect("parse error json");
     assert_eq!(value["code"], "conflict");
     assert_eq!(value["retryability"], "after_external_change");
-    assert_eq!(value["context"]["job_id"], "job-7");
+    assert_eq!(value["context"]["task_id"], "task-7");
     assert_eq!(value["cause"]["code"], "resolver.inode_changed");
 }
 

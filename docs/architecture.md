@@ -33,7 +33,7 @@ The `zyri` client:
 
 - parses commands and YAML files;
 - connects to the daemon over a UNIX socket;
-- waits for a job when `--wait` is requested;
+- waits for the terminal reply to each request;
 - prints YAML, JSON, or Wi-Fi scan output;
 - reports typed errors and exits with a non-zero status on failure.
 

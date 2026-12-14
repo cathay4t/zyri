@@ -18,10 +18,16 @@ fn state(value: serde_json::Value) -> NetworkState {
 #[test]
 fn interface_and_command_capabilities_follow_capability_groups() {
     assert!(interface_capabilities(&features(&[])).is_empty());
-    assert!(
-        command_capabilities(&features(&[]), false)
-            .iter()
-            .all(|command| !command.starts_with("wifi_"))
+    assert_eq!(
+        command_capabilities(&features(&[]), false),
+        vec![
+            "ping",
+            "status",
+            "capabilities",
+            "show_config",
+            "show_running",
+            "status_fresh",
+        ]
     );
 
     let core = interface_capabilities(&features(&["core-network"]));

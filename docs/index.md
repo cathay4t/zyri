@@ -103,12 +103,6 @@ zyri status
 zyri status --fresh
 zyri capabilities
 
-# Job control
-zyri jobs
-zyri job status <job-id>
-zyri job status <job-id> --wait
-zyri cancel <job-id>
-
 # State inspection
 zyri show
 zyri show --all

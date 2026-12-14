@@ -6,9 +6,9 @@ use zyri::{HIDE_SECRET_STR, NetworkState};
 use zyri_ipc::{Command, MAX_REQUEST_DEADLINE_MS};
 
 use super::{
-    DEFAULT_JOB_DEADLINE_MS, OutputMode, ShowQuery, ShowSection, ShowSelection,
-    create_edit_file, filter_edit_state, parse_args, parse_duration_value,
-    wait_online_request_deadline, wait_online_timeout,
+    DEFAULT_TASK_DEADLINE_MS, OutputMode, ShowQuery, ShowSection,
+    ShowSelection, create_edit_file, filter_edit_state, parse_args,
+    parse_duration_value, wait_online_request_deadline, wait_online_timeout,
 };
 
 fn options(arguments: &[&str]) -> super::Options {
@@ -200,7 +200,7 @@ fn edit_requires_a_name_and_reads_redacted_saved_config() {
         options.output_mode,
         OutputMode::Edit {
             name: "eth1".to_owned(),
-            job_deadline_ms: DEFAULT_JOB_DEADLINE_MS,
+            task_deadline_ms: DEFAULT_TASK_DEADLINE_MS,
         }
     );
 
@@ -210,13 +210,13 @@ fn edit_requires_a_name_and_reads_redacted_saved_config() {
 }
 
 #[test]
-fn up_requires_a_name_and_starts_an_activation_job() {
+fn up_requires_a_name_and_starts_an_activation_operation() {
     let options = options(&["up", "eth1", "--timeout", "2m"]);
     assert_eq!(
         options.command,
         Command::Up {
             name: "eth1".to_owned(),
-            job_deadline_ms: 120_000,
+            task_deadline_ms: 120_000,
         }
     );
     assert_eq!(
@@ -232,13 +232,13 @@ fn up_requires_a_name_and_starts_an_activation_job() {
 }
 
 #[test]
-fn down_requires_a_name_and_starts_a_deactivation_job() {
+fn down_requires_a_name_and_starts_a_deactivation_operation() {
     let options = options(&["down", "eth1", "--timeout", "30s"]);
     assert_eq!(
         options.command,
         Command::Down {
             name: "eth1".to_owned(),
-            job_deadline_ms: 30_000,
+            task_deadline_ms: 30_000,
         }
     );
     assert_eq!(
@@ -481,22 +481,16 @@ fn apply_options_and_timeout_are_parsed() {
         "--memory-only",
     ]);
     std::fs::remove_file(&path).expect("remove configuration");
-    assert_eq!(
-        options.output_mode,
-        OutputMode::Apply {
-            wait: true,
-            memory_only: true,
-        }
-    );
+    assert_eq!(options.output_mode, OutputMode::Apply { memory_only: true });
     let Command::Apply {
-        job_deadline_ms,
+        task_deadline_ms,
         options,
         ..
     } = options.command
     else {
         panic!("apply did not map to Apply command");
     };
-    assert_eq!(job_deadline_ms, 60_000);
+    assert_eq!(task_deadline_ms, 60_000);
     assert!(options.no_verify);
     assert!(options.memory_only);
 }

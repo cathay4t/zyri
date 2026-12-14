@@ -32,7 +32,7 @@ pub trait TransactionAdapter {
     fn observe(&self, deadline: Instant) -> Result<NetworkState, Error>;
 }
 
-/// Job lifecycle callbacks used while the transaction runs.
+/// Operation lifecycle callbacks used while the transaction runs.
 pub trait TransactionHooks {
     /// Records the current transaction stage.
     fn stage(&self, stage: &str) -> Result<(), Error>;

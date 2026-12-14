@@ -126,7 +126,8 @@ After waiting for a successful apply, Zyri prints the difference between the
 pre-apply and post-apply state under `Changed state:`. The diff is a
 `NetworkState` containing only added or changed resources, plus `state: absent`
 entries for removed resources. A no-op apply prints `Nothing changed`.
-`--no-wait` returns the job JSON instead because the result is not yet known.
+The command waits for the terminal reply, so the diff is only printed after
+the operation has completed.
 For `--memory-only`, the diff is calculated from running state because durable
 configuration is intentionally unchanged.
 

@@ -25,32 +25,6 @@ use zyri_ipc::{
 };
 use zyrid::{Daemon, DaemonConfig};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum JobState {
-    Succeeded,
-    Failed,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct JobId(u64);
-
-#[derive(Debug, Clone)]
-struct JobDetails {
-    id: JobId,
-    state: JobState,
-    error: Option<zyri::Error>,
-}
-
-fn completed_job() -> JobDetails {
-    static NEXT: std::sync::atomic::AtomicU64 =
-        std::sync::atomic::AtomicU64::new(1);
-    JobDetails {
-        id: JobId(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
-        state: JobState::Succeeded,
-        error: None,
-    }
-}
-
 #[path = "common.rs"]
 mod common;
 
@@ -131,7 +105,6 @@ fn live_mac_identified_wifi_reconnects_after_daemon_restart(
             session.apply(&mac_restart_configuration(&mac));
             wait_for_wifi(&session, MAC_RESTART_SSID);
             wait_for_address("wlan0", STATIC_ADDRESS);
-            session.wait_for_no_running_jobs();
 
             daemon.stop();
             wait_for(
@@ -228,7 +201,6 @@ fn live_static_ipv4_connects_and_unrelated_apply_keeps_link(
             session.apply(&static_ipv4_configuration(&client));
             wait_for_wifi(&session, SSID);
             wait_for_address(&client, STATIC_ADDRESS);
-            session.wait_for_no_running_jobs();
 
             // An unrelated apply must not disturb the existing Wi-Fi link
             // nor its static address.
@@ -236,7 +208,6 @@ fn live_static_ipv4_connects_and_unrelated_apply_keeps_link(
             thread::sleep(Duration::from_secs(3));
             assert_eq!(connected_ssid(&client).as_deref(), Some(SSID));
             assert!(interface_addresses(&client).contains(STATIC_ADDRESS));
-            session.wait_for_no_running_jobs();
 
             // A global Wi-Fi off drops the association; active scans are
             // rejected while off. Enabling again reconnects the saved
@@ -608,7 +579,6 @@ fn live_hidden_wifi_connects_when_ap_starts_later(
         });
         wait_for_wifi(&session, HIDDEN_SSID);
         wait_for_address(&client, STATIC_ADDRESS);
-        session.wait_for_no_running_jobs();
 
         session.apply(EMPTY_CONFIGURATION);
         daemon.stop();
@@ -788,11 +758,9 @@ fn live_wifi_connect_hidden_ssid(root: Root, test_directory: TestDirectory) {
         wait_for_socket(&socket);
         let session = Session::new(&socket);
 
-        let job = session
+        session
             .connect(HIDDEN_SSID, Some(HIDDEN_PSK), true, 60_000)
-            .expect("start hidden Wi-Fi connect");
-        let job = session.wait_job(job.id, 30_000);
-        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+            .expect("connect hidden Wi-Fi");
         assert_eq!(connected_ssid(&client).as_deref(), Some(HIDDEN_SSID));
         assert!(
             session.show_config().contains(HIDDEN_SSID),
@@ -938,11 +906,9 @@ fn live_wifi_connect_supports_a_long_ssid(
         wait_for_socket(&socket);
         let session = Session::new(&socket);
 
-        let job = session
+        session
             .connect(LONG_SSID, Some(PSK), false, 60_000)
-            .expect("start Wi-Fi connect");
-        let job = session.wait_job(job.id, 30_000);
-        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+            .expect("connect Wi-Fi");
 
         wait_for_wifi(&session, LONG_SSID);
         assert_eq!(connected_ssid(&client).as_deref(), Some(LONG_SSID));
@@ -1318,29 +1284,19 @@ fn live_failed_wifi_connect_restores_previous_saved_network(
             wait_for_socket(&socket);
             let session = Session::new(&socket);
 
-            let job = session
+            session
                 .connect(ROLLBACK_SSID, Some(PSK), false, 60_000)
-                .expect("start first Wi-Fi connect");
-            let job = session.wait_job(job.id, 30_000);
-            assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+                .expect("connect first Wi-Fi network");
             wait_for_wifi(&session, ROLLBACK_SSID);
 
-            let job = session
+            let error = session
                 .connect(REJECTED_SSID, Some("definitely wrong"), false, 60_000)
-                .expect("start rejected Wi-Fi connect");
-            let job =
-                session.wait_job_terminal(job.id, Duration::from_secs(90));
+                .expect_err("rejected Wi-Fi connect must fail");
             let status = session.status();
             assert_eq!(
-                job.state,
-                JobState::Failed,
-                "{job:?} wifi={:?}",
-                status.wifi
-            );
-            assert_eq!(
-                job.error.as_ref().map(zyri::Error::code),
-                Some(ErrorCode::AuthenticationFailed),
-                "{job:?} wifi={:?}",
+                error.code(),
+                ErrorCode::AuthenticationFailed,
+                "{error:?} wifi={:?}",
                 status.wifi
             );
 
@@ -1406,11 +1362,9 @@ fn live_up_wifi_cfg_starts_dhcp_on_bound_phy(
             ),
         ]);
 
-        let job = session
+        session
             .up(UP_DHCP_SSID, 60_000)
-            .expect("start explicit Wi-Fi profile activation");
-        let job = session.wait_job_terminal(job.id, Duration::from_secs(120));
-        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+            .expect("activate explicit Wi-Fi profile");
 
         wait_for_wifi(&session, UP_DHCP_SSID);
         let address = wait_for_address_prefix(&client, UP_DHCP_PREFIX);
@@ -1458,7 +1412,6 @@ fn live_wifi_disconnect_purges_ip_after_grace_and_restores_on_reconnect(
             session.apply(&static_ipv4_configuration(&client));
             wait_for_wifi(&session, SSID);
             wait_for_address(&client, STATIC_ADDRESS);
-            session.wait_for_no_running_jobs();
 
             // Sleep/resume can leave the old address behind when the AP
             // disappears. The wifi-phy must drop it after the disconnect
@@ -1476,10 +1429,8 @@ fn live_wifi_disconnect_purges_ip_after_grace_and_restores_on_reconnect(
             let ap = ApHandle::start(ap_config());
             wait_for_wifi(&session, SSID);
             wait_for_address(&client, STATIC_ADDRESS);
-            session.wait_for_no_running_jobs();
 
             session.apply(EMPTY_CONFIGURATION);
-            session.wait_for_no_running_jobs();
             daemon.stop();
             drop(ap);
             drop(hwsim);
@@ -1531,7 +1482,6 @@ fn live_dhcpv4_ssid_switch_purges_previous_lease(
         wait_for_wifi(&session, DHCP_A_SSID);
         let first = wait_for_address_prefix(&client, DHCP_A_PREFIX);
         wait_for_dhcp_bound(&session, &client);
-        session.wait_for_no_running_jobs();
         assert!(
             !interface_addresses(&client)
                 .iter()
@@ -1542,7 +1492,6 @@ fn live_dhcpv4_ssid_switch_purges_previous_lease(
         wait_for_wifi(&session, DHCP_B_SSID);
         let second = wait_for_address_prefix(&client, DHCP_B_PREFIX);
         wait_for_dhcp_bound(&session, &client);
-        session.wait_for_no_running_jobs();
         wait_for("the previous DHCP lease to be purged", common::WAIT, || {
             !interface_addresses(&client)
                 .iter()
@@ -1618,11 +1567,9 @@ fn live_wifi_cfg_profile_switch_purges_previous_dhcp(
         );
         wait_for_address_prefix(&client, DHCP_A_PREFIX);
         wait_for_dhcp_bound(&session, &client);
-        session.wait_for_no_running_jobs();
 
         // Let the post-switch reconciliation settle before shutdown.
         thread::sleep(Duration::from_secs(2));
-        session.wait_for_no_running_jobs();
         daemon.stop();
         dnsmasq.stop();
         drop(ap);
@@ -1841,11 +1788,9 @@ interfaces:
         // With no DHCP server available, a spurious DHCP restart caused by
         // the observation after an unrelated `up` purges the lease.
         dnsmasq.stop();
-        let job = session
+        session
             .up(DUMMY, 60_000)
-            .expect("start unrelated profile activation");
-        let job = session.wait_job_terminal(job.id, Duration::from_secs(120));
-        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+            .expect("activate unrelated profile");
         thread::sleep(Duration::from_secs(3));
         assert!(
             interface_addresses(&client).contains(&address),
@@ -1902,7 +1847,6 @@ fn live_daemon_connects_when_ap_starts_later(
         });
         wait_for_wifi(&session, LATE_SSID);
         wait_for_address(&client, STATIC_ADDRESS);
-        session.wait_for_no_running_jobs();
 
         session.apply(EMPTY_CONFIGURATION);
         daemon.stop();
@@ -1936,7 +1880,6 @@ fn live_daemon_restart_reconnects_saved_wifi(
         session.apply(&static_ipv4_configuration(&client));
         wait_for_wifi(&session, SSID);
         wait_for_address(&client, STATIC_ADDRESS);
-        session.wait_for_no_running_jobs();
 
         daemon.stop();
         wait_for("Wi-Fi to disconnect on daemon stop", common::WAIT, || {
@@ -1951,7 +1894,6 @@ fn live_daemon_restart_reconnects_saved_wifi(
         let session = Session::new(&socket);
         wait_for_wifi(&session, SSID);
         wait_for_address(&client, STATIC_ADDRESS);
-        session.wait_for_no_running_jobs();
 
         session.apply(EMPTY_CONFIGURATION);
         restarted.stop();
@@ -1992,7 +1934,6 @@ fn live_wifi_cfg_static_ip_is_not_persisted_as_materialized_phy(
             session.apply(&sweat_home_configuration());
             wait_for_wifi(&session, SWEAT_SSID);
             wait_for_address(&client, SWEAT_STATIC_ADDRESS);
-            session.wait_for_no_running_jobs();
 
             let saved = session.show_config();
             let saved_state: zyri::NetworkState =
@@ -2069,7 +2010,6 @@ fn live_boot_restores_wifi_cfg_static_ipv4(
         let session = Session::new(&socket);
         wait_for_wifi(&session, OPEN_SSID);
         wait_for_address(&client, STATIC_ADDRESS);
-        session.wait_for_no_running_jobs();
 
         session.apply(EMPTY_CONFIGURATION);
         daemon.stop();
@@ -2141,7 +2081,6 @@ fn live_boot_restores_wifi_cfg_static_ipv4_and_route(
             common::WAIT,
             || interface_routes(&client).contains("default via 172.17.2.1"),
         );
-        session.wait_for_no_running_jobs();
 
         let status = session.status();
         let boot = status
@@ -2226,7 +2165,6 @@ fn live_boot_restores_wifi_cfg_dhcpv4(
         let address = wait_for_address_prefix(&client, DHCP_A_PREFIX);
         assert!(!address.is_empty());
         wait_for_dhcp_bound(&session, &client);
-        session.wait_for_no_running_jobs();
 
         session.apply(EMPTY_CONFIGURATION);
         daemon.stop();
@@ -2393,22 +2331,18 @@ fn live_up_and_down_wifi_cfg_profile(
         );
         let connected = connected.expect("connected SSID");
 
-        let job = session
+        session
             .down(&connected, 60_000)
-            .expect("start Wi-Fi profile deactivation");
-        let job = session.wait_job_terminal(job.id, Duration::from_secs(120));
-        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+            .expect("deactivate Wi-Fi profile");
         assert_ne!(
             connected_ssid(&client).as_deref(),
             Some(connected.as_str()),
             "`down` returned before leaving {connected}"
         );
 
-        let job = session
+        session
             .up(&connected, 60_000)
-            .expect("start Wi-Fi profile activation");
-        let job = session.wait_job_terminal(job.id, Duration::from_secs(120));
-        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+            .expect("activate Wi-Fi profile");
         assert_eq!(
             connected_ssid(&client).as_deref(),
             Some(connected.as_str()),
@@ -2464,11 +2398,9 @@ fn live_up_switches_from_the_connected_saved_profile(
         // Explicitly activating an already saved network must leave the
         // current link even though shuli keeps connections whose SSID stays
         // in the updated network list.
-        let job = session
+        session
             .up(FALLBACK_SSID, 60_000)
-            .expect("start Wi-Fi profile activation");
-        let job = session.wait_job_terminal(job.id, Duration::from_secs(120));
-        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+            .expect("activate Wi-Fi profile");
         wait_for(
             "the explicitly activated SSID to become connected",
             common::WAIT,
@@ -2524,12 +2456,10 @@ fn live_down_does_not_wait_for_another_ssid(
         // remaining saved profile is unreachable and must not turn the
         // command into a full connect timeout.
         let started = std::time::Instant::now();
-        let job = session
+        session
             .down(PRIORITY_SSID, 60_000)
-            .expect("start Wi-Fi profile deactivation");
-        let job = session.wait_job_terminal(job.id, Duration::from_secs(120));
+            .expect("deactivate Wi-Fi profile");
         let elapsed = started.elapsed();
-        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
         assert!(
             elapsed < Duration::from_secs(30),
             "`down` waited {elapsed:?} for the unreachable saved profile"
@@ -2590,12 +2520,11 @@ fn live_up_of_connected_profile_keeps_link(
         );
         let connected = connected.expect("connected SSID");
 
-        let job = session
+        session
             .up(&connected, 60_000)
-            .expect("start Wi-Fi profile activation");
+            .expect("activate Wi-Fi profile");
         let lost =
             connected_ssid(&client).as_deref() != Some(connected.as_str());
-        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
         assert!(!lost, "`up {connected}` dropped the existing association");
         assert_eq!(
             connected_ssid(&client).as_deref(),
@@ -2649,15 +2578,13 @@ fn live_up_of_unavailable_ssid_fails_fast(
         // An explicit activation of an unavailable SSID must fail quickly
         // while the reachable saved profile remains available as fallback.
         let started = std::time::Instant::now();
-        let job = session
+        let error = session
             .up(missing_ssid, 60_000)
-            .expect("start Wi-Fi profile activation");
-        let job = session.wait_job_terminal(job.id, Duration::from_secs(120));
+            .expect_err("unavailable Wi-Fi profile activation must fail");
         let elapsed = started.elapsed();
-        assert_eq!(job.state, JobState::Failed, "{job:?}");
         assert!(
             elapsed < Duration::from_secs(30),
-            "`up {missing_ssid}` took {elapsed:?} instead of failing fast"
+            "`up {missing_ssid}` took {elapsed:?} instead of failing fast: {error}"
         );
         wait_for(
             "the reachable saved profile to be restored",
@@ -2702,7 +2629,6 @@ fn live_bssid_pin_connects_to_selected_ap(
 
         session.apply(&wifi_cfg_pin(&client, PIN_SSID, &second_mac));
         wait_for_wifi_bssid(&session, PIN_SSID, &second_mac);
-        session.wait_for_no_running_jobs();
 
         session.apply(&wifi_cfg_pin(&client, PIN_SSID, &first_mac));
         wait_for_wifi_bssid(&session, PIN_SSID, &first_mac);
@@ -3321,21 +3247,19 @@ impl Session {
     fn up(
         &self,
         name: &str,
-        _job_deadline_ms: u64,
-    ) -> Result<JobDetails, zyri::Error> {
+        _task_deadline_ms: u64,
+    ) -> Result<(), zyri::Error> {
         let mut client = Client::connect(&self.socket)?;
-        activate_profile(&mut client, name)?;
-        Ok(completed_job())
+        activate_profile(&mut client, name)
     }
 
     fn down(
         &self,
         name: &str,
-        _job_deadline_ms: u64,
-    ) -> Result<JobDetails, zyri::Error> {
+        _task_deadline_ms: u64,
+    ) -> Result<(), zyri::Error> {
         let mut client = Client::connect(&self.socket)?;
-        deactivate_profile(&mut client, name)?;
-        Ok(completed_job())
+        deactivate_profile(&mut client, name)
     }
 
     fn connect(
@@ -3343,15 +3267,10 @@ impl Session {
         ssid: &str,
         password: Option<&str>,
         hidden: bool,
-        _job_deadline_ms: u64,
-    ) -> Result<JobDetails, zyri::Error> {
+        _task_deadline_ms: u64,
+    ) -> Result<(), zyri::Error> {
         let mut client = Client::connect(&self.socket)?;
-        connect_wifi(&mut client, ssid, password, hidden)?;
-        Ok(completed_job())
-    }
-
-    fn wait_job(&self, _job_id: JobId, _deadline_ms: u64) -> JobDetails {
-        completed_job()
+        connect_wifi(&mut client, ssid, password, hidden)
     }
 
     fn scan(
@@ -3382,14 +3301,6 @@ impl Session {
                 Err(error) => panic!("scan Wi-Fi: {error}"),
             }
         }
-    }
-
-    fn wait_job_terminal(
-        &self,
-        _job_id: JobId,
-        _timeout: Duration,
-    ) -> JobDetails {
-        completed_job()
     }
 
     fn show_config(&self) -> String {
@@ -3424,8 +3335,6 @@ impl Session {
             reply => panic!("status returned {reply:?}"),
         }
     }
-
-    fn wait_for_no_running_jobs(&self) {}
 }
 
 fn wait_for_wifi(session: &Session, ssid: &str) {

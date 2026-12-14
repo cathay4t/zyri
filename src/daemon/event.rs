@@ -106,8 +106,8 @@ impl EventSender {
     }
 
     #[cfg(test)]
-    pub(crate) fn notify_job_activity(&self, generation: u64) {
-        self.publish(ReconcileKind::JobActivity, generation);
+    pub(crate) fn notify_task_activity(&self, generation: u64) {
+        self.publish(ReconcileKind::TaskActivity, generation);
     }
 
     #[cfg(test)]

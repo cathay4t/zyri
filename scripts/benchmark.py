@@ -120,7 +120,6 @@ def main():
                         "apply",
                         "--file",
                         str(config),
-                        "--wait",
                     ],
                     cwd=ROOT,
                     check=True,

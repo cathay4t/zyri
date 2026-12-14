@@ -451,7 +451,7 @@ pub fn apply_yaml(
     match client.execute(
         zyri_ipc::Command::Apply {
             configuration_yaml: yaml.to_owned(),
-            job_deadline_ms: 30_000,
+            task_deadline_ms: 30_000,
             options: zyri_ipc::ApplyOptions::default(),
         },
         30_000,
@@ -478,7 +478,7 @@ pub fn activate_profile(
     match client.execute(
         zyri_ipc::Command::Up {
             name: name.to_owned(),
-            job_deadline_ms: 30_000,
+            task_deadline_ms: 30_000,
         },
         30_000,
     )? {
@@ -495,7 +495,7 @@ pub fn deactivate_profile(
     match client.execute(
         zyri_ipc::Command::Down {
             name: name.to_owned(),
-            job_deadline_ms: 30_000,
+            task_deadline_ms: 30_000,
         },
         30_000,
     )? {
@@ -516,7 +516,7 @@ pub fn connect_wifi(
             ssid: ssid.to_owned(),
             password: password.map(str::to_owned),
             hidden,
-            job_deadline_ms: 30_000,
+            task_deadline_ms: 30_000,
         },
         30_000,
     )? {

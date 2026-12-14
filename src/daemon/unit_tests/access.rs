@@ -42,16 +42,16 @@ fn non_root_cannot_request_secrets_or_mutate() {
         },
         Command::Apply {
             configuration_yaml: String::new(),
-            job_deadline_ms: 100,
+            task_deadline_ms: 100,
             options: zyri_ipc::ApplyOptions::default(),
         },
         Command::Up {
             name: "eth0".to_owned(),
-            job_deadline_ms: 100,
+            task_deadline_ms: 100,
         },
         Command::Down {
             name: "eth0".to_owned(),
-            job_deadline_ms: 100,
+            task_deadline_ms: 100,
         },
         Command::WifiScan {
             interface: None,
@@ -63,7 +63,7 @@ fn non_root_cannot_request_secrets_or_mutate() {
             ssid: "test".to_owned(),
             password: None,
             hidden: false,
-            job_deadline_ms: 100,
+            task_deadline_ms: 100,
         },
     ] {
         let error = authorize(peer, &command).expect_err("denied");
@@ -84,16 +84,16 @@ fn root_can_use_every_command() {
         Command::Capabilities,
         Command::Apply {
             configuration_yaml: String::new(),
-            job_deadline_ms: 100,
+            task_deadline_ms: 100,
             options: zyri_ipc::ApplyOptions::default(),
         },
         Command::Up {
             name: "eth0".to_owned(),
-            job_deadline_ms: 100,
+            task_deadline_ms: 100,
         },
         Command::Down {
             name: "eth0".to_owned(),
-            job_deadline_ms: 100,
+            task_deadline_ms: 100,
         },
         Command::ShowConfig {
             include_secrets: false,
@@ -112,7 +112,7 @@ fn root_can_use_every_command() {
             ssid: "test".to_owned(),
             password: None,
             hidden: false,
-            job_deadline_ms: 100,
+            task_deadline_ms: 100,
         },
     ] {
         authorize(peer, &command).expect("root command");

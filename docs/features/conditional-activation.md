@@ -158,8 +158,8 @@ globally disabled. `zyri wifi on` re-evaluates saved profiles.
 - A profile is activated only after its parent interfaces and controller
   dependencies are ready.
 - A transient carrier flap does not create duplicate addresses, routes, or
-  jobs.
+  operations.
 - A failed activation preserves the previous active profile and records the
-  failure in job and profile status.
+  failure in profile status.
 - Conditional activation never changes the saved document. It only decides
   whether the saved profile is active.

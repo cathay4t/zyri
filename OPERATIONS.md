@@ -48,17 +48,17 @@ cause a best-effort mutation or a silent fallback.
 
 ## Health and Logs
 
-Use `zyri status`, `zyri status --fresh`, `zyri jobs`, or `zyri capabilities`
-for structured control-plane queries. Daemon lifecycle and transaction
+Use `zyri status`, `zyri status --fresh`, or `zyri capabilities` for
+structured control-plane queries. Daemon lifecycle and transaction
 records are emitted through the logger on standard error, for example:
 
 ```text
-[INFO  zyrid] zyrid event="apply_start" job_id="7" revision="12"
-[INFO  zyrid] zyrid event="apply_commit" job_id="7" revision="12"
+[INFO  zyrid] zyrid event="apply_start" operation_id="7" revision="12"
+[INFO  zyrid] zyrid event="apply_commit" operation_id="7" revision="12"
 ```
 
-The journal therefore correlates apply logs with the job and configuration
-revision without logging secrets.
+The journal therefore correlates apply logs with the operation and
+configuration revision without logging secrets.
 
 Logging uses the `log` crate and writes to standard error. The default level
 is `info`; set `RUST_LOG` to select another level, for example

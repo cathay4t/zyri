@@ -3,7 +3,7 @@
 //! Operation context shared by apply and protocol endpoints.
 //!
 //! The context carries a deadline and cancellation flag without tying the
-//! operation body to the job manager. Apply threads and protocol endpoints
+//! operation body to a scheduler. Apply threads and protocol endpoints
 //! create their own context and publish progress through the event switch.
 
 use std::{

@@ -187,7 +187,7 @@ pub(crate) fn process_request(
         }),
         Command::Apply {
             configuration_yaml,
-            job_deadline_ms,
+            task_deadline_ms,
             options,
         } => {
             if !policy.privileged {
@@ -213,7 +213,7 @@ pub(crate) fn process_request(
                     }
                 };
                 let deadline = request_deadline.min(
-                    Instant::now() + Duration::from_millis(job_deadline_ms),
+                    Instant::now() + Duration::from_millis(task_deadline_ms),
                 );
                 submit_operation(
                     &event_tx,
@@ -232,7 +232,7 @@ pub(crate) fn process_request(
         }
         Command::Up {
             name,
-            job_deadline_ms,
+            task_deadline_ms,
         } => {
             if !policy.privileged {
                 Err(Error::new(
@@ -258,7 +258,7 @@ pub(crate) fn process_request(
                 };
                 configuration.overlay_wifi(&mut observed);
                 let deadline = request_deadline.min(
-                    Instant::now() + Duration::from_millis(job_deadline_ms),
+                    Instant::now() + Duration::from_millis(task_deadline_ms),
                 );
                 submit_operation(
                     &event_tx,
@@ -275,7 +275,7 @@ pub(crate) fn process_request(
         }
         Command::Down {
             name,
-            job_deadline_ms,
+            task_deadline_ms,
         } => {
             if !policy.privileged {
                 Err(Error::new(
@@ -301,7 +301,7 @@ pub(crate) fn process_request(
                 };
                 configuration.overlay_wifi(&mut observed);
                 let deadline = request_deadline.min(
-                    Instant::now() + Duration::from_millis(job_deadline_ms),
+                    Instant::now() + Duration::from_millis(task_deadline_ms),
                 );
                 submit_operation(
                     &event_tx,
@@ -451,7 +451,7 @@ pub(crate) fn process_request(
             ssid,
             password,
             hidden,
-            job_deadline_ms,
+            task_deadline_ms,
         } => {
             if !configuration.wifi_enabled() {
                 return Reply::error(
@@ -476,7 +476,7 @@ pub(crate) fn process_request(
             };
             configuration.overlay_wifi(&mut observed);
             let deadline = request_deadline
-                .min(Instant::now() + Duration::from_millis(job_deadline_ms));
+                .min(Instant::now() + Duration::from_millis(task_deadline_ms));
             submit_operation(
                 &event_tx,
                 &operations,

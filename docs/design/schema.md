@@ -370,7 +370,7 @@ Proposed request and reply shapes:
 ```text
 Apply {
     configuration_yaml: String,
-    job_deadline_ms: u64,
+    task_deadline_ms: u64,
     options: ApplyOptions,
 }
 

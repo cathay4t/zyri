@@ -457,7 +457,7 @@ interfaces:
         );
         assert!(
             failed.stdout.is_empty(),
-            "a failed synchronous apply must not print job JSON: {}",
+            "a failed synchronous apply must not print a task JSON reply: {}",
             String::from_utf8_lossy(&failed.stdout)
         );
         assert!(

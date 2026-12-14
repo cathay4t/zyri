@@ -105,7 +105,7 @@ pub struct ErrorContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     transaction_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    job_id: Option<String>,
+    task_id: Option<String>,
 }
 
 impl ErrorContext {
@@ -142,9 +142,9 @@ impl ErrorContext {
         self
     }
 
-    /// Adds the job identifier.
-    pub fn with_job_id(mut self, job_id: impl Into<String>) -> Self {
-        self.job_id = Some(job_id.into());
+    /// Adds the event task identifier.
+    pub fn with_task_id(mut self, task_id: impl Into<String>) -> Self {
+        self.task_id = Some(task_id.into());
         self
     }
 
@@ -180,7 +180,7 @@ impl ErrorContext {
             && self.profile.is_none()
             && self.resource_id.is_none()
             && self.transaction_id.is_none()
-            && self.job_id.is_none()
+            && self.task_id.is_none()
     }
 }
 

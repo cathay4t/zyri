@@ -37,7 +37,7 @@ fn apply_request_trace_redacts_secrets_but_keeps_yaml() {
         deadline_ms: 500,
         command: Command::Apply {
             configuration_yaml: configuration_yaml(),
-            job_deadline_ms: 30_000,
+            task_deadline_ms: 30_000,
             options: ApplyOptions::default(),
         },
     };
@@ -57,7 +57,7 @@ fn wifi_connect_trace_redacts_password() {
             ssid: "Home".to_owned(),
             password: Some(SECRET.to_owned()),
             hidden: false,
-            job_deadline_ms: 30_000,
+            task_deadline_ms: 30_000,
         },
     };
 
@@ -135,7 +135,7 @@ fn invalid_yaml_is_omitted_instead_of_leaking_secrets() {
         deadline_ms: 500,
         command: Command::Apply {
             configuration_yaml: format!("password: {SECRET}\n: invalid"),
-            job_deadline_ms: 30_000,
+            task_deadline_ms: 30_000,
             options: ApplyOptions::default(),
         },
     };
