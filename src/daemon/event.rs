@@ -3,25 +3,27 @@
 //! Daemon event bus backed by the dedicated event switch.
 //!
 //! The switch owns one shared ingress receiver and one egress sender per
-//! endpoint. Producers hold `to_switch` clones through [`EventSender`]; the
-//! commander consumes its own `from_switch` receiver through
-//! [`EventReceiver`].
+//! endpoint. Producers hold `to_switch` clones through [`EventSender`]; each
+//! endpoint drains its own `from_switch` receiver through [`EventReceiver`].
 
-use std::{
-    collections::HashMap,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+#[cfg(test)]
+use std::time::Instant;
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use tokio::sync::mpsc::{
     UnboundedReceiver, UnboundedSender, error::TryRecvError,
 };
-use zyri_ipc::EventIngressStatus;
+use zyri::{LinkId, LinkSelector};
+use zyri_ipc::{EventIngressStatus, Reply, Request};
 
 pub(crate) use crate::switch::ReconcileKind;
-use crate::switch::{
-    self, Endpoint, Event, EventClass, EventId, EventPayload, Switch,
-    SwitchCounters, TaskId,
+use crate::{
+    access::PeerIdentity,
+    switch::{
+        self, Dhcp4Event, Dhcp6Event, Endpoint, Event, EventClass, EventId,
+        EventPayload, LinkEvent, LogEvent, Switch, SwitchCounters, TaskId,
+        WifiEvent,
+    },
 };
 
 const ALL_ENDPOINTS: &[Endpoint] = &[
@@ -35,7 +37,8 @@ const ALL_ENDPOINTS: &[Endpoint] = &[
     Endpoint::Log,
 ];
 
-/// Typed event used by the existing reconciliation owner.
+/// Typed reconciliation hint used while endpoint migration is in progress.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReconcileEvent {
     event_id: EventId,
@@ -43,7 +46,9 @@ pub(crate) struct ReconcileEvent {
     kind: ReconcileKind,
 }
 
+#[cfg(test)]
 impl ReconcileEvent {
+    #[cfg(test)]
     pub(crate) const fn kind(&self) -> ReconcileKind {
         self.kind
     }
@@ -68,14 +73,25 @@ pub(crate) struct EventSender {
 }
 
 impl EventSender {
+    fn send_event(&self, event: Event) {
+        let class = event.class;
+        if self.tx.send(event).is_err() {
+            log::warn!(
+                target: "zyrid",
+                "event switch ingress is closed; dropping {class} event from \
+                 {}",
+                self.endpoint
+            );
+        }
+    }
+
     fn publish(&self, kind: ReconcileKind, generation: u64) {
-        let event = Event::reconcile(
+        self.send_event(Event::reconcile(
             self.endpoint,
             Endpoint::Commander,
             generation,
             kind,
-        );
-        let _ = self.tx.send(event);
+        ));
     }
 
     pub(crate) fn notify_observation(&self, generation: u64) {
@@ -90,16 +106,268 @@ impl EventSender {
         self.publish(ReconcileKind::OperationResult, generation);
     }
 
+    /// Tells the monitor that the observation snapshot changed.
+    pub(crate) fn notify_monitor_observation(&self, generation: u64) {
+        self.send_event(Event::link_event(
+            self.endpoint,
+            Endpoint::Monitor,
+            TaskId::new(),
+            generation,
+            EventClass::Notification,
+            LinkEvent::Observation { generation },
+        ));
+    }
+
+    /// Sends one API request to the commander.
+    pub(crate) fn send_api_request(
+        &self,
+        task_id: TaskId,
+        deadline: Duration,
+        request: Request,
+        peer: PeerIdentity,
+    ) {
+        self.send_event(Event::api_request(
+            self.endpoint,
+            Endpoint::Commander,
+            task_id,
+            0,
+            deadline,
+            request,
+            peer,
+        ));
+    }
+
+    /// Sends the terminal reply for one API task.
+    pub(crate) fn send_api_reply(
+        &self,
+        task_id: TaskId,
+        generation: u64,
+        reply: Reply,
+    ) {
+        self.send_event(Event::api_reply(
+            self.endpoint,
+            Endpoint::Api,
+            task_id,
+            generation,
+            reply,
+        ));
+    }
+
+    /// Sends a fire-and-forget cancellation for one API task.
+    pub(crate) fn send_api_cancel(
+        &self,
+        task_id: TaskId,
+        operation: &'static str,
+    ) {
+        self.send_event(Event::api_cancel(
+            self.endpoint,
+            Endpoint::Commander,
+            task_id,
+            operation,
+        ));
+    }
+
+    /// Registers a link-up wait with the monitor.
+    pub(crate) fn wait_link_up(
+        &self,
+        task_id: TaskId,
+        generation: u64,
+        selector: LinkSelector,
+        hold_for: Option<Duration>,
+    ) {
+        self.send_event(Event::link_event(
+            self.endpoint,
+            Endpoint::Monitor,
+            task_id,
+            generation,
+            EventClass::Request,
+            LinkEvent::WaitUp { selector, hold_for },
+        ));
+    }
+
+    /// Registers a link-down wait with the monitor.
+    #[allow(dead_code)]
+    pub(crate) fn wait_link_down(
+        &self,
+        task_id: TaskId,
+        generation: u64,
+        selector: LinkSelector,
+        hold_for: Duration,
+    ) {
+        self.send_event(Event::link_event(
+            self.endpoint,
+            Endpoint::Monitor,
+            task_id,
+            generation,
+            EventClass::Request,
+            LinkEvent::WaitDown { selector, hold_for },
+        ));
+    }
+
+    /// Replies that a registered wait is satisfied.
+    pub(crate) fn wait_satisfied(
+        &self,
+        dst: Endpoint,
+        task_id: TaskId,
+        generation: u64,
+        link: Option<LinkId>,
+        name: String,
+        up: bool,
+    ) {
+        self.send_event(Event::link_event(
+            self.endpoint,
+            dst,
+            task_id,
+            generation,
+            EventClass::Reply,
+            LinkEvent::Satisfied { link, name, up },
+        ));
+    }
+
+    /// Publishes a DHCPv4 lease or session event.
+    #[allow(dead_code)]
+    pub(crate) fn notify_dhcp4(
+        &self,
+        dst: Endpoint,
+        task_id: TaskId,
+        generation: u64,
+        class: EventClass,
+        event: Dhcp4Event,
+    ) {
+        self.send_event(Event::new(
+            EventId::new(),
+            task_id,
+            self.endpoint,
+            dst,
+            None,
+            generation,
+            class,
+            EventPayload::Dhcp4(event),
+        ));
+    }
+
+    /// Publishes a DHCPv6 lease or session event.
+    #[allow(dead_code)]
+    pub(crate) fn notify_dhcp6(
+        &self,
+        dst: Endpoint,
+        task_id: TaskId,
+        generation: u64,
+        class: EventClass,
+        event: Dhcp6Event,
+    ) {
+        self.send_event(Event::new(
+            EventId::new(),
+            task_id,
+            self.endpoint,
+            dst,
+            None,
+            generation,
+            class,
+            EventPayload::Dhcp6(event),
+        ));
+    }
+
+    /// Publishes a Wi-Fi association event.
+    pub(crate) fn notify_wifi(
+        &self,
+        dst: Endpoint,
+        task_id: TaskId,
+        generation: u64,
+        class: EventClass,
+        event: WifiEvent,
+    ) {
+        self.send_event(Event::new(
+            EventId::new(),
+            task_id,
+            self.endpoint,
+            dst,
+            None,
+            generation,
+            class,
+            EventPayload::Wifi(event),
+        ));
+    }
+
+    /// Sends one diagnostic line. Internal lines use [`TaskId::nil`].
+    pub(crate) fn log(
+        &self,
+        dst: Endpoint,
+        task_id: TaskId,
+        generation: u64,
+        level: log::Level,
+        target: impl Into<String>,
+        message: impl Into<String>,
+    ) {
+        self.send_event(Event::log(
+            self.endpoint,
+            dst,
+            task_id,
+            generation,
+            LogEvent {
+                for_event_id: None,
+                level,
+                target: target.into(),
+                message: message.into(),
+            },
+        ));
+    }
+
+    /// Sends one diagnostic line tied to a concrete event.
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(crate) fn log_for_event(
+        &self,
+        dst: Endpoint,
+        task_id: TaskId,
+        generation: u64,
+        for_event_id: EventId,
+        level: log::Level,
+        target: impl Into<String>,
+        message: impl Into<String>,
+    ) {
+        self.send_event(Event::log(
+            self.endpoint,
+            dst,
+            task_id,
+            generation,
+            LogEvent {
+                for_event_id: Some(for_event_id),
+                level,
+                target: target.into(),
+                message: message.into(),
+            },
+        ));
+    }
+
     pub(crate) async fn shutdown(&self) {
-        let _ = self.tx.send(Event::new(
+        self.shutdown_to(Endpoint::Commander);
+    }
+
+    /// Sends a shutdown control event to one endpoint.
+    pub(crate) fn shutdown_to(&self, dst: Endpoint) {
+        self.send_event(Event::new(
             EventId::new(),
             TaskId::new(),
             self.endpoint,
-            Endpoint::Commander,
+            dst,
             None,
             0,
             EventClass::Control,
             EventPayload::Shutdown,
+        ));
+    }
+
+    /// Requests that the switch thread stop after all earlier events.
+    pub(crate) fn stop_switch(&self) {
+        self.send_event(Event::new(
+            EventId::new(),
+            TaskId::new(),
+            self.endpoint,
+            Endpoint::Log,
+            None,
+            0,
+            EventClass::Control,
+            EventPayload::StopSwitch,
         ));
     }
 
@@ -117,19 +385,50 @@ impl EventSender {
     }
 }
 
-/// Failure to receive another reconciliation event.
+/// Failure to receive another switch event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EventRecvError {
     Timeout,
     Disconnected,
 }
 
-/// Commander endpoint's switch receiver.
+/// One endpoint's switch receiver.
 pub(crate) struct EventReceiver {
     rx: UnboundedReceiver<Event>,
 }
 
 impl EventReceiver {
+    /// Receives the next raw event, waiting no longer than `timeout`.
+    pub(crate) async fn recv_event_until(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Event, EventRecvError> {
+        tokio::time::timeout(timeout, self.rx.recv())
+            .await
+            .map_err(|_| EventRecvError::Timeout)?
+            .ok_or(EventRecvError::Disconnected)
+    }
+
+    /// Receives the next raw event.
+    pub(crate) async fn recv_event(&mut self) -> Option<Event> {
+        self.rx.recv().await
+    }
+
+    /// Drains every immediately available raw event.
+    pub(crate) fn drain_events(&mut self) -> Vec<Event> {
+        let mut drained = Vec::new();
+        loop {
+            match self.rx.try_recv() {
+                Ok(event) => drained.push(event),
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => {
+                    return drained;
+                }
+            }
+        }
+    }
+
+    /// Receives the next reconciliation hint, skipping unrelated events.
+    #[cfg(test)]
     pub(crate) async fn recv_until(
         &mut self,
         timeout: Duration,
@@ -138,10 +437,7 @@ impl EventReceiver {
         loop {
             let now = Instant::now();
             let remaining = deadline.saturating_duration_since(now);
-            let event = tokio::time::timeout(remaining, self.rx.recv())
-                .await
-                .map_err(|_| EventRecvError::Timeout)?
-                .ok_or(EventRecvError::Disconnected)?;
+            let event = self.recv_event_until(remaining).await?;
             if let Some(reconcile) = reconcile_event(event) {
                 return Ok(reconcile);
             }
@@ -149,26 +445,6 @@ impl EventReceiver {
                 return Err(EventRecvError::Timeout);
             }
         }
-    }
-
-    pub(crate) fn drain(&mut self) -> Vec<ReconcileEvent> {
-        let mut drained = Vec::new();
-        loop {
-            match self.rx.try_recv() {
-                Ok(event) => {
-                    if let Some(reconcile) = reconcile_event(event) {
-                        drained.push(reconcile);
-                    }
-                }
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => {
-                    return drained;
-                }
-            }
-        }
-    }
-
-    pub(crate) fn take_dirty(&self) -> bool {
-        false
     }
 }
 
@@ -230,11 +506,23 @@ impl EventBus {
     }
 }
 
+#[cfg(test)]
 fn reconcile_event(event: Event) -> Option<ReconcileEvent> {
     let kind = match event.payload {
         EventPayload::Reconcile(kind) => kind,
         EventPayload::Shutdown => ReconcileKind::Control,
-        EventPayload::Ping { .. } | EventPayload::Pong { .. } => return None,
+        EventPayload::Link(LinkEvent::Observation { .. }) => {
+            ReconcileKind::Observation
+        }
+        EventPayload::Api(_)
+        | EventPayload::Link(_)
+        | EventPayload::Dhcp4(_)
+        | EventPayload::Dhcp6(_)
+        | EventPayload::Wifi(_)
+        | EventPayload::Log(_)
+        | EventPayload::Ping { .. }
+        | EventPayload::Pong { .. }
+        | EventPayload::StopSwitch => return None,
     };
     Some(ReconcileEvent {
         event_id: event.event_id,

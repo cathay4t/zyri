@@ -22,6 +22,10 @@ use tokio::sync::{
     mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
 };
 use uuid::{Timestamp, Uuid};
+use zyri::{DhcpLease4, DhcpLease6, LinkId, LinkSelector};
+use zyri_ipc::{Reply, Request};
+
+use crate::access::PeerIdentity;
 
 /// One routable daemon endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -141,6 +145,7 @@ pub(crate) enum ReconcileKind {
     Observation,
     JobActivity,
     OperationResult,
+    #[allow(dead_code)]
     Control,
 }
 
@@ -154,14 +159,137 @@ impl ReconcileKind {
     }
 }
 
+/// One control-plane request or reply crossing the switch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ApiEvent {
+    /// A client request received by the API endpoint.
+    Request {
+        request: Request,
+        peer: PeerIdentity,
+    },
+    /// The terminal reply for an API task.
+    Reply { reply: Reply },
+    /// Fire-and-forget cancellation for an API task.
+    Cancel { operation: &'static str },
+}
+
+/// Link observation and wait events exchanged with the monitor endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LinkEvent {
+    /// The observation snapshot gained a newer generation.
+    Observation { generation: u64 },
+    /// Wait until a physical link satisfies the link-up predicate.
+    WaitUp {
+        selector: LinkSelector,
+        hold_for: Option<Duration>,
+    },
+    /// Wait until carrier has been continuously down for `hold_for`.
+    WaitDown {
+        selector: LinkSelector,
+        hold_for: Duration,
+    },
+    /// The monitor satisfied a registered wait.
+    Satisfied {
+        link: Option<LinkId>,
+        name: String,
+        up: bool,
+    },
+}
+
+/// DHCPv4 session and lease events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum Dhcp4Event {
+    SessionStarted {
+        profile: String,
+        link: LinkId,
+    },
+    LeaseChanged(Box<DhcpLease4>),
+    SessionStopped {
+        profile: String,
+        link: LinkId,
+    },
+    Failed {
+        profile: String,
+        link: LinkId,
+        error: zyri::Error,
+    },
+}
+
+/// DHCPv6 session and lease events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum Dhcp6Event {
+    SessionStarted {
+        profile: String,
+        link: LinkId,
+    },
+    LeaseChanged(Box<DhcpLease6>),
+    SessionStopped {
+        profile: String,
+        link: LinkId,
+    },
+    Failed {
+        profile: String,
+        link: LinkId,
+        error: zyri::Error,
+    },
+}
+
+/// Wi-Fi association events produced only after shuli confirms them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum WifiEvent {
+    Configured,
+    LinkUp {
+        phy: String,
+        profile: String,
+        ssid: String,
+        network_key: String,
+    },
+    LinkDown {
+        phy: String,
+        profile: Option<String>,
+        ssid: Option<String>,
+    },
+    Failed {
+        phy: String,
+        profile: Option<String>,
+        error: zyri::Error,
+    },
+}
+
+/// Diagnostic line carried by a log event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LogEvent {
+    /// Event described by this line, when known.
+    pub(crate) for_event_id: Option<EventId>,
+    pub(crate) level: log::Level,
+    pub(crate) target: String,
+    pub(crate) message: String,
+}
+
 /// Payload carried by the daemon event switch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
 pub(crate) enum EventPayload {
+    /// Temporary reconciliation hint retained during the migration.
     Reconcile(ReconcileKind),
-    Ping { nonce: u64 },
-    Pong { nonce: u64 },
+    Api(ApiEvent),
+    Link(LinkEvent),
+    Dhcp4(Dhcp4Event),
+    Dhcp6(Dhcp6Event),
+    Wifi(WifiEvent),
+    Log(LogEvent),
+    Ping {
+        nonce: u64,
+    },
+    Pong {
+        nonce: u64,
+    },
     Shutdown,
+    /// Final internal request to stop the switch after endpoints stopped.
+    StopSwitch,
 }
 
 /// One event routed by the switch.
@@ -218,6 +346,103 @@ impl Event {
             generation,
             kind.class(),
             EventPayload::Reconcile(kind),
+        )
+    }
+
+    pub(crate) fn api_request(
+        src: Endpoint,
+        dst: Endpoint,
+        task_id: TaskId,
+        generation: u64,
+        timeout: Duration,
+        request: Request,
+        peer: PeerIdentity,
+    ) -> Self {
+        Self::new(
+            EventId::new(),
+            task_id,
+            src,
+            dst,
+            Some(timeout),
+            generation,
+            EventClass::Request,
+            EventPayload::Api(ApiEvent::Request { request, peer }),
+        )
+    }
+
+    pub(crate) fn api_reply(
+        src: Endpoint,
+        dst: Endpoint,
+        task_id: TaskId,
+        generation: u64,
+        reply: Reply,
+    ) -> Self {
+        Self::new(
+            EventId::new(),
+            task_id,
+            src,
+            dst,
+            None,
+            generation,
+            EventClass::Reply,
+            EventPayload::Api(ApiEvent::Reply { reply }),
+        )
+    }
+
+    pub(crate) fn api_cancel(
+        src: Endpoint,
+        dst: Endpoint,
+        task_id: TaskId,
+        operation: &'static str,
+    ) -> Self {
+        Self::new(
+            EventId::new(),
+            task_id,
+            src,
+            dst,
+            None,
+            0,
+            EventClass::Notification,
+            EventPayload::Api(ApiEvent::Cancel { operation }),
+        )
+    }
+
+    pub(crate) fn link_event(
+        src: Endpoint,
+        dst: Endpoint,
+        task_id: TaskId,
+        generation: u64,
+        class: EventClass,
+        payload: LinkEvent,
+    ) -> Self {
+        Self::new(
+            EventId::new(),
+            task_id,
+            src,
+            dst,
+            None,
+            generation,
+            class,
+            EventPayload::Link(payload),
+        )
+    }
+
+    pub(crate) fn log(
+        src: Endpoint,
+        dst: Endpoint,
+        task_id: TaskId,
+        generation: u64,
+        payload: LogEvent,
+    ) -> Self {
+        Self::new(
+            EventId::new(),
+            task_id,
+            src,
+            dst,
+            None,
+            generation,
+            EventClass::Log,
+            EventPayload::Log(payload),
         )
     }
 }
@@ -312,19 +537,21 @@ pub(crate) fn switch(
 impl Switch {
     /// Runs the switch until the shared ingress closes or routing fails.
     ///
-    /// Routing failure is fatal. The switch marks the daemon stop flag and
-    /// wakes the accept loop before returning the error.
+    /// Shutdown events are routed like any other control event. The switch
+    /// itself stops only after every sender is dropped, so endpoints can
+    /// continue to publish terminal events during shutdown. Routing failure is
+    /// fatal: the switch marks the daemon stop flag and wakes the accept loop
+    /// before returning the error.
     pub(crate) fn run(
         mut self,
         stop: Arc<AtomicBool>,
         stop_notify: Arc<Notify>,
     ) -> Result<(), crate::switch::SwitchError> {
         while let Some(event) = self.ingress.blocking_recv() {
-            let shutdown = matches!(event.payload, EventPayload::Shutdown);
-            if stop.load(Ordering::Acquire) && !shutdown {
+            self.counters.record_received();
+            if matches!(event.payload, EventPayload::StopSwitch) {
                 break;
             }
-            self.counters.record_received();
             let Some(destination) = self.egress.get(&event.dst) else {
                 self.counters.record_fatal();
                 stop.store(true, Ordering::Release);
@@ -344,9 +571,6 @@ impl Switch {
                 });
             }
             self.counters.record_routed();
-            if shutdown {
-                break;
-            }
         }
         self.counters.record_disconnected();
         Ok(())
@@ -510,6 +734,27 @@ mod tests {
         ));
         assert!(stop.load(Ordering::Acquire));
         assert_eq!(counters.snapshot().fatal, 1);
+    }
+
+    #[test]
+    fn stop_switch_stops_the_router_while_senders_remain() {
+        let (switch, ingress, _commander, _counters) = test_ports();
+        let stop = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let handle = std::thread::spawn(move || switch.run(stop, notify));
+        ingress
+            .send(Event::new(
+                EventId::new(),
+                TaskId::new(),
+                Endpoint::Api,
+                Endpoint::Log,
+                None,
+                0,
+                EventClass::Control,
+                EventPayload::StopSwitch,
+            ))
+            .expect("send stop");
+        handle.join().expect("switch").expect("switch");
     }
 
     #[test]

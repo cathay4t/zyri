@@ -13,8 +13,9 @@ use zyri::ErrorCode;
 
 use super::{
     Daemon, DaemonConfig, SocketIdentity, StopHandle, UnixListener,
-    cleanup_owned_socket, validate_control_directory, visible_configuration,
+    cleanup_owned_socket, validate_control_directory,
 };
+use crate::control::visible_configuration;
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -142,4 +143,125 @@ fn relative_control_socket_path_is_rejected() {
     };
 
     assert_eq!(error.code(), ErrorCode::InvalidRequest);
+}
+
+#[tokio::test]
+async fn api_reply_completes_the_registered_pending_task() {
+    let pending: super::PendingApiRequests = Arc::default();
+    let task_id = crate::switch::TaskId::new();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let _registration = super::PendingRegistration::register(
+        &pending,
+        task_id,
+        super::PendingApiRequest::new(tx),
+    );
+    let reply = zyri_ipc::Reply::success(
+        zyri_ipc::RequestId::new(7),
+        zyri_ipc::ReplyPayload::Pong {
+            daemon_version: "test".to_owned(),
+            network_state_version: zyri::NETWORK_STATE_VERSION,
+        },
+    );
+    let event = crate::switch::Event::api_reply(
+        crate::switch::Endpoint::Commander,
+        crate::switch::Endpoint::Api,
+        task_id,
+        0,
+        reply.clone(),
+    );
+    super::dispatch_api_event(&pending, event);
+    assert_eq!(rx.await.expect("reply"), reply);
+}
+
+#[tokio::test]
+async fn api_reply_for_a_disconnected_task_is_dropped() {
+    let pending: super::PendingApiRequests = Arc::default();
+    let task_id = crate::switch::TaskId::new();
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    {
+        let _registration = super::PendingRegistration::register(
+            &pending,
+            task_id,
+            super::PendingApiRequest::new(tx),
+        );
+    }
+    let reply = zyri_ipc::Reply::success(
+        zyri_ipc::RequestId::new(8),
+        zyri_ipc::ReplyPayload::Pong {
+            daemon_version: "test".to_owned(),
+            network_state_version: zyri::NETWORK_STATE_VERSION,
+        },
+    );
+    let event = crate::switch::Event::api_reply(
+        crate::switch::Endpoint::Commander,
+        crate::switch::Endpoint::Api,
+        task_id,
+        0,
+        reply,
+    );
+    super::dispatch_api_event(&pending, event);
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn wifi_transitions_emit_link_up_and_down_with_fresh_events() {
+    use std::collections::HashMap;
+
+    use zyri::{Error, ErrorCode, Retryability};
+
+    use crate::switch::WifiEvent;
+
+    let mut previous = HashMap::new();
+    let disconnected = zyri_netconf::WifiStateChange {
+        interface: "wlan0".to_owned(),
+        profile: Some("wifi0".to_owned()),
+        revision: 1,
+        connected: false,
+        ssid: None,
+        error: None,
+    };
+    let events = super::wifi_transition_events(&mut previous, &disconnected);
+    assert_eq!(events, vec![WifiEvent::Configured]);
+
+    let connected = zyri_netconf::WifiStateChange {
+        connected: true,
+        ssid: Some("Home".to_owned()),
+        revision: 2,
+        ..disconnected.clone()
+    };
+    let events = super::wifi_transition_events(&mut previous, &connected);
+    assert_eq!(events.len(), 2);
+    assert!(matches!(events[0], WifiEvent::Configured));
+    assert!(matches!(
+        &events[1],
+        WifiEvent::LinkUp { phy, profile, ssid, .. }
+            if phy == "wlan0" && profile == "wifi0" && ssid == "Home"
+    ));
+
+    let lost = zyri_netconf::WifiStateChange {
+        connected: false,
+        ssid: None,
+        revision: 3,
+        ..connected
+    };
+    let events = super::wifi_transition_events(&mut previous, &lost);
+    assert_eq!(events.len(), 2);
+    assert!(matches!(
+        &events[1],
+        WifiEvent::LinkDown { phy, profile, .. }
+            if phy == "wlan0" && profile.as_deref() == Some("wifi0")
+    ));
+
+    let failed = zyri_netconf::WifiStateChange {
+        error: Some(Error::new(
+            ErrorCode::AuthenticationFailed,
+            "bad password",
+            Retryability::Never,
+        )),
+        revision: 4,
+        ..lost
+    };
+    let events = super::wifi_transition_events(&mut previous, &failed);
+    assert_eq!(events.len(), 2);
+    assert!(matches!(&events[1], WifiEvent::Failed { .. }));
 }

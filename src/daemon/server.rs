@@ -3,6 +3,7 @@
 //! Foreground Unix-socket control server.
 
 use std::{
+    collections::HashMap,
     fs,
     io::ErrorKind,
     os::unix::{
@@ -19,27 +20,29 @@ use std::{
 
 use tokio::{
     net::{UnixListener as TokioUnixListener, UnixStream},
-    sync::{Notify, Semaphore},
+    sync::{Notify, Semaphore, oneshot},
     task::JoinSet,
 };
-use zyri::{
-    DnsResolver, Error, ErrorCode, ErrorContext, NetworkState, Retryability,
-};
+use zyri::{Error, ErrorCode, ErrorContext, Retryability};
 use zyri_ipc::{
     ClientHello, Command, ConnectionFailure, DEFAULT_SOCKET_PATH,
     FRAME_READ_POLL_INTERVAL_MS, HANDSHAKE_TIMEOUT_MS, MAX_REQUEST_DEADLINE_MS,
-    Reply, ReplyPayload, Request, RestorePolicy, ServerHello, Status,
-    read_frame_async_with_deadline, write_frame_async_with_deadline,
+    Reply, ReplyPayload, ReplyResult, Request, RequestId, RestorePolicy,
+    ServerHello, read_frame_async_with_deadline,
+    write_frame_async_with_deadline,
 };
 
 use crate::{
-    access::{PeerIdentity, authorize, peer_identity},
+    access::peer_identity,
     configuration::ConfigurationService,
+    control::DaemonPolicy,
     event::{EventBus, EventReceiver, EventSender},
     jobs::{JobManager, JobManagerConfig},
     observation::ObservationService,
     persistence::PersistenceStore,
-    switch::Endpoint,
+    switch::{
+        ApiEvent, Endpoint, Event, EventClass, EventPayload, TaskId, WifiEvent,
+    },
 };
 
 const IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -52,105 +55,6 @@ fn runtime_directory(socket_path: &Path) -> PathBuf {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .map_or_else(|| PathBuf::from("/run/zyri"), Path::to_path_buf)
-}
-
-/// Verifies the control-plane communication path with a one-time Unix socket
-/// ping/pong before announcing daemon readiness.
-fn api_ping_pong_check(directory: &Path) -> Result<(), Error> {
-    use std::{
-        io::{Read, Write},
-        os::unix::net::{UnixListener, UnixStream},
-    };
-
-    fs::create_dir_all(directory).map_err(|error| {
-        Error::from_io("create readiness runtime directory", &error)
-    })?;
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let path =
-        directory.join(format!(".ready-{}-{unique}.sock", std::process::id()));
-    let listener = UnixListener::bind(&path).map_err(|error| {
-        Error::from_io("bind readiness ping/pong socket", &error)
-    })?;
-
-    // Connect before spawning the server so a connect failure cannot leave
-    // the server thread blocked forever in accept().
-    let mut stream = match UnixStream::connect(&path) {
-        Ok(stream) => stream,
-        Err(error) => {
-            let _ = fs::remove_file(&path);
-            return Err(Error::from_io(
-                "connect readiness ping/pong socket",
-                &error,
-            ));
-        }
-    };
-    stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .map_err(|error| {
-            let _ = fs::remove_file(&path);
-            Error::from_io("configure readiness read timeout", &error)
-        })?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(2)))
-        .map_err(|error| {
-            let _ = fs::remove_file(&path);
-            Error::from_io("configure readiness write timeout", &error)
-        })?;
-
-    let server = std::thread::Builder::new()
-        .name("zyri-ready-check".to_owned())
-        .spawn(move || -> std::io::Result<()> {
-            let (mut stream, _) = listener.accept()?;
-            let mut request = [0_u8; 4];
-            stream.read_exact(&mut request)?;
-            if &request != b"ping" {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "readiness request was not ping",
-                ));
-            }
-            stream.write_all(b"pong")?;
-            stream.flush()?;
-            Ok(())
-        })
-        .map_err(|error| {
-            let _ = fs::remove_file(&path);
-            Error::from_io("spawn readiness ping/pong thread", &error)
-        })?;
-
-    let result = (|| -> std::io::Result<()> {
-        stream.write_all(b"ping")?;
-        stream.flush()?;
-        let mut reply = [0_u8; 4];
-        stream.read_exact(&mut reply)?;
-        if &reply != b"pong" {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "readiness reply was not pong",
-            ));
-        }
-        Ok(())
-    })();
-
-    let server_result = server.join();
-    let _ = fs::remove_file(&path);
-    result
-        .map_err(|error| Error::from_io("readiness ping/pong check", &error))?;
-    server_result
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "readiness ping/pong thread panicked",
-                Retryability::Never,
-            )
-        })?
-        .map_err(|error| {
-            Error::from_io("readiness ping/pong server", &error)
-        })?;
-    Ok(())
 }
 
 /// Lifecycle handle that wakes the asynchronous accept loop.
@@ -237,6 +141,7 @@ pub struct Daemon {
     listener: Option<UnixListener>,
     manager: Arc<JobManager>,
     events: Option<EventReceiver>,
+    api_events: Option<EventReceiver>,
     event_bus: EventBus,
     observation: Option<Arc<ObservationService>>,
     configuration: Option<Arc<ConfigurationService>>,
@@ -266,6 +171,7 @@ impl Daemon {
         }
         let mut event_bus = EventBus::new();
         let events = Some(event_bus.take_receiver(Endpoint::Commander));
+        let api_events = Some(event_bus.take_receiver(Endpoint::Api));
         let manager = Arc::new(JobManager::try_new(JobManagerConfig {
             worker_count: config.job_workers,
             queue_capacity: config.job_queue_capacity,
@@ -341,6 +247,7 @@ impl Daemon {
             listener: Some(listener),
             manager,
             events,
+            api_events,
             event_bus,
             observation: None,
             configuration: None,
@@ -403,14 +310,22 @@ impl Daemon {
         );
         let observation = Arc::new(
             ObservationService::start_with_change(zyri::ChangeNotify::new({
-                let event_tx = self.event_bus.sender(Endpoint::Monitor);
+                let monitor_tx = self.event_bus.sender(Endpoint::Monitor);
+                let commander_tx = self.event_bus.sender(Endpoint::Commander);
                 move |generation| {
-                    event_tx.notify_observation(generation);
+                    monitor_tx.notify_monitor_observation(generation);
+                    commander_tx.notify_observation(generation);
                 }
             }))
             .await?,
         );
         self.observation = Some(Arc::clone(&observation));
+        let monitor_events = self.event_bus.take_receiver(Endpoint::Monitor);
+        let monitor_handle = crate::monitor::start_monitor(
+            monitor_events,
+            self.event_bus.sender(Endpoint::Monitor),
+            Arc::clone(&observation),
+        );
         let runtime_directory = runtime_directory(&self.config.socket_path);
         let (persistence, loaded) =
             PersistenceStore::open_with_config_directory(
@@ -434,8 +349,25 @@ impl Daemon {
         ));
         configuration.set_wifi_event_sink(Some(Arc::new({
             let event_tx = self.event_bus.sender(Endpoint::Wifi);
-            move |generation: u64| {
-                event_tx.notify_observation(generation.max(1));
+            let previous =
+                Arc::new(std::sync::Mutex::new(HashMap::<String, bool>::new()));
+            move |change: zyri_netconf::WifiStateChange| {
+                let generation = change.revision.max(1);
+                let events = {
+                    let mut previous = previous
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    wifi_transition_events(&mut previous, &change)
+                };
+                for event in events {
+                    event_tx.notify_wifi(
+                        Endpoint::Commander,
+                        TaskId::new(),
+                        generation,
+                        EventClass::Notification,
+                        event,
+                    );
+                }
             }
         })));
         self.configuration = Some(Arc::clone(&configuration));
@@ -457,41 +389,6 @@ impl Daemon {
                 Retryability::Never,
             )
         })??;
-        api_ping_pong_check(&runtime_directory)?;
-        crate::notify_ready()?;
-        if configuration.has_saved_configuration()
-            && let Some((mut snapshot, _)) = observation.cached_for_reconcile()
-        {
-            if let Err(error) = configuration.reconcile_wifi(&snapshot, false) {
-                log::warn!(
-                    target: "zyrid",
-                    "initial Wi-Fi reconciliation failed: {error}"
-                );
-            }
-            configuration.overlay_wifi(&mut snapshot);
-            let boot_configuration = Arc::clone(&configuration);
-            let boot_manager = Arc::clone(&self.manager);
-            match tokio::task::spawn_blocking(move || {
-                boot_configuration
-                    .reconcile_initial_boot_activation(&boot_manager, &snapshot)
-            })
-            .await
-            {
-                Ok(Err(error)) => {
-                    log::warn!(
-                        target: "zyrid",
-                        "initial boot activation failed: {error}"
-                    );
-                }
-                Err(error) => {
-                    log::warn!(
-                        target: "zyrid",
-                        "initial boot activation task failed: {error}"
-                    );
-                }
-                Ok(Ok(())) => {}
-            }
-        }
         let events = self
             .events
             .take()
@@ -499,6 +396,12 @@ impl Daemon {
         let reconciler = configuration.start_reconciler(
             Arc::clone(&self.manager),
             events,
+            self.event_bus.sender(Endpoint::Commander),
+            DaemonPolicy {
+                features: Arc::clone(&self.features),
+                privileged: self.privileged,
+            },
+            self.epoch,
             Arc::clone(&self.stop),
         );
         let listener = TokioUnixListener::from_std(
@@ -510,67 +413,96 @@ impl Daemon {
             Error::from_io("convert control listener to Tokio", &error)
         })?;
         let semaphore = Arc::new(Semaphore::new(self.config.max_clients));
+        let pending: PendingApiRequests = Arc::default();
         let handler = RequestHandler {
-            manager: Arc::clone(&self.manager),
-            observation: Arc::clone(&observation),
-            configuration: Arc::clone(&configuration),
-            event_tx: self.event_bus.sender(Endpoint::Commander),
-            policy: DaemonPolicy {
-                features: Arc::clone(&self.features),
-                privileged: self.privileged,
-            },
-            epoch: self.epoch,
+            to_switch: self.event_bus.sender(Endpoint::Api),
+            pending: Arc::clone(&pending),
             stop: Arc::clone(&self.stop),
         };
-        let mut clients = JoinSet::new();
-        loop {
-            tokio::select! {
-                biased;
-                _ = self.stop_notify.notified() => break,
-                accepted = listener.accept() => {
-                    let (stream, _address) = match accepted {
-                        Ok(accepted) => accepted,
-                        Err(error) => {
-                            return Err(Error::from_io(
-                                "accept control connection",
-                                &error,
-                            ));
-                        }
-                    };
-                    let permit = match Arc::clone(&semaphore).try_acquire_owned() {
-                        Ok(permit) => permit,
-                        Err(_) => {
-                            reject_overloaded(stream).await;
-                            continue;
-                        }
-                    };
-                    let handler = handler.clone();
-                    clients.spawn(async move {
-                        let _permit = permit;
-                        if let Err(error) = handle_connection(stream, handler).await {
-                            log::warn!(
-                                target: "zyri.ipc",
-                                "control connection ended with an error: \
-                                 {error}"
-                            );
-                        }
-                    });
-                }
-                Some(result) = clients.join_next(), if !clients.is_empty() => {
-                    if let Err(error) = result {
-                        log::warn!(
-                            target: "zyri.ipc",
-                            "control connection task failed: {error}"
-                        );
-                    }
-                }
-            }
-            if self.stop.load(Ordering::Acquire) {
-                break;
-            }
+        let api_events = self
+            .api_events
+            .take()
+            .expect("API event receiver is owned by the daemon");
+        let mut api_task = tokio::spawn(run_api_accept_loop(
+            listener,
+            semaphore,
+            handler,
+            pending,
+            api_events,
+            Arc::clone(&self.stop),
+            Arc::clone(&self.stop_notify),
+        ));
+        let readiness = async {
+            api_self_check(&self.config.socket_path).await?;
+            crate::notify_ready()
+        };
+        if let Err(error) = readiness.await {
+            self.stop.store(true, Ordering::Release);
+            self.stop_notify.notify_waiters();
+            let _ = api_task.await;
+            return Err(error);
         }
-        clients.abort_all();
-        while clients.join_next().await.is_some() {}
+        if configuration.has_saved_configuration() {
+            let boot_configuration = Arc::clone(&configuration);
+            let boot_manager = Arc::clone(&self.manager);
+            let boot_observation = Arc::clone(&observation);
+            let boot_switch = self.event_bus.sender(Endpoint::Commander);
+            tokio::task::spawn_blocking(move || {
+                let Some((mut snapshot, _)) =
+                    boot_observation.cached_for_reconcile()
+                else {
+                    return;
+                };
+                let (revision, _) = boot_configuration.show();
+                boot_configuration.register_boot_link_waits(
+                    &snapshot,
+                    revision,
+                    &boot_switch,
+                );
+                if let Err(error) =
+                    boot_configuration.reconcile_wifi(&snapshot, false)
+                {
+                    log::warn!(
+                        target: "zyrid",
+                        "initial Wi-Fi reconciliation failed: {error}"
+                    );
+                }
+                boot_configuration.overlay_wifi(&mut snapshot);
+                if let Err(error) = boot_configuration
+                    .reconcile_initial_boot_activation(&boot_manager, &snapshot)
+                {
+                    log::warn!(
+                        target: "zyrid",
+                        "initial boot activation failed: {error}"
+                    );
+                }
+            });
+        }
+        let api_result = tokio::select! {
+            _ = self.stop_notify.notified() => {
+                self.stop.store(true, Ordering::Release);
+                self.stop_notify.notify_waiters();
+                api_task.await.map_err(|error| {
+                    Error::new(
+                        ErrorCode::Internal,
+                        format!("API accept loop panicked: {error}"),
+                        Retryability::Never,
+                    )
+                })?
+            }
+            result = &mut api_task => {
+                self.stop.store(true, Ordering::Release);
+                self.stop_notify.notify_waiters();
+                result.map_err(|error| {
+                    Error::new(
+                        ErrorCode::Internal,
+                        format!("API accept loop panicked: {error}"),
+                        Retryability::Never,
+                    )
+                })?
+            }
+        };
+        api_result?;
         let switch_wake = self.event_bus.sender(Endpoint::Commander);
         switch_wake.shutdown().await;
         if reconciler.await.is_err() {
@@ -598,11 +530,29 @@ impl Daemon {
                 Retryability::Never,
             )
         })??;
+        self.event_bus
+            .sender(Endpoint::Monitor)
+            .shutdown_to(Endpoint::Monitor);
+        match tokio::time::timeout(OBSERVER_SHUTDOWN_TIMEOUT, monitor_handle)
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => log::warn!(
+                target: "zyrid",
+                "monitor endpoint task failed during shutdown: {error}"
+            ),
+            Err(_) => log::warn!(
+                target: "zyrid",
+                "monitor endpoint did not stop within \
+                 {OBSERVER_SHUTDOWN_TIMEOUT:?}; aborting"
+            ),
+        }
         observation.shutdown(OBSERVER_SHUTDOWN_TIMEOUT).await;
         configuration.shutdown_wifi();
         configuration.shutdown_macsec();
         configuration.shutdown_dns();
         configuration.shutdown_resolver()?;
+        switch_wake.stop_switch();
         self.event_bus.close();
         let switch_result = switch_handle.join().map_err(|_| {
             Error::new(
@@ -640,41 +590,257 @@ impl Drop for Daemon {
     }
 }
 
-#[derive(Clone)]
-struct DaemonPolicy {
-    features: Arc<Vec<String>>,
-    privileged: bool,
+/// Verifies the real API endpoint end-to-end before announcing readiness.
+///
+/// The client connection is queued by the bound Unix socket and served by the
+/// API accept loop that is already running when this check executes.
+async fn api_self_check(socket_path: &Path) -> Result<(), Error> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut stream =
+        UnixStream::connect(socket_path).await.map_err(|error| {
+            Error::from_io("connect API readiness socket", &error)
+        })?;
+    write_frame_async_with_deadline(
+        &mut stream,
+        &ClientHello::current(),
+        deadline,
+    )
+    .await
+    .map_err(|error| error.into_error("write readiness handshake"))?;
+    let hello: ServerHello =
+        read_frame_async_with_deadline(&mut stream, deadline)
+            .await
+            .map_err(|error| error.into_error("read readiness handshake"))?;
+    match hello {
+        ServerHello::Accepted { .. } => {}
+        ServerHello::Rejected { error, .. } => return Err(*error),
+    }
+    let request = Request {
+        request_id: RequestId::new(1),
+        deadline_ms: 2_000,
+        command: Command::Ping,
+    };
+    write_frame_async_with_deadline(&mut stream, &request, deadline)
+        .await
+        .map_err(|error| error.into_error("write readiness ping"))?;
+    let reply: Reply = read_frame_async_with_deadline(&mut stream, deadline)
+        .await
+        .map_err(|error| error.into_error("read readiness pong"))?;
+    match reply.result {
+        ReplyResult::Success { payload } => match *payload {
+            ReplyPayload::Pong { .. } => Ok(()),
+            other => Err(Error::new(
+                ErrorCode::Internal,
+                format!(
+                    "API readiness check received an unexpected reply: \
+                     {other:?}"
+                ),
+                Retryability::Never,
+            )),
+        },
+        ReplyResult::Error { error } => Err(error),
+    }
+}
+
+async fn run_api_accept_loop(
+    listener: TokioUnixListener,
+    semaphore: Arc<Semaphore>,
+    handler: RequestHandler,
+    pending: PendingApiRequests,
+    mut api_events: EventReceiver,
+    stop: Arc<AtomicBool>,
+    stop_notify: Arc<Notify>,
+) -> Result<(), Error> {
+    let mut clients = JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop_notify.notified() => break,
+            event = api_events.recv_event() => {
+                match event {
+                    Some(event) => dispatch_api_event(&pending, event),
+                    None => {
+                        return Err(Error::new(
+                            ErrorCode::Internal,
+                            "API switch channel closed unexpectedly",
+                            Retryability::Never,
+                        ));
+                    }
+                }
+            }
+            accepted = listener.accept() => {
+                let (stream, _address) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        return Err(Error::from_io(
+                            "accept control connection",
+                            &error,
+                        ));
+                    }
+                };
+                let permit = match Arc::clone(&semaphore).try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        reject_overloaded(stream).await;
+                        continue;
+                    }
+                };
+                let handler = handler.clone();
+                clients.spawn(async move {
+                    let _permit = permit;
+                    if let Err(error) = handle_connection(stream, handler).await {
+                        log::warn!(
+                            target: "zyri.ipc",
+                            "control connection ended with an error: \
+                             {error}"
+                        );
+                    }
+                });
+            }
+            Some(result) = clients.join_next(), if !clients.is_empty() => {
+                if let Err(error) = result {
+                    log::warn!(
+                        target: "zyri.ipc",
+                        "control connection task failed: {error}"
+                    );
+                }
+            }
+        }
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+    }
+    clients.abort_all();
+    while clients.join_next().await.is_some() {}
+    Ok(())
+}
+
+/// Converts one authoritative shuli state change into typed Wi-Fi events.
+///
+/// The caller allocates a new task ID for every returned event.
+fn wifi_transition_events(
+    previous: &mut HashMap<String, bool>,
+    change: &zyri_netconf::WifiStateChange,
+) -> Vec<WifiEvent> {
+    let mut events = vec![WifiEvent::Configured];
+    if change.interface.is_empty() {
+        return events;
+    }
+    let was_connected =
+        previous.insert(change.interface.clone(), change.connected);
+    if change.connected {
+        if let Some(ssid) = change.ssid.clone() {
+            events.push(WifiEvent::LinkUp {
+                phy: change.interface.clone(),
+                profile: change.profile.clone().unwrap_or_default(),
+                network_key: zyri::wifi_network_key(&ssid),
+                ssid,
+            });
+        }
+    } else if was_connected == Some(true) {
+        events.push(WifiEvent::LinkDown {
+            phy: change.interface.clone(),
+            profile: change.profile.clone(),
+            ssid: change.ssid.clone(),
+        });
+    }
+    if let Some(error) = change.error.clone() {
+        events.push(WifiEvent::Failed {
+            phy: change.interface.clone(),
+            profile: change.profile.clone(),
+            error,
+        });
+    }
+    events
+}
+
+/// One pending API task waiting for its terminal reply.
+struct PendingApiRequest {
+    sender: std::sync::Mutex<Option<oneshot::Sender<Reply>>>,
+}
+
+impl PendingApiRequest {
+    fn new(sender: oneshot::Sender<Reply>) -> Self {
+        Self {
+            sender: std::sync::Mutex::new(Some(sender)),
+        }
+    }
+
+    fn complete(&self, reply: Reply) {
+        let sender = self
+            .sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(sender) = sender {
+            let _ = sender.send(reply);
+        }
+    }
+}
+
+type PendingApiRequests =
+    Arc<std::sync::Mutex<HashMap<TaskId, Arc<PendingApiRequest>>>>;
+
+/// Removes a pending API task when its connection stops waiting.
+struct PendingRegistration {
+    pending: PendingApiRequests,
+    task_id: TaskId,
+}
+
+impl PendingRegistration {
+    fn register(
+        pending: &PendingApiRequests,
+        task_id: TaskId,
+        request: PendingApiRequest,
+    ) -> Self {
+        pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(task_id, Arc::new(request));
+        Self {
+            pending: Arc::clone(pending),
+            task_id,
+        }
+    }
+}
+
+impl Drop for PendingRegistration {
+    fn drop(&mut self) {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.task_id);
+    }
+}
+
+fn dispatch_api_event(pending: &PendingApiRequests, event: Event) {
+    if event.class != EventClass::Reply {
+        log::debug!(
+            target: "zyri.ipc",
+            "API endpoint ignored {} event {} from {}",
+            event.class,
+            event.event_id,
+            event.src
+        );
+        return;
+    }
+    let EventPayload::Api(ApiEvent::Reply { reply }) = event.payload else {
+        return;
+    };
+    let entry = pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&event.task_id);
+    if let Some(entry) = entry {
+        entry.complete(reply);
+    }
 }
 
 #[derive(Clone)]
 struct RequestHandler {
-    manager: Arc<JobManager>,
-    observation: Arc<ObservationService>,
-    configuration: Arc<ConfigurationService>,
-    event_tx: EventSender,
-    policy: DaemonPolicy,
-    epoch: Instant,
+    to_switch: EventSender,
+    pending: PendingApiRequests,
     stop: Arc<AtomicBool>,
-}
-
-impl RequestHandler {
-    fn request_context(
-        &self,
-        peer: PeerIdentity,
-        received_at: Instant,
-    ) -> RequestContext {
-        RequestContext {
-            peer,
-            manager: Arc::clone(&self.manager),
-            observation: Arc::clone(&self.observation),
-            configuration: Arc::clone(&self.configuration),
-            event_tx: self.event_tx.clone(),
-            policy: self.policy.clone(),
-            epoch: self.epoch,
-            received_at,
-            stop: Arc::clone(&self.stop),
-        }
-    }
 }
 
 async fn handle_connection(
@@ -783,30 +949,61 @@ async fn handle_connection(
         zyri_ipc::trace_request(&request);
         log::debug!(
             target: "zyri.ipc",
-            "processing {operation} request {} from uid {}",
+            "dispatching {operation} request {} from uid {}",
             request_id.get(),
             access.uid
         );
-        let received_at = Instant::now();
-        let requested_deadline = Duration::from_millis(
-            request.deadline_ms.min(MAX_REQUEST_DEADLINE_MS),
-        );
-        let context = handler.request_context(peer, received_at);
-        let reply = match tokio::task::spawn_blocking(move || {
-            process_request(context, request)
-        })
-        .await
+        if request_id.get() == 0 {
+            let reply = Reply::error(
+                request_id,
+                invalid_request("request ID zero is reserved"),
+            );
+            write_reply(&mut stream, &reply).await?;
+            continue;
+        }
+        if request.deadline_ms == 0
+            || request.deadline_ms > MAX_REQUEST_DEADLINE_MS
         {
-            Ok(reply) => reply,
-            Err(error) => {
+            let reply = Reply::error(
+                request_id,
+                invalid_request(format!(
+                    "request deadline must be between 1 and \
+                     {MAX_REQUEST_DEADLINE_MS} ms"
+                )),
+            );
+            write_reply(&mut stream, &reply).await?;
+            continue;
+        }
+
+        let received_at = Instant::now();
+        let deadline = Duration::from_millis(request.deadline_ms);
+        let task_id = TaskId::new();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let _registration = PendingRegistration::register(
+            &handler.pending,
+            task_id,
+            PendingApiRequest::new(reply_tx),
+        );
+        handler
+            .to_switch
+            .send_api_request(task_id, deadline, request, peer);
+        let reply = match tokio::time::timeout(deadline, reply_rx).await {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(_)) => {
                 log::warn!(
                     target: "zyri.ipc",
-                    "control request worker failed: {error}"
+                    "{operation} request {} reply channel closed",
+                    request_id.get()
                 );
                 return Ok(());
             }
+            Err(_) => {
+                let reply =
+                    Reply::error(request_id, request_timeout(operation));
+                handler.to_switch.send_api_cancel(task_id, operation);
+                reply
+            }
         };
-        zyri_ipc::trace_reply(&reply);
         let outcome = match &reply.result {
             zyri_ipc::ReplyResult::Success { .. } => "success",
             zyri_ipc::ReplyResult::Error { error } => error.code().as_str(),
@@ -817,9 +1014,9 @@ async fn handle_connection(
             request_id.get(),
             access.uid
         );
-        let reply_deadline = (received_at + requested_deadline)
-            .max(Instant::now())
+        let reply_deadline = (received_at + deadline).max(Instant::now())
             + Duration::from_millis(FRAME_READ_POLL_INTERVAL_MS);
+        zyri_ipc::trace_reply(&reply);
         if write_frame_async_with_deadline(&mut stream, &reply, reply_deadline)
             .await
             .is_err()
@@ -838,509 +1035,15 @@ async fn handle_connection(
     }
 }
 
-struct RequestContext {
-    peer: PeerIdentity,
-    manager: Arc<JobManager>,
-    observation: Arc<ObservationService>,
-    configuration: Arc<ConfigurationService>,
-    event_tx: EventSender,
-    policy: DaemonPolicy,
-    epoch: Instant,
-    received_at: Instant,
-    stop: Arc<AtomicBool>,
-}
-
-fn process_request(context: RequestContext, request: Request) -> Reply {
-    let RequestContext {
-        peer,
-        manager,
-        observation,
-        configuration,
-        event_tx,
-        policy,
-        epoch,
-        received_at,
-        stop,
-    } = context;
-    let request_id = request.request_id;
-    if request_id.get() == 0 {
-        return Reply::error(
-            request_id,
-            invalid_request("request ID zero is reserved"),
-        );
-    }
-    if request.deadline_ms == 0 || request.deadline_ms > MAX_REQUEST_DEADLINE_MS
-    {
-        return Reply::error(
-            request_id,
-            invalid_request(format!(
-                "request deadline must be between 1 and \
-                 {MAX_REQUEST_DEADLINE_MS} ms"
-            )),
-        );
-    }
-    if let Err(error) = authorize(peer, &request.command) {
-        log::warn!(
-            target: "zyrid",
-            "denied {} request {} from uid {}: {}",
-            request.command.operation_name(),
-            request_id.get(),
-            peer.uid(),
-            error
-        );
-        return Reply::error(request_id, error);
-    }
-
-    let request_deadline =
-        received_at + Duration::from_millis(request.deadline_ms);
-    let operation = request.command.operation_name();
-    let result = match request.command {
-        Command::Ping => Ok(ReplyPayload::Pong {
-            daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
-            network_state_version: zyri::NETWORK_STATE_VERSION,
-        }),
-        Command::Status {
-            include_secrets,
-            fresh,
-        } => {
-            let (job_count, running_job_count, dropped_events) =
-                manager.counters();
-            let config = manager.config();
-            let secret = match configuration.secret_material() {
-                Ok(secret) => secret,
-                Err(error) => return Reply::error(request_id, error),
-            };
-            let secret_material = if include_secrets && peer.is_root() {
-                zyri_ipc::SecretValue::revealed(secret)
-            } else {
-                zyri_ipc::SecretValue::redacted(secret)
-            };
-            let persistence = configuration.persistence_status();
-            let observation = if fresh {
-                let remaining =
-                    request_deadline.saturating_duration_since(Instant::now());
-                observation
-                    .fresh(remaining)
-                    .map(|(snapshot, health)| (Some(snapshot), Some(health)))
-            } else {
-                Ok(observation
-                    .cached()
-                    .map_or((None, None), |(snapshot, health)| {
-                        (Some(snapshot), Some(health))
-                    }))
-            };
-            let (mut observed, observation_health) = match observation {
-                Ok(observation) => observation,
-                Err(error) => return Reply::error(request_id, error),
-            };
-            if let Some(snapshot) = observed.as_mut() {
-                configuration.overlay_wifi(snapshot);
-            }
-            let wifi = configuration.wifi_status(observed.as_ref());
-            Ok(ReplyPayload::Status {
-                status: Box::new(Status {
-                    daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
-                    network_state_version: zyri::NETWORK_STATE_VERSION,
-                    uptime_ms: duration_ms(received_at - epoch),
-                    access: peer.access_info(),
-                    configuration: configuration.summary(),
-                    configuration_revision: configuration.show().0,
-                    queue_capacity: config.queue_capacity,
-                    event_capacity: config.event_capacity,
-                    dropped_events,
-                    event_ingress: event_tx.status(),
-                    activation_monitors: configuration
-                        .activation_monitor_status(),
-                    job_count,
-                    running_job_count,
-                    secret_material,
-                    persistence,
-                    dhcp: configuration.dhcp_status(),
-                    ipv6: configuration.ipv6_status(),
-                    wifi,
-                    ovs: configuration.ovs_status(),
-                    macsec: configuration.macsec_status(),
-                    resolver: configuration.resolver_facts(),
-                    resolver_file: configuration.resolver_status(),
-                    dns_cache: configuration.dns_status(),
-                    observed,
-                    observation: observation_health,
-                }),
-            })
-        }
-        Command::Capabilities => Ok(ReplyPayload::Capabilities {
-            capabilities: zyri_ipc::Capabilities {
-                network_state_version: zyri::NETWORK_STATE_VERSION,
-                features: policy.features.to_vec(),
-                interface_types: crate::capabilities::interface_capabilities(
-                    policy.features.as_slice(),
-                )
-                .into_iter()
-                .map(|capability| capability.name.to_owned())
-                .collect(),
-                commands: crate::capabilities::command_capabilities(
-                    policy.features.as_slice(),
-                    policy.privileged,
-                ),
-            },
-        }),
-        Command::Jobs => Ok(ReplyPayload::Jobs {
-            jobs: manager.list(),
-        }),
-        Command::JobStatus { job_id } => {
-            manager.status(job_id).map(|job| ReplyPayload::Job { job })
-        }
-        Command::WaitForJob { job_id } => loop {
-            if stop.load(Ordering::Acquire) {
-                break Err(Error::new(
-                    ErrorCode::Cancelled,
-                    "daemon is shutting down",
-                    Retryability::AfterExternalChange,
-                ));
-            }
-            let now = Instant::now();
-            if now >= request_deadline {
-                break Err(request_timeout("wait_for_job"));
-            }
-            let remaining = request_deadline - now;
-            let slice = remaining.min(Duration::from_millis(100));
-            match manager.wait(job_id, slice) {
-                Ok(job) => break Ok(ReplyPayload::Job { job }),
-                Err(error)
-                    if error.code() == ErrorCode::Timeout
-                        && remaining > slice => {}
-                Err(error) => break Err(error),
-            }
-        },
-        Command::Cancel { job_id } => {
-            manager.cancel(job_id).map(|job| ReplyPayload::Job { job })
-        }
-        Command::StartControlJob {
-            stage_delay_ms,
-            job_deadline_ms,
-        } => manager
-            .start_control_job(stage_delay_ms, job_deadline_ms)
-            .map(|job| ReplyPayload::Job { job }),
-        Command::Apply {
-            configuration_yaml,
-            job_deadline_ms,
-            options,
-        } => {
-            if !policy.privileged {
-                Err(Error::new(
-                    ErrorCode::PermissionDenied,
-                    "zyrid must run with effective UID 0 to apply network \
-                     configuration",
-                    Retryability::Never,
-                )
-                .with_context(ErrorContext::default().with_operation("apply")))
-            } else {
-                let network_state: NetworkState = match NetworkState::from_yaml(
-                    configuration_yaml.as_bytes(),
-                ) {
-                    Ok(configuration) => configuration,
-                    Err(error) => {
-                        return Reply::error(
-                            request_id,
-                            invalid_request(format!(
-                                "invalid YAML configuration: {error}"
-                            )),
-                        );
-                    }
-                };
-                let mut observed = match observation.cached() {
-                    Some((snapshot, _)) => snapshot,
-                    None => {
-                        let remaining = request_deadline
-                            .saturating_duration_since(Instant::now());
-                        match observation.fresh(remaining) {
-                            Ok((snapshot, _)) => snapshot,
-                            Err(error) => {
-                                return Reply::error(request_id, error);
-                            }
-                        }
-                    }
-                };
-                configuration.overlay_wifi(&mut observed);
-                configuration
-                    .start_apply(
-                        &manager,
-                        network_state,
-                        job_deadline_ms,
-                        options,
-                    )
-                    .map(|job| ReplyPayload::Job { job })
-            }
-        }
-        Command::Up {
-            name,
-            job_deadline_ms,
-        } => {
-            if !policy.privileged {
-                Err(Error::new(
-                    ErrorCode::PermissionDenied,
-                    "zyrid must run with effective UID 0 to activate network \
-                     profiles",
-                    Retryability::Never,
-                )
-                .with_context(ErrorContext::default().with_operation("up")))
-            } else {
-                let mut observed = match observation.cached() {
-                    Some((snapshot, _)) => snapshot,
-                    None => {
-                        let remaining = request_deadline
-                            .saturating_duration_since(Instant::now());
-                        match observation.fresh(remaining) {
-                            Ok((snapshot, _)) => snapshot,
-                            Err(error) => {
-                                return Reply::error(request_id, error);
-                            }
-                        }
-                    }
-                };
-                configuration.overlay_wifi(&mut observed);
-                configuration
-                    .start_up(&manager, &name, job_deadline_ms, &observed)
-                    .map(|job| ReplyPayload::Job { job })
-            }
-        }
-        Command::Down {
-            name,
-            job_deadline_ms,
-        } => {
-            if !policy.privileged {
-                Err(Error::new(
-                    ErrorCode::PermissionDenied,
-                    "zyrid must run with effective UID 0 to deactivate \
-                     network profiles",
-                    Retryability::Never,
-                )
-                .with_context(ErrorContext::default().with_operation("down")))
-            } else {
-                let mut observed = match observation.cached() {
-                    Some((snapshot, _)) => snapshot,
-                    None => {
-                        let remaining = request_deadline
-                            .saturating_duration_since(Instant::now());
-                        match observation.fresh(remaining) {
-                            Ok((snapshot, _)) => snapshot,
-                            Err(error) => {
-                                return Reply::error(request_id, error);
-                            }
-                        }
-                    }
-                };
-                configuration.overlay_wifi(&mut observed);
-                configuration
-                    .start_down(&manager, &name, job_deadline_ms, &observed)
-                    .map(|job| ReplyPayload::Job { job })
-            }
-        }
-        Command::ShowConfig { include_secrets } => {
-            let (revision, configuration) = configuration.show_saved();
-            visible_configuration(
-                include_secrets && peer.is_root(),
-                configuration,
-            )
-            .map(|configuration_yaml| {
-                ReplyPayload::DesiredConfiguration {
-                    revision,
-                    configuration_yaml,
-                }
-            })
-        }
-        Command::ShowRunning => {
-            let remaining =
-                request_deadline.saturating_duration_since(Instant::now());
-            let (mut observed, _) = match observation.fresh(remaining) {
-                Ok(observation) => observation,
-                Err(error) => return Reply::error(request_id, error),
-            };
-            configuration.overlay_wifi(&mut observed);
-            let mut state = observed;
-            state.dns_resolver =
-                configuration.running_dns_resolver().map(|running| {
-                    DnsResolver {
-                        running: Some(running),
-                        config: None,
-                        cache: None,
-                    }
-                });
-            state
-                .to_yaml()
-                .map(|state_yaml| ReplyPayload::RunningState { state_yaml })
-        }
-        Command::WifiScan {
-            interface,
-            hidden_ssids,
-            dump,
-        } => {
-            if !dump && !configuration.wifi_enabled() {
-                return Reply::error(
-                    request_id,
-                    Error::new(
-                        ErrorCode::Conflict,
-                        "WIFI is off",
-                        Retryability::AfterExternalChange,
-                    ),
-                );
-            }
-            let mut observed = match observation.cached() {
-                Some((snapshot, _)) => snapshot,
-                None => {
-                    let remaining = request_deadline
-                        .saturating_duration_since(Instant::now());
-                    match observation.fresh(remaining) {
-                        Ok((snapshot, _)) => snapshot,
-                        Err(error) => {
-                            return Reply::error(request_id, error);
-                        }
-                    }
-                }
-            };
-            configuration.overlay_wifi(&mut observed);
-            let wifi = configuration.wifi_status(Some(&observed));
-            let available = observed
-                .interfaces
-                .iter()
-                .filter(|interface| {
-                    interface.iface_type() == zyri::InterfaceType::WifiPhy
-                })
-                .map(|interface| interface.name().to_owned())
-                .collect::<Vec<_>>();
-            if let Some(interface) = interface.as_deref()
-                && !available.iter().any(|name| name == interface)
-            {
-                return Reply::error(
-                    request_id,
-                    invalid_request(format!(
-                        "Wi-Fi interface {interface:?} is not present"
-                    )),
-                );
-            }
-            let interfaces = interface
-                .as_ref()
-                .map_or_else(|| available.clone(), |name| vec![name.clone()]);
-            let mut hidden = hidden_ssids;
-            if !dump {
-                for link in &wifi.links {
-                    if let Some(observed) = &link.observed
-                        && !hidden.contains(&observed.ssid)
-                    {
-                        hidden.push(observed.ssid.clone());
-                    }
-                }
-            }
-            let results = match zyri_netconf::scan(&interfaces, &hidden, dump) {
-                Ok(results) => results,
-                Err(error) => return Reply::error(request_id, error),
-            };
-            let mut active_ssids = wifi
-                .links
-                .iter()
-                .filter_map(|link| {
-                    link.observed.as_ref().map(|observed| observed.ssid.clone())
-                })
-                .collect::<Vec<_>>();
-            active_ssids.sort();
-            active_ssids.dedup();
-            Ok(ReplyPayload::WifiScan {
-                results,
-                active_ssids,
-            })
-        }
-        Command::WifiControl { enabled } => {
-            let mut observed = match observation.cached() {
-                Some((snapshot, _)) => snapshot,
-                None => {
-                    let remaining = request_deadline
-                        .saturating_duration_since(Instant::now());
-                    match observation.fresh(remaining) {
-                        Ok((snapshot, _)) => snapshot,
-                        Err(error) => return Reply::error(request_id, error),
-                    }
-                }
-            };
-            configuration.overlay_wifi(&mut observed);
-            match configuration.wifi_control(enabled, &observed) {
-                Ok(()) => Ok(ReplyPayload::WifiControl { enabled }),
-                Err(error) => Err(error),
-            }
-        }
-        Command::WifiConnect {
-            ssid,
-            password,
-            hidden,
-            job_deadline_ms,
-        } => {
-            if !configuration.wifi_enabled() {
-                return Reply::error(
-                    request_id,
-                    Error::new(
-                        ErrorCode::Conflict,
-                        "WIFI is off",
-                        Retryability::AfterExternalChange,
-                    ),
-                );
-            }
-            let mut observed = match observation.cached() {
-                Some((snapshot, _)) => snapshot,
-                None => {
-                    let remaining = request_deadline
-                        .saturating_duration_since(Instant::now());
-                    match observation.fresh(remaining) {
-                        Ok((snapshot, _)) => snapshot,
-                        Err(error) => return Reply::error(request_id, error),
-                    }
-                }
-            };
-            configuration.overlay_wifi(&mut observed);
-            configuration
-                .start_wifi_connect(
-                    &manager,
-                    ssid,
-                    password,
-                    hidden,
-                    job_deadline_ms,
-                    &observed,
-                )
-                .map(|job| ReplyPayload::Job { job })
-        }
-    };
-
-    if Instant::now() >= request_deadline
-        && !matches!(&result, Err(error) if error.code() == ErrorCode::Timeout)
-    {
-        return Reply::error(request_id, request_timeout(operation));
-    }
-    match result {
-        Ok(payload) => Reply::success(request_id, payload),
-        Err(error) => Reply::error(request_id, error),
-    }
-}
-
-fn visible_configuration(
-    include_secrets: bool,
-    configuration: Option<NetworkState>,
-) -> Result<Option<String>, Error> {
-    let Some(configuration) = configuration else {
-        return Ok(None);
-    };
-    let configuration = if include_secrets {
-        configuration
-    } else {
-        configuration.redacted()
-    };
-    configuration.to_yaml().map(Some)
-}
-
-fn request_timeout(operation: &str) -> Error {
-    Error::new(
-        ErrorCode::Timeout,
-        format!("{operation} request exceeded its deadline"),
-        Retryability::AfterDelay,
-    )
-    .with_context(ErrorContext::default().with_operation(operation))
+async fn write_reply(
+    stream: &mut UnixStream,
+    reply: &Reply,
+) -> Result<(), Error> {
+    let deadline =
+        Instant::now() + Duration::from_millis(FRAME_READ_POLL_INTERVAL_MS);
+    write_frame_async_with_deadline(stream, reply, deadline)
+        .await
+        .map_err(|error| error.into_error("write reply frame"))
 }
 
 fn effective_uid() -> u32 {
@@ -1375,6 +1078,19 @@ async fn reject_overloaded(mut stream: UnixStream) {
         deadline,
     )
     .await;
+}
+
+fn invalid_request(message: impl Into<String>) -> Error {
+    Error::new(ErrorCode::InvalidRequest, message, Retryability::Never)
+}
+
+fn request_timeout(operation: &str) -> Error {
+    Error::new(
+        ErrorCode::Timeout,
+        format!("{operation} request exceeded its deadline"),
+        Retryability::AfterDelay,
+    )
+    .with_context(ErrorContext::default().with_operation(operation))
 }
 
 fn prepare_parent(path: &Path) -> Result<(), Error> {
@@ -1533,14 +1249,6 @@ fn remove_owned_socket(path: &Path, identity: SocketIdentity) -> bool {
         return false;
     }
     fs::remove_file(path).is_ok()
-}
-
-fn invalid_request(message: impl Into<String>) -> Error {
-    Error::new(ErrorCode::InvalidRequest, message, Retryability::Never)
-}
-
-fn duration_ms(duration: Duration) -> u64 {
-    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]
