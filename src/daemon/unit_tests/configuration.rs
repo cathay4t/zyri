@@ -14,8 +14,8 @@ use std::{
 use zyri::{
     BaseInterface, Dhcp4Route, DhcpLease4, DummyInterface, ErrorCode,
     EthernetInterface, Interface, InterfaceKind, InterfaceLinkState,
-    InterfaceState, IpPrefix, LinkId, LinkSelector, NetworkState, WifiConfig,
-    WifiPhyInterface, WifiState,
+    InterfaceState, IpPrefix, LinkId, LinkSelector, NetworkState,
+    ResourceLeaseKey, WifiConfig, WifiPhyInterface, WifiState,
 };
 
 use crate::{
@@ -176,7 +176,7 @@ async fn carrier_activation_commit_does_not_rewrite_saved_configuration() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn reconciler_materializes_wifi_cfg_l3_after_restart() {
+async fn reconciler_materializes_wifi_cfg_l3_after_association() {
     use zyri::{NetworkOperation, plan_profile_restore};
 
     let observation =
@@ -247,7 +247,7 @@ async fn reconciler_materializes_wifi_cfg_l3_after_restart() {
         ]
     );
     let plan = plan_profile_restore(&materialized, &observed, "wlan0")
-        .expect("boot restore plan");
+        .expect("link-up restore plan");
     assert!(
         plan.resources
             .iter()
@@ -260,7 +260,88 @@ async fn reconciler_materializes_wifi_cfg_l3_after_restart() {
                             .parse::<std::net::IpAddr>()
                             .expect("address")
             )),
-        "boot restore must add the static address from the wifi-cfg profile"
+        "link-up restore must add the static address from the wifi-cfg profile"
+    );
+
+    fs::remove_dir_all(path).expect("remove state directory");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn boot_activation_skips_bare_wifi_phy_and_clears_stale_retry() {
+    let observation =
+        Arc::new(ObservationService::start().await.expect("observer"));
+    let (persistence, path) = persistence();
+    let service = configuration(observation, persistence);
+    let manager = Arc::new(JobManager::new(JobManagerConfig::default()));
+    let desired = crate::test_support::state(serde_json::json!({
+        "version": 1,
+        "interfaces": [
+            {
+                "name": "wlan0",
+                "type": "wifi-phy",
+                "state": "up",
+                "auto-connect": true
+            },
+            {
+                "name": "Home",
+                "type": "wifi-cfg",
+                "state": "up",
+                "ipv4": {
+                    "enabled": true,
+                    "dhcp": false,
+                    "address": [{
+                        "ip": "192.0.2.99",
+                        "prefix-length": 24
+                    }]
+                },
+                "wifi": {"ssid": "Home"}
+            }
+        ]
+    }));
+    service
+        .commit_apply(0, &desired, None, true)
+        .expect("commit saved Wi-Fi profile");
+    let revision = service.show().0;
+    {
+        let mut boot = service
+            .boot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        boot.explicitly_applied_revision = None;
+        boot.retries.insert(
+            (ResourceLeaseKey::Link(LinkId::new(7)), revision, 0),
+            super::BootRetry {
+                attempts: 1,
+                retry_at: Some(Instant::now() - Duration::from_secs(1)),
+            },
+        );
+    }
+
+    let mut link = live_wifi("wlan0", 7);
+    if let Interface::WifiPhy(interface) = &mut link {
+        interface.wifi = Some(WifiConfig {
+            ssid: "Home".to_owned(),
+            state: Some(WifiState::Completed),
+            ..WifiConfig::default()
+        });
+    }
+    let observed = NetworkState::from_interfaces(vec![link]);
+
+    service
+        .reconcile_boot_activation(&manager, &observed)
+        .expect("boot reconciliation");
+
+    assert!(manager.list().is_empty());
+    assert!(
+        service
+            .persistence_status()
+            .boot_activations
+            .iter()
+            .all(|status| status.profile != "wlan0")
+    );
+    assert!(
+        service.next_reconcile_timeout() >= Duration::from_secs(30),
+        "a skipped PHY must not leave a 10 ms reconcile timer"
     );
 
     fs::remove_dir_all(path).expect("remove state directory");
@@ -1243,6 +1324,21 @@ fn managed_wifi_in_state(
         wifi_state,
         has_l3,
     }
+}
+
+#[test]
+fn first_wifi_association_marks_l3_for_reapply() {
+    use super::{WifiLinkRuntime, update_wifi_link_runtime};
+
+    let mut runtime = BTreeMap::<LinkId, WifiLinkRuntime>::new();
+    let decision = update_wifi_link_runtime(
+        &[managed_wifi(7, Some("Home"), true)],
+        &mut runtime,
+        Instant::now(),
+    );
+
+    assert!(decision.purge_links.is_empty());
+    assert!(runtime[&LinkId::new(7)].needs_l3_reapply);
 }
 
 #[test]

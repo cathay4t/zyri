@@ -32,7 +32,7 @@ pub use self::{
     wifi::{
         config::{highest_priority_network, shuli_config},
         scan::scan,
-        service::{WifiService, WifiSnapshot, map_shuli_error},
+        service::{WifiEventSink, WifiService, WifiSnapshot, map_shuli_error},
         state::{WifiInterfaceConfig, WifiLinkFacts, apply_wifi_overlay},
     },
 };

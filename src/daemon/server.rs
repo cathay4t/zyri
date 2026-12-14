@@ -322,6 +322,12 @@ impl Daemon {
             self.config.resolver_path.clone(),
             &runtime_directory,
         ));
+        configuration.set_wifi_event_sink(Some(Arc::new({
+            let event_tx = self.event_tx.clone();
+            move |generation: u64| {
+                event_tx.notify_observation(generation.max(1));
+            }
+        })));
         self.configuration = Some(Arc::clone(&configuration));
         let startup_configuration = Arc::clone(&configuration);
         tokio::task::spawn_blocking(move || -> Result<(), Error> {

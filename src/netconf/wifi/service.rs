@@ -11,7 +11,7 @@ use std::{
 
 use shuli_wifi::{
     ErrorKind, InterfaceState, LinkStatus, SecurityType, WifiClient, WifiError,
-    WifiInterface,
+    WifiInterface, WifiSubscriptionEvent,
 };
 use tokio::sync::mpsc as tokio_mpsc;
 use zyri::{
@@ -26,6 +26,12 @@ use crate::wifi::{
 };
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Non-blocking notification hook for shuli state changes.
+///
+/// The value is the shuli state revision. Zero means the event stream lagged
+/// or delivered a non-state event, so the consumer should refresh state.
+pub type WifiEventSink = Arc<dyn Fn(u64) + Send + Sync + 'static>;
 
 /// A one-shot Wi-Fi status result returned by an on-demand shuli query.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -60,6 +66,14 @@ pub struct WifiService {
 impl WifiService {
     /// Starts the Wi-Fi owner with an initial interface policy.
     pub fn start(configs: Vec<WifiInterfaceConfig>) -> Result<Self, Error> {
+        Self::start_with_event_sink(configs, None)
+    }
+
+    /// Starts the Wi-Fi owner and forwards shuli state-change notifications.
+    pub fn start_with_event_sink(
+        configs: Vec<WifiInterfaceConfig>,
+        event_sink: Option<WifiEventSink>,
+    ) -> Result<Self, Error> {
         let shared = Arc::new(RwLock::new(ManagedWifi::default()));
         let (commands, receiver) = tokio_mpsc::unbounded_channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
@@ -67,7 +81,13 @@ impl WifiService {
         let worker = thread::Builder::new()
             .name("zyrid-wifi".to_owned())
             .spawn(move || {
-                run_worker(receiver, worker_shared, configs, ready_tx);
+                run_worker(
+                    receiver,
+                    worker_shared,
+                    configs,
+                    ready_tx,
+                    event_sink,
+                );
             })
             .map_err(|error| {
                 Error::from_io("spawn Wi-Fi owner", &error).with_context(
@@ -217,6 +237,7 @@ fn run_worker(
     shared: Arc<RwLock<ManagedWifi>>,
     initial: Vec<WifiInterfaceConfig>,
     ready: mpsc::SyncSender<Result<(), Error>>,
+    event_sink: Option<WifiEventSink>,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -238,6 +259,33 @@ fn run_worker(
                 return;
             }
         };
+        if let Some(event_sink) = event_sink {
+            let mut subscription = client.subscribe();
+            if let Some(revision) = subscription
+                .initial()
+                .iter()
+                .filter(|state| state.link == LinkStatus::Connected)
+                .map(|state| state.revision)
+                .max()
+            {
+                event_sink(revision);
+            }
+            tokio::spawn(async move {
+                while let Some(event) = subscription.recv().await {
+                    let generation = match event {
+                        Ok(event) => match event.as_ref() {
+                            WifiSubscriptionEvent::InterfaceAdded { state }
+                            | WifiSubscriptionEvent::StateChanged { state } => {
+                                state.revision
+                            }
+                            _ => 0,
+                        },
+                        Err(_lag) => 0,
+                    };
+                    event_sink(generation);
+                }
+            });
+        }
         let mut desired = initial;
         let mut managed = BTreeMap::new();
         let mut applied = BTreeMap::new();

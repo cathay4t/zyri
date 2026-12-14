@@ -406,9 +406,10 @@ impl ConfigurationService {
     ///
     /// `wifi-cfg` profiles are userspace-only and are not returned by
     /// [`NetworkState::profiles`]. Their IP configuration must therefore be
-    /// materialized before boot activation, auto-connect, DHCP, and IPv6
-    /// reconciliation, otherwise a saved profile that keeps its address on
-    /// the `wifi-cfg` entry reconnects without L3 after a daemon restart.
+    /// materialized for runtime DHCP, IPv6, and link-up reconciliation.
+    /// Boot activation deliberately skips a bare `wifi-phy`; the matching
+    /// `wifi-cfg` is handed to shuli and owns the PHY layer-3 state only
+    /// after a matching association event.
     fn reconciler_desired(
         &self,
         snapshot: &NetworkState,
@@ -2133,6 +2134,17 @@ impl ConfigurationService {
             .reconcile(&desired, snapshot, recovery_audit)
     }
 
+    /// Installs the shuli state-change sink used to wake the reconciler.
+    pub(crate) fn set_wifi_event_sink(
+        &self,
+        event_sink: Option<zyri_netconf::WifiEventSink>,
+    ) {
+        self.wifi
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_event_sink(event_sink);
+    }
+
     /// Notifies resume-sensitive components that the host resumed.
     ///
     /// Wi-Fi is the only component with an internal retry backoff that
@@ -2707,6 +2719,10 @@ impl ConfigurationService {
                     .wifi_l3
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let retry_after_delay =
+                    result.as_ref().err().is_some_and(|error| {
+                        error.retryability() == Retryability::AfterDelay
+                    });
                 let mut reapply = result.is_ok().then(|| {
                     service
                         .wifi_links
@@ -2735,9 +2751,10 @@ impl ConfigurationService {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         if let Some(state) = runtime.get_mut(&link) {
-                            state.l3_retry_deadline = Some(
-                                Instant::now() + WIFI_DISCONNECT_PURGE_GRACE,
-                            );
+                            state.l3_retry_deadline =
+                                retry_after_delay.then(|| {
+                                    Instant::now() + WIFI_DISCONNECT_PURGE_GRACE
+                                });
                         }
                     }
                 }
@@ -3089,6 +3106,20 @@ impl ConfigurationService {
         let mut active_rule_profiles = BTreeSet::new();
         for profile in desired.profiles() {
             let readiness = classify_profile(profile, snapshot);
+            if profile.is_bare_wifi_phy() {
+                if let Some(link) = readiness.link {
+                    self.clear_boot_retries(
+                        ResourceLeaseKey::Link(link),
+                        revision,
+                    );
+                }
+                self.boot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .errors
+                    .remove(profile.profile_id());
+                continue;
+            }
             if readiness.state == zyri::ProfileBootState::Ready {
                 let carrier = readiness
                     .link
@@ -3135,6 +3166,21 @@ impl ConfigurationService {
                         profile.profile_id(),
                     ) {
                         Ok(plan) => {
+                            if plan.resources.is_empty() {
+                                if let Some(link) = readiness.link {
+                                    self.clear_boot_retries(
+                                        ResourceLeaseKey::Link(link),
+                                        revision,
+                                    );
+                                }
+                                self.boot
+                                    .lock()
+                                    .unwrap_or_else(
+                                        std::sync::PoisonError::into_inner,
+                                    )
+                                    .errors
+                                    .remove(profile.profile_id());
+                            }
                             for resource in plan.resources {
                                 let lease = resource.lease;
                                 if let Err(error) = self.start_boot_resource(
@@ -3161,6 +3207,12 @@ impl ConfigurationService {
                             }
                         }
                         Err(error) => {
+                            if let Some(link) = readiness.link {
+                                self.clear_boot_retries(
+                                    ResourceLeaseKey::Link(link),
+                                    revision,
+                                );
+                            }
                             self.record_boot_error(
                                 profile.profile_id().to_owned(),
                                 error,
@@ -3186,6 +3238,10 @@ impl ConfigurationService {
             ) {
                 Ok(plan) => {
                     if plan.resources.is_empty() {
+                        self.clear_boot_retries(
+                            ResourceLeaseKey::GlobalRules,
+                            revision,
+                        );
                         self.boot
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3216,6 +3272,10 @@ impl ConfigurationService {
                     }
                 }
                 Err(error) => {
+                    self.clear_boot_retries(
+                        ResourceLeaseKey::GlobalRules,
+                        revision,
+                    );
                     self.record_boot_error("routing rules".to_owned(), error);
                 }
             }
@@ -3702,6 +3762,28 @@ impl ConfigurationService {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .errors
             .insert(resource_name, error);
+    }
+
+    /// Clears retry state for one boot resource after it becomes
+    /// unactionable for the current configuration revision.
+    ///
+    /// A retry deadline is only useful while a later observation or timer
+    /// can still start real work. When planning fails or a profile is no
+    /// longer eligible, keeping the old deadline makes the reconciler wake
+    /// at `MIN_RECONCILE_DELAY` forever.
+    fn clear_boot_retries(&self, lease: ResourceLeaseKey, revision: u64) {
+        let mut boot = self
+            .boot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        boot.retries
+            .retain(|(attempt_lease, attempt_revision, _), _| {
+                *attempt_lease != lease || *attempt_revision != revision
+            });
+        boot.attempted
+            .retain(|(attempt_lease, attempt_revision, _)| {
+                *attempt_lease != lease || *attempt_revision != revision
+            });
     }
 
     fn reconcile_auto_connect(
@@ -7580,13 +7662,16 @@ fn update_wifi_link_runtime(
     for phy in managed {
         let state = runtime.entry(phy.link).or_default();
         if let Some(ssid) = phy.ssid.as_deref() {
-            let changed = state
-                .last_ssid
-                .as_deref()
-                .is_some_and(|previous| previous != ssid);
+            let previous = state.last_ssid.as_deref();
+            let changed = previous.is_some_and(|previous| previous != ssid);
+            if previous.is_none() || changed {
+                // First association after boot (or SSID change) must apply
+                // the matching wifi-cfg layer-3 state. There is no boot
+                // activation for a bare wifi-phy anymore.
+                state.needs_l3_reapply = true;
+            }
             if changed {
                 state.needs_purge = true;
-                state.needs_l3_reapply = true;
             }
             if !state.needs_purge {
                 state.purge_deadline = None;

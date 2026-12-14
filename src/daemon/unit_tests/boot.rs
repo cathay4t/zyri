@@ -208,3 +208,40 @@ fn non_nic_selection_excludes_userspace_wifi_profiles() {
     assert!(selection.virtual_profiles.is_empty());
     assert!(selection.state.profiles().next().is_none());
 }
+
+#[test]
+fn boot_state_excludes_bare_wifi_phys_but_keeps_configured_phys() {
+    let desired = state(serde_json::json!({
+        "version": 1,
+        "interfaces": [
+            {
+                "name": "wlan0",
+                "type": "wifi-phy",
+                "state": "up",
+                "auto-connect": true
+            },
+            {
+                "name": "wlan1",
+                "type": "wifi-phy",
+                "state": "up",
+                "auto-connect": true,
+                "wifi": {"ssid": "Home"}
+            }
+        ],
+        "routes": {
+            "config": [{
+                "destination": "0.0.0.0/0",
+                "next-hop-interface": "wlan0",
+                "next-hop-address": "192.0.2.1"
+            }]
+        }
+    }));
+    let boot = boot_desired_state(&desired);
+    assert!(boot.profile("wlan0").is_none());
+    assert!(boot.profile("wlan1").is_some());
+    assert!(
+        boot.configured_routes()
+            .expect("configured routes")
+            .is_empty()
+    );
+}

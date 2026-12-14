@@ -247,6 +247,15 @@ impl Interface {
         matches!(self.iface_type(), super::InterfaceType::WifiCfg)
     }
 
+    /// Returns whether this is a Wi-Fi PHY without a saved `wifi` section.
+    ///
+    /// Such a PHY has no Wi-Fi activation policy of its own. It is driven by
+    /// the associated `wifi-cfg` profile (if any) and must not be treated as
+    /// a boot layer-3 target.
+    pub fn is_bare_wifi_phy(&self) -> bool {
+        matches!(self, Self::WifiPhy(iface) if iface.wifi.is_none())
+    }
+
     /// Returns whether the interface should be administratively up.
     pub fn up(&self) -> bool {
         self.base().up()

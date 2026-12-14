@@ -8,7 +8,9 @@ use zyri::{
     classify_profile,
 };
 use zyri_ipc::{WifiLinkStatus, WifiStatus};
-use zyri_netconf::{WifiInterfaceConfig, WifiLinkFacts, WifiService};
+use zyri_netconf::{
+    WifiEventSink, WifiInterfaceConfig, WifiLinkFacts, WifiService,
+};
 
 /// Owns the optional shuli client and the last applied interface policy.
 pub(crate) struct WifiManager {
@@ -16,6 +18,7 @@ pub(crate) struct WifiManager {
     configs: Vec<WifiInterfaceConfig>,
     preferred_networks: BTreeSet<(String, String)>,
     enabled: bool,
+    event_sink: Option<WifiEventSink>,
 }
 
 impl Default for WifiManager {
@@ -31,7 +34,16 @@ impl WifiManager {
             configs: Vec::new(),
             preferred_networks: BTreeSet::new(),
             enabled: true,
+            event_sink: None,
         }
+    }
+
+    /// Installs the sink used for shuli state-change wake-ups.
+    ///
+    /// It is applied when the Wi-Fi service starts. The daemon installs it
+    /// before the initial Wi-Fi reconciliation.
+    pub(crate) fn set_event_sink(&mut self, event_sink: Option<WifiEventSink>) {
+        self.event_sink = event_sink;
     }
 
     /// Reconciles the desired Wi-Fi interfaces without caching runtime state.
@@ -84,7 +96,10 @@ impl WifiManager {
             return Ok(());
         }
 
-        let service = WifiService::start(configs.clone())?;
+        let service = WifiService::start_with_event_sink(
+            configs.clone(),
+            self.event_sink.clone(),
+        )?;
         self.service = Some(service);
         self.configs = configs;
         Ok(())

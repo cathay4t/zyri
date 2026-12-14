@@ -39,10 +39,21 @@ pub struct BootNonNicSelection {
 ///
 /// Profiles with `auto-connect: false`, their dependents, and routes or route
 /// rules targeting them stay saved-only for an explicit apply or `up`
-/// request.
+/// request. A bare `wifi-phy` is also excluded: its matching `wifi-cfg` is
+/// handed to shuli, and layer-3 is applied by the association event.
 pub fn boot_desired_state(desired: &NetworkState) -> NetworkState {
     let aliases = profile_aliases(desired);
-    let excluded = excluded_profile_ids(desired, &aliases);
+    let mut excluded = excluded_profile_ids(desired, &aliases);
+    // A bare Wi-Fi PHY has no saved Wi-Fi activation policy. The matching
+    // `wifi-cfg` profile is handed to shuli and its layer-3 state is applied
+    // only after the association link-up event, so boot must not plan the
+    // PHY itself.
+    excluded.extend(
+        desired
+            .profiles()
+            .filter(|profile| profile.is_bare_wifi_phy())
+            .map(|profile| profile.profile_id().to_owned()),
+    );
     let mut boot = desired.clone();
     if excluded.is_empty() {
         return boot;
