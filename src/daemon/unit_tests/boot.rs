@@ -3,7 +3,10 @@
 use zyri::{InterfaceKind, NetworkState};
 
 use crate::{
-    boot::{boot_desired_state, select_boot_non_nic_state},
+    boot::{
+        boot_desired_state, physical_admin_up_profiles,
+        select_boot_non_nic_state,
+    },
     test_support::{live_interface, running_state},
 };
 
@@ -244,4 +247,94 @@ fn boot_state_excludes_bare_wifi_phys_but_keeps_configured_phys() {
             .expect("configured routes")
             .is_empty()
     );
+}
+
+#[test]
+fn auto_connect_controller_pulls_in_manual_port_but_not_its_l3() {
+    let desired = state(serde_json::json!({
+        "version": 1,
+        "interfaces": [
+            {
+                "name": "br0",
+                "type": "linux-bridge",
+                "state": "up",
+                "auto-connect": true,
+                "bridge": {"ports": [{"name": "port0"}]}
+            },
+            {
+                "name": "port0",
+                "type": "dummy",
+                "state": "up",
+                "auto-connect": false
+            }
+        ],
+        "routes": {
+            "config": [
+                {
+                    "destination": "192.0.2.0/24",
+                    "next-hop-interface": "port0",
+                    "next-hop-address": "192.0.2.1"
+                },
+                {
+                    "destination": "198.51.100.0/24",
+                    "next-hop-interface": "br0",
+                    "next-hop-address": "198.51.100.1"
+                }
+            ]
+        }
+    }));
+    let boot = boot_desired_state(&desired);
+    assert!(boot.profile("br0").is_some());
+    assert!(
+        boot.profile("port0").is_some(),
+        "the auto-connect controller must retain its manual port"
+    );
+    let routes = boot.configured_routes().expect("routes");
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0].profile, "br0");
+}
+
+#[test]
+fn manual_controller_does_not_remove_its_auto_connect_port() {
+    let desired = state(serde_json::json!({
+        "version": 1,
+        "interfaces": [
+            {
+                "name": "br0",
+                "type": "linux-bridge",
+                "state": "up",
+                "auto-connect": false,
+                "bridge": {"ports": [{"name": "port0"}]}
+            },
+            {
+                "name": "port0",
+                "type": "dummy",
+                "state": "up",
+                "auto-connect": true
+            }
+        ]
+    }));
+    let boot = boot_desired_state(&desired);
+    assert!(boot.profile("br0").is_none());
+    assert!(boot.profile("port0").is_some());
+}
+
+#[test]
+fn physical_admin_up_eligibility_is_state_up_and_auto_connect_true() {
+    let desired = state(serde_json::json!({
+        "version": 1,
+        "interfaces": [
+            {"name": "eth0", "type": "ethernet", "state": "up"},
+            {"name": "eth1", "type": "ethernet", "state": "up", "auto-connect": true},
+            {"name": "eth2", "type": "ethernet", "state": "up", "auto-connect": false},
+            {"name": "eth3", "type": "ethernet", "state": "down"},
+            {"name": "br0", "type": "linux-bridge", "state": "up"},
+            {"name": "wlan0", "type": "wifi-phy", "state": "up", "auto-connect": true}
+        ]
+    }));
+    let names = physical_admin_up_profiles(&desired)
+        .into_iter()
+        .map(|profile| profile.name().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(names, vec!["eth0", "eth1", "wlan0"]);
 }

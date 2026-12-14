@@ -54,12 +54,25 @@ pub fn boot_desired_state(desired: &NetworkState) -> NetworkState {
             .filter(|profile| profile.is_bare_wifi_phy())
             .map(|profile| profile.profile_id().to_owned()),
     );
-    let mut boot = desired.clone();
     if excluded.is_empty() {
-        return boot;
+        return desired.clone();
     }
-    boot.interfaces
-        .retain(|interface| !excluded.contains(interface.profile_id()));
+
+    // An auto-connect controller pulls in all of its declared ports, even
+    // when a port profile itself is manual. Keep such port profiles in the
+    // boot view for controller attachment. Their own L3 remains excluded
+    // because they are still in `excluded`.
+    let retained_ports =
+        retained_controller_ports(desired, &aliases, &excluded);
+    let removed_interfaces = excluded
+        .difference(&retained_ports)
+        .cloned()
+        .collect::<BTreeSet<_>>();
+
+    let mut boot = desired.clone();
+    boot.interfaces.retain(|interface| {
+        !removed_interfaces.contains(interface.profile_id())
+    });
     if let Some(routes) = boot.routes.config.as_mut() {
         routes.retain(|route| {
             route.next_hop_interface.as_deref().is_none_or(|target| {
@@ -77,6 +90,43 @@ pub fn boot_desired_state(desired: &NetworkState) -> NetworkState {
         });
     }
     boot
+}
+
+fn retained_controller_ports(
+    desired: &NetworkState,
+    aliases: &BTreeMap<String, String>,
+    excluded: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut retained = BTreeSet::new();
+    for controller in desired.profiles() {
+        if excluded.contains(controller.profile_id())
+            || !controller.is_controller()
+            || !controller.auto_connect()
+        {
+            continue;
+        }
+        for port in controller.ports().into_iter().flatten() {
+            if let Some(profile_id) = alias_profile_id(port, aliases) {
+                retained.insert(profile_id.clone());
+            }
+        }
+    }
+    retained
+}
+
+/// Returns the saved physical profiles eligible for the boot admin-up step.
+///
+/// Eligibility is exactly `state: up` plus `auto-connect: true` (including the
+/// omitted default). Down, ignore, manual and unmanaged links are excluded.
+pub fn physical_admin_up_profiles(desired: &NetworkState) -> Vec<&Interface> {
+    desired
+        .profiles()
+        .filter(|profile| {
+            profile.iface_type().is_physical()
+                && profile.up()
+                && profile.auto_connect()
+        })
+        .collect()
 }
 
 /// Selects the virtual interfaces which can be applied before physical link
@@ -226,6 +276,11 @@ fn excluded_profile_ids(
     desired: &NetworkState,
     aliases: &BTreeMap<String, String>,
 ) -> BTreeSet<String> {
+    // Manual profiles and everything whose parent chain depends on them are
+    // excluded from boot activation. Ports and controller membership are
+    // deliberately not pruning edges: an auto-connect controller pulls in all
+    // of its declared ports, while a manual port's own L3 profile remains
+    // manual.
     let mut excluded = desired
         .profiles()
         .filter(|profile| {
@@ -247,24 +302,9 @@ fn excluded_profile_ids(
             if excluded.contains(profile_id) {
                 continue;
             }
-            let depends_on_excluded = profile.is_virtual()
-                && profile.dependencies().iter().any(|dependency| {
-                    alias_is_excluded(dependency, aliases, &excluded)
-                });
-            let port_of_excluded_controller =
-                desired.profiles().any(|controller| {
-                    if !excluded.contains(controller.profile_id()) {
-                        return false;
-                    }
-                    controller.is_virtual()
-                        && controller.ports().is_some_and(|ports| {
-                            ports.into_iter().any(|port| {
-                                alias_profile_id(port, aliases)
-                                    .is_some_and(|id| id == profile_id)
-                            })
-                        })
-                });
-            if depends_on_excluded || port_of_excluded_controller {
+            if profile.parent().is_some_and(|parent| {
+                alias_is_excluded(parent, aliases, &excluded)
+            }) {
                 excluded.insert(profile_id.to_owned());
                 changed = true;
             }

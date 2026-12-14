@@ -1,17 +1,36 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
-use super::{ReconcileKind, channel, channel_with_capacity};
+use tokio::sync::Notify;
+
+use super::{EventBus, EventRecvError, ReconcileKind};
+use crate::switch::Endpoint;
+
+fn start_bus() -> (
+    EventBus,
+    super::EventSender,
+    super::EventReceiver,
+    std::thread::JoinHandle<Result<(), crate::switch::SwitchError>>,
+) {
+    let mut bus = EventBus::new();
+    let receiver = bus.take_receiver(Endpoint::Commander);
+    let sender = bus.sender(Endpoint::Monitor);
+    let switch = bus.take_switch();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let notify = Arc::new(Notify::new());
+    let handle = std::thread::spawn(move || switch.run(stop, notify));
+    (bus, sender, receiver, handle)
+}
 
 #[tokio::test]
 async fn ingress_preserves_fifo_order_and_drains_a_batch() {
-    let (sender, mut receiver) = channel_with_capacity(4);
+    let (bus, sender, mut receiver, handle) = start_bus();
     sender.notify_observation(1);
     sender.notify_job_activity(2);
     assert_eq!(
         receiver
-            .recv_until(Duration::ZERO)
+            .recv_until(Duration::from_secs(1))
             .await
             .expect("observation event")
             .kind(),
@@ -19,76 +38,105 @@ async fn ingress_preserves_fifo_order_and_drains_a_batch() {
     );
     assert_eq!(
         receiver
-            .recv_until(Duration::ZERO)
+            .recv_until(Duration::from_secs(1))
             .await
             .expect("job event")
             .kind(),
         ReconcileKind::JobActivity
     );
-}
-
-#[test]
-fn full_ingress_coalesces_notifications_instead_of_blocking() {
-    let (sender, mut receiver) = channel_with_capacity(1);
-    sender.notify_observation(1);
-    sender.notify_observation(2);
-    assert_eq!(sender.coalesced(), 1);
-    assert_eq!(receiver.drain().len(), 1);
-    assert_eq!(receiver.counters(), (1, 1));
-    assert!(receiver.take_dirty());
-}
-
-#[test]
-fn production_ingress_has_the_documented_capacity() {
-    let (sender, mut receiver) = channel();
-    for generation in 0..1024 {
-        sender.notify_observation(generation);
-    }
-    sender.notify_observation(2048);
-    assert_eq!(sender.coalesced(), 1);
-    assert_eq!(receiver.drain().len(), 1024);
-}
-
-#[test]
-fn full_ingress_reports_busy_for_control_events() {
-    let (sender, mut receiver) = channel_with_capacity(1);
-    sender.notify_observation(1);
-    let error = sender.notify_control(2).expect_err("control must be busy");
-    assert_eq!(error.code(), zyri::ErrorCode::Busy);
-    assert_eq!(sender.busy(), 1);
-    assert_eq!(receiver.drain().len(), 1);
+    drop(sender);
+    drop(bus);
+    handle.join().expect("switch").expect("switch");
 }
 
 #[tokio::test]
-async fn reliable_results_and_shutdown_backpressure_until_admitted() {
-    let (sender, mut receiver) = channel_with_capacity(1);
+async fn unbounded_ingress_accepts_many_events_without_coalescing() {
+    let (bus, sender, mut receiver, handle) = start_bus();
+    for generation in 0..1024 {
+        sender.notify_observation(generation);
+    }
+    for _ in 0..1024 {
+        receiver
+            .recv_until(Duration::from_secs(1))
+            .await
+            .expect("event");
+    }
+    drop(sender);
+    drop(bus);
+    handle.join().expect("switch").expect("switch");
+}
+
+#[tokio::test]
+async fn reliable_results_and_shutdown_are_not_dropped() {
+    let (bus, sender, mut receiver, handle) = start_bus();
     sender.notify_observation(1);
-    let producer_sender = sender.clone();
-    let producer = std::thread::spawn(move || {
-        producer_sender.notify_operation_result(2);
-    });
-    std::thread::sleep(Duration::from_millis(20));
-    let first = receiver.drain();
-    assert_eq!(first.len(), 1);
-    let second = receiver
-        .recv_until(Duration::from_secs(1))
-        .await
-        .expect("operation result");
-    assert_eq!(second.kind(), ReconcileKind::OperationResult);
-    producer.join().expect("producer");
+    sender.notify_operation_result(2);
+    assert_eq!(
+        receiver
+            .recv_until(Duration::from_secs(1))
+            .await
+            .expect("observation")
+            .kind(),
+        ReconcileKind::Observation
+    );
+    assert_eq!(
+        receiver
+            .recv_until(Duration::from_secs(1))
+            .await
+            .expect("operation result")
+            .kind(),
+        ReconcileKind::OperationResult
+    );
     sender.shutdown().await;
-    let third = receiver
+    let event = receiver
         .recv_until(Duration::from_secs(1))
         .await
         .expect("shutdown");
-    assert_eq!(third.kind(), ReconcileKind::Control);
+    assert_eq!(event.kind(), ReconcileKind::Control);
+    drop(sender);
+    drop(bus);
+    handle.join().expect("switch").expect("switch");
 }
 
-#[test]
-fn typed_events_use_distinct_identities_and_classes() {
-    let observation = super::ReconcileEvent::observation(1);
-    let control = super::ReconcileEvent::control(2);
-    assert_ne!(observation.metadata().event_id, control.metadata().event_id);
-    assert_eq!(observation.kind().class(), zyri::EventClass::Observation);
-    assert_eq!(control.kind().class(), zyri::EventClass::Control);
+#[tokio::test]
+async fn typed_events_use_distinct_identities() {
+    let (bus, sender, mut receiver, handle) = start_bus();
+    sender.notify_observation(1);
+    sender.notify_operation_result(2);
+    let first = receiver
+        .recv_until(Duration::from_secs(1))
+        .await
+        .expect("first");
+    let second = receiver
+        .recv_until(Duration::from_secs(1))
+        .await
+        .expect("second");
+    assert_ne!(first.event_id(), second.event_id());
+    assert_ne!(first.task_id(), second.task_id());
+    assert_eq!(first.kind(), ReconcileKind::Observation);
+    assert_eq!(second.kind(), ReconcileKind::OperationResult);
+    drop(sender);
+    drop(bus);
+    handle.join().expect("switch").expect("switch");
+}
+
+#[tokio::test]
+async fn timeout_does_not_consume_a_future_event() {
+    let (bus, sender, mut receiver, handle) = start_bus();
+    assert_eq!(
+        receiver.recv_until(Duration::ZERO).await.unwrap_err(),
+        EventRecvError::Timeout
+    );
+    sender.notify_observation(1);
+    assert_eq!(
+        receiver
+            .recv_until(Duration::from_secs(1))
+            .await
+            .expect("event")
+            .kind(),
+        ReconcileKind::Observation
+    );
+    drop(sender);
+    drop(bus);
+    handle.join().expect("switch").expect("switch");
 }

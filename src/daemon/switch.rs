@@ -1,0 +1,545 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Dedicated event switch for daemon endpoints.
+//!
+//! Every daemon component has one `to_switch` sender clone and one dedicated
+//! `from_switch` receiver. The switch thread forwards events by destination.
+//! It is a stateless router: task state, retries and policy live in the
+//! endpoints.
+
+use std::{
+    collections::HashMap,
+    fmt,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use tokio::sync::{
+    Notify,
+    mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+};
+use uuid::{Timestamp, Uuid};
+
+/// One routable daemon endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum Endpoint {
+    Api,
+    Commander,
+    Monitor,
+    Dhcp4,
+    Dhcp6,
+    Wifi,
+    Apply,
+    Log,
+}
+
+impl fmt::Display for Endpoint {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::Api => "api",
+            Self::Commander => "commander",
+            Self::Monitor => "monitor",
+            Self::Dhcp4 => "dhcp4",
+            Self::Dhcp6 => "dhcp6",
+            Self::Wifi => "wifi",
+            Self::Apply => "apply",
+            Self::Log => "log",
+        };
+        formatter.write_str(name)
+    }
+}
+
+/// Unique identity of one concrete event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct EventId(Uuid);
+
+impl EventId {
+    pub(crate) fn new() -> Self {
+        Self(uuid_v6())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) const fn nil() -> Self {
+        Self(Uuid::nil())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) const fn is_nil(self) -> bool {
+        self.0.is_nil()
+    }
+}
+
+impl fmt::Display for EventId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+/// Identity of one request/reply conversation or one-way notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct TaskId(Uuid);
+
+impl TaskId {
+    pub(crate) fn new() -> Self {
+        Self(uuid_v6())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) const fn nil() -> Self {
+        Self(Uuid::nil())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) const fn is_nil(self) -> bool {
+        self.0.is_nil()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) const fn as_uuid(self) -> Uuid {
+        self.0
+    }
+}
+
+impl fmt::Display for TaskId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+/// Event class used for routing diagnostics and endpoint admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(dead_code)]
+pub(crate) enum EventClass {
+    Request,
+    Reply,
+    Progress,
+    Notification,
+    Log,
+    Control,
+}
+
+impl fmt::Display for EventClass {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::Request => "request",
+            Self::Reply => "reply",
+            Self::Progress => "progress",
+            Self::Notification => "notification",
+            Self::Log => "log",
+            Self::Control => "control",
+        };
+        formatter.write_str(name)
+    }
+}
+
+/// Kind of daemon-level reconciliation hint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReconcileKind {
+    Observation,
+    JobActivity,
+    OperationResult,
+    Control,
+}
+
+impl ReconcileKind {
+    pub(crate) const fn class(self) -> EventClass {
+        match self {
+            Self::Observation | Self::JobActivity => EventClass::Notification,
+            Self::OperationResult => EventClass::Progress,
+            Self::Control => EventClass::Control,
+        }
+    }
+}
+
+/// Payload carried by the daemon event switch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum EventPayload {
+    Reconcile(ReconcileKind),
+    Ping { nonce: u64 },
+    Pong { nonce: u64 },
+    Shutdown,
+}
+
+/// One event routed by the switch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Event {
+    pub(crate) event_id: EventId,
+    pub(crate) task_id: TaskId,
+    pub(crate) src: Endpoint,
+    pub(crate) dst: Endpoint,
+    pub(crate) timeout: Option<Duration>,
+    pub(crate) generation: u64,
+    pub(crate) class: EventClass,
+    pub(crate) observed_at: Instant,
+    pub(crate) payload: EventPayload,
+}
+
+impl Event {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        event_id: EventId,
+        task_id: TaskId,
+        src: Endpoint,
+        dst: Endpoint,
+        timeout: Option<Duration>,
+        generation: u64,
+        class: EventClass,
+        payload: EventPayload,
+    ) -> Self {
+        Self {
+            event_id,
+            task_id,
+            src,
+            dst,
+            timeout,
+            generation,
+            class,
+            observed_at: Instant::now(),
+            payload,
+        }
+    }
+
+    pub(crate) fn reconcile(
+        src: Endpoint,
+        dst: Endpoint,
+        generation: u64,
+        kind: ReconcileKind,
+    ) -> Self {
+        Self::new(
+            EventId::new(),
+            TaskId::new(),
+            src,
+            dst,
+            None,
+            generation,
+            kind.class(),
+            EventPayload::Reconcile(kind),
+        )
+    }
+}
+
+/// One endpoint's two switch-channel ends.
+pub(crate) struct EndpointPort {
+    pub(crate) tx: UnboundedSender<Event>,
+    pub(crate) rx: UnboundedReceiver<Event>,
+}
+
+/// Counters exposed through daemon status.
+#[derive(Debug, Default)]
+pub(crate) struct SwitchCounters {
+    received: AtomicU64,
+    routed: AtomicU64,
+    fatal: AtomicU64,
+    disconnected: AtomicU64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SwitchStatus {
+    pub(crate) received: u64,
+    pub(crate) routed: u64,
+    pub(crate) fatal: u64,
+    pub(crate) disconnected: u64,
+}
+
+impl SwitchCounters {
+    pub(crate) fn record_received(&self) {
+        self.received.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_routed(&self) {
+        self.routed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_fatal(&self) {
+        self.fatal.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_disconnected(&self) {
+        self.disconnected.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn snapshot(&self) -> SwitchStatus {
+        SwitchStatus {
+            received: self.received.load(Ordering::Relaxed),
+            routed: self.routed.load(Ordering::Relaxed),
+            fatal: self.fatal.load(Ordering::Relaxed),
+            disconnected: self.disconnected.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Static switch router.
+pub(crate) struct Switch {
+    ingress: UnboundedReceiver<Event>,
+    egress: HashMap<Endpoint, UnboundedSender<Event>>,
+    counters: Arc<SwitchCounters>,
+}
+
+/// Build the static endpoint table and return the switch plus every port.
+pub(crate) fn switch(
+    endpoints: &[Endpoint],
+) -> (Switch, HashMap<Endpoint, EndpointPort>, Arc<SwitchCounters>) {
+    let (ingress_tx, ingress_rx) = unbounded_channel();
+    let counters = Arc::new(SwitchCounters::default());
+    let mut egress = HashMap::new();
+    let mut ports = HashMap::new();
+    for endpoint in endpoints {
+        let (tx, rx) = unbounded_channel();
+        egress.insert(*endpoint, tx.clone());
+        ports.insert(
+            *endpoint,
+            EndpointPort {
+                tx: ingress_tx.clone(),
+                rx,
+            },
+        );
+    }
+    (
+        Switch {
+            ingress: ingress_rx,
+            egress,
+            counters: Arc::clone(&counters),
+        },
+        ports,
+        counters,
+    )
+}
+
+impl Switch {
+    /// Runs the switch until the shared ingress closes or routing fails.
+    ///
+    /// Routing failure is fatal. The switch marks the daemon stop flag and
+    /// wakes the accept loop before returning the error.
+    pub(crate) fn run(
+        mut self,
+        stop: Arc<AtomicBool>,
+        stop_notify: Arc<Notify>,
+    ) -> Result<(), crate::switch::SwitchError> {
+        while let Some(event) = self.ingress.blocking_recv() {
+            let shutdown = matches!(event.payload, EventPayload::Shutdown);
+            if stop.load(Ordering::Acquire) && !shutdown {
+                break;
+            }
+            self.counters.record_received();
+            let Some(destination) = self.egress.get(&event.dst) else {
+                self.counters.record_fatal();
+                stop.store(true, Ordering::Release);
+                stop_notify.notify_one();
+                return Err(SwitchError::UnknownDestination {
+                    event_id: event.event_id,
+                    destination: event.dst,
+                });
+            };
+            if destination.send(event.clone()).is_err() {
+                self.counters.record_fatal();
+                stop.store(true, Ordering::Release);
+                stop_notify.notify_one();
+                return Err(SwitchError::DisconnectedDestination {
+                    event_id: event.event_id,
+                    destination: event.dst,
+                });
+            }
+            self.counters.record_routed();
+            if shutdown {
+                break;
+            }
+        }
+        self.counters.record_disconnected();
+        Ok(())
+    }
+}
+
+/// Fatal switch routing failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SwitchError {
+    UnknownDestination {
+        event_id: EventId,
+        destination: Endpoint,
+    },
+    DisconnectedDestination {
+        event_id: EventId,
+        destination: Endpoint,
+    },
+}
+
+impl fmt::Display for SwitchError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownDestination {
+                event_id,
+                destination,
+            } => write!(
+                formatter,
+                "event {event_id} has unregistered destination {destination}"
+            ),
+            Self::DisconnectedDestination {
+                event_id,
+                destination,
+            } => write!(
+                formatter,
+                "event {event_id} destination {destination} is disconnected"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SwitchError {}
+
+fn node_id() -> [u8; 6] {
+    static NODE_ID: OnceLock<[u8; 6]> = OnceLock::new();
+    *NODE_ID.get_or_init(|| {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let mix = (now as u64) ^ ((u64::from(std::process::id())) << 32);
+        let bytes = mix.to_be_bytes();
+        [bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]
+    })
+}
+
+fn uuid_v6() -> Uuid {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed) & 0x3fff;
+    let timestamp = Timestamp::from_unix_time(
+        now.as_secs(),
+        now.subsec_nanos(),
+        u128::from(counter),
+        14,
+    );
+    Uuid::new_v6(timestamp, &node_id())
+}
+
+/// Test-only allocation counter to make identity tests meaningful without
+/// depending on UUID randomness.
+#[cfg(test)]
+pub(crate) fn uuid_version(id: EventId) -> Option<usize> {
+    id.0.get_version_num().into()
+}
+
+#[cfg(test)]
+pub(crate) fn task_uuid_version(id: TaskId) -> Option<usize> {
+    id.0.get_version_num().into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_ports() -> (
+        Switch,
+        UnboundedSender<Event>,
+        UnboundedReceiver<Event>,
+        Arc<SwitchCounters>,
+    ) {
+        let (switch, mut ports, counters) =
+            switch(&[Endpoint::Commander, Endpoint::Api]);
+        let ingress = ports[&Endpoint::Api].tx.clone();
+        let commander = ports
+            .remove(&Endpoint::Commander)
+            .expect("commander port")
+            .rx;
+        (switch, ingress, commander, counters)
+    }
+
+    #[test]
+    fn uuidv6_and_nil_identities() {
+        let event = EventId::new();
+        let task = TaskId::new();
+        assert_eq!(uuid_version(event), Some(6));
+        assert_eq!(task_uuid_version(task), Some(6));
+        assert!(!event.is_nil());
+        assert!(!task.is_nil());
+        assert!(EventId::nil().is_nil());
+        assert!(TaskId::nil().is_nil());
+    }
+
+    #[test]
+    fn switch_routes_shared_ingress_by_destination() {
+        let (switch, ingress, mut commander, counters) = test_ports();
+        let event = Event::new(
+            EventId::new(),
+            TaskId::new(),
+            Endpoint::Api,
+            Endpoint::Commander,
+            None,
+            1,
+            EventClass::Request,
+            EventPayload::Ping { nonce: 7 },
+        );
+        let expected = event.clone();
+        ingress.send(event).expect("send");
+        drop(ingress);
+        let stop = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let handle = std::thread::spawn(move || switch.run(stop, notify));
+        let received = commander.blocking_recv().expect("routed event");
+        assert_eq!(received, expected);
+        assert!(handle.join().expect("switch").is_ok());
+        assert_eq!(counters.snapshot().routed, 1);
+    }
+
+    #[test]
+    fn unknown_destination_is_fatal() {
+        let (switch, ingress, _commander, counters) = test_ports();
+        let event = Event::new(
+            EventId::new(),
+            TaskId::new(),
+            Endpoint::Api,
+            Endpoint::Log,
+            None,
+            1,
+            EventClass::Log,
+            EventPayload::Shutdown,
+        );
+        ingress.send(event).expect("send");
+        drop(ingress);
+        let stop = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let result = switch.run(Arc::clone(&stop), notify);
+        assert!(matches!(
+            result,
+            Err(SwitchError::UnknownDestination { .. })
+        ));
+        assert!(stop.load(Ordering::Acquire));
+        assert_eq!(counters.snapshot().fatal, 1);
+    }
+
+    #[test]
+    fn unbounded_switch_queues_many_events_without_blocking() {
+        let (switch, ingress, mut commander, counters) = test_ports();
+        let stop = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let handle = std::thread::spawn(move || switch.run(stop, notify));
+        for nonce in 0..10_000 {
+            ingress
+                .send(Event::new(
+                    EventId::new(),
+                    TaskId::new(),
+                    Endpoint::Api,
+                    Endpoint::Commander,
+                    None,
+                    nonce,
+                    EventClass::Notification,
+                    EventPayload::Ping { nonce },
+                ))
+                .expect("send");
+        }
+        drop(ingress);
+        let mut received = 0;
+        while let Some(event) = commander.blocking_recv() {
+            assert_eq!(event.dst, Endpoint::Commander);
+            received += 1;
+        }
+        assert!(handle.join().expect("switch").is_ok());
+        assert_eq!(received, 10_000);
+        assert_eq!(counters.snapshot().routed, 10_000);
+    }
+}

@@ -23,6 +23,7 @@ mod persistence;
 mod resume;
 mod server;
 mod session;
+mod switch;
 mod transaction;
 mod virtual_links;
 mod wifi;

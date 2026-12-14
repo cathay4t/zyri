@@ -35,10 +35,11 @@ use zyri_ipc::{
 use crate::{
     access::{PeerIdentity, authorize, peer_identity},
     configuration::ConfigurationService,
-    event::{EventReceiver, EventSender, channel},
+    event::{EventBus, EventReceiver, EventSender},
     jobs::{JobManager, JobManagerConfig},
     observation::ObservationService,
     persistence::PersistenceStore,
+    switch::Endpoint,
 };
 
 const IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -51,6 +52,105 @@ fn runtime_directory(socket_path: &Path) -> PathBuf {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .map_or_else(|| PathBuf::from("/run/zyri"), Path::to_path_buf)
+}
+
+/// Verifies the control-plane communication path with a one-time Unix socket
+/// ping/pong before announcing daemon readiness.
+fn api_ping_pong_check(directory: &Path) -> Result<(), Error> {
+    use std::{
+        io::{Read, Write},
+        os::unix::net::{UnixListener, UnixStream},
+    };
+
+    fs::create_dir_all(directory).map_err(|error| {
+        Error::from_io("create readiness runtime directory", &error)
+    })?;
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let path =
+        directory.join(format!(".ready-{}-{unique}.sock", std::process::id()));
+    let listener = UnixListener::bind(&path).map_err(|error| {
+        Error::from_io("bind readiness ping/pong socket", &error)
+    })?;
+
+    // Connect before spawning the server so a connect failure cannot leave
+    // the server thread blocked forever in accept().
+    let mut stream = match UnixStream::connect(&path) {
+        Ok(stream) => stream,
+        Err(error) => {
+            let _ = fs::remove_file(&path);
+            return Err(Error::from_io(
+                "connect readiness ping/pong socket",
+                &error,
+            ));
+        }
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .map_err(|error| {
+            let _ = fs::remove_file(&path);
+            Error::from_io("configure readiness read timeout", &error)
+        })?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .map_err(|error| {
+            let _ = fs::remove_file(&path);
+            Error::from_io("configure readiness write timeout", &error)
+        })?;
+
+    let server = std::thread::Builder::new()
+        .name("zyri-ready-check".to_owned())
+        .spawn(move || -> std::io::Result<()> {
+            let (mut stream, _) = listener.accept()?;
+            let mut request = [0_u8; 4];
+            stream.read_exact(&mut request)?;
+            if &request != b"ping" {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "readiness request was not ping",
+                ));
+            }
+            stream.write_all(b"pong")?;
+            stream.flush()?;
+            Ok(())
+        })
+        .map_err(|error| {
+            let _ = fs::remove_file(&path);
+            Error::from_io("spawn readiness ping/pong thread", &error)
+        })?;
+
+    let result = (|| -> std::io::Result<()> {
+        stream.write_all(b"ping")?;
+        stream.flush()?;
+        let mut reply = [0_u8; 4];
+        stream.read_exact(&mut reply)?;
+        if &reply != b"pong" {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "readiness reply was not pong",
+            ));
+        }
+        Ok(())
+    })();
+
+    let server_result = server.join();
+    let _ = fs::remove_file(&path);
+    result
+        .map_err(|error| Error::from_io("readiness ping/pong check", &error))?;
+    server_result
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "readiness ping/pong thread panicked",
+                Retryability::Never,
+            )
+        })?
+        .map_err(|error| {
+            Error::from_io("readiness ping/pong server", &error)
+        })?;
+    Ok(())
 }
 
 /// Lifecycle handle that wakes the asynchronous accept loop.
@@ -137,7 +237,7 @@ pub struct Daemon {
     listener: Option<UnixListener>,
     manager: Arc<JobManager>,
     events: Option<EventReceiver>,
-    event_tx: EventSender,
+    event_bus: EventBus,
     observation: Option<Arc<ObservationService>>,
     configuration: Option<Arc<ConfigurationService>>,
     features: Arc<Vec<String>>,
@@ -164,14 +264,15 @@ impl Daemon {
                 "control socket path must be absolute",
             ));
         }
-        let (event_tx, event_rx) = channel();
+        let mut event_bus = EventBus::new();
+        let events = Some(event_bus.take_receiver(Endpoint::Commander));
         let manager = Arc::new(JobManager::try_new(JobManagerConfig {
             worker_count: config.job_workers,
             queue_capacity: config.job_queue_capacity,
             event_capacity: config.event_capacity,
         })?);
         manager.set_event_sink({
-            let event_tx = event_tx.clone();
+            let event_tx = event_bus.sender(Endpoint::Apply);
             move |event: &crate::jobs::RuntimeEvent, generation| {
                 if event.state.is_terminal() {
                     event_tx.notify_operation_result(generation);
@@ -239,8 +340,8 @@ impl Daemon {
             config,
             listener: Some(listener),
             manager,
-            events: Some(event_rx),
-            event_tx,
+            events,
+            event_bus,
             observation: None,
             configuration: None,
             features: Arc::new(features),
@@ -279,6 +380,15 @@ impl Daemon {
     /// Runs the asynchronous foreground lifecycle until shutdown.
     pub async fn run_async(mut self) -> Result<(), Error> {
         self.manager.start_workers()?;
+        let switch = self.event_bus.take_switch();
+        let switch_stop = Arc::clone(&self.stop);
+        let switch_notify = Arc::clone(&self.stop_notify);
+        let switch_handle = std::thread::Builder::new()
+            .name("zyri-switch".to_owned())
+            .spawn(move || switch.run(switch_stop, switch_notify))
+            .map_err(|error| {
+                Error::from_io("spawn event switch thread", &error)
+            })?;
         let features = self.features.join(",");
         crate::logging::info(
             "daemon_start",
@@ -293,7 +403,7 @@ impl Daemon {
         );
         let observation = Arc::new(
             ObservationService::start_with_change(zyri::ChangeNotify::new({
-                let event_tx = self.event_tx.clone();
+                let event_tx = self.event_bus.sender(Endpoint::Monitor);
                 move |generation| {
                     event_tx.notify_observation(generation);
                 }
@@ -323,7 +433,7 @@ impl Daemon {
             &runtime_directory,
         ));
         configuration.set_wifi_event_sink(Some(Arc::new({
-            let event_tx = self.event_tx.clone();
+            let event_tx = self.event_bus.sender(Endpoint::Wifi);
             move |generation: u64| {
                 event_tx.notify_observation(generation.max(1));
             }
@@ -347,6 +457,7 @@ impl Daemon {
                 Retryability::Never,
             )
         })??;
+        api_ping_pong_check(&runtime_directory)?;
         crate::notify_ready()?;
         if configuration.has_saved_configuration()
             && let Some((mut snapshot, _)) = observation.cached_for_reconcile()
@@ -403,7 +514,7 @@ impl Daemon {
             manager: Arc::clone(&self.manager),
             observation: Arc::clone(&observation),
             configuration: Arc::clone(&configuration),
-            event_tx: self.event_tx.clone(),
+            event_tx: self.event_bus.sender(Endpoint::Commander),
             policy: DaemonPolicy {
                 features: Arc::clone(&self.features),
                 privileged: self.privileged,
@@ -460,7 +571,8 @@ impl Daemon {
         }
         clients.abort_all();
         while clients.join_next().await.is_some() {}
-        self.event_tx.shutdown().await;
+        let switch_wake = self.event_bus.sender(Endpoint::Commander);
+        switch_wake.shutdown().await;
         if reconciler.await.is_err() {
             log::warn!(
                 target: "zyrid",
@@ -491,6 +603,21 @@ impl Daemon {
         configuration.shutdown_macsec();
         configuration.shutdown_dns();
         configuration.shutdown_resolver()?;
+        self.event_bus.close();
+        let switch_result = switch_handle.join().map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "event switch thread panicked",
+                Retryability::Never,
+            )
+        })?;
+        if let Err(error) = switch_result {
+            return Err(Error::new(
+                ErrorCode::Internal,
+                format!("event switch failed: {error}"),
+                Retryability::Never,
+            ));
+        }
         crate::logging::info("daemon_stop", &[("features", &features)]);
         Ok(())
     }

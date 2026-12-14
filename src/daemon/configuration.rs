@@ -41,7 +41,8 @@ use zyri_netconf::{
 use crate::{
     activation::{ActivationMonitorKey, ActivationMonitorRegistry},
     boot::{
-        BootNonNicSelection, boot_desired_state, select_boot_non_nic_state,
+        BootNonNicSelection, boot_desired_state, physical_admin_up_profiles,
+        select_boot_non_nic_state,
     },
     carrier_activation::ActivationTracker,
     dhcp::{Dhcp4JobKind, Dhcp4JobRequest, Dhcp4Runtime, retry_delay_ms},
@@ -3019,6 +3020,31 @@ impl ConfigurationService {
         )
     }
 
+    /// Sends the boot admin-up request for eligible physical profiles.
+    ///
+    /// Eligibility is exactly the saved profile's `state: up` plus
+    /// `auto-connect: true` (including the omitted default). Manual, down,
+    /// ignore and unmanaged links are not touched here.
+    fn boot_admin_up_physical(
+        &self,
+        desired: &NetworkState,
+        observed: &NetworkState,
+        deadline: Instant,
+    ) {
+        for profile in physical_admin_up_profiles(desired) {
+            let Ok(link) = resolve_profile(profile, observed) else {
+                continue;
+            };
+            let operation = NetworkOperation::SetAdminState {
+                link: link.id,
+                up: true,
+            };
+            if let Err(error) = self.executor.execute(&operation, deadline) {
+                self.record_boot_error(profile.profile_id().to_owned(), error);
+            }
+        }
+    }
+
     /// Performs the one startup non-NIC apply that creates saved virtual
     /// profiles before physical link activation begins.
     pub(crate) fn reconcile_initial_boot_activation(
@@ -3042,6 +3068,12 @@ impl ConfigurationService {
             == Some(revision);
         let mut observed = snapshot.clone();
         if !explicitly_applied {
+            let deadline =
+                Instant::now() + Duration::from_millis(BOOT_JOB_DEADLINE_MS);
+            self.boot_admin_up_physical(&desired, &observed, deadline);
+            if let Ok(fresh) = self.fresh(deadline) {
+                observed = fresh;
+            }
             match select_boot_non_nic_state(&desired, &observed) {
                 Ok(selection) => {
                     self.set_pending_boot_virtuals(&selection);

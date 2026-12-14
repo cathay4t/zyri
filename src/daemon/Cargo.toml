@@ -23,6 +23,7 @@ nix.workspace = true
 rmsd_yaml.workspace = true
 serde.workspace = true
 tokio.workspace = true
+uuid.workspace = true
 zyri.workspace = true
 zyri-ipc = { workspace = true, features = ["async"] }
 zyri-netconf.workspace = true

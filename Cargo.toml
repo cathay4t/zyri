@@ -36,6 +36,7 @@ socket2 = { version = "0.6", features = ["all"] }
 syn = { version = "3.0", default-features = false, features = ["derive"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 udev = { version = "0.9.3", features = ["send"] }
+uuid = { version = "1.29", features = ["v6"] }
 shuli-wifi = { version = "0.4.0", path = "../shuli/src/wifi", default-features = false }
 shuli-wired = { version = "0.4.0", path = "../shuli/src/wired" }
 nl-udev = { version = "0.1.0", path = "../netlink/nl-udev" }
