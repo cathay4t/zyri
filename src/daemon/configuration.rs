@@ -6757,6 +6757,7 @@ fn reconcile_dhcp6_session(
         }
         return;
     }
+    let dhcp6_authorized = dhcp6_ra_authorized(profile, link);
     let terminal_failure = session.state == Dhcp6SessionState::Failed
         && session.next_retry_at_unix_ms.is_none()
         && cleanup_lease
@@ -6767,8 +6768,16 @@ fn reconcile_dhcp6_session(
         if let Some(lease) = expired_saved {
             action = Some((Ipv6JobKind::Dhcp6Cleanup, None, Some(lease)));
         } else if saved.is_some() && session.lease.is_none() {
+            if !dhcp6_authorized {
+                wait_for_dhcp6_ra(runtime, profile.profile_id());
+                return;
+            }
             action = Some((Ipv6JobKind::Dhcp6Restore, None, saved.clone()));
         } else {
+            if !dhcp6_authorized {
+                wait_for_dhcp6_ra(runtime, profile.profile_id());
+                return;
+            }
             action = Some((Ipv6JobKind::Dhcp6Acquire, None, None));
         }
     } else if terminal_failure {
@@ -6805,6 +6814,10 @@ fn reconcile_dhcp6_session(
             ));
         }
     } else if session.restore_attempted {
+        if !dhcp6_authorized {
+            wait_for_dhcp6_ra(runtime, profile.profile_id());
+            return;
+        }
         if session
             .next_retry_at_unix_ms
             .is_some_and(|retry| now_unix_ms < retry)
@@ -6813,11 +6826,19 @@ fn reconcile_dhcp6_session(
         }
         action = Some((Ipv6JobKind::Dhcp6Acquire, None, None));
     } else if let Some(saved) = saved {
+        if !dhcp6_authorized {
+            wait_for_dhcp6_ra(runtime, profile.profile_id());
+            return;
+        }
         action = Some((Ipv6JobKind::Dhcp6Restore, None, Some(saved)));
     } else if session
         .next_retry_at_unix_ms
         .is_none_or(|retry| now_unix_ms >= retry)
     {
+        if !dhcp6_authorized {
+            wait_for_dhcp6_ra(runtime, profile.profile_id());
+            return;
+        }
         action = Some((Ipv6JobKind::Dhcp6Acquire, None, None));
     }
     let Some((kind, previous_lease, restore_lease)) = action else {
@@ -6852,6 +6873,28 @@ fn reconcile_dhcp6_session(
         cleanup_lease,
         restore_lease,
     });
+}
+
+fn dhcp6_ra_authorized(profile: &Interface, link: &Interface) -> bool {
+    let Some(config) = profile.ipv6_config() else {
+        return false;
+    };
+    if !config.ra {
+        return false;
+    }
+    match config.dhcp6 {
+        Dhcp6Mode::Off => false,
+        Dhcp6Mode::Stateful => link.base().ipv6_ra_managed,
+        Dhcp6Mode::Stateless => link.base().ipv6_ra_otherconf,
+    }
+}
+
+fn wait_for_dhcp6_ra(runtime: &mut Ipv6Runtime, profile: &str) {
+    if let Some(current) = runtime.dhcp6_sessions.get_mut(profile)
+        && current.lease.is_none()
+    {
+        current.state = Dhcp6SessionState::RetryWait;
+    }
 }
 
 fn restored_saved_dhcp6_lease(

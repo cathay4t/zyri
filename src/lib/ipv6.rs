@@ -84,6 +84,12 @@ impl Default for Ipv6Config {
 
 impl Ipv6Config {
     pub(crate) fn validate(&self) -> Result<(), Error> {
+        if self.dhcp6 != Dhcp6Mode::Off && !self.ra {
+            return Err(invalid(
+                "DHCPv6 requires IPv6 autoconf to be enabled so the \
+                 router-advertised M/O flags can authorize it",
+            ));
+        }
         if self.route_metric == 0 {
             return Err(invalid(
                 "IPv6 autoconfiguration route metric must be non-zero",

@@ -14,7 +14,10 @@ use rtnetlink::{
     packet_route::{
         AddressFamily as RtAddressFamily,
         address::{AddressAttribute, AddressMessage},
-        link::{LinkAttribute, LinkFlags, LinkInfo, LinkMessage, Prop, State},
+        link::{
+            AfSpecInet6, AfSpecUnspec, Inet6IfaceFlags, LinkAttribute,
+            LinkFlags, LinkInfo, LinkMessage, Prop, State,
+        },
         route::{
             RouteAddress, RouteAttribute, RouteMessage, RouteScope, RouteType,
             RouteVia,
@@ -59,6 +62,8 @@ struct KernelLink {
     admin_up: bool,
     carrier: bool,
     oper_state: String,
+    ra_managed: bool,
+    ra_otherconf: bool,
     udev_ready: Option<bool>,
     wifi_phy: bool,
     wireguard: Option<WireguardConfig>,
@@ -179,6 +184,7 @@ async fn read_links(
         }
         let kind = link_kind(&name, &message);
         let wifi_phy = is_wifi_phy(&name);
+        let (ra_managed, ra_otherconf) = link_inet6_ra_flags(&message);
         let udev_ready = (wifi_phy
             || matches!(kind.as_deref(), Some("ethernet")))
         .then_some(udev_probe.ready);
@@ -195,6 +201,8 @@ async fn read_links(
             admin_up: message.header.flags.contains(LinkFlags::Up),
             carrier: link_carrier(&message),
             oper_state: link_oper_state(&message),
+            ra_managed,
+            ra_otherconf,
             udev_ready,
             wifi_phy,
             wireguard: None,
@@ -304,6 +312,8 @@ fn interface_from_link(
         permanent_mac_address: link.permanent_mac.as_deref().map(uppercase_mac),
         ipv4: Some(ipv4_from_kernel(&link_addresses)),
         ipv6: Some(ipv6_from_kernel(&link_addresses)),
+        ipv6_ra_managed: link.ra_managed,
+        ipv6_ra_otherconf: link.ra_otherconf,
         ifindex: link.ifindex,
         alternative_names: link.alternative_names.clone(),
         sysfs_path: link.sysfs_path.clone(),
@@ -1071,6 +1081,29 @@ fn sysfs_link_path(name: &str) -> Option<String> {
     fs::canonicalize(path)
         .ok()
         .map(|path| path.display().to_string())
+}
+
+fn link_inet6_ra_flags(message: &LinkMessage) -> (bool, bool) {
+    let mut managed = false;
+    let mut otherconf = false;
+    for attribute in &message.attributes {
+        let LinkAttribute::AfSpecUnspec(families) = attribute else {
+            continue;
+        };
+        for family in families {
+            let AfSpecUnspec::Inet6(attributes) = family else {
+                continue;
+            };
+            for attribute in attributes {
+                let AfSpecInet6::Flags(flags) = attribute else {
+                    continue;
+                };
+                managed |= flags.contains(Inet6IfaceFlags::RaManaged);
+                otherconf |= flags.contains(Inet6IfaceFlags::Otherconf);
+            }
+        }
+    }
+    (managed, otherconf)
 }
 
 fn link_kind(name: &str, message: &LinkMessage) -> Option<String> {

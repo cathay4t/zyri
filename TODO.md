@@ -4,10 +4,6 @@
   profile on the first Wi-Fi PHY in the observed snapshot.
 - Running-state Wi-Fi `generation`, `rx-bitrate-mb`, and `tx-bitrate-mb` are
   not populated.
-- The observer emits one "link N contains unsupported attributes" warning per
-  link per full dump. Investigate deduplicating or demoting these warnings
-  while keeping the underlying unsupported-attribute data available.
-
 ## Event Rewrite Checklist
 
 - [ ] Move protocol workers from owned OS threads to Tokio tasks.

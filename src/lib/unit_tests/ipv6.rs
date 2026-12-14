@@ -122,6 +122,16 @@ fn ipv6_configuration_defaults_to_ra_and_validates_metric() {
 }
 
 #[test]
+fn dhcp6_requires_autoconf_for_ra_authorization() {
+    let invalid = Ipv6Config {
+        ra: false,
+        dhcp6: Dhcp6Mode::Stateful,
+        ..Ipv6Config::default()
+    };
+    assert!(invalid.validate().is_err());
+}
+
+#[test]
 fn dhcp6_lease_round_trips_and_rebinds() {
     let lease = DhcpLease6 {
         profile: "lan".to_owned(),

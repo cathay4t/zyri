@@ -397,6 +397,14 @@ pub struct BaseInterface {
     pub ipv4: Option<InterfaceIpv4>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipv6: Option<InterfaceIpv6>,
+    /// Whether the most recent accepted RA advertised the managed-address
+    /// (M) flag. Query-only state from the kernel.
+    #[serde(skip)]
+    pub ipv6_ra_managed: bool,
+    /// Whether the most recent accepted RA advertised the other-config (O)
+    /// flag. Query-only state from the kernel.
+    #[serde(skip)]
+    pub ipv6_ra_otherconf: bool,
     /// Kernel ifindex for a running interface. Ignored by the YAML schema.
     #[serde(skip)]
     pub ifindex: u32,

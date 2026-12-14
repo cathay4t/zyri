@@ -2,9 +2,30 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use rtnetlink::packet_route::link::{
+    AfSpecInet6, AfSpecUnspec, Inet6IfaceFlags, LinkAttribute, LinkMessage,
+};
 use zyri::HIDE_SECRET_STR;
 
-use super::wireguard_observation_from_parsed;
+use super::{link_inet6_ra_flags, wireguard_observation_from_parsed};
+
+#[test]
+fn inet6_iface_flags_expose_ra_managed_and_otherconf() {
+    let mut message = LinkMessage::default();
+    message.attributes.push(LinkAttribute::AfSpecUnspec(vec![
+        AfSpecUnspec::Inet6(vec![AfSpecInet6::Flags(
+            Inet6IfaceFlags::RaManaged | Inet6IfaceFlags::Otherconf,
+        )]),
+    ]));
+
+    assert_eq!(link_inet6_ra_flags(&message), (true, true));
+
+    let mut message = LinkMessage::default();
+    message.attributes.push(LinkAttribute::AfSpecUnspec(vec![
+        AfSpecUnspec::Inet6(vec![AfSpecInet6::Flags(Inet6IfaceFlags::Ready)]),
+    ]));
+    assert_eq!(link_inet6_ra_flags(&message), (false, false));
+}
 
 #[test]
 fn wireguard_observation_reports_runtime_state_and_hides_keys() {

@@ -12,9 +12,9 @@ use std::{
 };
 
 use zyri::{
-    BaseInterface, Dhcp4Route, DhcpLease4, DummyInterface, ErrorCode,
-    EthernetInterface, Interface, InterfaceKind, InterfaceLinkState,
-    InterfaceState, IpPrefix, LinkId, LinkSelector, NetworkState,
+    BaseInterface, Dhcp4Route, Dhcp6Mode, DhcpLease4, DummyInterface,
+    ErrorCode, EthernetInterface, Interface, InterfaceKind, InterfaceLinkState,
+    InterfaceState, IpPrefix, Ipv6Config, LinkId, LinkSelector, NetworkState,
     ResourceLeaseKey, WifiConfig, WifiPhyInterface, WifiState,
 };
 
@@ -345,6 +345,83 @@ async fn boot_activation_skips_bare_wifi_phy_and_clears_stale_retry() {
     );
 
     fs::remove_dir_all(path).expect("remove state directory");
+}
+
+#[test]
+fn stateful_dhcp6_waits_for_ra_managed_flag() {
+    use super::{Ipv6JobKind, Ipv6Runtime, reconcile_dhcp6_session};
+
+    let profile = crate::test_support::interface(
+        "lan",
+        LinkSelector::Name("eth0".to_owned()),
+        InterfaceKind::Ethernet,
+        true,
+        true,
+        Some(1500),
+        Some("02:00:00:00:00:01".to_owned()),
+        Vec::new(),
+        None,
+        Some(Ipv6Config {
+            ra: true,
+            dhcp6: Dhcp6Mode::Stateful,
+            ..Ipv6Config::default()
+        }),
+    );
+    let mut link = live_ethernet("eth0", 7, true, true);
+    let mut runtime = Ipv6Runtime::default();
+    let mut actions = Vec::new();
+
+    reconcile_dhcp6_session(&mut runtime, &profile, &link, 1_000, &mut actions);
+    assert!(
+        actions.is_empty(),
+        "DHCPv6 must wait until the RA M flag is present"
+    );
+    assert_eq!(
+        runtime.dhcp6_sessions["lan"].state,
+        zyri_ipc::Dhcp6SessionState::RetryWait
+    );
+
+    link.base_mut().ipv6_ra_managed = true;
+    reconcile_dhcp6_session(&mut runtime, &profile, &link, 1_000, &mut actions);
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].kind, Ipv6JobKind::Dhcp6Acquire);
+}
+
+#[test]
+fn dhcp6_does_not_start_without_autoconf() {
+    use super::{Ipv6Runtime, reconcile_dhcp6_session};
+
+    let profile = crate::test_support::interface(
+        "lan",
+        LinkSelector::Name("eth0".to_owned()),
+        InterfaceKind::Ethernet,
+        true,
+        true,
+        Some(1500),
+        Some("02:00:00:00:00:01".to_owned()),
+        Vec::new(),
+        None,
+        Some(Ipv6Config {
+            ra: false,
+            dhcp6: Dhcp6Mode::Stateful,
+            ..Ipv6Config::default()
+        }),
+    );
+    let mut link = live_ethernet("eth0", 7, true, true);
+    link.base_mut().ipv6_ra_managed = true;
+    let mut runtime = Ipv6Runtime::default();
+    let mut actions = Vec::new();
+
+    reconcile_dhcp6_session(&mut runtime, &profile, &link, 1_000, &mut actions);
+
+    assert!(
+        actions.is_empty(),
+        "DHCPv6 must not start when autoconf is disabled"
+    );
+    assert_eq!(
+        runtime.dhcp6_sessions["lan"].state,
+        zyri_ipc::Dhcp6SessionState::RetryWait
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
