@@ -20,7 +20,7 @@ use crate::{
     event::EventSender,
     observation::ObservationService,
     operation::{PendingOperations, PendingQueries, QueryReply},
-    switch::{ApplyEvent, TaskId},
+    switch::{ApplyEvent, TaskId, WifiEvent, WifiReply},
 };
 
 /// Policy facts needed to authorize and describe control requests.
@@ -96,10 +96,7 @@ pub(crate) fn process_request(
             daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
             network_state_version: zyri::NETWORK_STATE_VERSION,
         }),
-        Command::Status {
-            include_secrets,
-            fresh,
-        } => {
+        Command::Status { include_secrets } => {
             let secret = match configuration.secret_material() {
                 Ok(secret) => secret,
                 Err(error) => return Reply::error(request_id, error),
@@ -110,27 +107,38 @@ pub(crate) fn process_request(
                 zyri_ipc::SecretValue::redacted(secret)
             };
             let persistence = configuration.persistence_status();
-            let observation = if fresh {
-                let remaining =
-                    request_deadline.saturating_duration_since(Instant::now());
-                observation
-                    .fresh(remaining)
-                    .map(|(snapshot, health)| (Some(snapshot), Some(health)))
-            } else {
-                Ok(observation
-                    .cached()
-                    .map_or((None, None), |(snapshot, health)| {
-                        (Some(snapshot), Some(health))
-                    }))
-            };
-            let (mut observed, observation_health) = match observation {
+            let remaining =
+                request_deadline.saturating_duration_since(Instant::now());
+            let observation = observation
+                .fresh(remaining)
+                .map(|(snapshot, health)| (Some(snapshot), Some(health)));
+            let (observed, observation_health) = match observation {
                 Ok(observation) => observation,
                 Err(error) => return Reply::error(request_id, error),
             };
-            if let Some(snapshot) = observed.as_mut() {
-                configuration.overlay_wifi(snapshot);
-            }
-            let wifi = configuration.wifi_status(observed.as_ref());
+            let (wifi, observed) = match query_wifi(
+                &event_tx,
+                &queries,
+                request_deadline,
+                WifiEvent::QueryStatus {
+                    snapshot: observed.map(Box::new),
+                },
+            ) {
+                Ok(WifiReply::Status { status, observed }) => {
+                    (*status, observed.map(|snapshot| *snapshot))
+                }
+                Ok(_) => {
+                    return Reply::error(
+                        request_id,
+                        Error::new(
+                            ErrorCode::Internal,
+                            "Wi-Fi endpoint returned the wrong status reply",
+                            Retryability::Never,
+                        ),
+                    );
+                }
+                Err(error) => return Reply::error(request_id, error),
+            };
             Ok(ReplyPayload::Status {
                 status: Box::new(Status {
                     daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -243,18 +251,11 @@ pub(crate) fn process_request(
                 )
                 .with_context(ErrorContext::default().with_operation("up")))
             } else {
-                let mut observed = match observation.cached() {
-                    Some((snapshot, _)) => snapshot,
-                    None => {
-                        let remaining = request_deadline
-                            .saturating_duration_since(Instant::now());
-                        match observation.fresh(remaining) {
-                            Ok((snapshot, _)) => snapshot,
-                            Err(error) => {
-                                return Reply::error(request_id, error);
-                            }
-                        }
-                    }
+                let remaining =
+                    request_deadline.saturating_duration_since(Instant::now());
+                let mut observed = match observation.fresh(remaining) {
+                    Ok((snapshot, _)) => snapshot,
+                    Err(error) => return Reply::error(request_id, error),
                 };
                 configuration.overlay_wifi(&mut observed);
                 let deadline = request_deadline.min(
@@ -286,18 +287,11 @@ pub(crate) fn process_request(
                 )
                 .with_context(ErrorContext::default().with_operation("down")))
             } else {
-                let mut observed = match observation.cached() {
-                    Some((snapshot, _)) => snapshot,
-                    None => {
-                        let remaining = request_deadline
-                            .saturating_duration_since(Instant::now());
-                        match observation.fresh(remaining) {
-                            Ok((snapshot, _)) => snapshot,
-                            Err(error) => {
-                                return Reply::error(request_id, error);
-                            }
-                        }
-                    }
+                let remaining =
+                    request_deadline.saturating_duration_since(Instant::now());
+                let mut observed = match observation.fresh(remaining) {
+                    Ok((snapshot, _)) => snapshot,
+                    Err(error) => return Reply::error(request_id, error),
                 };
                 configuration.overlay_wifi(&mut observed);
                 let deadline = request_deadline.min(
@@ -355,95 +349,62 @@ pub(crate) fn process_request(
             hidden_ssids,
             dump,
         } => {
-            if !dump && !configuration.wifi_enabled() {
-                return Reply::error(
-                    request_id,
-                    Error::new(
-                        ErrorCode::Conflict,
-                        "WIFI is off",
-                        Retryability::AfterExternalChange,
-                    ),
-                );
-            }
-            let mut observed = match observation.cached() {
-                Some((snapshot, _)) => snapshot,
-                None => {
-                    let remaining = request_deadline
-                        .saturating_duration_since(Instant::now());
-                    match observation.fresh(remaining) {
-                        Ok((snapshot, _)) => snapshot,
-                        Err(error) => {
-                            return Reply::error(request_id, error);
-                        }
-                    }
-                }
-            };
-            configuration.overlay_wifi(&mut observed);
-            let wifi = configuration.wifi_status(Some(&observed));
-            let available = observed
-                .interfaces
-                .iter()
-                .filter(|interface| {
-                    interface.iface_type() == zyri::InterfaceType::WifiPhy
-                })
-                .map(|interface| interface.name().to_owned())
-                .collect::<Vec<_>>();
-            if let Some(interface) = interface.as_deref()
-                && !available.iter().any(|name| name == interface)
-            {
-                return Reply::error(
-                    request_id,
-                    invalid_request(format!(
-                        "Wi-Fi interface {interface:?} is not present"
-                    )),
-                );
-            }
-            let interfaces = interface
-                .as_ref()
-                .map_or_else(|| available.clone(), |name| vec![name.clone()]);
-            let mut hidden = hidden_ssids;
-            if !dump {
-                for link in &wifi.links {
-                    if let Some(observed) = &link.observed
-                        && !hidden.contains(&observed.ssid)
-                    {
-                        hidden.push(observed.ssid.clone());
-                    }
-                }
-            }
-            let results = match zyri_netconf::scan(&interfaces, &hidden, dump) {
-                Ok(results) => results,
+            let remaining =
+                request_deadline.saturating_duration_since(Instant::now());
+            let observed = match observation.fresh(remaining) {
+                Ok((snapshot, _)) => snapshot,
                 Err(error) => return Reply::error(request_id, error),
             };
-            let mut active_ssids = wifi
-                .links
-                .iter()
-                .filter_map(|link| {
-                    link.observed.as_ref().map(|observed| observed.ssid.clone())
-                })
-                .collect::<Vec<_>>();
-            active_ssids.sort();
-            active_ssids.dedup();
-            Ok(ReplyPayload::WifiScan {
-                results,
-                active_ssids,
-            })
+            match query_wifi(
+                &event_tx,
+                &queries,
+                request_deadline,
+                WifiEvent::QueryScan {
+                    snapshot: Box::new(observed),
+                    interface,
+                    hidden_ssids,
+                    dump,
+                },
+            ) {
+                Ok(WifiReply::Scan {
+                    results,
+                    active_ssids,
+                }) => Ok(ReplyPayload::WifiScan {
+                    results,
+                    active_ssids,
+                }),
+                Ok(_) => Err(Error::new(
+                    ErrorCode::Internal,
+                    "Wi-Fi endpoint returned the wrong scan reply",
+                    Retryability::Never,
+                )),
+                Err(error) => Err(error),
+            }
         }
         Command::WifiControl { enabled } => {
-            let mut observed = match observation.cached() {
-                Some((snapshot, _)) => snapshot,
-                None => {
-                    let remaining = request_deadline
-                        .saturating_duration_since(Instant::now());
-                    match observation.fresh(remaining) {
-                        Ok((snapshot, _)) => snapshot,
-                        Err(error) => return Reply::error(request_id, error),
-                    }
-                }
+            let remaining =
+                request_deadline.saturating_duration_since(Instant::now());
+            let observed = match observation.fresh(remaining) {
+                Ok((snapshot, _)) => snapshot,
+                Err(error) => return Reply::error(request_id, error),
             };
-            configuration.overlay_wifi(&mut observed);
-            match configuration.wifi_control(enabled, &observed) {
-                Ok(()) => Ok(ReplyPayload::WifiControl { enabled }),
+            match query_wifi(
+                &event_tx,
+                &queries,
+                request_deadline,
+                WifiEvent::Control {
+                    enabled,
+                    snapshot: Box::new(observed),
+                },
+            ) {
+                Ok(WifiReply::Control) => {
+                    Ok(ReplyPayload::WifiControl { enabled })
+                }
+                Ok(_) => Err(Error::new(
+                    ErrorCode::Internal,
+                    "Wi-Fi endpoint returned the wrong control reply",
+                    Retryability::Never,
+                )),
                 Err(error) => Err(error),
             }
         }
@@ -453,40 +414,22 @@ pub(crate) fn process_request(
             hidden,
             task_deadline_ms,
         } => {
-            if !configuration.wifi_enabled() {
-                return Reply::error(
-                    request_id,
-                    Error::new(
-                        ErrorCode::Conflict,
-                        "WIFI is off",
-                        Retryability::AfterExternalChange,
-                    ),
-                );
-            }
-            let mut observed = match observation.cached() {
-                Some((snapshot, _)) => snapshot,
-                None => {
-                    let remaining = request_deadline
-                        .saturating_duration_since(Instant::now());
-                    match observation.fresh(remaining) {
-                        Ok((snapshot, _)) => snapshot,
-                        Err(error) => return Reply::error(request_id, error),
-                    }
-                }
+            let remaining =
+                request_deadline.saturating_duration_since(Instant::now());
+            let observed = match observation.fresh(remaining) {
+                Ok((snapshot, _)) => snapshot,
+                Err(error) => return Reply::error(request_id, error),
             };
-            configuration.overlay_wifi(&mut observed);
             let deadline = request_deadline
                 .min(Instant::now() + Duration::from_millis(task_deadline_ms));
-            submit_operation(
+            submit_wifi_connect(
                 &event_tx,
                 &operations,
                 deadline,
-                ApplyEvent::WifiConnect {
-                    ssid: ssid.clone(),
-                    password,
-                    hidden,
-                    snapshot: Box::new(observed),
-                },
+                ssid.clone(),
+                password,
+                hidden,
+                Box::new(observed),
                 "wifi_connect",
             )
             .map(|()| ReplyPayload::WifiConnectCompleted { ssid })
@@ -524,6 +467,71 @@ fn submit_operation(
             operations.remove(task_id);
             event_tx.cancel_apply(task_id);
             Err(request_timeout(operation))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_wifi_connect(
+    event_tx: &EventSender,
+    operations: &PendingOperations,
+    deadline: Instant,
+    ssid: String,
+    password: Option<String>,
+    hidden: bool,
+    snapshot: Box<NetworkState>,
+    operation: &'static str,
+) -> Result<(), Error> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(request_timeout(operation));
+    }
+    let task_id = TaskId::new();
+    let waiter = operations.register(task_id);
+    event_tx.send_wifi_command(
+        task_id,
+        0,
+        Some(remaining),
+        WifiEvent::Connect {
+            ssid,
+            password,
+            hidden,
+            snapshot,
+        },
+    );
+    match waiter.wait(deadline) {
+        Ok(result) => result,
+        Err(()) => {
+            operations.remove(task_id);
+            event_tx.cancel_wifi_connect(task_id);
+            Err(request_timeout(operation))
+        }
+    }
+}
+
+fn query_wifi(
+    event_tx: &EventSender,
+    queries: &PendingQueries,
+    deadline: Instant,
+    event: WifiEvent,
+) -> Result<WifiReply, Error> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(request_timeout("status"));
+    }
+    let task_id = TaskId::new();
+    let waiter = queries.register(task_id);
+    event_tx.send_wifi_command(task_id, 0, Some(remaining), event);
+    match waiter.wait(deadline) {
+        Ok(QueryReply::Wifi(result)) => result,
+        Ok(_) => Err(Error::new(
+            ErrorCode::Internal,
+            "Wi-Fi endpoint returned the wrong query reply",
+            Retryability::Never,
+        )),
+        Err(()) => {
+            queries.remove(task_id);
+            Err(request_timeout("status"))
         }
     }
 }

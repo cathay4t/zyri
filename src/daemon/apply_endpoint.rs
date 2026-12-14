@@ -118,14 +118,6 @@ impl ApplyEndpoint {
                     ApplyEvent::Down { name, snapshot } => {
                         configuration.down_direct(&operation, &name, &snapshot)
                     }
-                    ApplyEvent::WifiConnect {
-                        ssid,
-                        password,
-                        hidden,
-                        snapshot,
-                    } => configuration.wifi_connect_direct(
-                        &operation, ssid, password, hidden, &snapshot,
-                    ),
                     ApplyEvent::Cancel => unreachable!("cancel handled above"),
                 };
                 to_switch.reply_operation(

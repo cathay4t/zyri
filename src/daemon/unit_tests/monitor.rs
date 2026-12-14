@@ -81,3 +81,35 @@ fn wait_down_requires_continuous_hold_time() {
     let mut reset = wait_up();
     assert!(reset.evaluate(Some(&up), now).is_some());
 }
+
+#[test]
+fn link_flap_restarts_the_up_hold_window() {
+    let up = live_interface(4, "eth0", InterfaceKind::Ethernet, true);
+    let down = live_interface(4, "eth0", InterfaceKind::Ethernet, false);
+    let now = Instant::now();
+    let mut wait = WaitEntry::new(
+        Endpoint::Dhcp4,
+        TaskId::new(),
+        EventId::new(),
+        11,
+        LinkSelector::Name("eth0".to_owned()),
+        WaitKind::Up {
+            hold_for: Some(Duration::from_secs(2)),
+        },
+    );
+
+    assert!(wait.evaluate(Some(&up), now).is_none());
+    assert!(
+        wait.evaluate(Some(&down), now + Duration::from_secs(1))
+            .is_none()
+    );
+    assert!(
+        wait.evaluate(Some(&up), now + Duration::from_secs(2))
+            .is_none(),
+        "a flap must restart the hold window"
+    );
+    assert!(
+        wait.evaluate(Some(&up), now + Duration::from_secs(4))
+            .is_some()
+    );
+}

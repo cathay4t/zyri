@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
@@ -12,25 +12,22 @@ use std::{
 
 use tokio::{
     runtime::Handle,
-    sync::{Notify, mpsc as tokio_mpsc, oneshot},
+    sync::{Notify, mpsc as tokio_mpsc, oneshot, watch},
     task::{JoinHandle, JoinSet},
 };
 use zyri::{
-    ChangeNotify, Error, ErrorCode, InterfaceType, LinkSelector,
-    LinkTransition, NetworkState, ObservationFacet, ObservationHealth,
-    ObservationSource, Retryability,
+    ChangeNotify, Error, ErrorCode, InterfaceType, LinkSelector, NetworkState,
+    ObservationHealth, ObservationSource, Retryability,
 };
 
 use super::{dump, monitor, udev};
 
 const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
-const DEFAULT_REFRESH_INTERVAL: Duration = Duration::from_secs(64);
 const DEFAULT_NETLINK_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_RECONNECT_DELAY: Duration = Duration::from_millis(100);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(2);
 const CHILD_TASK_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const FRESH_QUEUE_CAPACITY: usize = 8;
-const MAX_LINK_TRANSITIONS: usize = 256;
 pub(crate) const FACET_LINKS: u8 = 1 << 0;
 pub(crate) const FACET_ADDRESSES: u8 = 1 << 1;
 pub(crate) const FACET_ROUTES: u8 = 1 << 2;
@@ -81,11 +78,10 @@ impl ObservationPhase {
 #[derive(Debug, Clone)]
 pub struct ObserverConfig {
     pub startup_timeout: Duration,
-    pub refresh_interval: Duration,
     pub netlink_timeout: Duration,
     pub initial_reconnect_delay: Duration,
     pub maximum_reconnect_delay: Duration,
-    /// Optional callback invoked whenever a newer snapshot is published.
+    /// Optional callback invoked when source events require reconciliation.
     pub change: ChangeNotify,
 }
 
@@ -93,7 +89,6 @@ impl Default for ObserverConfig {
     fn default() -> Self {
         Self {
             startup_timeout: DEFAULT_STARTUP_TIMEOUT,
-            refresh_interval: DEFAULT_REFRESH_INTERVAL,
             netlink_timeout: DEFAULT_NETLINK_TIMEOUT,
             initial_reconnect_delay: DEFAULT_RECONNECT_DELAY,
             maximum_reconnect_delay: MAX_RECONNECT_DELAY,
@@ -105,7 +100,6 @@ impl Default for ObserverConfig {
 impl ObserverConfig {
     fn validate(&self) -> Result<(), Error> {
         if self.startup_timeout.is_zero()
-            || self.refresh_interval.is_zero()
             || self.netlink_timeout.is_zero()
             || self.initial_reconnect_delay.is_zero()
             || self.maximum_reconnect_delay < self.initial_reconnect_delay
@@ -141,27 +135,7 @@ impl ObserverHandle {
         self.shared.set_monitor_active(active);
     }
 
-    /// Returns the latest active-interest snapshot for reconciliation.
-    pub fn snapshot_for_reconcile(&self) -> Result<NetworkState, Error> {
-        self.shared
-            .filtered_state()
-            .map(|cached| cached.state)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::DependencyUnavailable,
-                    "observed network state is not available",
-                    Retryability::AfterDelay,
-                )
-            })
-    }
-
-    /// Drains observed link transitions collected since the last call.
-    pub fn take_link_transitions(&self) -> (Vec<zyri::LinkTransition>, bool) {
-        self.shared.take_link_transitions()
-    }
-
-    /// Starts udev and rtnetlink observation before installing the initial
-    /// snapshot.
+    /// Starts udev and rtnetlink observation and validates one initial query.
     pub async fn start(config: ObserverConfig) -> Result<Self, Error> {
         config.validate()?;
         let runtime = Handle::try_current().map_err(|_| {
@@ -234,20 +208,6 @@ impl ObserverHandle {
         } else {
             self.shared.stop();
         }
-    }
-
-    /// Returns the latest cached running network state.
-    pub fn snapshot(&self) -> Result<NetworkState, Error> {
-        self.shared
-            .cached_state()
-            .map(|cached| cached.state)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::DependencyUnavailable,
-                    "observed network state is not available",
-                    Retryability::AfterDelay,
-                )
-            })
     }
 
     /// Returns current observer health and coalescing counters.
@@ -354,6 +314,25 @@ impl ObserverHandle {
         }
     }
 
+    /// Requests one direct kernel query and applies the active link filter.
+    pub fn fresh_for_reconcile(
+        &self,
+        deadline: Duration,
+    ) -> Result<NetworkState, Error> {
+        self.fresh(deadline)
+            .map(|state| self.shared.filter_state_owned(state))
+    }
+
+    /// Requests one direct kernel query and applies the active link filter.
+    pub async fn fresh_for_reconcile_async(
+        &self,
+        deadline: Duration,
+    ) -> Result<NetworkState, Error> {
+        self.fresh_async(deadline)
+            .await
+            .map(|state| self.shared.filter_state_owned(state))
+    }
+
     #[cfg(test)]
     fn force_monitor_disconnect(&self) {
         self.shared.force_disconnect.notify_one();
@@ -421,80 +400,47 @@ impl ObservedLinkIdentity {
 
 pub(crate) struct Shared {
     config: ObserverConfig,
-    cache: RwLock<Option<CachedState>>,
-    filtered_cache: RwLock<Option<CachedState>>,
     link_interest: RwLock<Option<Vec<LinkSelector>>>,
     health: Mutex<ObservationHealth>,
     stop: AtomicBool,
     source_events: AtomicU64,
     refresh_count: AtomicU64,
-    pending_facets: AtomicU8,
+    change_generation: AtomicU64,
     link_incarnations: Mutex<BTreeMap<u32, (ObservedLinkIdentity, u64)>>,
     next_link_incarnation: AtomicU64,
-    link_transitions: Mutex<VecDeque<LinkTransition>>,
-    transition_overflow: AtomicBool,
     observation_phase: AtomicU8,
-    pub(super) dirty: Notify,
-    pub(super) shutdown: Notify,
+    pub(super) change: Notify,
+    pub(super) shutdown: watch::Sender<bool>,
     pub(super) force_disconnect: Notify,
     pub(super) monitor_wake: Notify,
     monitor_active: AtomicBool,
-}
-
-#[derive(Clone)]
-pub(crate) struct CachedState {
-    pub generation: u64,
-    pub state: NetworkState,
 }
 
 impl Shared {
     fn new(config: ObserverConfig) -> Self {
         Self {
             config,
-            cache: RwLock::new(None),
-            filtered_cache: RwLock::new(None),
             link_interest: RwLock::new(None),
             health: Mutex::new(ObservationHealth::default()),
             stop: AtomicBool::new(false),
             source_events: AtomicU64::new(0),
             refresh_count: AtomicU64::new(0),
-            pending_facets: AtomicU8::new(0),
+            change_generation: AtomicU64::new(0),
             link_incarnations: Mutex::new(BTreeMap::new()),
             next_link_incarnation: AtomicU64::new(1),
-            link_transitions: Mutex::new(VecDeque::new()),
-            transition_overflow: AtomicBool::new(false),
             observation_phase: AtomicU8::new(ObservationPhase::Idle as u8),
-            dirty: Notify::new(),
-            shutdown: Notify::new(),
+            change: Notify::new(),
+            shutdown: watch::channel(false).0,
             force_disconnect: Notify::new(),
             monitor_wake: Notify::new(),
             monitor_active: AtomicBool::new(true),
         }
     }
 
-    pub(super) fn observation(
-        &self,
-        source: ObservationSource,
-        facets: &[ObservationFacet],
-        retired_ifindex: Option<u32>,
-    ) {
-        let mut mask = facets.iter().fold(0_u8, |mask, facet| {
-            mask | match facet {
-                ObservationFacet::Links => FACET_LINKS,
-                ObservationFacet::Addresses => FACET_ADDRESSES,
-                ObservationFacet::Routes => FACET_ROUTES,
-                ObservationFacet::Rules => FACET_RULES,
-                ObservationFacet::WifiPhys => FACET_WIFI_PHYS,
-            }
-        });
-        if mask == 0 {
-            mask = ALL_FACETS;
-        }
-        self.pending_facets.fetch_or(mask, Ordering::AcqRel);
-        let _ = retired_ifindex;
+    pub(super) fn observation(&self, source: ObservationSource) {
         self.source_events.fetch_add(1, Ordering::AcqRel);
         self.refresh_health();
-        self.dirty.notify_one();
+        self.change.notify_one();
         if matches!(source, ObservationSource::Udev) {
             let mut health = self
                 .health
@@ -517,8 +463,6 @@ impl Shared {
         if reconnected {
             health.reconnect_count = health.reconnect_count.saturating_add(1);
         }
-        drop(health);
-        self.dirty.notify_one();
     }
 
     pub(super) fn set_observation_phase(&self, phase: ObservationPhase) {
@@ -545,66 +489,34 @@ impl Shared {
             .last_error = Some(error);
     }
 
-    fn publish(&self, mut state: NetworkState) -> NetworkState {
+    fn prepare_state(&self, mut state: NetworkState) -> NetworkState {
         self.assign_link_incarnations(&mut state);
-        let filtered = self.filter_state(&state);
-        let previous_filtered = self
-            .filtered_cache
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_ref()
-            .map(|cached| cached.state.clone());
-        let filtered_changed = previous_filtered.as_ref() != Some(&filtered);
-        let transitions =
-            link_transitions(previous_filtered.as_ref(), &filtered);
-        let generation = self.next_snapshot_generation();
-        *self
-            .cache
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-            Some(CachedState {
-                generation,
-                state: state.clone(),
-            });
-        *self
-            .filtered_cache
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-            Some(CachedState {
-                generation,
-                state: filtered,
-            });
-        if !transitions.is_empty() {
-            let mut queue = self
-                .link_transitions
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            for transition in transitions {
-                if queue.len() >= MAX_LINK_TRANSITIONS {
-                    queue.pop_front();
-                    self.transition_overflow.store(true, Ordering::Release);
-                }
-                queue.push_back(transition);
-            }
-        }
         self.refresh_count.fetch_add(1, Ordering::AcqRel);
         self.refresh_health();
-        if filtered_changed {
-            self.publish_change(generation);
-        }
         state
     }
 
-    fn publish_change(&self, generation: u64) {
+    fn notify_change(&self) {
+        let generation =
+            self.change_generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.config.change.notify(generation);
     }
 
-    fn filter_state(&self, state: &NetworkState) -> NetworkState {
+    pub(super) fn filter_state_owned(
+        &self,
+        mut state: NetworkState,
+    ) -> NetworkState {
         let interest = self
             .link_interest
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        filter_state(state, interest.as_deref())
+        let Some(selectors) = interest.as_deref() else {
+            return state;
+        };
+        state.interfaces.retain(|interface| {
+            selectors.iter().any(|selector| selector.matches(interface))
+        });
+        state
     }
 
     fn set_link_interest(&self, selectors: Option<Vec<LinkSelector>>) {
@@ -612,39 +524,6 @@ impl Shared {
             .link_interest
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = selectors;
-        let Some(full) = self.cached_state() else {
-            return;
-        };
-        let filtered = self.filter_state(&full.state);
-        let changed = {
-            let cache = self
-                .filtered_cache
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            cache.as_ref().map(|cached| &cached.state) != Some(&filtered)
-        };
-        if changed {
-            *self
-                .filtered_cache
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                Some(CachedState {
-                    generation: full.generation,
-                    state: filtered,
-                });
-            self.publish_change(full.generation);
-        }
-    }
-
-    pub(super) fn take_link_transitions(&self) -> (Vec<LinkTransition>, bool) {
-        let transitions = self
-            .link_transitions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .drain(..)
-            .collect();
-        let overflow = self.transition_overflow.swap(false, Ordering::AcqRel);
-        (transitions, overflow)
     }
 
     fn assign_link_incarnations(&self, state: &mut NetworkState) {
@@ -679,24 +558,6 @@ impl Shared {
         incarnations.retain(|ifindex, _| active.contains(ifindex));
     }
 
-    pub(super) fn cached_state(&self) -> Option<CachedState> {
-        self.cache
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-    }
-
-    pub(super) fn filtered_state(&self) -> Option<CachedState> {
-        self.filtered_cache
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-    }
-
-    fn take_pending_facets(&self) -> u8 {
-        self.pending_facets.swap(0, Ordering::AcqRel)
-    }
-
     fn refresh_health(&self) {
         let source_events = self.source_events.load(Ordering::Acquire);
         let refreshes = self.refresh_count.load(Ordering::Acquire);
@@ -718,8 +579,15 @@ impl Shared {
 
     fn stop(&self) {
         self.stop.store(true, Ordering::Release);
-        self.shutdown.notify_waiters();
-        self.dirty.notify_one();
+        self.shutdown.send_replace(true);
+    }
+
+    pub(super) async fn wait_for_shutdown(&self) {
+        let mut shutdown = self.shutdown.subscribe();
+        if *shutdown.borrow() {
+            return;
+        }
+        let _ = shutdown.changed().await;
     }
 
     pub(super) fn stop_requested(&self) -> bool {
@@ -734,89 +602,8 @@ impl Shared {
         let previous = self.monitor_active.swap(active, Ordering::AcqRel);
         if previous != active {
             self.monitor_wake.notify_one();
-            if active {
-                self.dirty.notify_one();
-            }
         }
     }
-
-    fn next_snapshot_generation(&self) -> u64 {
-        self.refresh_count.load(Ordering::Acquire).saturating_add(1)
-    }
-}
-
-fn filter_state(
-    state: &NetworkState,
-    selectors: Option<&[LinkSelector]>,
-) -> NetworkState {
-    let Some(selectors) = selectors else {
-        return state.clone();
-    };
-    let mut filtered = state.clone();
-    filtered.interfaces.retain(|interface| {
-        selectors.iter().any(|selector| selector.matches(interface))
-    });
-    filtered
-}
-
-fn link_transitions(
-    previous: Option<&NetworkState>,
-    current: &NetworkState,
-) -> Vec<LinkTransition> {
-    let Some(previous) = previous else {
-        return Vec::new();
-    };
-    let previous_by_index = previous
-        .interfaces
-        .iter()
-        .map(|interface| (interface.base().ifindex, interface))
-        .collect::<BTreeMap<_, _>>();
-    let current_by_index = current
-        .interfaces
-        .iter()
-        .map(|interface| (interface.base().ifindex, interface))
-        .collect::<BTreeMap<_, _>>();
-    let mut transitions = Vec::new();
-    for (ifindex, old) in &previous_by_index {
-        match current_by_index.get(ifindex) {
-            Some(new) if new.link_id() == old.link_id() => {
-                if old.base().carrier != new.base().carrier {
-                    transitions.push(LinkTransition {
-                        link: new.link_id(),
-                        previous_carrier: Some(old.base().carrier),
-                        carrier: Some(new.base().carrier),
-                    });
-                }
-            }
-            Some(new) => {
-                transitions.push(LinkTransition {
-                    link: old.link_id(),
-                    previous_carrier: Some(old.base().carrier),
-                    carrier: None,
-                });
-                transitions.push(LinkTransition {
-                    link: new.link_id(),
-                    previous_carrier: None,
-                    carrier: Some(new.base().carrier),
-                });
-            }
-            None => transitions.push(LinkTransition {
-                link: old.link_id(),
-                previous_carrier: Some(old.base().carrier),
-                carrier: None,
-            }),
-        }
-    }
-    for (ifindex, new) in &current_by_index {
-        if !previous_by_index.contains_key(ifindex) {
-            transitions.push(LinkTransition {
-                link: new.link_id(),
-                previous_carrier: None,
-                carrier: Some(new.base().carrier),
-            });
-        }
-    }
-    transitions
 }
 
 enum FreshReply {
@@ -898,33 +685,32 @@ async fn run_coordinator_inner(
                 return Err(error);
             }
         };
-    shared.publish(first_state);
+    shared.prepare_state(first_state);
     let _ = ready.send(Ok(()));
 
-    let mut interval = tokio::time::interval(config.refresh_interval);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        if shared.stop_requested() {
-            break;
+        enum Wake {
+            Shutdown,
+            Change,
+            Fresh(Option<FreshRequest>),
         }
-        let refresh = tokio::select! {
-            _ = shared.shutdown.notified() => break,
-            request = fresh_rx.recv() => request.map(RefreshCause::Fresh),
-            _ = shared.dirty.notified() => Some(RefreshCause::Dirty),
-            _ = interval.tick() => {
-                if !shared.monitor_active() {
-                    continue;
-                }
-                Some(RefreshCause::Periodic)
+        let wake = tokio::select! {
+            _ = shared.wait_for_shutdown() => Wake::Shutdown,
+            request = fresh_rx.recv() => Wake::Fresh(request),
+            _ = shared.change.notified() => Wake::Change,
+        };
+        match wake {
+            Wake::Shutdown => break,
+            Wake::Fresh(None) => break,
+            Wake::Fresh(Some(request)) => {
+                handle_fresh_request(&shared, &config, udev_available, request)
+                    .await;
             }
-        };
-        let Some(cause) = refresh else {
-            break;
-        };
-        if matches!(cause, RefreshCause::Dirty) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            Wake::Change => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                shared.notify_change();
+            }
         }
-        refresh_coalesced(&shared, &config, udev_available, cause).await;
     }
     Ok(())
 }
@@ -965,88 +751,36 @@ async fn shutdown_children(shared: &Shared, children: &mut JoinSet<()>) {
     }
 }
 
-enum RefreshCause {
-    Dirty,
-    Periodic,
-    Fresh(FreshRequest),
-}
-
-async fn refresh_coalesced(
+async fn handle_fresh_request(
     shared: &Arc<Shared>,
     config: &ObserverConfig,
     udev_available: bool,
-    cause: RefreshCause,
+    request: FreshRequest,
 ) {
-    if let RefreshCause::Fresh(request) = cause {
-        if Instant::now() >= request.expires_at {
-            request.reply.send(Err(Error::new(
-                ErrorCode::Timeout,
-                "fresh observation request was queued past its deadline",
-                Retryability::AfterDelay,
-            )));
-            return;
-        }
-        let remaining =
-            request.expires_at.saturating_duration_since(Instant::now());
-        let timeout = remaining.min(config.netlink_timeout);
-        let result = refresh_once(shared, udev_available, timeout, None).await;
-        request.reply.send(result);
+    if Instant::now() >= request.expires_at {
+        request.reply.send(Err(Error::new(
+            ErrorCode::Timeout,
+            "fresh observation request was queued past its deadline",
+            Retryability::AfterDelay,
+        )));
         return;
     }
-
-    let requested_facets = shared.take_pending_facets();
-    let mut selection =
-        if matches!(cause, RefreshCause::Periodic) || requested_facets == 0 {
-            None
-        } else {
-            Some(requested_facets)
-        };
-    let mut attempts = 0;
-    loop {
-        let before = shared.source_events.load(Ordering::Acquire);
-        if let Err(error) = refresh_once(
-            shared,
-            udev_available,
-            config.netlink_timeout,
-            selection,
-        )
-        .await
-        {
-            shared.fail(error);
-            break;
-        }
-        attempts += 1;
-        let after = shared.source_events.load(Ordering::Acquire);
-        if after == before || attempts >= 4 || shared.stop_requested() {
-            break;
-        }
-        let additional = shared.take_pending_facets();
-        selection = match selection {
-            Some(mask)
-                if mask | additional != 0
-                    && mask | additional != ALL_FACETS =>
-            {
-                Some(mask | additional)
-            }
-            _ => None,
-        };
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let remaining =
+        request.expires_at.saturating_duration_since(Instant::now());
+    let timeout = remaining.min(config.netlink_timeout);
+    request
+        .reply
+        .send(fresh_state(shared, udev_available, timeout).await);
 }
 
-async fn refresh_once(
+async fn fresh_state(
     shared: &Arc<Shared>,
     udev_available: bool,
     limit: Duration,
-    facets: Option<u8>,
 ) -> Result<NetworkState, Error> {
     let state = tokio::time::timeout(
         limit,
-        dump::read_snapshot(
-            shared,
-            udev_available,
-            facets.unwrap_or(ALL_FACETS),
-        ),
+        dump::read_snapshot(shared, udev_available, ALL_FACETS),
     )
     .await
     .map_err(|_| {
@@ -1059,7 +793,7 @@ async fn refresh_once(
             Retryability::AfterDelay,
         )
     })??;
-    Ok(shared.publish(state))
+    Ok(shared.prepare_state(state))
 }
 
 #[cfg(test)]

@@ -208,7 +208,6 @@ fn status_of(client: &mut Client) -> zyri_ipc::Status {
         .execute(
             Command::Status {
                 include_secrets: false,
-                fresh: false,
             },
             5_000,
         )

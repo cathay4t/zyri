@@ -54,8 +54,6 @@ pub enum Command {
     Status {
         #[serde(default)]
         include_secrets: bool,
-        #[serde(default)]
-        fresh: bool,
     },
     Capabilities,
     /// Validates and applies a partial desired configuration asynchronously.

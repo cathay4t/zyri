@@ -37,7 +37,6 @@ fn ovs_bridge_apply_and_remove(root: Root, test_directory: TestDirectory) {
             .execute(
                 Command::Status {
                     include_secrets: false,
-                    fresh: false,
                 },
                 1_000,
             )

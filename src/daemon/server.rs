@@ -21,7 +21,11 @@ use std::{
 use tokio::{
     io::AsyncWriteExt,
     net::{UnixListener as TokioUnixListener, UnixStream},
-    sync::{Notify, Semaphore, oneshot},
+    sync::{
+        Notify, Semaphore,
+        mpsc::{UnboundedReceiver, unbounded_channel},
+        oneshot,
+    },
     task::JoinSet,
 };
 use zyri::{Error, ErrorCode, ErrorContext, Retryability};
@@ -29,7 +33,7 @@ use zyri_ipc::{
     ClientHello, Command, ConnectionFailure, DEFAULT_SOCKET_PATH,
     FRAME_READ_POLL_INTERVAL_MS, HANDSHAKE_TIMEOUT_MS, MAX_REQUEST_DEADLINE_MS,
     Reply, ReplyPayload, ReplyResult, Request, RequestId, RestorePolicy,
-    ServerHello, read_frame_async_with_deadline,
+    ServerFrame, ServerHello, read_frame_async_with_deadline,
     write_frame_async_with_deadline,
 };
 
@@ -151,6 +155,8 @@ pub struct Daemon {
     apply_events: Option<EventReceiver>,
     dhcp4_events: Option<EventReceiver>,
     dhcp6_events: Option<EventReceiver>,
+    wifi_events: Option<EventReceiver>,
+    macsec_events: Option<EventReceiver>,
     event_bus: EventBus,
     observation: Option<Arc<ObservationService>>,
     configuration: Option<Arc<ConfigurationService>>,
@@ -185,6 +191,8 @@ impl Daemon {
         let apply_events = Some(event_bus.take_receiver(Endpoint::Apply));
         let dhcp4_events = Some(event_bus.take_receiver(Endpoint::Dhcp4));
         let dhcp6_events = Some(event_bus.take_receiver(Endpoint::Dhcp6));
+        let wifi_events = Some(event_bus.take_receiver(Endpoint::Wifi));
+        let macsec_events = Some(event_bus.take_receiver(Endpoint::Macsec));
         prepare_parent(&config.socket_path)?;
         remove_stale_socket(&config.socket_path)?;
 
@@ -248,6 +256,8 @@ impl Daemon {
             apply_events,
             dhcp4_events,
             dhcp6_events,
+            wifi_events,
+            macsec_events,
             event_bus,
             observation: None,
             configuration: None,
@@ -381,6 +391,19 @@ impl Daemon {
             }
         })));
         self.configuration = Some(Arc::clone(&configuration));
+        let macsec_queries = Arc::new(PendingQueries::default());
+        configuration.set_macsec_client(
+            self.event_bus.sender(Endpoint::Macsec),
+            Arc::clone(&macsec_queries),
+        );
+        let macsec_events = self
+            .macsec_events
+            .take()
+            .expect("MACsec event receiver is owned by the daemon");
+        let macsec_handle = crate::macsec_endpoint::start_macsec_endpoint(
+            macsec_events,
+            self.event_bus.sender(Endpoint::Macsec),
+        );
         let apply_events = self
             .apply_events
             .take()
@@ -406,6 +429,15 @@ impl Daemon {
             dhcp6_events,
             self.event_bus.sender(Endpoint::Dhcp6),
         );
+        let wifi_events = self
+            .wifi_events
+            .take()
+            .expect("Wi-Fi event receiver is owned by the daemon");
+        let wifi_handle = crate::wifi_endpoint::start_wifi_endpoint(
+            wifi_events,
+            self.event_bus.sender(Endpoint::Wifi),
+            Arc::clone(&configuration),
+        );
         let startup_configuration = Arc::clone(&configuration);
         tokio::task::spawn_blocking(move || -> Result<(), Error> {
             startup_configuration.validate_capabilities()?;
@@ -430,7 +462,7 @@ impl Daemon {
             .expect("event ingress is owned by the daemon");
         let commander = CommanderState {
             operations: Arc::new(PendingOperations::default()),
-            queries: Arc::new(PendingQueries::default()),
+            queries: macsec_queries,
         };
         let reconciler = configuration.start_reconciler(
             events,
@@ -495,10 +527,17 @@ impl Daemon {
             let boot_observation = Arc::clone(&observation);
             let boot_switch = self.event_bus.sender(Endpoint::Commander);
             tokio::task::spawn_blocking(move || {
-                let Some((mut snapshot, _)) =
-                    boot_observation.cached_for_reconcile()
-                else {
-                    return;
+                let mut snapshot = match boot_observation
+                    .fresh_for_reconcile(Duration::from_secs(2))
+                {
+                    Ok((snapshot, _)) => snapshot,
+                    Err(error) => {
+                        log::warn!(
+                            target: "zyrid",
+                            "initial observation failed: {error}"
+                        );
+                        return;
+                    }
                 };
                 let (revision, _) = boot_configuration.show();
                 boot_configuration.register_boot_link_waits(
@@ -614,6 +653,33 @@ impl Daemon {
                  {OBSERVER_SHUTDOWN_TIMEOUT:?}; aborting"
             ),
         }
+        match tokio::time::timeout(OBSERVER_SHUTDOWN_TIMEOUT, wifi_handle).await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => log::warn!(
+                target: "zyrid",
+                "Wi-Fi endpoint task failed during shutdown: {error}"
+            ),
+            Err(_) => log::warn!(
+                target: "zyrid",
+                "Wi-Fi endpoint did not stop within \
+                 {OBSERVER_SHUTDOWN_TIMEOUT:?}; aborting"
+            ),
+        }
+        match tokio::time::timeout(OBSERVER_SHUTDOWN_TIMEOUT, macsec_handle)
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => log::warn!(
+                target: "zyrid",
+                "MACsec endpoint task failed during shutdown: {error}"
+            ),
+            Err(_) => log::warn!(
+                target: "zyrid",
+                "MACsec endpoint did not stop within \
+                 {OBSERVER_SHUTDOWN_TIMEOUT:?}; aborting"
+            ),
+        }
         match tokio::time::timeout(OBSERVER_SHUTDOWN_TIMEOUT, monitor_handle)
             .await
         {
@@ -630,7 +696,6 @@ impl Daemon {
         }
         observation.shutdown(OBSERVER_SHUTDOWN_TIMEOUT).await;
         configuration.shutdown_wifi();
-        configuration.shutdown_macsec();
         configuration.shutdown_dns();
         configuration.shutdown_resolver()?;
         switch_wake.stop_switch();
@@ -657,7 +722,6 @@ impl Daemon {
 impl Drop for Daemon {
     fn drop(&mut self) {
         if let Some(configuration) = &self.configuration {
-            configuration.shutdown_macsec();
             configuration.shutdown_dns();
             if let Err(error) = configuration.shutdown_resolver() {
                 log::warn!(
@@ -704,9 +768,16 @@ async fn api_self_check(socket_path: &Path) -> Result<(), Error> {
     write_frame_async_with_deadline(&mut stream, &request, deadline)
         .await
         .map_err(|error| error.into_error("write readiness ping"))?;
-    let reply: Reply = read_frame_async_with_deadline(&mut stream, deadline)
-        .await
-        .map_err(|error| error.into_error("read readiness pong"))?;
+    let reply = loop {
+        let frame: ServerFrame =
+            read_frame_async_with_deadline(&mut stream, deadline)
+                .await
+                .map_err(|error| error.into_error("read readiness pong"))?;
+        match frame {
+            ServerFrame::Reply { reply } => break reply,
+            ServerFrame::Log { .. } => continue,
+        }
+    };
     match reply.result {
         ReplyResult::Success { payload } => match *payload {
             ReplyPayload::Pong { .. } => {
@@ -841,13 +912,27 @@ fn wifi_transition_events(
 /// One pending API task waiting for its terminal reply.
 struct PendingApiRequest {
     sender: std::sync::Mutex<Option<oneshot::Sender<Reply>>>,
+    logs: tokio::sync::mpsc::UnboundedSender<zyri_ipc::LogRecord>,
 }
 
 impl PendingApiRequest {
-    fn new(sender: oneshot::Sender<Reply>) -> Self {
-        Self {
-            sender: std::sync::Mutex::new(Some(sender)),
-        }
+    fn new(
+        sender: oneshot::Sender<Reply>,
+    ) -> (Self, UnboundedReceiver<zyri_ipc::LogRecord>) {
+        let (logs, receiver) = unbounded_channel();
+        (
+            Self {
+                sender: std::sync::Mutex::new(Some(sender)),
+                logs,
+            },
+            receiver,
+        )
+    }
+
+    fn log(&self, record: zyri_ipc::LogRecord) {
+        // A closed receiver means the connection stopped waiting. Late log
+        // lines are dropped together with the pending task registration.
+        let _ = self.logs.send(record);
     }
 
     fn complete(&self, reply: Reply) {
@@ -898,6 +983,26 @@ impl Drop for PendingRegistration {
 }
 
 fn dispatch_api_event(pending: &PendingApiRequests, event: Event) {
+    if event.class == EventClass::Log {
+        let EventPayload::Log(log_event) = event.payload else {
+            return;
+        };
+        let entry = pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&event.task_id)
+            .cloned();
+        if let Some(entry) = entry {
+            entry.log(zyri_ipc::LogRecord {
+                event_id: event.event_id.to_string(),
+                for_event_id: log_event.for_event_id.map(|id| id.to_string()),
+                level: log_event.level.into(),
+                target: log_event.target,
+                message: log_event.message,
+            });
+        }
+        return;
+    }
     if event.class != EventClass::Reply {
         log::debug!(
             target: "zyri.ipc",
@@ -1061,33 +1166,82 @@ async fn handle_connection(
 
         let received_at = Instant::now();
         let deadline = Duration::from_millis(request.deadline_ms);
+        let request_deadline = received_at + deadline;
         let task_id = TaskId::new();
         let (reply_tx, reply_rx) = oneshot::channel();
+        let (pending_request, mut logs) = PendingApiRequest::new(reply_tx);
         let _registration = PendingRegistration::register(
             &handler.pending,
             task_id,
-            PendingApiRequest::new(reply_tx),
+            pending_request,
         );
         handler
             .to_switch
             .send_api_request(task_id, deadline, request, peer);
-        let reply = match tokio::time::timeout(deadline, reply_rx).await {
-            Ok(Ok(reply)) => reply,
-            Ok(Err(_)) => {
-                log::warn!(
-                    target: "zyri.ipc",
-                    "{operation} request {} reply channel closed",
-                    request_id.get()
-                );
-                return Ok(());
-            }
-            Err(_) => {
-                let reply =
-                    Reply::error(request_id, request_timeout(operation));
-                handler.to_switch.send_api_cancel(task_id, operation);
-                reply
+        let mut reply_rx = reply_rx;
+        let reply = loop {
+            tokio::select! {
+                result = &mut reply_rx => {
+                    match result {
+                        Ok(reply) => break reply,
+                        Err(_) => {
+                            log::warn!(
+                                target: "zyri.ipc",
+                                "{operation} request {} reply channel closed",
+                                request_id.get()
+                            );
+                            return Ok(());
+                        }
+                    }
+                }
+                Some(record) = logs.recv() => {
+                    if write_log_frame(
+                        &mut stream,
+                        request_id,
+                        record,
+                        request_deadline,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        log::warn!(
+                            target: "zyri.ipc",
+                            "failed to send a log frame for {operation} \
+                             request {} to uid {}",
+                            request_id.get(),
+                            access.uid
+                        );
+                        return Ok(());
+                    }
+                }
+                _ = tokio::time::sleep_until(
+                    tokio::time::Instant::from_std(request_deadline)
+                ) => {
+                    let reply = Reply::error(
+                        request_id,
+                        request_timeout(operation),
+                    );
+                    handler.to_switch.send_api_cancel(task_id, operation);
+                    break reply;
+                }
             }
         };
+        // The switch preserves ingress order, so any log published before
+        // the terminal reply is already queued here. Drain it before writing
+        // the reply even when the reply branch won the select race.
+        while let Ok(record) = logs.try_recv() {
+            if write_log_frame(
+                &mut stream,
+                request_id,
+                record,
+                request_deadline,
+            )
+            .await
+            .is_err()
+            {
+                return Ok(());
+            }
+        }
         let outcome = match &reply.result {
             zyri_ipc::ReplyResult::Success { .. } => "success",
             zyri_ipc::ReplyResult::Error { error } => error.code().as_str(),
@@ -1101,7 +1255,8 @@ async fn handle_connection(
         let reply_deadline = (received_at + deadline).max(Instant::now())
             + Duration::from_millis(FRAME_READ_POLL_INTERVAL_MS);
         zyri_ipc::trace_reply(&reply);
-        if write_frame_async_with_deadline(&mut stream, &reply, reply_deadline)
+        let frame = ServerFrame::Reply { reply };
+        if write_frame_async_with_deadline(&mut stream, &frame, reply_deadline)
             .await
             .is_err()
         {
@@ -1125,9 +1280,29 @@ async fn write_reply(
 ) -> Result<(), Error> {
     let deadline =
         Instant::now() + Duration::from_millis(FRAME_READ_POLL_INTERVAL_MS);
-    write_frame_async_with_deadline(stream, reply, deadline)
+    let frame = ServerFrame::Reply {
+        reply: reply.clone(),
+    };
+    write_frame_async_with_deadline(stream, &frame, deadline)
         .await
         .map_err(|error| error.into_error("write reply frame"))
+}
+
+async fn write_log_frame(
+    stream: &mut UnixStream,
+    request_id: RequestId,
+    log: zyri_ipc::LogRecord,
+    request_deadline: Instant,
+) -> Result<(), Error> {
+    let deadline = request_deadline.max(Instant::now())
+        + Duration::from_millis(FRAME_READ_POLL_INTERVAL_MS);
+    write_frame_async_with_deadline(
+        stream,
+        &ServerFrame::Log { request_id, log },
+        deadline,
+    )
+    .await
+    .map_err(|error| error.into_error("write log frame"))
 }
 
 fn effective_uid() -> u32 {

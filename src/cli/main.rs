@@ -357,7 +357,6 @@ fn parse_args(
         }
         "status" => Command::Status {
             include_secrets: matches.get_flag("secrets"),
-            fresh: matches.get_flag("fresh"),
         },
         "capabilities" => Command::Capabilities,
         "apply" => {
@@ -572,12 +571,6 @@ fn cli() -> clap::Command {
                         .long("secrets")
                         .action(clap::ArgAction::SetTrue)
                         .help("Include authorized secret material"),
-                )
-                .arg(
-                    clap::Arg::new("fresh")
-                        .long("fresh")
-                        .action(clap::ArgAction::SetTrue)
-                        .help("Query the kernel instead of using cached state"),
                 ),
         )
         .subcommand(
@@ -776,7 +769,6 @@ fn render_edit(
     let status = client.execute(
         Command::Status {
             include_secrets: false,
-            fresh: false,
         },
         deadline_ms,
     )?;

@@ -150,11 +150,9 @@ async fn api_reply_completes_the_registered_pending_task() {
     let pending: super::PendingApiRequests = Arc::default();
     let task_id = crate::switch::TaskId::new();
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let _registration = super::PendingRegistration::register(
-        &pending,
-        task_id,
-        super::PendingApiRequest::new(tx),
-    );
+    let (request, _logs) = super::PendingApiRequest::new(tx);
+    let _registration =
+        super::PendingRegistration::register(&pending, task_id, request);
     let reply = zyri_ipc::Reply::success(
         zyri_ipc::RequestId::new(7),
         zyri_ipc::ReplyPayload::Pong {
@@ -178,12 +176,10 @@ async fn api_reply_for_a_disconnected_task_is_dropped() {
     let pending: super::PendingApiRequests = Arc::default();
     let task_id = crate::switch::TaskId::new();
     let (tx, mut rx) = tokio::sync::oneshot::channel();
+    let (request, _logs) = super::PendingApiRequest::new(tx);
     {
-        let _registration = super::PendingRegistration::register(
-            &pending,
-            task_id,
-            super::PendingApiRequest::new(tx),
-        );
+        let _registration =
+            super::PendingRegistration::register(&pending, task_id, request);
     }
     let reply = zyri_ipc::Reply::success(
         zyri_ipc::RequestId::new(8),
@@ -201,6 +197,36 @@ async fn api_reply_for_a_disconnected_task_is_dropped() {
     );
     super::dispatch_api_event(&pending, event);
     assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn api_log_event_reaches_the_waiting_connection() {
+    let pending: super::PendingApiRequests = Arc::default();
+    let task_id = crate::switch::TaskId::new();
+    let (tx, _reply_rx) = tokio::sync::oneshot::channel();
+    let (request, mut logs) = super::PendingApiRequest::new(tx);
+    let _registration =
+        super::PendingRegistration::register(&pending, task_id, request);
+    let log = crate::switch::LogEvent {
+        for_event_id: None,
+        level: log::Level::Warn,
+        target: "zyrid".to_owned(),
+        message: "test diagnostic".to_owned(),
+    };
+    let event = crate::switch::Event::log(
+        crate::switch::Endpoint::Commander,
+        crate::switch::Endpoint::Api,
+        task_id,
+        3,
+        log,
+    );
+    let event_id = event.event_id.to_string();
+    super::dispatch_api_event(&pending, event);
+    let record = logs.recv().await.expect("relayed log record");
+    assert_eq!(record.event_id, event_id);
+    assert_eq!(record.level, zyri_ipc::LogLevel::Warn);
+    assert_eq!(record.target, "zyrid");
+    assert_eq!(record.message, "test diagnostic");
 }
 
 #[test]

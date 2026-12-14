@@ -7,13 +7,8 @@
 
 ## Event Switch Remaining Work
 
-- [ ] Relay client-visible log events to the waiting API connection.
-- [ ] Move MACsec and IPsec to supervised switch workers with
-      generation-fenced result events.
-- [ ] Route Wi-Fi Configure, Control and status commands through the Wi-Fi
-      switch endpoint instead of direct manager calls.
-- [ ] Restore DHCPv6 stateless (Information-Request) support. The pinned
-      mozim release has no stateless mode, so `dhcp6: stateless` currently
-      falls back to kernel RA-provided data.
-- [ ] Add deterministic event-injection tests for ordering, stale generations,
-      link flaps, timeouts and shutdown.
+- [ ] Add an IPsec/XFRM worker and supervise it through the event switch. The
+      current `zyri_netconf::ipsec` module is only a placeholder, so the
+      IKEv2/XFRM ownership model still needs a product decision. MACsec is
+      already supervised by its own switch endpoint with generation-fenced
+      result events.

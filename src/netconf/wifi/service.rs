@@ -77,7 +77,6 @@ struct ManagedWifi {
 enum WifiCommand {
     Configure(Vec<WifiInterfaceConfig>),
     Retry(String),
-    Resume,
     Stop,
 }
 
@@ -167,15 +166,6 @@ impl WifiService {
     /// This is used by the daemon recovery audit, not by a background loop.
     pub fn retry(&self, interface: &str) -> Result<(), Error> {
         self.send(WifiCommand::Retry(interface.to_owned()), "wifi_retry")
-    }
-
-    /// Notifies the live shuli client that the host resumed from suspend.
-    ///
-    /// The notification never blocks: shuli re-checks the kernel
-    /// association on its next drive cycle and cancels a pending retry
-    /// backoff when the link is gone.
-    pub fn notify_resume(&self) -> Result<(), Error> {
-        self.send(WifiCommand::Resume, "wifi_resume")
     }
 
     /// Returns current status, including a one-shot rfkill query.
@@ -337,9 +327,6 @@ fn run_worker(
                         desired.clone(),
                     )
                     .await;
-                }
-                WifiCommand::Resume => {
-                    client.notify_resume();
                 }
                 WifiCommand::Retry(interface) => {
                     if let Some(iface) = managed.remove(&interface)

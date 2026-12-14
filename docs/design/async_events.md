@@ -3,10 +3,10 @@
 ## Status
 
 The event-switch transport, API task routing, link waits, DHCPv4/DHCPv6
-endpoints, Wi-Fi association notifications, the apply executor and boot
-activation are implemented. MACsec/IPsec supervision, Wi-Fi command routing and
-client-visible log relay remain. This document describes the contract and marks
-the remaining work.
+endpoints, Wi-Fi commands and association notifications, MACsec supervision,
+the apply executor and boot activation are implemented. Client-visible log
+relay is part of the IPC contract. Only IPsec supervision remains; the IPsec
+module is still an empty product boundary.
 
 ## Goals
 
@@ -39,19 +39,19 @@ There is one event-switch thread. Every endpoint owns a stable `to_switch`
 sender clone and one dedicated `from_switch` receiver.
 
 ```text
- Api       Commander     Monitor      Dhcp4       Dhcp6       Wifi      Apply      Log
-  |            |            |           |           |           |          |         |
-  +------------+------------+-----------+-----------+-----------+----------+---------+
+ Api       Commander     Monitor      Dhcp4       Dhcp6       Wifi      Macsec    Apply      Log
+  |            |            |           |           |           |          |         |         |
+  +------------+------------+-----------+-----------+-----------+----------+---------+---------+
                                       |
                           shared switch ingress (MPSC)
                                       |
                              [ event switch thread ]
                                       |
-      +------------+------------+-----------+-----------+-----------+----------+---------+
-      |            |            |           |           |           |          |         |
- from_switch  from_switch  from_switch from_switch from_switch from_switch from_switch from_switch
-      |            |            |           |           |           |          |         |
-     Api       Commander     Monitor      Dhcp4       Dhcp6       Wifi      Apply      Log
+      +------------+------------+-----------+-----------+-----------+----------+---------+---------+
+      |            |            |           |           |           |          |         |         |
+ from_switch  from_switch  from_switch from_switch from_switch from_switch from_switch from_switch from_switch
+      |            |            |           |           |           |          |         |         |
+     Api       Commander     Monitor      Dhcp4       Dhcp6       Wifi      Macsec    Apply      Log
 ```
 
 The endpoint table is created at startup and never changes. There is no
@@ -98,6 +98,8 @@ The switch carries typed domain payloads:
 - link wait requests, satisfied replies and observation hints;
 - DHCPv4/DHCPv6 session and lease events;
 - Wi-Fi configured, link-up, link-down and failure events;
+- Wi-Fi status, scan and control commands and replies;
+- MACsec synchronization, status and generation-fenced result events;
 - structured log lines;
 - shutdown and the remaining reconciliation hints used during migration.
 
@@ -115,6 +117,20 @@ private state.
 - A closed destination channel is fatal.
 - The switch never retries, never buffers policy state and never drops an
   event by policy.
+
+## Switch Thread and Event Ownership
+
+The dedicated switch thread is retained. Direct routing through a static
+sender table would remove one thread, but it would also distribute ordering and
+fatal-destination handling across every producer. The switch gives the daemon
+one total ingress order, one place to enforce endpoint registration, and one
+place to stop the process when a destination disappears. Those properties are
+more valuable than the thread it costs.
+
+Routing keeps `Event` by value. The switch moves the event into the destination
+channel and recovers it from `SendError` when a send fails, so diagnostics do
+not require a clone on every successful route. Do not replace this with
+`Arc<Event>` unless profiling demonstrates a concrete need.
 
 ## API Endpoint
 
@@ -140,9 +156,11 @@ real control socket. `READY=1` is sent only after that Ping/Pong succeeds. It
 does not wait for saved configuration to be applied or for the network to be
 online.
 
-Client-visible streaming logs are not part of the current IPC frame contract.
-Internal logs already use the nil task ID. API-correlated log relay is a
-remaining item.
+Diagnostic lines correlated with an API task are relayed to the waiting API
+connection. The daemon writes a `ServerFrame::Log` before the terminal
+`ServerFrame::Reply` for the same request; the client prints the line through
+the normal logging filters. Internal logs use the nil task ID and stay on the
+daemon's standard error stream.
 
 ## Commander Endpoint
 
@@ -152,7 +170,9 @@ link state, DHCP leases or Wi-Fi association facts.
 
 Today the commander loop also runs the remaining reconciliation pass. API
 requests are executed on blocking workers and their replies are published back
-to the API endpoint with the original task ID.
+to the API endpoint with the original task ID. The commander uses a local
+MACsec client to request generation-fenced worker synchronization and status;
+the MACsec endpoint owns the service.
 
 ## Monitor Endpoint
 
@@ -169,16 +189,15 @@ The link-up predicate is:
 (IFF_LOWER_UP || IFF_RUNNING) and udev initialized
 ```
 
-The monitor checks the current cached snapshot immediately when a wait is
-registered. A satisfied wait produces a reply addressed to the original
-requester. While waits exist, the monitor audits the observed state every 65
-seconds. With no waits it uses a 60-second lightweight scanner.
+The monitor performs a fresh kernel observation immediately when a wait is
+registered and whenever an observation event arrives. A satisfied wait
+produces a reply addressed to the original requester. Hold deadlines schedule
+one more fresh observation; there is no periodic audit while the link is idle.
 
 When every registered wait is satisfied, the monitor pauses the long-lived
-rtnetlink multicast session and the udev event monitor. One-shot snapshot
-queries still work while paused. The 60-second idle scanner performs a
-lightweight fresh query; a new wait request, or a scanner result that shows a
-registered link changed, resumes the long-lived monitors immediately.
+rtnetlink multicast session and the udev event monitor. One-shot observations
+still work while paused. A new wait request resumes the long-lived monitors
+immediately and performs the first fresh observation synchronously.
 
 ## Boot Activation
 
@@ -216,7 +235,8 @@ a manual controller does not remove its ports.
 The target model is:
 
 - one OS thread owns all DHCPv4 clients on a current-thread runtime;
-- one separate OS thread owns all DHCPv6 clients using mozim;
+- one separate OS thread owns all DHCPv6 clients; stateful sessions use mozim
+  and stateless sessions use the socket-level Information-Request client;
 - one OS thread owns shuli and all Wi-Fi PHY work;
 - protocol endpoints never mutate kernel state;
 - the commander applies leases under the apply lock.
@@ -228,7 +248,21 @@ wakes the layer-3 reconciliation path on those events.
 
 DHCPv4 and DHCPv6 run on their dedicated endpoint threads and report typed
 lease and session events. Lease application remains serialized under the
-global apply lock.
+global apply lock. DHCPv6 stateless mode uses an Information-Request exchange
+and reports DNS and search-domain facts without installing an address.
+
+Wi-Fi Configure, Control, Scan and status commands are sent to the Wi-Fi
+endpoint. The endpoint owns the blocking shuli/nl80211 calls and returns a task
+correlated `WifiEvent::Reply`. Explicit connects run as cancellable worker
+threads behind the global apply lock; they no longer live in the apply
+endpoint.
+
+MACsec commands are sent to a supervised endpoint that owns the only
+`MacsecService`. Synchronization commands carry a desired-state generation;
+an endpoint rejects a generation older than the last accepted one and returns
+`MacsecEvent::SyncResult` with that generation. Reconcile commands are
+fire-and-forget so the commander never blocks its own event loop; apply and
+status callers use a local query waiter.
 
 ## Apply Execution
 
@@ -241,6 +275,11 @@ The global `apply_gate` serializes applies, and queries do not take it. The
 former detached-work scheduler and its public status/cancel commands have
 been removed. There is no retained work registry: each apply is correlated by
 `TaskId` and `OperationEvent`.
+
+Boot virtual restoration, boot resource restoration and carrier activation
+also take the same gate. They run on background tasks, so without that
+serialization they could hold a resource lease while a new explicit apply is
+building its plan.
 
 ## Shutdown
 
@@ -261,6 +300,8 @@ The switch must never be stopped while an endpoint may still publish an event.
 - Wi-Fi notifications carry PHY, association generation, SSID and network key.
 - Wait events carry task ID, link generation and hold duration.
 - Apply results carry task ID, revision and operation ID.
+- MACsec synchronization carries the desired-state generation and returns it
+  with the result; the endpoint rejects older generations.
 - Stale events are ignored for mutation but may still be logged.
 
 ## Implementation Status
@@ -275,27 +316,32 @@ Implemented:
 - typed API, link, log, DHCPv4/DHCPv6, Wi-Fi, operation and apply payloads;
 - API endpoint local pending map, timeouts, cancellation and closed-client
   reply dropping;
+- `ServerFrame::Log` relay to the waiting API connection with request-ID
+  correlation and client-side log filtering;
 - end-to-end API readiness Ping/Pong on the real control socket;
 - `TaskId::nil()` log handling through the commander to daemon stderr;
-- monitor wait registration, immediate predicate checks, hold time,
-  65-second audit, direct endpoint-to-endpoint replies and idle sleep/wake;
+- monitor wait registration, fresh predicate checks, hold deadlines, direct
+  endpoint-to-endpoint replies and idle sleep/wake;
 - boot link-up wait registration and L2-only admin-up ordering;
 - shuli-confirmed Wi-Fi `LinkUp`/`LinkDown` notifications with new task IDs;
 - one dedicated DHCPv4 endpoint thread driving all mozim clients;
-- one dedicated DHCPv6 endpoint thread driving all mozim clients;
+- one dedicated DHCPv6 endpoint thread driving all stateful mozim clients and
+  stateless Information-Request sessions;
+- DHCPv6 stateless Information-Request support through the socket-level client;
 - direct DHCPv4/DHCPv6 status queries from the commander;
 - apply executor threads behind one global apply lock;
+- Wi-Fi Configure, Control, Scan and status commands routed through the Wi-Fi
+  switch endpoint;
+- MACsec workers supervised by a switch endpoint with generation-fenced
+  synchronization results;
 - event-driven commander without a periodic reconciliation timer or the
   legacy activation-monitor registry;
 - one boot virtual transaction with a single commit and compensation
   boundary;
+- deterministic event-injection coverage for ordering, stale generations, link
+  flaps, timeouts and shutdown.
 
 Remaining:
 
-- client-visible log relay to the waiting API connection;
-- MACsec/IPsec supervised switch workers;
-- Wi-Fi command routing through a switch endpoint;
-- DHCPv6 stateless mode support (pinned mozim has no Information-Request
-  mode);
-- deterministic event-injection tests for ordering, stale generations, link
-  flaps, timeouts and shutdown.
+- IPsec/XFRM worker design and supervision (the current module is a
+  placeholder).

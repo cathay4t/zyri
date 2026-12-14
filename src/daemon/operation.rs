@@ -20,7 +20,9 @@ use zyri_ipc::{Dhcp4Status, Ipv6Status};
 
 use crate::{
     event::EventSender,
-    switch::{Endpoint, EventClass, OperationEvent, TaskId},
+    switch::{
+        Endpoint, EventClass, MacsecEvent, OperationEvent, TaskId, WifiReply,
+    },
 };
 
 /// Common interface used by transaction bodies.
@@ -66,16 +68,6 @@ pub(crate) trait OperationContext: Send + Sync {
 }
 
 static NEXT_OPERATION_ID: AtomicU64 = AtomicU64::new(1);
-static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
-
-/// Marks the daemon shutdown phase for endpoint-local event filters.
-pub(crate) fn mark_shutting_down() {
-    SHUTTING_DOWN.store(true, Ordering::Release);
-}
-
-pub(crate) fn is_shutting_down() -> bool {
-    SHUTTING_DOWN.load(Ordering::Acquire)
-}
 
 /// Allocates a process-local operation identifier.
 pub(crate) fn next_operation_id() -> u64 {
@@ -253,6 +245,8 @@ impl PendingOperations {
 pub(crate) enum QueryReply {
     Dhcp4(Box<Dhcp4Status>),
     Dhcp6(Box<Ipv6Status>),
+    Wifi(Result<WifiReply, Error>),
+    Macsec(Result<MacsecEvent, Error>),
 }
 
 pub(crate) struct QueryWaiter {

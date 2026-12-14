@@ -12,7 +12,6 @@ fn non_root_can_query_redacted_state() {
         Command::Ping,
         Command::Status {
             include_secrets: false,
-            fresh: false,
         },
         Command::Capabilities,
         Command::ShowConfig {
@@ -35,7 +34,6 @@ fn non_root_cannot_request_secrets_or_mutate() {
     for command in [
         Command::Status {
             include_secrets: true,
-            fresh: false,
         },
         Command::ShowConfig {
             include_secrets: true,
@@ -79,7 +77,6 @@ fn root_can_use_every_command() {
         Command::Ping,
         Command::Status {
             include_secrets: true,
-            fresh: false,
         },
         Command::Capabilities,
         Command::Apply {

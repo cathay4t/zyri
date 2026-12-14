@@ -2584,7 +2584,8 @@ fn live_up_of_unavailable_ssid_fails_fast(
         let elapsed = started.elapsed();
         assert!(
             elapsed < Duration::from_secs(30),
-            "`up {missing_ssid}` took {elapsed:?} instead of failing fast: {error}"
+            "`up {missing_ssid}` took {elapsed:?} instead of failing fast: \
+             {error}"
         );
         wait_for(
             "the reachable saved profile to be restored",
@@ -3325,7 +3326,6 @@ impl Session {
             .execute(
                 Command::Status {
                     include_secrets: false,
-                    fresh: true,
                 },
                 30_000,
             )

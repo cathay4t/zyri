@@ -48,7 +48,9 @@ fn macsec_apply_rotate_status_and_remove(
                 },
                 30_000,
             )
-            .expect_err("invalid CAK must be rejected before an operation starts");
+            .expect_err(
+                "invalid CAK must be rejected before an operation starts",
+            );
         assert_eq!(error.code(), ErrorCode::InvalidRequest);
         assert!(!link_exists("m14dmac0"), "invalid apply created a netdev");
         assert!(!link_exists("m14dmac1"), "invalid apply created a netdev");
@@ -185,7 +187,6 @@ fn status(client: &mut Client) -> zyri_ipc::Status {
         .execute(
             Command::Status {
                 include_secrets: false,
-                fresh: false,
             },
             30_000,
         )

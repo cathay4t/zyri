@@ -1158,20 +1158,40 @@ pub struct Dhcp6SessionConfig {
     pub network_key: String,
     pub profile_generation: u64,
     pub iaid: u32,
+    pub stateless: bool,
     pub request_prefix_delegation: bool,
     pub previous: Option<DhcpLease6>,
     pub timeout_sec: u32,
 }
 
-/// One long-lived DHCPv6 client session backed by mozim.
+/// One long-lived DHCPv6 client session.
+///
+/// Stateful sessions are driven by mozim. Stateless sessions use the
+/// socket-level Information-Request client because the pinned mozim release
+/// has no stateless mode.
 pub struct Dhcp6Session {
-    client: DhcpV6Client,
     config: Dhcp6SessionConfig,
-    last_lease: Option<DhcpV6Lease>,
+    backend: Dhcp6SessionBackend,
+}
+
+enum Dhcp6SessionBackend {
+    Mozim {
+        client: Box<DhcpV6Client>,
+        last_lease: Option<DhcpV6Lease>,
+    },
+    Stateless {
+        last_lease: Option<DhcpLease6>,
+    },
 }
 
 impl Dhcp6Session {
     pub async fn start(config: Dhcp6SessionConfig) -> Result<Self, Error> {
+        if config.stateless {
+            return Ok(Self {
+                config,
+                backend: Dhcp6SessionBackend::Stateless { last_lease: None },
+            });
+        }
         let mozim = mozim6_config(&config)?;
         let previous = config
             .previous
@@ -1182,34 +1202,88 @@ impl Dhcp6Session {
             .await
             .map_err(|error| mozim6_error("start DHCPv6 session", error))?;
         Ok(Self {
-            client,
             config,
-            last_lease: None,
+            backend: Dhcp6SessionBackend::Mozim {
+                client: Box::new(client),
+                last_lease: None,
+            },
         })
     }
 
     pub async fn next(&mut self) -> Result<DhcpLease6, Error> {
-        loop {
-            if let DhcpV6State::Done(lease) =
-                self.client.run().await.map_err(|error| {
-                    mozim6_error("run DHCPv6 session", error)
-                })?
-            {
-                self.last_lease = Some(lease.as_ref().clone());
-                return lease6_from_mozim(&self.config, &lease);
+        match &mut self.backend {
+            Dhcp6SessionBackend::Mozim { client, last_lease } => loop {
+                if let DhcpV6State::Done(lease) =
+                    client.run().await.map_err(|error| {
+                        mozim6_error("run DHCPv6 session", error)
+                    })?
+                {
+                    *last_lease = Some(lease.as_ref().clone());
+                    return lease6_from_mozim(&self.config, &lease);
+                }
+            },
+            Dhcp6SessionBackend::Stateless { last_lease } => {
+                stateless_next(&self.config, last_lease).await
             }
         }
     }
 
     pub async fn release(&mut self) -> Result<(), Error> {
-        let Some(lease) = self.last_lease.as_ref() else {
+        let Dhcp6SessionBackend::Mozim { client, last_lease } =
+            &mut self.backend
+        else {
             return Ok(());
         };
-        self.client
+        let Some(lease) = last_lease.as_ref() else {
+            return Ok(());
+        };
+        client
             .release(lease)
             .await
             .map_err(|error| mozim6_error("release DHCPv6 lease", error))
     }
+}
+
+async fn stateless_next(
+    config: &Dhcp6SessionConfig,
+    last_lease: &mut Option<DhcpLease6>,
+) -> Result<DhcpLease6, Error> {
+    if let Some(previous) = last_lease.as_ref() {
+        let now = unix_time_ms();
+        if previous.renew_at_unix_ms > now {
+            tokio::time::sleep(Duration::from_millis(
+                previous.renew_at_unix_ms - now,
+            ))
+            .await;
+        }
+    }
+    let owned = config.clone();
+    let previous = last_lease.clone();
+    let timeout = Duration::from_secs(u64::from(config.timeout_sec.min(2)));
+    let lease = tokio::task::spawn_blocking(move || {
+        let request = Dhcp6ExchangeRequest {
+            profile: &owned.profile,
+            link: &owned.link,
+            network_key: &owned.network_key,
+            profile_generation: owned.profile_generation,
+            iaid: owned.iaid,
+            stateless: true,
+            request_prefix_delegation: false,
+            onlink_prefixes: &[],
+            previous: previous.as_ref(),
+        };
+        Dhcp6Client::new().exchange(request, Instant::now() + timeout, || false)
+    })
+    .await
+    .map_err(|error| {
+        Error::new(
+            ErrorCode::Internal,
+            format!("DHCPv6 stateless worker failed: {error}"),
+            Retryability::Never,
+        )
+    })??;
+    *last_lease = Some(lease.clone());
+    Ok(lease)
 }
 
 fn mozim6_config(

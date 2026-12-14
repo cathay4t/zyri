@@ -19,18 +19,19 @@ mod ipv6;
 mod ipv6_plan;
 mod leases;
 pub(crate) mod logging;
+mod macsec_endpoint;
 mod monitor;
 mod notify;
 mod observation;
 mod operation;
 mod persistence;
-mod resume;
 mod server;
 mod session;
 mod switch;
 mod transaction;
 mod virtual_links;
 mod wifi;
+mod wifi_endpoint;
 
 pub use capabilities::{
     InterfaceCapability, command_capabilities, interface_capabilities,

@@ -35,6 +35,7 @@ struct SessionKey {
     link: LinkId,
     network_key: String,
     profile_generation: u64,
+    stateless: bool,
     request_prefix_delegation: bool,
 }
 
@@ -44,6 +45,7 @@ impl SessionKey {
             link: spec.link.link_id(),
             network_key: spec.network_key.clone(),
             profile_generation: spec.profile_generation,
+            stateless: spec.stateless,
             request_prefix_delegation: spec.request_prefix_delegation,
         }
     }
@@ -280,6 +282,7 @@ async fn run_session(
             network_key: spec.network_key.clone(),
             profile_generation: spec.profile_generation,
             iaid: spec.iaid,
+            stateless: spec.stateless,
             request_prefix_delegation: spec.request_prefix_delegation,
             previous: previous.clone(),
             timeout_sec: DHCP6_TIMEOUT_SEC,

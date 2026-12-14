@@ -24,9 +24,6 @@ use crate::{
     switch::{Endpoint, Event, EventId, EventPayload, LinkEvent, TaskId},
 };
 
-const ACTIVE_AUDIT_INTERVAL: Duration = Duration::from_secs(65);
-const IDLE_SCANNER_INTERVAL: Duration = Duration::from_secs(60);
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WaitKind {
     Up { hold_for: Option<Duration> },
@@ -111,8 +108,8 @@ impl WaitEntry {
         }
     }
 
-    fn next_deadline(&self, audit: Instant) -> Instant {
-        let hold_deadline = match (self.kind, self.since) {
+    fn next_deadline(&self) -> Option<Instant> {
+        match (self.kind, self.since) {
             (
                 WaitKind::Up {
                     hold_for: Some(hold),
@@ -123,8 +120,7 @@ impl WaitEntry {
                 Some(since + hold)
             }
             _ => None,
-        };
-        hold_deadline.map_or(audit, |deadline| deadline.min(audit))
+        }
     }
 }
 
@@ -139,7 +135,6 @@ struct MonitorEndpoint {
     to_switch: EventSender,
     observation: Arc<ObservationService>,
     waits: BTreeMap<TaskId, WaitEntry>,
-    next_audit: Instant,
     active: bool,
 }
 
@@ -154,7 +149,6 @@ impl MonitorEndpoint {
             to_switch,
             observation,
             waits: BTreeMap::new(),
-            next_audit: Instant::now() + ACTIVE_AUDIT_INTERVAL,
             active: false,
         }
     }
@@ -162,34 +156,27 @@ impl MonitorEndpoint {
     async fn run(mut self) {
         self.observation.set_monitor_active(false);
         loop {
-            let now = Instant::now();
-            let wake = if self.waits.is_empty() {
-                now + IDLE_SCANNER_INTERVAL
-            } else {
-                self.waits
-                    .values()
-                    .map(|wait| wait.next_deadline(self.next_audit))
-                    .min()
-                    .unwrap_or(now + ACTIVE_AUDIT_INTERVAL)
-            };
-            let sleep =
-                tokio::time::sleep_until(tokio::time::Instant::from_std(wake));
+            let deadline = self
+                .waits
+                .values()
+                .filter_map(WaitEntry::next_deadline)
+                .min();
             tokio::select! {
                 event = self.events.recv_event() => {
                     let Some(event) = event else { return };
-                    if !self.handle_event(event) {
+                    if !self.handle_event(event).await {
                         return;
                     }
                 }
-                _ = sleep => {
-                    self.audit().await;
+                _ = wait_until(deadline) => {
+                    self.refresh_and_check_waits().await;
                 }
             }
         }
     }
 
     /// Returns false when the endpoint should stop.
-    fn handle_event(&mut self, event: Event) -> bool {
+    async fn handle_event(&mut self, event: Event) -> bool {
         let Event {
             event_id,
             task_id,
@@ -204,7 +191,7 @@ impl MonitorEndpoint {
                 return false;
             }
             EventPayload::Link(LinkEvent::Observation { .. }) => {
-                self.check_waits();
+                self.refresh_and_check_waits().await;
             }
             EventPayload::Link(LinkEvent::WaitUp { selector, hold_for }) => {
                 self.waits.insert(
@@ -219,6 +206,7 @@ impl MonitorEndpoint {
                     ),
                 );
                 self.wake();
+                self.refresh_and_check_waits().await;
             }
             EventPayload::Link(LinkEvent::WaitDown { selector, hold_for }) => {
                 self.waits.insert(
@@ -232,13 +220,15 @@ impl MonitorEndpoint {
                         WaitKind::Down { hold_for },
                     ),
                 );
-                self.check_waits();
+                self.wake();
+                self.refresh_and_check_waits().await;
             }
             EventPayload::Link(LinkEvent::Satisfied { .. })
             | EventPayload::Api(_)
             | EventPayload::Dhcp4(_)
             | EventPayload::Dhcp6(_)
             | EventPayload::Wifi(_)
+            | EventPayload::Macsec(_)
             | EventPayload::Operation(_)
             | EventPayload::Apply(_)
             | EventPayload::Log(_)
@@ -251,29 +241,35 @@ impl MonitorEndpoint {
         true
     }
 
-    /// Activates link monitoring and requests one fresh snapshot after idle.
+    /// Activates the long-lived kernel monitors while a wait is registered.
     fn wake(&mut self) {
         if !self.active {
             self.active = true;
             self.observation.set_monitor_active(true);
-            self.request_fresh();
-        } else {
-            self.check_waits();
         }
     }
 
-    fn request_fresh(&self) {
-        let observation = Arc::clone(&self.observation);
-        tokio::spawn(async move {
-            let _ = observation.fresh_async(Duration::from_secs(2)).await;
-        });
-    }
-
-    fn check_waits(&mut self) {
-        let Some((snapshot, _)) = self.observation.cached() else {
+    async fn refresh_and_check_waits(&mut self) {
+        if self.waits.is_empty() {
+            if self.active {
+                self.active = false;
+                self.observation.set_monitor_active(false);
+            }
             return;
-        };
-        self.check_waits_in(&snapshot, Instant::now());
+        }
+        match self
+            .observation
+            .fresh_for_reconcile_async(Duration::from_secs(2))
+            .await
+        {
+            Ok((snapshot, _)) => self.check_waits_in(&snapshot, Instant::now()),
+            Err(error) => {
+                log::warn!(
+                    target: "zyrid",
+                    "monitor observation failed: {error}"
+                );
+            }
+        }
     }
 
     fn check_waits_in(&mut self, snapshot: &NetworkState, now: Instant) {
@@ -316,18 +312,14 @@ impl MonitorEndpoint {
             self.observation.set_monitor_active(false);
         }
     }
+}
 
-    async fn audit(&mut self) {
-        if self.waits.is_empty() {
-            // The observer owns the long-lived netlink socket. Keep a
-            // lightweight periodic query while idle so a missed
-            // notification cannot leave a registered selector stale.
-            let _ = self.observation.fresh_async(Duration::from_secs(2)).await;
-            return;
-        }
-        self.next_audit = Instant::now() + ACTIVE_AUDIT_INTERVAL;
-        let _ = self.observation.fresh_async(Duration::from_secs(2)).await;
-        self.check_waits();
+async fn wait_until(deadline: Option<Instant>) {
+    if let Some(deadline) = deadline {
+        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline))
+            .await;
+    } else {
+        std::future::pending::<()>().await;
     }
 }
 

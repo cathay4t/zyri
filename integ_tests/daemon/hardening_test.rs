@@ -195,7 +195,6 @@ fn readiness_crash_restart_and_clean_shutdown_are_observable(root: Root) {
                     .execute(
                         ControlCommand::Status {
                             include_secrets: false,
-                            fresh: false,
                         },
                         1_000,
                     )

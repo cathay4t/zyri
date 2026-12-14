@@ -15,8 +15,8 @@ use zyri::ErrorCode;
 use zyri_integ_tests::support::{Binary, TestDirectory, test_directory};
 use zyri_ipc::{
     Client, ClientHello, Command, ConnectionFailure, MAX_FRAME_BYTES,
-    ReplyPayload, ReplyResult, Request, RequestId, ServerHello, read_frame,
-    write_frame,
+    ReplyPayload, ReplyResult, Request, RequestId, ServerFrame, ServerHello,
+    read_frame, write_frame,
 };
 use zyrid::{Daemon, DaemonConfig};
 
@@ -116,7 +116,6 @@ fn client_commands_and_non_root_redaction_work(test_directory: TestDirectory) {
         .execute(
             Command::Status {
                 include_secrets: false,
-                fresh: false,
             },
             1_000,
         )
@@ -126,7 +125,7 @@ fn client_commands_and_non_root_redaction_work(test_directory: TestDirectory) {
     };
     assert!(!status.access.privileged);
     assert_eq!(status.secret_material.serialized(), "[redacted]");
-    let observed = status.observed.expect("cached network state");
+    let observed = status.observed.expect("observed network state");
     assert!(!observed.interfaces.is_empty());
     assert!(
         status
@@ -135,31 +134,10 @@ fn client_commands_and_non_root_redaction_work(test_directory: TestDirectory) {
             .monitor_connected
     );
 
-    let fresh = client
-        .execute(
-            Command::Status {
-                include_secrets: false,
-                fresh: true,
-            },
-            2_000,
-        )
-        .expect("fresh status");
-    let ReplyPayload::Status { status: fresh } = fresh else {
-        panic!("unexpected fresh status payload");
-    };
-    assert!(
-        !fresh
-            .observed
-            .expect("fresh network state")
-            .interfaces
-            .is_empty()
-    );
-
     let secret_error = client
         .execute(
             Command::Status {
                 include_secrets: true,
-                fresh: false,
             },
             1_000,
         )
@@ -264,7 +242,10 @@ fn raw_request_ids_are_echoed_and_zero_is_rejected(
         },
     )
     .expect("request");
-    let reply: zyri_ipc::Reply = read_frame(&mut stream).expect("reply");
+    let frame: ServerFrame = read_frame(&mut stream).expect("reply");
+    let ServerFrame::Reply { reply } = frame else {
+        panic!("expected a terminal reply frame");
+    };
     assert_eq!(reply.request_id, RequestId::new(0));
     let ReplyResult::Error { error } = reply.result else {
         panic!("zero request ID must fail");
@@ -333,7 +314,6 @@ fn root_peer_probe_child() {
         .execute(
             Command::Status {
                 include_secrets: true,
-                fresh: false,
             },
             1_000,
         )

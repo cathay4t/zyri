@@ -77,7 +77,7 @@ pub(crate) async fn supervise(
             session = None;
             shared.set_monitor_connected(false, false);
             tokio::select! {
-                _ = shared.shutdown.notified() => return,
+                _ = shared.wait_for_shutdown() => return,
                 _ = shared.monitor_wake.notified() => {}
             }
             continue;
@@ -106,17 +106,7 @@ pub(crate) async fn supervise(
         };
 
         shared.set_monitor_connected(true, reconnected);
-        shared.observation(
-            ObservationSource::Rtnetlink,
-            &[
-                ObservationFacet::Links,
-                ObservationFacet::Addresses,
-                ObservationFacet::Routes,
-                ObservationFacet::Rules,
-                ObservationFacet::WifiPhys,
-            ],
-            None,
-        );
+        shared.observation(ObservationSource::Rtnetlink);
 
         let MonitorSession {
             connection,
@@ -126,7 +116,7 @@ pub(crate) async fn supervise(
         let mut paused = false;
         loop {
             tokio::select! {
-                _ = shared.shutdown.notified() => {
+                _ = shared.wait_for_shutdown() => {
                     driver.abort();
                     shared.set_monitor_connected(false, false);
                     return;
@@ -195,7 +185,7 @@ fn open_session() -> Result<MonitorSession, Error> {
 
 async fn sleep_or_shutdown(shared: &Shared, delay: Duration) -> bool {
     tokio::select! {
-        _ = shared.shutdown.notified() => true,
+        _ = shared.wait_for_shutdown() => true,
         _ = tokio::time::sleep(delay) => shared.stop_requested(),
     }
 }
@@ -206,12 +196,8 @@ fn process_message(
 ) {
     match payload {
         NetlinkPayload::InnerMessage(message) => {
-            if let Some((facets, retired_ifindex)) = classify(&message) {
-                shared.observation(
-                    ObservationSource::Rtnetlink,
-                    &facets,
-                    retired_ifindex,
-                );
+            if classify(&message).is_some() {
+                shared.observation(ObservationSource::Rtnetlink);
             }
         }
         NetlinkPayload::Overrun(_) => {
@@ -220,16 +206,7 @@ fn process_message(
                 "rtnetlink monitor reported event overrun",
                 Retryability::AfterDelay,
             ));
-            shared.observation(
-                ObservationSource::Rtnetlink,
-                &[
-                    ObservationFacet::Links,
-                    ObservationFacet::Addresses,
-                    ObservationFacet::Routes,
-                    ObservationFacet::Rules,
-                ],
-                None,
-            );
+            shared.observation(ObservationSource::Rtnetlink);
         }
         NetlinkPayload::Error(error) => {
             shared.fail(Error::new(

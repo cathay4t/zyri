@@ -96,7 +96,6 @@ fn apply_is_transactional_and_idempotent(
             &mut client,
             Command::Status {
                 include_secrets: false,
-                fresh: true,
             },
         ) {
             ReplyPayload::Status { status } => status,
@@ -167,7 +166,6 @@ fn apply_is_transactional_and_idempotent(
             &mut client,
             Command::Status {
                 include_secrets: false,
-                fresh: true,
             },
         ) {
             ReplyPayload::Status { status } => status,
@@ -268,7 +266,6 @@ routes:
                 &mut client,
                 Command::Status {
                     include_secrets: false,
-                    fresh: true,
                 },
             ) {
                 ReplyPayload::Status { status } => status,
@@ -346,7 +343,6 @@ routes:
             &mut client,
             Command::Status {
                 include_secrets: false,
-                fresh: true,
             },
         ) {
             ReplyPayload::Status { status } => status,
@@ -437,7 +433,6 @@ routes:
                 &mut client,
                 Command::Status {
                     include_secrets: false,
-                    fresh: true,
                 },
             ) {
                 ReplyPayload::Status { status } => status,
@@ -481,7 +476,6 @@ routes:
                 &mut client,
                 Command::Status {
                     include_secrets: false,
-                    fresh: true,
                 },
             ) {
                 ReplyPayload::Status { status } => status,
@@ -631,7 +625,6 @@ fn wait_for_restored_state(client: &mut Client) {
             client,
             Command::Status {
                 include_secrets: false,
-                fresh: true,
             },
         ) else {
             panic!("unexpected status reply");

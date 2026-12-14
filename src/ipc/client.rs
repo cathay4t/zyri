@@ -13,9 +13,9 @@ use zyri::{
 };
 
 use crate::{
-    ClientHello, Command, FRAME_READ_POLL_INTERVAL_MS, FrameError,
-    MAX_REQUEST_DEADLINE_MS, Reply, ReplyPayload, ReplyResult, Request,
-    RequestId, ServerHello, read_frame_with_deadline,
+    ClientHello, Command, FRAME_READ_POLL_INTERVAL_MS, FrameError, LogRecord,
+    MAX_REQUEST_DEADLINE_MS, ReplyPayload, ReplyResult, Request, RequestId,
+    ServerFrame, ServerHello, read_frame_with_deadline,
     write_frame_with_deadline,
 };
 
@@ -163,11 +163,32 @@ impl Client {
                 Error::from_io("configure request read timeout", &error)
             })?;
         let reply_deadline = Instant::now() + remaining + CLIENT_DEADLINE_GRACE;
-        let reply: Reply =
-            read_frame_with_deadline(&mut self.stream, reply_deadline)
-                .map_err(|error| {
-                    frame_error(error, format!("receive {operation} reply"))
-                })?;
+        let reply = loop {
+            let frame: ServerFrame =
+                read_frame_with_deadline(&mut self.stream, reply_deadline)
+                    .map_err(|error| {
+                        frame_error(error, format!("receive {operation} reply"))
+                    })?;
+            match frame {
+                ServerFrame::Reply { reply } => break reply,
+                ServerFrame::Log {
+                    request_id: log_request_id,
+                    log,
+                } => {
+                    if log_request_id == request_id {
+                        emit_log_record(&log);
+                    } else {
+                        log::debug!(
+                            target: "zyri.ipc",
+                            "ignored a log frame for request {} while waiting \
+                             for {}",
+                            request_id.get(),
+                            self.next_request_id
+                        );
+                    }
+                }
+            }
+        };
         crate::logging::trace_reply(&reply);
         if reply.request_id != request_id {
             return Err(protocol_error(format!(
@@ -205,6 +226,13 @@ impl Client {
         std::env::var_os("ZYRI_SOCKET")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(crate::DEFAULT_SOCKET_PATH))
+    }
+}
+
+fn emit_log_record(record: &LogRecord) {
+    let level = record.level.as_log();
+    if log::log_enabled!(target: &record.target, level) {
+        log::log!(target: &record.target, level, "{}", record.message);
     }
 }
 

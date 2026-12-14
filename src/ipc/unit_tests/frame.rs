@@ -7,9 +7,9 @@ use std::{
 };
 
 use crate::{
-    ApplyOptions, ClientHello, Command, FrameError, MAX_FRAME_BYTES, Request,
-    RequestId, read_frame, read_frame_with_deadline,
-    read_frame_with_deadline_and_cancel, write_frame,
+    ApplyOptions, ClientHello, Command, FrameError, LogLevel, LogRecord,
+    MAX_FRAME_BYTES, Request, RequestId, ServerFrame, read_frame,
+    read_frame_with_deadline, read_frame_with_deadline_and_cancel, write_frame,
     write_frame_with_deadline, write_frame_with_deadline_and_cancel,
 };
 
@@ -52,6 +52,25 @@ fn typed_frame_round_trip() {
     write_frame(&mut bytes, &request).expect("encode");
     let decoded: Request = read_frame(&mut Cursor::new(bytes)).expect("decode");
     assert_eq!(decoded, request);
+}
+
+#[test]
+fn streaming_log_frame_round_trips_with_request_correlation() {
+    let frame = ServerFrame::Log {
+        request_id: RequestId::new(17),
+        log: LogRecord {
+            event_id: "event-1".to_owned(),
+            for_event_id: Some("event-0".to_owned()),
+            level: LogLevel::Debug,
+            target: "zyrid".to_owned(),
+            message: "diagnostic".to_owned(),
+        },
+    };
+    let mut bytes = Vec::new();
+    write_frame(&mut bytes, &frame).expect("encode");
+    let decoded: ServerFrame =
+        read_frame(&mut Cursor::new(bytes)).expect("decode");
+    assert_eq!(decoded, frame);
 }
 
 #[test]

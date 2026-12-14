@@ -8,7 +8,6 @@
 //! endpoints.
 
 use std::{
-    collections::HashMap,
     fmt,
     sync::{
         Arc, OnceLock,
@@ -28,16 +27,37 @@ use zyri_ipc::{Reply, Request};
 use crate::access::PeerIdentity;
 
 /// One routable daemon endpoint.
+#[repr(usize)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum Endpoint {
-    Api,
-    Commander,
-    Monitor,
-    Dhcp4,
-    Dhcp6,
-    Wifi,
-    Apply,
-    Log,
+    Api = 0,
+    Commander = 1,
+    Monitor = 2,
+    Dhcp4 = 3,
+    Dhcp6 = 4,
+    Wifi = 5,
+    Macsec = 6,
+    Apply = 7,
+    Log = 8,
+}
+
+impl Endpoint {
+    pub(crate) const COUNT: usize = 9;
+    pub(crate) const ALL: [Self; Self::COUNT] = [
+        Self::Api,
+        Self::Commander,
+        Self::Monitor,
+        Self::Dhcp4,
+        Self::Dhcp6,
+        Self::Wifi,
+        Self::Macsec,
+        Self::Apply,
+        Self::Log,
+    ];
+
+    pub(crate) const fn index(self) -> usize {
+        self as usize
+    }
 }
 
 impl fmt::Display for Endpoint {
@@ -49,6 +69,7 @@ impl fmt::Display for Endpoint {
             Self::Dhcp4 => "dhcp4",
             Self::Dhcp6 => "dhcp6",
             Self::Wifi => "wifi",
+            Self::Macsec => "macsec",
             Self::Apply => "apply",
             Self::Log => "log",
         };
@@ -258,6 +279,7 @@ pub(crate) struct Dhcp6SessionSpec {
     pub profile_generation: u64,
     pub generation: u64,
     pub iaid: u32,
+    pub stateless: bool,
     pub request_prefix_delegation: bool,
     pub previous_lease: Option<DhcpLease6>,
 }
@@ -298,27 +320,106 @@ pub(crate) enum Dhcp6Event {
     },
 }
 
-/// Wi-Fi association events produced only after shuli confirms them.
+/// Wi-Fi association events and commands handled by the Wi-Fi endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
 pub(crate) enum WifiEvent {
+    /// shuli confirmed that its configured state changed.
     Configured,
+    /// shuli completed an association.
     LinkUp {
         phy: String,
         profile: String,
         ssid: String,
         network_key: String,
     },
+    /// shuli lost an association.
     LinkDown {
         phy: String,
         profile: Option<String>,
         ssid: Option<String>,
     },
+    /// shuli reported an association or configuration failure.
     Failed {
         phy: String,
         profile: Option<String>,
         error: zyri::Error,
     },
+    /// Query Wi-Fi status for one observed snapshot.
+    QueryStatus {
+        snapshot: Option<Box<zyri::NetworkState>>,
+    },
+    /// Scan Wi-Fi interfaces using one observed snapshot.
+    QueryScan {
+        snapshot: Box<zyri::NetworkState>,
+        interface: Option<String>,
+        hidden_ssids: Vec<String>,
+        dump: bool,
+    },
+    /// Enable or disable all Wi-Fi activity.
+    Control {
+        enabled: bool,
+        snapshot: Box<zyri::NetworkState>,
+    },
+    /// Run one explicit Wi-Fi connect transaction.
+    Connect {
+        ssid: String,
+        password: Option<String>,
+        hidden: bool,
+        snapshot: Box<zyri::NetworkState>,
+    },
+    /// Cancel the running connect operation for the event's task.
+    Cancel,
+    /// Reply to a status, scan or control command.
+    Reply(Result<WifiReply, zyri::Error>),
+}
+
+impl WifiEvent {
+    /// Returns whether this event is a shuli transition notification.
+    pub(crate) const fn is_notification(&self) -> bool {
+        matches!(
+            self,
+            Self::Configured
+                | Self::LinkUp { .. }
+                | Self::LinkDown { .. }
+                | Self::Failed { .. }
+        )
+    }
+}
+
+/// Successful body of a Wi-Fi endpoint query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum WifiReply {
+    Status {
+        status: Box<zyri_ipc::WifiStatus>,
+        observed: Option<Box<zyri::NetworkState>>,
+    },
+    Scan {
+        results: Vec<zyri_ipc::WifiScanResult>,
+        active_ssids: Vec<String>,
+    },
+    Control,
+}
+
+/// One command handled by the supervised MACsec endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum MacsecEvent {
+    /// Reconcile the complete worker set at one desired-state generation.
+    Sync {
+        generation: u64,
+        configs: Vec<zyri_netconf::MacsecInterfaceConfig>,
+    },
+    /// Query non-secret worker status.
+    Status,
+    /// Result of a generation-fenced synchronization.
+    SyncResult {
+        generation: u64,
+        result: Result<(), zyri::Error>,
+    },
+    /// Result of a status query.
+    StatusResult(Box<zyri_ipc::MacsecStatus>),
 }
 
 /// Progress or terminal result of one apply operation.
@@ -349,12 +450,6 @@ pub(crate) enum ApplyEvent {
         name: String,
         snapshot: Box<zyri::NetworkState>,
     },
-    WifiConnect {
-        ssid: String,
-        password: Option<String>,
-        hidden: bool,
-        snapshot: Box<zyri::NetworkState>,
-    },
     Cancel,
 }
 
@@ -379,6 +474,7 @@ pub(crate) enum EventPayload {
     Dhcp4(Dhcp4Event),
     Dhcp6(Dhcp6Event),
     Wifi(WifiEvent),
+    Macsec(MacsecEvent),
     Operation(OperationEvent),
     Apply(ApplyEvent),
     Log(LogEvent),
@@ -418,6 +514,7 @@ impl EventPayload {
             Self::Dhcp4(_) => "dhcp4",
             Self::Dhcp6(_) => "dhcp6",
             Self::Wifi(_) => "wifi",
+            Self::Macsec(_) => "macsec",
             Self::Operation(_) => "operation",
             Self::Apply(_) => "apply",
             Self::Log(_) => "log",
@@ -624,28 +721,29 @@ impl SwitchCounters {
 /// Static switch router.
 pub(crate) struct Switch {
     ingress: UnboundedReceiver<Event>,
-    egress: HashMap<Endpoint, UnboundedSender<Event>>,
+    egress: [Option<UnboundedSender<Event>>; Endpoint::COUNT],
     counters: Arc<SwitchCounters>,
 }
 
 /// Build the static endpoint table and return the switch plus every port.
 pub(crate) fn switch(
     endpoints: &[Endpoint],
-) -> (Switch, HashMap<Endpoint, EndpointPort>, Arc<SwitchCounters>) {
+) -> (
+    Switch,
+    [Option<EndpointPort>; Endpoint::COUNT],
+    Arc<SwitchCounters>,
+) {
     let (ingress_tx, ingress_rx) = unbounded_channel();
     let counters = Arc::new(SwitchCounters::default());
-    let mut egress = HashMap::new();
-    let mut ports = HashMap::new();
+    let mut egress = std::array::from_fn(|_| None);
+    let mut ports = std::array::from_fn(|_| None);
     for endpoint in endpoints {
         let (tx, rx) = unbounded_channel();
-        egress.insert(*endpoint, tx.clone());
-        ports.insert(
-            *endpoint,
-            EndpointPort {
-                tx: ingress_tx.clone(),
-                rx,
-            },
-        );
+        egress[endpoint.index()] = Some(tx.clone());
+        ports[endpoint.index()] = Some(EndpointPort {
+            tx: ingress_tx.clone(),
+            rx,
+        });
     }
     (
         Switch {
@@ -676,7 +774,10 @@ impl Switch {
             if matches!(event.payload, EventPayload::StopSwitch) {
                 break;
             }
-            let Some(destination) = self.egress.get(&event.dst) else {
+            // Events are routed by value. Do not wrap them in `Arc` just to
+            // keep a copy for diagnostics; a failed send returns the event.
+            let Some(destination) = self.egress[event.dst.index()].as_ref()
+            else {
                 self.counters.record_fatal();
                 stop.store(true, Ordering::Release);
                 stop_notify.notify_one();
@@ -685,28 +786,33 @@ impl Switch {
                     destination: event.dst,
                 });
             };
-            if destination.send(event.clone()).is_err() {
-                self.counters.record_fatal();
-                stop.store(true, Ordering::Release);
-                stop_notify.notify_one();
-                log::error!(
-                    target: "zyrid",
-                    "event switch destination {} disconnected: event {} \
-                     from {} class {} payload {}",
-                    event.dst,
-                    event.event_id,
-                    event.src,
-                    event.class,
-                    event.payload.variant_name()
-                );
-                return Err(SwitchError::DisconnectedDestination {
-                    event_id: event.event_id,
-                    source: event.src,
-                    destination: event.dst,
-                    payload: event.payload.variant_name(),
-                });
+            match destination.send(event) {
+                Ok(()) => {
+                    self.counters.record_routed();
+                }
+                Err(error) => {
+                    let event = error.0;
+                    self.counters.record_fatal();
+                    stop.store(true, Ordering::Release);
+                    stop_notify.notify_one();
+                    log::error!(
+                        target: "zyrid",
+                        "event switch destination {} disconnected: event {} \
+                         from {} class {} payload {}",
+                        event.dst,
+                        event.event_id,
+                        event.src,
+                        event.class,
+                        event.payload.variant_name()
+                    );
+                    return Err(SwitchError::DisconnectedDestination {
+                        event_id: event.event_id,
+                        source: event.src,
+                        destination: event.dst,
+                        payload: event.payload.variant_name(),
+                    });
+                }
             }
-            self.counters.record_routed();
         }
         self.counters.record_disconnected();
         Ok(())
@@ -806,9 +912,14 @@ mod tests {
     ) {
         let (switch, mut ports, counters) =
             switch(&[Endpoint::Commander, Endpoint::Api]);
-        let ingress = ports[&Endpoint::Api].tx.clone();
+        let ingress = ports[Endpoint::Api.index()]
+            .as_ref()
+            .expect("API port")
+            .tx
+            .clone();
         let commander = ports
-            .remove(&Endpoint::Commander)
+            .get_mut(Endpoint::Commander.index())
+            .and_then(Option::take)
             .expect("commander port")
             .rx;
         (switch, ingress, commander, counters)
@@ -824,6 +935,14 @@ mod tests {
         assert!(!task.is_nil());
         assert!(EventId::nil().is_nil());
         assert!(TaskId::nil().is_nil());
+    }
+
+    #[test]
+    fn endpoint_table_is_dense_and_indexed_by_variant() {
+        assert_eq!(Endpoint::ALL.len(), Endpoint::COUNT);
+        for (index, endpoint) in Endpoint::ALL.into_iter().enumerate() {
+            assert_eq!(endpoint.index(), index);
+        }
     }
 
     #[test]
@@ -896,6 +1015,84 @@ mod tests {
             ))
             .expect("send stop");
         handle.join().expect("switch").expect("switch");
+    }
+
+    #[test]
+    fn stop_switch_drains_earlier_events_first() {
+        let (switch, ingress, mut commander, _counters) = test_ports();
+        let stop = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let handle = std::thread::spawn(move || switch.run(stop, notify));
+        ingress
+            .send(Event::new(
+                EventId::new(),
+                TaskId::new(),
+                Endpoint::Api,
+                Endpoint::Commander,
+                None,
+                8,
+                EventClass::Notification,
+                EventPayload::Ping { nonce: 42 },
+            ))
+            .expect("send normal event");
+        ingress
+            .send(Event::new(
+                EventId::new(),
+                TaskId::new(),
+                Endpoint::Api,
+                Endpoint::Log,
+                None,
+                0,
+                EventClass::Control,
+                EventPayload::StopSwitch,
+            ))
+            .expect("send stop");
+        let event = commander.blocking_recv().expect("earlier event");
+        assert!(matches!(event.payload, EventPayload::Ping { nonce: 42 }));
+        assert!(commander.blocking_recv().is_none());
+        handle.join().expect("switch").expect("switch");
+    }
+
+    #[test]
+    fn disconnected_destination_recovers_the_event_for_diagnostics() {
+        let (switch, mut ports, counters) =
+            switch(&[Endpoint::Api, Endpoint::Commander]);
+        let ingress = ports[Endpoint::Api.index()]
+            .as_ref()
+            .expect("API port")
+            .tx
+            .clone();
+        drop(
+            ports[Endpoint::Commander.index()]
+                .take()
+                .expect("commander port"),
+        );
+        let event_id = EventId::new();
+        ingress
+            .send(Event::new(
+                event_id,
+                TaskId::new(),
+                Endpoint::Api,
+                Endpoint::Commander,
+                None,
+                13,
+                EventClass::Notification,
+                EventPayload::Ping { nonce: 1 },
+            ))
+            .expect("send");
+        let stop = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let error = switch.run(stop, notify).expect_err("closed destination");
+        assert_eq!(
+            error,
+            SwitchError::DisconnectedDestination {
+                event_id,
+                source: Endpoint::Api,
+                destination: Endpoint::Commander,
+                payload: "ping",
+            }
+        );
+        assert_eq!(counters.snapshot().fatal, 1);
     }
 
     #[test]

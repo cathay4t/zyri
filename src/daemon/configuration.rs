@@ -32,8 +32,7 @@ use zyri_ipc::{
     Dhcp6SessionState, PersistenceStatus,
 };
 use zyri_netconf::{
-    DnsServer, MacsecInterfaceConfig, MacsecService, ResolverFile,
-    ResolverSnapshot,
+    DnsServer, MacsecInterfaceConfig, ResolverFile, ResolverSnapshot,
 };
 
 use crate::{
@@ -60,10 +59,9 @@ use crate::{
         QueryReply,
     },
     persistence::{LoadedConfiguration, PendingTransaction, PersistenceStore},
-    resume::ResumeMonitor,
     switch::{
         ApiEvent, Endpoint, Event, EventPayload, LinkEvent, LogEvent,
-        OperationEvent, TaskId,
+        MacsecEvent, OperationEvent, TaskId, WifiEvent,
     },
     transaction::{
         SimpleHooks, TransactionAdapter, TransactionHooks, execute_plan,
@@ -76,7 +74,6 @@ use crate::{
     wifi::WifiManager,
 };
 
-const MIN_RECONCILE_DELAY: Duration = Duration::from_millis(10);
 const WIFI_DISCONNECT_PURGE_GRACE: Duration = Duration::from_secs(3);
 const LARGE_CONFIGURATION_INTERFACE_WARNING: usize = 1000;
 const BOOT_OPERATION_DEADLINE_MS: u64 = 30_000;
@@ -179,6 +176,54 @@ struct DnsRollback {
     changed: bool,
     old_config: Option<DnsCacheDesired>,
     old_profiles: BTreeMap<String, LinkSelector>,
+}
+
+/// Event-switch client used by the commander and apply workers to supervise
+/// MACsec without owning the worker service directly.
+#[derive(Clone)]
+struct MacsecClient {
+    to_switch: EventSender,
+    queries: Arc<PendingQueries>,
+}
+
+impl MacsecClient {
+    fn send(&self, generation: u64, timeout: Duration, event: MacsecEvent) {
+        self.to_switch.send_macsec_command(
+            TaskId::new(),
+            generation,
+            timeout,
+            event,
+        );
+    }
+
+    fn request(
+        &self,
+        generation: u64,
+        timeout: Duration,
+        event: MacsecEvent,
+    ) -> Result<MacsecEvent, Error> {
+        let deadline = Instant::now() + timeout;
+        let task_id = TaskId::new();
+        let waiter = self.queries.register(task_id);
+        self.to_switch
+            .send_macsec_command(task_id, generation, timeout, event);
+        match waiter.wait(deadline) {
+            Ok(QueryReply::Macsec(result)) => result,
+            Ok(_) => Err(Error::new(
+                ErrorCode::Internal,
+                "MACsec endpoint returned the wrong query reply",
+                Retryability::Never,
+            )),
+            Err(()) => {
+                self.queries.remove(task_id);
+                Err(Error::new(
+                    ErrorCode::Timeout,
+                    "MACsec endpoint did not reply before the deadline",
+                    Retryability::AfterDelay,
+                ))
+            }
+        }
+    }
 }
 
 struct CacheEnvironment {
@@ -305,7 +350,7 @@ pub(crate) struct ConfigurationService {
     wifi: Mutex<WifiManager>,
     wifi_l3: Mutex<BTreeMap<LinkId, WifiL3Attempt>>,
     wifi_links: Mutex<BTreeMap<LinkId, WifiLinkRuntime>>,
-    macsec: Mutex<MacsecService>,
+    macsec: RwLock<Option<MacsecClient>>,
     resolver: ResolverFile,
     resolver_lock: Mutex<()>,
     resolver_error: Mutex<Option<Error>>,
@@ -348,10 +393,7 @@ impl ConfigurationService {
             wifi: Mutex::new(WifiManager::new()),
             wifi_l3: Mutex::new(BTreeMap::new()),
             wifi_links: Mutex::new(BTreeMap::new()),
-            macsec: Mutex::new(
-                MacsecService::start(Vec::new())
-                    .expect("empty MACsec service starts without workers"),
-            ),
+            macsec: RwLock::new(None),
             resolver: ResolverFile::new(resolver_path, runtime_directory),
             resolver_lock: Mutex::new(()),
             resolver_error: Mutex::new(None),
@@ -489,7 +531,8 @@ impl ConfigurationService {
     /// Starts the configured DNS cache and writes the initial resolver file.
     pub(crate) fn initialize_dns_cache(&self) -> Result<(), Error> {
         let (_, desired) = self.show();
-        let observed = self.cached_observation();
+        let observed =
+            self.reconcile_observation(Instant::now() + Duration::from_secs(2));
         let _rollback =
             self.prepare_dns(desired.as_ref(), observed.as_ref())?;
         self.reconcile_resolver()
@@ -574,21 +617,26 @@ impl ConfigurationService {
         parse_running_dns_resolver(&content)
     }
 
-    fn cached_observation(&self) -> Option<NetworkState> {
+    fn reconcile_observation(&self, deadline: Instant) -> Option<NetworkState> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
         self.observation
-            .cached_for_reconcile()
+            .fresh_for_reconcile(remaining)
+            .ok()
             .map(|(snapshot, _)| snapshot)
     }
 
-    /// Returns the cached observation with the authoritative Wi-Fi
-    /// association overlay applied.
+    /// Returns a fresh observation with the authoritative Wi-Fi association
+    /// overlay applied.
     ///
     /// Detached DHCP and IPv6 operations compare their intent against this
-    /// snapshot. The raw kernel observation has no Wi-Fi
-    /// address-network key, so using it directly would reject every
-    /// result produced on a Wi-Fi link as stale intent.
-    fn cached_observation_with_wifi(&self) -> Option<NetworkState> {
-        self.cached_observation().map(|mut snapshot| {
+    /// snapshot. The raw kernel observation has no Wi-Fi address-network key,
+    /// so using it directly would reject every result produced on a Wi-Fi link
+    /// as stale intent.
+    fn reconcile_observation_with_wifi(
+        &self,
+        deadline: Instant,
+    ) -> Option<NetworkState> {
+        self.reconcile_observation(deadline).map(|mut snapshot| {
             self.overlay_wifi(&mut snapshot);
             snapshot
         })
@@ -673,7 +721,8 @@ impl ConfigurationService {
         if !rollback.changed {
             return;
         }
-        let observed = self.cached_observation();
+        let observed =
+            self.reconcile_observation(Instant::now() + Duration::from_secs(2));
         let mut dns = self
             .dns
             .lock()
@@ -952,24 +1001,26 @@ impl ConfigurationService {
     ) -> tokio::task::JoinHandle<()> {
         let service = Arc::clone(self);
         tokio::spawn(async move {
-            let mut resume_monitor = ResumeMonitor::new();
             let mut shutdown_wait: Option<(Instant, BTreeSet<Endpoint>)> = None;
             while !stop.load(Ordering::Acquire) || shutdown_wait.is_some() {
-                let now = Instant::now();
-                let resume_in =
-                    resume_monitor.next_poll_in().max(MIN_RECONCILE_DELAY);
-                let timeout =
-                    shutdown_wait.as_ref().map_or(resume_in, |(d, _)| {
-                        d.saturating_duration_since(now).min(resume_in)
-                    });
-                let first = tokio::select! {
-                    _ = tokio::time::sleep(timeout) => None,
-                    event = events.recv_event() => {
-                        let Some(event) = event else {
-                            break;
-                        };
-                        Some(event)
+                let first = if let Some((deadline, _)) = shutdown_wait.as_ref()
+                {
+                    let timeout =
+                        deadline.saturating_duration_since(Instant::now());
+                    tokio::select! {
+                        _ = tokio::time::sleep(timeout) => None,
+                        event = events.recv_event() => {
+                            let Some(event) = event else {
+                                break;
+                            };
+                            Some(event)
+                        }
                     }
+                } else {
+                    let Some(event) = events.recv_event().await else {
+                        break;
+                    };
+                    Some(event)
                 };
                 if let Some((deadline, pending)) = shutdown_wait.as_ref()
                     && Instant::now() >= *deadline
@@ -980,13 +1031,6 @@ impl ConfigurationService {
                          deadline: {pending:?}"
                     );
                     break;
-                }
-                let mut resumed = None;
-                if first.is_none() {
-                    resumed = resume_monitor.poll();
-                    if resumed.is_none() && shutdown_wait.is_none() {
-                        continue;
-                    }
                 }
                 let mut observed = first
                     .as_ref()
@@ -999,7 +1043,7 @@ impl ConfigurationService {
                 for event in batch {
                     if commander_event_is_shutdown(&event) {
                         if shutdown_wait.is_none() {
-                            crate::operation::mark_shutting_down();
+                            to_switch.begin_shutdown();
                             let deadline =
                                 Instant::now() + Duration::from_secs(5);
                             let mut pending = BTreeSet::new();
@@ -1007,6 +1051,8 @@ impl ConfigurationService {
                                 Endpoint::Monitor,
                                 Endpoint::Dhcp4,
                                 Endpoint::Dhcp6,
+                                Endpoint::Wifi,
+                                Endpoint::Macsec,
                                 Endpoint::Apply,
                             ] {
                                 to_switch.shutdown_to(endpoint);
@@ -1041,44 +1087,22 @@ impl ConfigurationService {
                 {
                     break;
                 }
-                if let Some(suspended) = resumed {
-                    log::info!(
-                        target: "zyrid",
-                        "system resumed after {} seconds of suspend",
-                        suspended.as_secs()
-                    );
-                    service.notify_system_resume();
-                }
-                let (_, transition_overflow) =
-                    service.observation.take_link_transitions();
-                let should_reconcile =
-                    observed || resumed.is_some() || transition_overflow;
-                if !should_reconcile {
+                if !observed {
                     continue;
                 }
-                let mut snapshot = if resumed.is_some() {
-                    match service
-                        .observation
-                        .fresh_async(Duration::from_secs(2))
-                        .await
-                    {
-                        Ok((snapshot, _)) => Some(snapshot),
-                        Err(error) => {
-                            log::warn!(
-                                target: "zyrid",
-                                "post-resume observation failed: {error}"
-                            );
-                            service
-                                .observation
-                                .cached_for_reconcile()
-                                .map(|(snapshot, _)| snapshot)
-                        }
+                let mut snapshot = match service
+                    .observation
+                    .fresh_for_reconcile_async(Duration::from_secs(2))
+                    .await
+                {
+                    Ok((snapshot, _)) => Some(snapshot),
+                    Err(error) => {
+                        log::warn!(
+                            target: "zyrid",
+                            "reconciliation observation failed: {error}"
+                        );
+                        None
                     }
-                } else {
-                    service
-                        .observation
-                        .cached_for_reconcile()
-                        .map(|(snapshot, _)| snapshot)
                 };
                 if let Some(snapshot) = snapshot.as_mut() {
                     if let Err(error) = service.reconcile_wifi(snapshot, false)
@@ -1464,12 +1488,26 @@ impl ConfigurationService {
             };
         }
         if preliminary_merged.aux_touches_macsec() {
+            let macsec_generation = base_revision.saturating_add(1);
+            let macsec_configs =
+                macsec_configs(committed_desired, &observed)
+                    .map_err(|error| with_operation(error, context.id()))?;
             let synced = self
-                .sync_macsec(committed_desired, &observed)
+                .sync_macsec(
+                    macsec_configs,
+                    macsec_generation,
+                    context
+                        .deadline()
+                        .saturating_duration_since(Instant::now()),
+                )
                 .map_err(|error| with_operation(error, context.id()))
                 .and_then(|()| {
-                    self.fresh_macsec(context, committed_desired)
-                        .map_err(|error| with_operation(error, context.id()))
+                    self.fresh_macsec(
+                        context,
+                        committed_desired,
+                        macsec_generation,
+                    )
+                    .map_err(|error| with_operation(error, context.id()))
                 });
             match synced {
                 Ok(snapshot) => observed = snapshot,
@@ -1647,6 +1685,7 @@ impl ConfigurationService {
         &self,
         context: &dyn OperationContext,
         desired: &NetworkState,
+        generation: u64,
     ) -> Result<NetworkState, Error> {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
@@ -1675,7 +1714,22 @@ impl ConfigurationService {
                 return Ok(snapshot);
             }
             if Instant::now() >= deadline {
-                let status = self.macsec_status();
+                let status = self
+                    .macsec_client()
+                    .and_then(|client| {
+                        client
+                            .request(
+                                generation,
+                                Duration::from_secs(2),
+                                MacsecEvent::Status,
+                            )
+                            .ok()
+                    })
+                    .and_then(|event| match event {
+                        MacsecEvent::StatusResult(status) => Some(*status),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
                 return Err(Error::new(
                     ErrorCode::DependencyUnavailable,
                     format!(
@@ -1857,59 +1911,100 @@ impl ConfigurationService {
         &self,
         snapshot: &NetworkState,
     ) -> Result<(), Error> {
-        let _apply_gate = self
-            .apply_gate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (_, desired) = self.show();
-        let Some(desired) = desired.as_ref() else {
-            return self
-                .macsec
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .configure(Vec::new());
+        // The commander must never block on the apply gate: an in-flight
+        // apply may be waiting for a MACsec endpoint reply that can only be
+        // dispatched by this event loop. The apply path itself synchronizes
+        // MACsec before verification; the next observation will reconcile
+        // again after the apply finishes.
+        let Ok(_apply_gate) = self.apply_gate.try_lock() else {
+            return Ok(());
         };
-        self.sync_macsec(desired, snapshot)
+        let (revision, desired) = self.show();
+        let configs = desired.as_ref().map_or(Ok(Vec::new()), |desired| {
+            macsec_configs(desired, snapshot)
+        })?;
+        if let Some(client) = self.macsec_client() {
+            let generation = revision.saturating_add(1);
+            client.send(
+                generation,
+                Duration::from_secs(5),
+                MacsecEvent::Sync {
+                    generation,
+                    configs,
+                },
+            );
+        }
+        Ok(())
     }
 
-    /// Reconciles MACsec workers with an explicit desired state.
+    /// Installs the event-switch client used to supervise MACsec workers.
+    pub(crate) fn set_macsec_client(
+        &self,
+        to_switch: EventSender,
+        queries: Arc<PendingQueries>,
+    ) {
+        *self
+            .macsec
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(MacsecClient { to_switch, queries });
+    }
+
+    /// Reconciles MACsec workers through the supervised endpoint.
     fn sync_macsec(
         &self,
-        desired: &NetworkState,
-        snapshot: &NetworkState,
+        configs: Vec<MacsecInterfaceConfig>,
+        generation: u64,
+        timeout: Duration,
     ) -> Result<(), Error> {
-        let configs = macsec_configs(desired, snapshot)?;
-        self.macsec
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .configure(configs)
+        let Some(client) = self.macsec_client() else {
+            return Ok(());
+        };
+        match client.request(
+            generation,
+            timeout,
+            MacsecEvent::Sync {
+                generation,
+                configs,
+            },
+        )? {
+            MacsecEvent::SyncResult { result, .. } => result,
+            _ => Err(Error::new(
+                ErrorCode::Internal,
+                "MACsec endpoint returned the wrong sync reply",
+                Retryability::Never,
+            )),
+        }
     }
 
     /// Returns non-secret MACsec worker status.
     pub(crate) fn macsec_status(&self) -> zyri_ipc::MacsecStatus {
-        let mut links = self
-            .macsec
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .status()
-            .into_iter()
-            .map(|status| zyri_ipc::MacsecLinkStatus {
-                profile: status.profile,
-                interface: status.interface,
-                state: status.state,
-                error: status.error,
-            })
-            .collect::<Vec<_>>();
-        links.sort_by(|left, right| left.profile.cmp(&right.profile));
-        zyri_ipc::MacsecStatus { links }
+        let Some(client) = self.macsec_client() else {
+            return zyri_ipc::MacsecStatus::default();
+        };
+        let generation = self.show().0.saturating_add(1);
+        match client.request(
+            generation,
+            Duration::from_secs(2),
+            MacsecEvent::Status,
+        ) {
+            Ok(MacsecEvent::StatusResult(status)) => *status,
+            Ok(_) => zyri_ipc::MacsecStatus::default(),
+            Err(error) => {
+                log::warn!(
+                    target: "zyrid",
+                    "failed to query MACsec endpoint status: {error}"
+                );
+                zyri_ipc::MacsecStatus::default()
+            }
+        }
     }
 
-    /// Stops all MACsec workers.
-    pub(crate) fn shutdown_macsec(&self) {
+    fn macsec_client(&self) -> Option<MacsecClient> {
         self.macsec
-            .lock()
+            .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .shutdown();
+            .clone()
     }
 
     pub(crate) fn reconcile_wifi(
@@ -1941,25 +2036,6 @@ impl ConfigurationService {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .set_event_sink(event_sink);
-    }
-
-    /// Notifies resume-sensitive components that the host resumed.
-    ///
-    /// Wi-Fi is the only component with an internal retry backoff that
-    /// must be cancelled promptly after wake. DHCP and RA work is driven
-    /// by the observation of the link transitions in the reconciler.
-    pub(crate) fn notify_system_resume(&self) {
-        if let Err(error) = self
-            .wifi
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .notify_resume()
-        {
-            log::warn!(
-                target: "zyrid",
-                "failed to notify Wi-Fi about system resume: {error}"
-            );
-        }
     }
 
     pub(crate) fn overlay_wifi(&self, snapshot: &mut NetworkState) {
@@ -3209,6 +3285,13 @@ impl ConfigurationService {
     where
         H: TransactionHooks + ?Sized,
     {
+        // Boot restoration mutates the same kernel resources as an explicit
+        // apply. Serialize the whole boot transaction so background boot work
+        // cannot race an apply's resource leases.
+        let _apply_gate = self
+            .apply_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut compensation = Vec::new();
         let result = self.apply_boot_non_nic_phases(
             hooks,
@@ -3548,6 +3631,10 @@ impl ConfigurationService {
         plan: &Plan,
         revision: u64,
     ) -> Result<(), Error> {
+        let _apply_gate = self
+            .apply_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let adapter = HostAdapter {
             observation: &self.observation,
             executor: &self.executor,
@@ -3737,6 +3824,10 @@ impl ConfigurationService {
         revision: u64,
         link: LinkId,
     ) -> Result<(), Error> {
+        let _apply_gate = self
+            .apply_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         context.stage("prepare")?;
         context.check_active("prepare")?;
         let observed = self
@@ -3840,11 +3931,7 @@ impl ConfigurationService {
     /// Returns provider-neutral resolver facts from every dynamic source.
     pub(crate) fn resolver_facts(&self) -> ResolverFacts {
         let now = unix_time_ms();
-        let observed = self.cached_observation_with_wifi();
-        let (_, desired) = match observed.as_ref() {
-            Some(observed) => self.reconciler_desired(observed),
-            None => self.show(),
-        };
+        let (_, desired) = self.show();
         let dhcp4 = self
             .dhcp
             .lock()
@@ -4014,7 +4101,7 @@ impl ConfigurationService {
                 let Some(config) = profile.ipv6_config() else {
                     continue;
                 };
-                if config.dhcp6 != Dhcp6Mode::Stateful {
+                if config.dhcp6 == Dhcp6Mode::Off {
                     continue;
                 }
                 let Ok(link) = resolve_profile(profile, snapshot) else {
@@ -4056,6 +4143,7 @@ impl ConfigurationService {
                     profile_generation: identity.profile_generation,
                     generation: selection.generation,
                     iaid,
+                    stateless: config.dhcp6 == Dhcp6Mode::Stateless,
                     request_prefix_delegation: config.request_prefix_delegation,
                     previous_lease: previous,
                 });
@@ -4448,7 +4536,12 @@ impl ConfigurationService {
         let operation_live = observed.interface_by_id(operation_link).is_some();
         if !operation_live && next_lease.is_none() {
             context.stage("persist")?;
-            return self.commit_dhcp6_state(request, None, None);
+            return self.commit_dhcp6_state(
+                request,
+                None,
+                None,
+                context.deadline(),
+            );
         }
         let plan = plan_ipv6_kernel_state(
             &profile,
@@ -4473,6 +4566,7 @@ impl ConfigurationService {
                     request,
                     lease_for_commit.clone(),
                     kernel_for_commit.clone(),
+                    context.deadline(),
                 )
             });
         if let Err(error) = result {
@@ -4563,8 +4657,9 @@ impl ConfigurationService {
         request: &Dhcp6LeaseRequest,
         lease: Option<DhcpLease6>,
         kernel: Option<Ipv6KernelState>,
+        deadline: Instant,
     ) -> Result<(), Error> {
-        let current_observed = self.cached_observation_with_wifi();
+        let current_observed = self.reconcile_observation_with_wifi(deadline);
         let mut runtime = self
             .ipv6
             .lock()
@@ -4783,7 +4878,7 @@ impl ConfigurationService {
             let hooks = OperationHooks { context };
             execute_plan(&cleanup, &adapter, &self.leases, &hooks, || {
                 context.stage("persist")?;
-                self.commit_dhcp4_state(request, None)
+                self.commit_dhcp4_state(request, None, context.deadline())
             })
             .map_err(|error| with_operation(error, context.id()))?;
         }
@@ -4802,7 +4897,11 @@ impl ConfigurationService {
             let hooks = OperationHooks { context };
             execute_plan(&repair, &adapter, &self.leases, &hooks, || {
                 context.stage("persist")?;
-                self.commit_dhcp4_state(request, Some(lease))
+                self.commit_dhcp4_state(
+                    request,
+                    Some(lease),
+                    context.deadline(),
+                )
             })
             .map_err(|error| with_operation(error, context.id()))?;
         }
@@ -4887,7 +4986,7 @@ impl ConfigurationService {
         let operation_live = observed.interface_by_id(operation_link).is_some();
         if !operation_live && next.is_none() {
             context.stage("persist")?;
-            return self.commit_dhcp4_state(request, None);
+            return self.commit_dhcp4_state(request, None, context.deadline());
         }
         let previous = request
             .cleanup
@@ -4911,7 +5010,11 @@ impl ConfigurationService {
         let result =
             execute_plan(&plan, &adapter, &self.leases, &hooks, || {
                 context.stage("persist")?;
-                self.commit_dhcp4_state(request, next.as_ref())
+                self.commit_dhcp4_state(
+                    request,
+                    next.as_ref(),
+                    context.deadline(),
+                )
             });
         match result {
             Ok(_) => Ok(()),
@@ -5014,8 +5117,9 @@ impl ConfigurationService {
         &self,
         request: &Dhcp4LeaseRequest,
         lease: Option<&DhcpLease4>,
+        deadline: Instant,
     ) -> Result<(), Error> {
-        let current_observed = self.cached_observation_with_wifi();
+        let current_observed = self.reconcile_observation_with_wifi(deadline);
         let mut runtime = self
             .dhcp
             .lock()
@@ -6453,13 +6557,13 @@ fn commander_event_is_shutdown(event: &Event) -> bool {
 }
 
 fn commander_event_requests_reconcile(event: &Event) -> bool {
-    matches!(
-        event.payload,
+    match &event.payload {
         EventPayload::Reconcile(_)
-            | EventPayload::Link(LinkEvent::Observation { .. })
-            | EventPayload::Link(LinkEvent::Satisfied { .. })
-            | EventPayload::Wifi(_)
-    )
+        | EventPayload::Link(LinkEvent::Observation { .. })
+        | EventPayload::Link(LinkEvent::Satisfied { .. }) => true,
+        EventPayload::Wifi(event) => event.is_notification(),
+        _ => false,
+    }
 }
 
 fn dispatch_commander_event(
@@ -6508,6 +6612,9 @@ fn dispatch_commander_event(
         }
         EventPayload::Log(log_event) => {
             write_log_event(task_id, &log_event);
+            if !task_id.is_nil() {
+                to_switch.send_api_log(task_id, generation, log_event);
+            }
         }
         EventPayload::Operation(OperationEvent::Completed {
             result, ..
@@ -6534,13 +6641,39 @@ fn dispatch_commander_event(
                 service, to_switch, task_id, generation, event,
             );
         }
+        EventPayload::Wifi(event) => {
+            dispatch_wifi_event(queries, task_id, event);
+        }
+        EventPayload::Macsec(event) => {
+            if let MacsecEvent::SyncResult {
+                generation,
+                result: Err(error),
+            } = &event
+            {
+                log::warn!(
+                    target: "zyrid",
+                    "MACsec generation {generation} synchronization failed: \
+                     {error}"
+                );
+            }
+            queries.complete(task_id, QueryReply::Macsec(Ok(event)));
+        }
         EventPayload::Link(_)
-        | EventPayload::Wifi(_)
         | EventPayload::Operation(OperationEvent::Progress { .. })
         | EventPayload::Apply(_)
         | EventPayload::EndpointStopped(_)
         | EventPayload::Reconcile(_)
         | EventPayload::Shutdown => {}
+    }
+}
+
+fn dispatch_wifi_event(
+    queries: &Arc<PendingQueries>,
+    task_id: TaskId,
+    event: WifiEvent,
+) {
+    if let WifiEvent::Reply(result) = event {
+        queries.complete(task_id, QueryReply::Wifi(result));
     }
 }
 

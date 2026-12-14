@@ -48,7 +48,7 @@ cause a best-effort mutation or a silent fallback.
 
 ## Health and Logs
 
-Use `zyri status`, `zyri status --fresh`, or `zyri capabilities` for
+Use `zyri status` or `zyri capabilities` for
 structured control-plane queries. Daemon lifecycle and transaction
 records are emitted through the logger on standard error, for example:
 

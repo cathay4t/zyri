@@ -4,9 +4,7 @@ use std::{sync::Arc, time::Duration};
 
 use nl_udev::{UdevError, UdevMonitor};
 use udev::Device;
-use zyri::{
-    Error, ErrorCode, ObservationFacet, ObservationSource, Retryability,
-};
+use zyri::{Error, ErrorCode, ObservationSource, Retryability};
 
 use super::Shared;
 
@@ -33,7 +31,7 @@ pub(super) async fn watch(shared: Arc<Shared>, monitor: UdevMonitor) {
             monitor = None;
             while !shared.monitor_active() {
                 tokio::select! {
-                    _ = shared.shutdown.notified() => return,
+                    _ = shared.wait_for_shutdown() => return,
                     _ = shared.monitor_wake.notified() => {}
                 }
             }
@@ -50,7 +48,7 @@ pub(super) async fn watch(shared: Arc<Shared>, monitor: UdevMonitor) {
                         Retryability::AfterDelay,
                     ));
                     tokio::select! {
-                        _ = shared.shutdown.notified() => return,
+                        _ = shared.wait_for_shutdown() => return,
                         _ = tokio::time::sleep(Duration::from_millis(100)) => {}
                     }
                 }
@@ -61,7 +59,7 @@ pub(super) async fn watch(shared: Arc<Shared>, monitor: UdevMonitor) {
             continue;
         };
         let event = tokio::select! {
-            _ = shared.shutdown.notified() => return,
+            _ = shared.wait_for_shutdown() => return,
             _ = shared.monitor_wake.notified() => {
                 if !shared.monitor_active() {
                     continue;
@@ -81,11 +79,7 @@ pub(super) async fn watch(shared: Arc<Shared>, monitor: UdevMonitor) {
                     ));
                 }
                 if event_requires_refresh(events_lost, event.subsystem()) {
-                    shared.observation(
-                        ObservationSource::Udev,
-                        &[ObservationFacet::Links],
-                        None,
-                    );
+                    shared.observation(ObservationSource::Udev);
                 }
             }
             Err(error) if error.is_recoverable() => {

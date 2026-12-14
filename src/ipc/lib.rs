@@ -13,6 +13,7 @@ mod logging;
 mod reply;
 mod request;
 mod secret;
+mod server_frame;
 mod status;
 mod wifi_scan;
 
@@ -39,6 +40,7 @@ pub use logging::{trace_reply, trace_request};
 pub use reply::{Reply, ReplyPayload, ReplyResult};
 pub use request::{ApplyOptions, Command, Request, RequestId};
 pub use secret::SecretValue;
+pub use server_frame::{LogLevel, LogRecord, ServerFrame};
 pub use status::{
     AccessInfo, BootActivationState, BootActivationStatus, Capabilities,
     Dhcp4SessionState, Dhcp4SessionStatus, Dhcp4Status, Dhcp6SessionState,

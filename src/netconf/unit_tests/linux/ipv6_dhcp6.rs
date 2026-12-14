@@ -5,11 +5,11 @@ use std::net::{IpAddr, Ipv6Addr};
 use zyri::{BaseInterface, Dhcp6Mode, EthernetInterface, Interface, IpPrefix};
 
 use super::{
-    ADVERTISE, Dhcp6ExchangeRequest, OPTION_CLIENT_ID, OPTION_DNS_SERVERS,
-    OPTION_DOMAIN_SEARCH, OPTION_IA_ADDRESS, OPTION_IA_NA, OPTION_IA_PD,
-    OPTION_IA_PREFIX, OPTION_SERVER_ID, REPLY, decode_message, encode_message,
-    ia_address_value, ia_na_value, ia_pd_value, ia_prefix_value,
-    lease_from_message,
+    ADVERTISE, Dhcp6ExchangeRequest, Dhcp6Session, Dhcp6SessionConfig,
+    OPTION_CLIENT_ID, OPTION_DNS_SERVERS, OPTION_DOMAIN_SEARCH,
+    OPTION_IA_ADDRESS, OPTION_IA_NA, OPTION_IA_PD, OPTION_IA_PREFIX,
+    OPTION_SERVER_ID, REPLY, decode_message, encode_message, ia_address_value,
+    ia_na_value, ia_pd_value, ia_prefix_value, lease_from_message,
 };
 
 const XID: [u8; 3] = [1, 2, 3];
@@ -191,4 +191,23 @@ fn advertise_preference_and_ia_offer_are_parsed() {
     let message = decode_message(&packet, XID, ADVERTISE).expect("advertise");
     assert_eq!(message.preference, Some(255));
     assert_eq!(message.ia_na.expect("IA_NA").addresses.len(), 1);
+}
+
+#[tokio::test]
+async fn stateless_session_does_not_require_a_mozim_stateful_client() {
+    let link = link();
+    let session = Dhcp6Session::start(Dhcp6SessionConfig {
+        profile: "lan".to_owned(),
+        link,
+        network_key: "wired:mac:020000000007".to_owned(),
+        profile_generation: 1,
+        iaid: 7,
+        stateless: true,
+        request_prefix_delegation: false,
+        previous: None,
+        timeout_sec: 2,
+    })
+    .await
+    .expect("stateless session starts");
+    drop(session);
 }

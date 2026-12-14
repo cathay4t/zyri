@@ -189,8 +189,6 @@ fn normalize_path(value: &str) -> &str {
 pub enum ObservationSource {
     Rtnetlink,
     Udev,
-    PeriodicReconciliation,
-    FreshQuery,
 }
 
 /// Snapshot facet invalidated by an observation.
@@ -224,34 +222,4 @@ pub struct ObservationHealth {
     pub source_events: u64,
     pub coalesced_events: u64,
     pub last_error: Option<Error>,
-}
-/// One observed link addition, removal, or carrier transition.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    Serialize,
-    Deserialize,
-)]
-pub struct LinkTransition {
-    pub link: LinkId,
-    pub previous_carrier: Option<bool>,
-    pub carrier: Option<bool>,
-}
-
-impl LinkTransition {
-    /// Returns whether the link is currently carrier-up.
-    pub fn is_up(self) -> bool {
-        self.carrier == Some(true)
-    }
-
-    /// Returns whether the link is absent or carrier-down.
-    pub const fn is_down(self) -> bool {
-        !matches!(self.carrier, Some(true))
-    }
 }

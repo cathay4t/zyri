@@ -14,22 +14,19 @@ use zyri_integ_tests::support::{NetworkNamespace, TestRuntime, netns};
 use zyri_netconf::{ObserverConfig, ObserverHandle};
 
 #[rstest]
-fn cached_state_contains_current_namespace_state() {
+fn fresh_state_contains_current_namespace_state() {
     let runtime = TestRuntime::new();
     let observer = runtime
         .run(ObserverHandle::start(ObserverConfig::default()))
         .expect("start observed-state service");
-    let state = observer.snapshot().expect("cached state");
+    let state = observer.fresh(Duration::from_secs(3)).expect("fresh state");
     assert!(has_link(&state, "lo"));
     assert_state_consistency(&state);
-
-    let fresh = observer.fresh(Duration::from_secs(3)).expect("fresh state");
-    assert_state_consistency(&fresh);
 }
 
 #[rstest]
-fn network_observer_tracks_cached_and_fresh_state(netns: NetworkNamespace) {
-    netns.run("network_observer_tracks_cached_and_fresh_state", || {
+fn network_observer_tracks_fresh_state(netns: NetworkNamespace) {
+    netns.run("network_observer_tracks_fresh_state", || {
         run_ip(&["link", "add", "dummy0", "type", "dummy"]);
         run_ip(&["link", "set", "dummy0", "up"]);
 
@@ -37,14 +34,16 @@ fn network_observer_tracks_cached_and_fresh_state(netns: NetworkNamespace) {
         let observer = runtime
             .run(ObserverHandle::start(ObserverConfig::default()))
             .expect("start observed-state service");
-        let initial = observer.snapshot().expect("initial state");
+        let initial = observer
+            .fresh(Duration::from_secs(3))
+            .expect("initial state");
         assert!(has_link(&initial, "lo"));
         assert!(has_link(&initial, "dummy0"));
         assert_state_consistency(&initial);
 
         run_ip(&["address", "add", "192.0.2.10/24", "dev", "dummy0"]);
         run_ip(&["route", "add", "198.51.100.0/24", "dev", "dummy0"]);
-        let cached =
+        let observed =
             wait_for_state(&observer, Duration::from_secs(3), |state| {
                 has_address(state, "192.0.2.10", 24)
                     && state
@@ -58,7 +57,7 @@ fn network_observer_tracks_cached_and_fresh_state(netns: NetworkNamespace) {
                                 == Some("198.51.100.0/24")
                         })
             });
-        assert_state_consistency(&cached);
+        assert_state_consistency(&observed);
 
         run_ip(&["address", "add", "192.0.2.20/32", "dev", "dummy0"]);
         let fresh =
@@ -144,7 +143,8 @@ fn wait_for_state(
 ) -> NetworkState {
     let deadline = Instant::now() + timeout;
     loop {
-        let state = observer.snapshot().expect("cached state");
+        let state =
+            observer.fresh(Duration::from_secs(3)).expect("fresh state");
         if predicate(&state) {
             return state;
         }

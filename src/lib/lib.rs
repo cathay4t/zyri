@@ -93,8 +93,8 @@ pub use self::{
         Routes, merge_network_states,
     },
     observed::{
-        AddressId, IpFamily, IpPrefix, LinkId, LinkSelector, LinkTransition,
-        ObservationFacet, ObservationHealth, ObservationSource,
+        AddressId, IpFamily, IpPrefix, LinkId, LinkSelector, ObservationFacet,
+        ObservationHealth, ObservationSource,
     },
     planner::{
         LiveLink, ManagedAddress, ManagedRoute, ManagedRouteProtocol,

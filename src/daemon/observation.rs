@@ -48,28 +48,6 @@ impl ObservationService {
         self.inner.set_monitor_active(active);
     }
 
-    pub(crate) fn cached(&self) -> Option<(NetworkState, ObservationHealth)> {
-        self.inner
-            .snapshot()
-            .ok()
-            .map(|snapshot| (snapshot, self.inner.health()))
-    }
-
-    pub(crate) fn cached_for_reconcile(
-        &self,
-    ) -> Option<(NetworkState, ObservationHealth)> {
-        self.inner
-            .snapshot_for_reconcile()
-            .ok()
-            .map(|snapshot| (snapshot, self.inner.health()))
-    }
-
-    pub(crate) fn take_link_transitions(
-        &self,
-    ) -> (Vec<zyri::LinkTransition>, bool) {
-        self.inner.take_link_transitions()
-    }
-
     pub(crate) fn fresh(
         &self,
         deadline: Duration,
@@ -78,11 +56,19 @@ impl ObservationService {
         Ok((snapshot, self.inner.health()))
     }
 
-    pub(crate) async fn fresh_async(
+    pub(crate) fn fresh_for_reconcile(
         &self,
         deadline: Duration,
     ) -> Result<(NetworkState, ObservationHealth), Error> {
-        let snapshot = self.inner.fresh_async(deadline).await?;
+        let snapshot = self.inner.fresh_for_reconcile(deadline)?;
+        Ok((snapshot, self.inner.health()))
+    }
+
+    pub(crate) async fn fresh_for_reconcile_async(
+        &self,
+        deadline: Duration,
+    ) -> Result<(NetworkState, ObservationHealth), Error> {
+        let snapshot = self.inner.fresh_for_reconcile_async(deadline).await?;
         Ok((snapshot, self.inner.health()))
     }
 }

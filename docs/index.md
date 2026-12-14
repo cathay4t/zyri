@@ -100,7 +100,6 @@ state. `zyri show -s` returns the durable saved configuration. See the
 zyri ping
 zyri wait-online
 zyri status
-zyri status --fresh
 zyri capabilities
 
 # State inspection

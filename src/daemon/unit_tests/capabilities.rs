@@ -26,7 +26,6 @@ fn interface_and_command_capabilities_follow_capability_groups() {
             "capabilities",
             "show_config",
             "show_running",
-            "status_fresh",
         ]
     );
 

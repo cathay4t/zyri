@@ -106,7 +106,6 @@ pub fn command_capabilities(
         "capabilities".to_owned(),
         "show_config".to_owned(),
         "show_running".to_owned(),
-        "status_fresh".to_owned(),
     ];
     if features.iter().any(|feature| feature == "wifi") {
         commands.extend([

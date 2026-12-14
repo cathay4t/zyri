@@ -47,7 +47,6 @@ conditions. See [Wait Online](features/wait-online.md) for the YAML settings.
 ```bash
 zyri ping
 zyri status
-zyri status --fresh
 zyri capabilities
 ```
 
@@ -56,9 +55,9 @@ version, network state version, uptime, configuration revision, event-switch
 health, persistence state, DHCP and IPv6 sessions, Wi-Fi state, resolver
 state, DNS cache state, and observation health.
 
-`zyri status --fresh` queries the kernel instead of using only the cached
-observation. `zyri capabilities` reports the compiled feature groups, interface
-types, and commands available to the connected user.
+`zyri status` performs a fresh kernel observation. `zyri capabilities` reports
+the compiled feature groups, interface types, and commands available to the
+connected user.
 
 Status and saved-config output are redacted by default. Only an authorized
 root client can reveal saved profile secrets with `zyri show --show-secrets`.
@@ -159,7 +158,7 @@ interfaces that are waiting for udev, carrier, or a device to appear.
 Useful checks:
 
 ```bash
-zyri status --fresh
+zyri status
 zyri show --all
 zyri show -s
 ip link show

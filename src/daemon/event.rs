@@ -8,7 +8,13 @@
 
 #[cfg(test)]
 use std::time::Instant;
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use tokio::sync::mpsc::{
     UnboundedReceiver, UnboundedSender, error::TryRecvError,
@@ -22,21 +28,10 @@ use crate::{
     switch::{
         self, ApplyEvent, Dhcp4Event, Dhcp4SessionSpec, Dhcp6Event,
         Dhcp6SessionSpec, Endpoint, Event, EventClass, EventId, EventPayload,
-        LinkEvent, LogEvent, OperationEvent, Switch, SwitchCounters, TaskId,
-        WifiEvent,
+        LinkEvent, LogEvent, MacsecEvent, OperationEvent, Switch,
+        SwitchCounters, TaskId, WifiEvent,
     },
 };
-
-const ALL_ENDPOINTS: &[Endpoint] = &[
-    Endpoint::Api,
-    Endpoint::Commander,
-    Endpoint::Monitor,
-    Endpoint::Dhcp4,
-    Endpoint::Dhcp6,
-    Endpoint::Wifi,
-    Endpoint::Apply,
-    Endpoint::Log,
-];
 
 /// Typed reconciliation hint used while endpoint migration is in progress.
 #[cfg(test)]
@@ -71,13 +66,15 @@ pub(crate) struct EventSender {
     endpoint: Endpoint,
     tx: UnboundedSender<Event>,
     counters: Arc<SwitchCounters>,
+    shutting_down: Arc<AtomicBool>,
 }
 
 impl EventSender {
     fn send_event(&self, event: Event) {
-        if crate::operation::is_shutting_down()
+        if self.shutting_down.load(Ordering::Acquire)
             && self.endpoint == Endpoint::Commander
             && event.dst == Endpoint::Commander
+            && event.class != EventClass::Control
         {
             return;
         }
@@ -90,6 +87,12 @@ impl EventSender {
                 self.endpoint
             );
         }
+    }
+
+    /// Marks the commander as shutting down so it stops publishing internal
+    /// commander-to-commander work.
+    pub(crate) fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
     }
 
     fn publish(&self, kind: ReconcileKind, generation: u64) {
@@ -433,6 +436,80 @@ impl EventSender {
         ));
     }
 
+    /// Sends one Wi-Fi command to the Wi-Fi endpoint.
+    pub(crate) fn send_wifi_command(
+        &self,
+        task_id: TaskId,
+        generation: u64,
+        timeout: Option<Duration>,
+        event: WifiEvent,
+    ) {
+        self.send_event(Event::new(
+            EventId::new(),
+            task_id,
+            self.endpoint,
+            Endpoint::Wifi,
+            timeout,
+            generation,
+            EventClass::Request,
+            EventPayload::Wifi(event),
+        ));
+    }
+
+    /// Cancels one Wi-Fi connect operation.
+    pub(crate) fn cancel_wifi_connect(&self, task_id: TaskId) {
+        self.send_event(Event::new(
+            EventId::new(),
+            task_id,
+            self.endpoint,
+            Endpoint::Wifi,
+            None,
+            0,
+            EventClass::Notification,
+            EventPayload::Wifi(WifiEvent::Cancel),
+        ));
+    }
+
+    /// Sends one command to the supervised MACsec endpoint.
+    pub(crate) fn send_macsec_command(
+        &self,
+        task_id: TaskId,
+        generation: u64,
+        timeout: Duration,
+        event: MacsecEvent,
+    ) {
+        self.send_event(Event::new(
+            EventId::new(),
+            task_id,
+            self.endpoint,
+            Endpoint::Macsec,
+            Some(timeout),
+            generation,
+            EventClass::Request,
+            EventPayload::Macsec(event),
+        ));
+    }
+
+    /// Replies with the result of one MACsec endpoint command.
+    pub(crate) fn reply_macsec(
+        &self,
+        dst: Endpoint,
+        task_id: TaskId,
+        generation: u64,
+        event: MacsecEvent,
+    ) {
+        self.send_event(Event::new(
+            EventId::new(),
+            task_id,
+            self.endpoint,
+            dst,
+            None,
+            generation,
+            EventClass::Reply,
+            EventPayload::Macsec(event),
+        ));
+    }
+
     /// Sends one diagnostic line. Internal lines use [`TaskId::nil`].
     pub(crate) fn log(
         &self,
@@ -454,6 +531,22 @@ impl EventSender {
                 target: target.into(),
                 message: message.into(),
             },
+        ));
+    }
+
+    /// Relays one API-correlated log line to the waiting API connection.
+    pub(crate) fn send_api_log(
+        &self,
+        task_id: TaskId,
+        generation: u64,
+        event: LogEvent,
+    ) {
+        self.send_event(Event::log(
+            self.endpoint,
+            Endpoint::Api,
+            task_id,
+            generation,
+            event,
         ));
     }
 
@@ -611,33 +704,42 @@ impl EventReceiver {
 /// Owner of the switch and all endpoint channel ends.
 pub(crate) struct EventBus {
     switch: Option<Switch>,
-    senders: HashMap<Endpoint, UnboundedSender<Event>>,
-    receivers: HashMap<Endpoint, UnboundedReceiver<Event>>,
+    senders: [Option<UnboundedSender<Event>>; Endpoint::COUNT],
+    receivers: [Option<UnboundedReceiver<Event>>; Endpoint::COUNT],
     counters: Arc<SwitchCounters>,
+    shutting_down: Arc<AtomicBool>,
 }
 
 impl EventBus {
     pub(crate) fn new() -> Self {
-        let (switch, ports, counters) = switch::switch(ALL_ENDPOINTS);
-        let mut senders = HashMap::new();
-        let mut receivers = HashMap::new();
-        for (endpoint, port) in ports {
-            senders.insert(endpoint, port.tx);
-            receivers.insert(endpoint, port.rx);
+        let (switch, mut ports, counters) = switch::switch(&Endpoint::ALL);
+        let mut senders = std::array::from_fn(|_| None);
+        let mut receivers = std::array::from_fn(|_| None);
+        for endpoint in Endpoint::ALL {
+            let port = ports[endpoint.index()]
+                .take()
+                .expect("endpoint port must exist");
+            senders[endpoint.index()] = Some(port.tx);
+            receivers[endpoint.index()] = Some(port.rx);
         }
         Self {
             switch: Some(switch),
             senders,
             receivers,
             counters,
+            shutting_down: Arc::new(AtomicBool::new(false)),
         }
     }
 
     pub(crate) fn sender(&self, endpoint: Endpoint) -> EventSender {
         EventSender {
             endpoint,
-            tx: self.senders[&endpoint].clone(),
+            tx: self.senders[endpoint.index()]
+                .as_ref()
+                .expect("endpoint sender must exist")
+                .clone(),
             counters: Arc::clone(&self.counters),
+            shutting_down: Arc::clone(&self.shutting_down),
         }
     }
 
@@ -647,7 +749,8 @@ impl EventBus {
     ) -> EventReceiver {
         let rx = self
             .receivers
-            .remove(&endpoint)
+            .get_mut(endpoint.index())
+            .and_then(Option::take)
             .expect("endpoint receiver must exist");
         EventReceiver { rx }
     }
@@ -661,8 +764,8 @@ impl EventBus {
     /// Producers outside the bus must drop their handles before the switch
     /// thread can observe a closed ingress.
     pub(crate) fn close(&mut self) {
-        self.senders.clear();
-        self.receivers.clear();
+        self.senders.fill_with(|| None);
+        self.receivers.fill_with(|| None);
     }
 }
 
@@ -679,6 +782,7 @@ fn reconcile_event(event: Event) -> Option<ReconcileEvent> {
         | EventPayload::Dhcp4(_)
         | EventPayload::Dhcp6(_)
         | EventPayload::Wifi(_)
+        | EventPayload::Macsec(_)
         | EventPayload::Log(_)
         | EventPayload::Operation(_)
         | EventPayload::Apply(_)
