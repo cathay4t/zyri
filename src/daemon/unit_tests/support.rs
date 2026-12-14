@@ -326,3 +326,11 @@ pub(crate) fn configured_state(
     state.set_configured_rules(rules);
     state
 }
+
+/// Creates a switch sender backed by a leaked bus for unit tests.
+pub(crate) fn event_sender() -> crate::event::EventSender {
+    let bus = crate::event::EventBus::new();
+    let sender = bus.sender(crate::switch::Endpoint::Commander);
+    Box::leak(Box::new(bus));
+    sender
+}

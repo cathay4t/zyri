@@ -211,9 +211,6 @@ fn edit_requires_a_name_and_reads_redacted_saved_config() {
 
 #[test]
 fn up_requires_a_name_and_starts_an_activation_job() {
-    let default = options(&["up", "eth1"]);
-    assert_eq!(default.wait_after_start, Some(120_000));
-
     let options = options(&["up", "eth1", "--timeout", "2m"]);
     assert_eq!(
         options.command,
@@ -228,7 +225,6 @@ fn up_requires_a_name_and_starts_an_activation_job() {
             name: "eth1".to_owned(),
         }
     );
-    assert_eq!(options.wait_after_start, Some(120_000));
 
     let error = parse_args([OsString::from("up")].into_iter())
         .expect_err("up without a name must fail");
@@ -237,9 +233,6 @@ fn up_requires_a_name_and_starts_an_activation_job() {
 
 #[test]
 fn down_requires_a_name_and_starts_a_deactivation_job() {
-    let default = options(&["down", "eth1"]);
-    assert_eq!(default.wait_after_start, Some(120_000));
-
     let options = options(&["down", "eth1", "--timeout", "30s"]);
     assert_eq!(
         options.command,
@@ -254,7 +247,6 @@ fn down_requires_a_name_and_starts_a_deactivation_job() {
             name: "eth1".to_owned(),
         }
     );
-    assert_eq!(options.wait_after_start, Some(30_000));
 
     let error = parse_args([OsString::from("down")].into_iter())
         .expect_err("down without a name must fail");
@@ -496,7 +488,6 @@ fn apply_options_and_timeout_are_parsed() {
             memory_only: true,
         }
     );
-    assert_eq!(options.wait_after_start, Some(60_000));
     let Command::Apply {
         job_deadline_ms,
         options,

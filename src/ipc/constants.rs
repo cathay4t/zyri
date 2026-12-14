@@ -18,11 +18,5 @@ pub const DEFAULT_REQUEST_DEADLINE_MS: u64 = 5_000;
 /// Largest deadline a client may request.
 pub const MAX_REQUEST_DEADLINE_MS: u64 = 30_000;
 
-/// Bounded daemon job queue capacity.
-pub const JOB_QUEUE_CAPACITY: usize = 32;
-
-/// Bounded daemon event queue capacity.
-pub const EVENT_QUEUE_CAPACITY: usize = 1024;
-
 /// Text substituted for secret values that are not authorized for exposure.
 pub const REDACTED_SECRET: &str = "[redacted]";

@@ -19,8 +19,8 @@ use zyri::{
     RouteRuleEntry, RouteRules, merge_network_states,
 };
 use zyri_ipc::{
-    ApplyOptions, Client, Command, DEFAULT_REQUEST_DEADLINE_MS, JobId,
-    JobState, MAX_FRAME_BYTES, MAX_REQUEST_DEADLINE_MS, ReplyPayload,
+    ApplyOptions, Client, Command, DEFAULT_REQUEST_DEADLINE_MS,
+    MAX_FRAME_BYTES, MAX_REQUEST_DEADLINE_MS, ReplyPayload,
 };
 
 const DEFAULT_JOB_DEADLINE_MS: u64 = 30_000;
@@ -65,19 +65,10 @@ fn run() -> Result<(), Error> {
     let Some(options) = parse_args(std::env::args_os().skip(1))? else {
         return Ok(());
     };
-    if matches!(&options.command, Command::WaitForJob { .. })
-        && (options.deadline_ms == 0
-            || options.deadline_ms > MAX_REQUEST_DEADLINE_MS)
-    {
-        return Err(invalid_argument(format!(
-            "wait deadline must be between 1 and {MAX_REQUEST_DEADLINE_MS} ms"
-        )));
-    }
     let Options {
         socket,
         deadline_ms,
         command,
-        wait_after_start,
         output_mode,
     } = options;
     let mut client = Client::connect(&socket)?;
@@ -98,26 +89,7 @@ fn run() -> Result<(), Error> {
         }
         _ => None,
     };
-    let payload_result = match command {
-        Command::WaitForJob { job_id } => {
-            wait_for_job(&mut client, job_id, deadline_ms)
-        }
-        command => client.execute(command, deadline_ms),
-    };
-    let mut payload = payload_result?;
-    if let Some(wait_deadline_ms) = wait_after_start {
-        match &payload {
-            ReplyPayload::Job { job } if !job.state.is_terminal() => {
-                payload = wait_for_job(&mut client, job.id, wait_deadline_ms)?;
-            }
-            ReplyPayload::Job { .. } => {}
-            _ => {
-                return Err(invalid_argument(
-                    "command did not create a running job",
-                ));
-            }
-        }
-    }
+    let payload = client.execute(command, deadline_ms)?;
     match output_mode {
         OutputMode::Json => {
             let json = zyri_ipc::to_json_pretty(&payload).map_err(|error| {
@@ -209,25 +181,12 @@ fn run() -> Result<(), Error> {
             Ok(())
         }
         OutputMode::WifiConnect => {
-            let ReplyPayload::Job { job } = payload else {
+            if !matches!(payload, ReplyPayload::WifiConnectCompleted { .. }) {
                 return Err(invalid_argument(
                     "daemon returned an unexpected Wi-Fi connect reply",
                 ));
-            };
-            if job.state == JobState::Succeeded {
-                Ok(())
-            } else {
-                let state = job.state;
-                Err(job.error.unwrap_or_else(|| {
-                    Error::new(
-                        ErrorCode::AuthenticationFailed,
-                        format!(
-                            "Wi-Fi connection job ended in state {state:?}"
-                        ),
-                        Retryability::AfterExternalChange,
-                    )
-                }))
             }
+            Ok(())
         }
         OutputMode::WaitOnline => {
             wait_online(&mut client, payload, deadline_ms)
@@ -326,7 +285,6 @@ struct Options {
     socket: PathBuf,
     deadline_ms: u64,
     command: Command,
-    wait_after_start: Option<u64>,
     output_mode: OutputMode,
 }
 
@@ -396,7 +354,6 @@ fn parse_args(
         .get_one::<u64>("timeout-ms")
         .copied()
         .unwrap_or(DEFAULT_REQUEST_DEADLINE_MS);
-    let mut wait_after_start = None;
     let mut output_mode = OutputMode::Json;
 
     let (name, matches) =
@@ -414,20 +371,6 @@ fn parse_args(
             fresh: matches.get_flag("fresh"),
         },
         "capabilities" => Command::Capabilities,
-        "jobs" => Command::Jobs,
-        "job" => {
-            let (name, matches) =
-                matches.subcommand().expect("clap requires job subcommand");
-            debug_assert_eq!(name, "status");
-            let job_id = *matches
-                .get_one::<JobId>("job-id")
-                .expect("clap requires job ID");
-            if matches.get_flag("wait") {
-                Command::WaitForJob { job_id }
-            } else {
-                Command::JobStatus { job_id }
-            }
-        }
         "apply" => {
             let mut files = matches
                 .get_many::<PathBuf>("file")
@@ -565,7 +508,6 @@ fn parse_args(
                     Some(getpass()?)
                 };
                 output_mode = OutputMode::WifiConnect;
-                wait_after_start = Some(job_deadline_ms);
                 Command::WifiConnect {
                     ssid,
                     password,
@@ -587,9 +529,6 @@ fn parse_args(
                 )));
             }
         },
-        "cancel" => Command::Cancel {
-            job_id: *matches.get_one::<JobId>("job-id").expect("job ID"),
-        },
         name => {
             return Err(invalid_argument(format!(
                 "unknown command {name:?}; run `zyri --help`"
@@ -605,7 +544,6 @@ fn parse_args(
         socket,
         deadline_ms,
         command,
-        wait_after_start,
         output_mode,
     }))
 }
@@ -657,28 +595,6 @@ fn cli() -> clap::Command {
         .subcommand(
             clap::Command::new("capabilities")
                 .about("Show compiled and API capabilities"),
-        )
-        .subcommand(clap::Command::new("jobs").about("List jobs"))
-        .subcommand(
-            clap::Command::new("job")
-                .about("Inspect one job")
-                .subcommand_required(true)
-                .subcommand(
-                    clap::Command::new("status")
-                        .about("Show job status or wait for completion")
-                        .arg(
-                            clap::Arg::new("job-id")
-                                .required(true)
-                                .value_parser(parse_job_id_value)
-                                .help("Job identifier"),
-                        )
-                        .arg(
-                            clap::Arg::new("wait")
-                                .long("wait")
-                                .action(clap::ArgAction::SetTrue)
-                                .help("Wait for the job to finish"),
-                        ),
-                ),
         )
         .subcommand(
             clap::Command::new("apply")
@@ -868,16 +784,6 @@ fn cli() -> clap::Command {
                 ),
         )
         .subcommand(wifi_command())
-        .subcommand(
-            clap::Command::new("cancel")
-                .about("Cancel a queued or running job")
-                .arg(
-                    clap::Arg::new("job-id")
-                        .required(true)
-                        .value_parser(parse_job_id_value)
-                        .help("Job identifier"),
-                ),
-        )
 }
 
 fn render_edit(
@@ -1282,12 +1188,6 @@ fn cli_version() -> &'static str {
     })
 }
 
-fn parse_job_id_value(value: &str) -> Result<JobId, String> {
-    value
-        .parse()
-        .map_err(|_| format!("invalid job ID {value:?}"))
-}
-
 fn render_show(
     query: &ShowQuery,
     client: &mut Client,
@@ -1629,42 +1529,6 @@ fn load_apply_configuration(
     }
     let merged = merged.expect("at least one configuration");
     Ok((merged.to_yaml()?, job_deadline_ms))
-}
-
-fn wait_for_job(
-    client: &mut Client,
-    job_id: JobId,
-    wait_deadline_ms: u64,
-) -> Result<ReplyPayload, Error> {
-    let deadline =
-        Instant::now() + Duration::from_millis(wait_deadline_ms.max(1));
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(Error::new(
-                ErrorCode::Timeout,
-                format!("waiting for job {job_id} exceeded its deadline"),
-                Retryability::AfterDelay,
-            ));
-        }
-        let request_ms = u64::try_from(remaining.as_millis())
-            .unwrap_or(u64::MAX)
-            .clamp(1, MAX_REQUEST_DEADLINE_MS);
-        match client.execute(Command::WaitForJob { job_id }, request_ms) {
-            Ok(payload) => {
-                if matches!(
-                    &payload,
-                    ReplyPayload::Job { job } if job.state.is_terminal()
-                ) {
-                    return Ok(payload);
-                }
-            }
-            Err(error)
-                if error.code() == ErrorCode::Timeout
-                    && remaining > Duration::from_millis(request_ms) => {}
-            Err(error) => return Err(error),
-        }
-    }
 }
 
 fn getpass() -> Result<String, Error> {

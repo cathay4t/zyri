@@ -70,21 +70,18 @@ impl Dhcp4Session {
     /// Waits for the next acquired, renewed or rebound lease.
     pub async fn next(&mut self) -> Result<DhcpLease4, Error> {
         loop {
-            match self
+            if let DhcpV4State::Done(lease) = self
                 .client
                 .run()
                 .await
                 .map_err(|error| mozim_error("run DHCPv4 session", error))?
             {
-                DhcpV4State::Done(lease) => {
-                    self.last_lease = Some(lease.as_ref().clone());
-                    return lease_from_mozim(
-                        &self.request_view(),
-                        &lease,
-                        unix_time_ms(),
-                    );
-                }
-                _ => {}
+                self.last_lease = Some(lease.as_ref().clone());
+                return lease_from_mozim(
+                    &self.request_view(),
+                    &lease,
+                    unix_time_ms(),
+                );
             }
         }
     }

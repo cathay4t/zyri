@@ -3,10 +3,7 @@
 //! Control-plane request execution independent of the Unix-socket transport.
 
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -21,9 +18,8 @@ use crate::{
     access::{PeerIdentity, authorize},
     configuration::ConfigurationService,
     event::EventSender,
-    jobs::JobManager,
     observation::ObservationService,
-    operation::PendingOperations,
+    operation::{PendingOperations, PendingQueries, QueryReply},
     switch::{ApplyEvent, TaskId},
 };
 
@@ -37,15 +33,14 @@ pub(crate) struct DaemonPolicy {
 /// Execution context for one control request received from the API endpoint.
 pub(crate) struct RequestContext {
     pub(crate) peer: PeerIdentity,
-    pub(crate) manager: Arc<JobManager>,
     pub(crate) observation: Arc<ObservationService>,
     pub(crate) configuration: Arc<ConfigurationService>,
     pub(crate) event_tx: EventSender,
     pub(crate) operations: Arc<PendingOperations>,
+    pub(crate) queries: Arc<PendingQueries>,
     pub(crate) policy: DaemonPolicy,
     pub(crate) epoch: Instant,
     pub(crate) received_at: Instant,
-    pub(crate) stop: Arc<AtomicBool>,
 }
 
 /// Executes one control request. This function may block on short queries.
@@ -55,15 +50,14 @@ pub(crate) fn process_request(
 ) -> Reply {
     let RequestContext {
         peer,
-        manager,
         observation,
         configuration,
         event_tx,
         operations,
+        queries,
         policy,
         epoch,
         received_at,
-        stop,
     } = context;
     let request_id = request.request_id;
     if request_id.get() == 0 {
@@ -106,9 +100,6 @@ pub(crate) fn process_request(
             include_secrets,
             fresh,
         } => {
-            let (job_count, running_job_count, dropped_events) =
-                manager.counters();
-            let config = manager.config();
             let secret = match configuration.secret_material() {
                 Ok(secret) => secret,
                 Err(error) => return Reply::error(request_id, error),
@@ -148,18 +139,25 @@ pub(crate) fn process_request(
                     access: peer.access_info(),
                     configuration: configuration.summary(),
                     configuration_revision: configuration.show().0,
-                    queue_capacity: config.queue_capacity,
-                    event_capacity: config.event_capacity,
-                    dropped_events,
                     event_ingress: event_tx.status(),
-                    activation_monitors: configuration
-                        .activation_monitor_status(),
-                    job_count,
-                    running_job_count,
                     secret_material,
                     persistence,
-                    dhcp: configuration.dhcp_status(),
-                    ipv6: configuration.ipv6_status(),
+                    dhcp: match query_dhcp4(
+                        &event_tx,
+                        &queries,
+                        request_deadline,
+                    ) {
+                        Ok(status) => status,
+                        Err(error) => return Reply::error(request_id, error),
+                    },
+                    ipv6: match query_dhcp6(
+                        &event_tx,
+                        &queries,
+                        request_deadline,
+                    ) {
+                        Ok(status) => status,
+                        Err(error) => return Reply::error(request_id, error),
+                    },
                     wifi,
                     ovs: configuration.ovs_status(),
                     macsec: configuration.macsec_status(),
@@ -187,43 +185,6 @@ pub(crate) fn process_request(
                 ),
             },
         }),
-        Command::Jobs => Ok(ReplyPayload::Jobs {
-            jobs: manager.list(),
-        }),
-        Command::JobStatus { job_id } => {
-            manager.status(job_id).map(|job| ReplyPayload::Job { job })
-        }
-        Command::WaitForJob { job_id } => loop {
-            if stop.load(Ordering::Acquire) {
-                break Err(Error::new(
-                    ErrorCode::Cancelled,
-                    "daemon is shutting down",
-                    Retryability::AfterExternalChange,
-                ));
-            }
-            let now = Instant::now();
-            if now >= request_deadline {
-                break Err(request_timeout("wait_for_job"));
-            }
-            let remaining = request_deadline - now;
-            let slice = remaining.min(Duration::from_millis(100));
-            match manager.wait(job_id, slice) {
-                Ok(job) => break Ok(ReplyPayload::Job { job }),
-                Err(error)
-                    if error.code() == ErrorCode::Timeout
-                        && remaining > slice => {}
-                Err(error) => break Err(error),
-            }
-        },
-        Command::Cancel { job_id } => {
-            manager.cancel(job_id).map(|job| ReplyPayload::Job { job })
-        }
-        Command::StartControlJob {
-            stage_delay_ms,
-            job_deadline_ms,
-        } => manager
-            .start_control_job(stage_delay_ms, job_deadline_ms)
-            .map(|job| ReplyPayload::Job { job }),
         Command::Apply {
             configuration_yaml,
             job_deadline_ms,
@@ -252,8 +213,7 @@ pub(crate) fn process_request(
                     }
                 };
                 let deadline = request_deadline.min(
-                    Instant::now()
-                        + Duration::from_millis(job_deadline_ms),
+                    Instant::now() + Duration::from_millis(job_deadline_ms),
                 );
                 submit_operation(
                     &event_tx,
@@ -298,8 +258,7 @@ pub(crate) fn process_request(
                 };
                 configuration.overlay_wifi(&mut observed);
                 let deadline = request_deadline.min(
-                    Instant::now()
-                        + Duration::from_millis(job_deadline_ms),
+                    Instant::now() + Duration::from_millis(job_deadline_ms),
                 );
                 submit_operation(
                     &event_tx,
@@ -342,8 +301,7 @@ pub(crate) fn process_request(
                 };
                 configuration.overlay_wifi(&mut observed);
                 let deadline = request_deadline.min(
-                    Instant::now()
-                        + Duration::from_millis(job_deadline_ms),
+                    Instant::now() + Duration::from_millis(job_deadline_ms),
                 );
                 submit_operation(
                     &event_tx,
@@ -517,16 +475,21 @@ pub(crate) fn process_request(
                 }
             };
             configuration.overlay_wifi(&mut observed);
-            configuration
-                .start_wifi_connect(
-                    &manager,
-                    ssid,
+            let deadline = request_deadline
+                .min(Instant::now() + Duration::from_millis(job_deadline_ms));
+            submit_operation(
+                &event_tx,
+                &operations,
+                deadline,
+                ApplyEvent::WifiConnect {
+                    ssid: ssid.clone(),
                     password,
                     hidden,
-                    job_deadline_ms,
-                    &observed,
-                )
-                .map(|job| ReplyPayload::Job { job })
+                    snapshot: Box::new(observed),
+                },
+                "wifi_connect",
+            )
+            .map(|()| ReplyPayload::WifiConnectCompleted { ssid })
         }
     };
 
@@ -561,6 +524,56 @@ fn submit_operation(
             operations.remove(task_id);
             event_tx.cancel_apply(task_id);
             Err(request_timeout(operation))
+        }
+    }
+}
+
+fn query_dhcp4(
+    event_tx: &EventSender,
+    queries: &PendingQueries,
+    deadline: Instant,
+) -> Result<zyri_ipc::Dhcp4Status, Error> {
+    let task_id = TaskId::new();
+    let waiter = queries.register(task_id);
+    event_tx.query_dhcp4(
+        task_id,
+        deadline.saturating_duration_since(Instant::now()),
+    );
+    match waiter.wait(deadline) {
+        Ok(QueryReply::Dhcp4(status)) => Ok(*status),
+        Ok(_) => Err(Error::new(
+            ErrorCode::Internal,
+            "DHCPv4 endpoint returned the wrong query reply",
+            Retryability::Never,
+        )),
+        Err(()) => {
+            queries.remove(task_id);
+            Err(request_timeout("status"))
+        }
+    }
+}
+
+fn query_dhcp6(
+    event_tx: &EventSender,
+    queries: &PendingQueries,
+    deadline: Instant,
+) -> Result<zyri_ipc::Ipv6Status, Error> {
+    let task_id = TaskId::new();
+    let waiter = queries.register(task_id);
+    event_tx.query_dhcp6(
+        task_id,
+        deadline.saturating_duration_since(Instant::now()),
+    );
+    match waiter.wait(deadline) {
+        Ok(QueryReply::Dhcp6(status)) => Ok(*status),
+        Ok(_) => Err(Error::new(
+            ErrorCode::Internal,
+            "DHCPv6 endpoint returned the wrong query reply",
+            Retryability::Never,
+        )),
+        Err(()) => {
+            queries.remove(task_id);
+            Err(request_timeout("status"))
         }
     }
 }

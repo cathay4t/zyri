@@ -41,31 +41,8 @@ impl SessionIdentity for Ipv6SessionIdentity {
 /// Generation comparison for one selected IPv6 session.
 pub type Ipv6SessionSelection = SessionSelection<Ipv6SessionIdentity>;
 
-/// Generation tracker for router-discovery sessions.
-pub type RaGenerationTracker = SessionGenerationTracker<Ipv6SessionIdentity>;
-
 /// Generation tracker for DHCPv6 sessions.
 pub type Dhcp6GenerationTracker = SessionGenerationTracker<Ipv6SessionIdentity>;
-
-/// Builds the identity used by router discovery.
-pub fn ra_session_identity(
-    profile: &Interface,
-    link: &Interface,
-) -> Result<Ipv6SessionIdentity, Error> {
-    let config = profile.ipv6_config().ok_or_else(|| {
-        invalid(format!(
-            "profile {:?} does not enable IPv6 autoconfiguration",
-            profile.profile_id()
-        ))
-    })?;
-    if !config.ra {
-        return Err(invalid(format!(
-            "profile {:?} does not enable router discovery",
-            profile.profile_id()
-        )));
-    }
-    ipv6_session_identity(profile, link)
-}
 
 /// Builds the identity used by DHCPv6.
 pub fn dhcp6_session_identity(
@@ -373,22 +350,6 @@ pub fn dhcp6_kernel_state(
         });
     }
     state
-}
-
-/// Returns the on-link prefixes a DHCPv6 client may use to size IA_NA
-/// addresses.
-pub fn dhcp6_onlink_prefixes(
-    facts: Option<&RouterAdvertisementFacts>,
-    now_unix_ms: u64,
-) -> Vec<IpPrefix> {
-    facts
-        .into_iter()
-        .flat_map(|facts| facts.prefixes.iter())
-        .filter(|prefix| {
-            prefix.on_link && prefix.valid_until_unix_ms > now_unix_ms
-        })
-        .map(|prefix| prefix.prefix)
-        .collect()
 }
 
 /// Plans one IPv6 dynamic kernel-state transition.

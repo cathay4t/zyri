@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use zyri::ErrorCode;
-use zyri_ipc::{Command, JobId};
+use zyri_ipc::Command;
 
 use super::{PeerIdentity, authorize};
 
@@ -15,13 +15,6 @@ fn non_root_can_query_redacted_state() {
             fresh: false,
         },
         Command::Capabilities,
-        Command::Jobs,
-        Command::JobStatus {
-            job_id: JobId::new(1),
-        },
-        Command::WaitForJob {
-            job_id: JobId::new(1),
-        },
         Command::ShowConfig {
             include_secrets: false,
         },
@@ -46,13 +39,6 @@ fn non_root_cannot_request_secrets_or_mutate() {
         },
         Command::ShowConfig {
             include_secrets: true,
-        },
-        Command::Cancel {
-            job_id: JobId::new(1),
-        },
-        Command::StartControlJob {
-            stage_delay_ms: 1,
-            job_deadline_ms: 100,
         },
         Command::Apply {
             configuration_yaml: String::new(),
@@ -96,20 +82,6 @@ fn root_can_use_every_command() {
             fresh: false,
         },
         Command::Capabilities,
-        Command::Jobs,
-        Command::JobStatus {
-            job_id: JobId::new(1),
-        },
-        Command::WaitForJob {
-            job_id: JobId::new(1),
-        },
-        Command::Cancel {
-            job_id: JobId::new(1),
-        },
-        Command::StartControlJob {
-            stage_delay_ms: 1,
-            job_deadline_ms: 100,
-        },
         Command::Apply {
             configuration_yaml: String::new(),
             job_deadline_ms: 100,

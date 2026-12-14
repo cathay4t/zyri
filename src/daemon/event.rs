@@ -75,6 +75,12 @@ pub(crate) struct EventSender {
 
 impl EventSender {
     fn send_event(&self, event: Event) {
+        if crate::operation::is_shutting_down()
+            && self.endpoint == Endpoint::Commander
+            && event.dst == Endpoint::Commander
+        {
+            return;
+        }
         let class = event.class;
         if self.tx.send(event).is_err() {
             log::warn!(
@@ -99,10 +105,12 @@ impl EventSender {
         self.publish(ReconcileKind::Observation, generation);
     }
 
+    #[cfg(test)]
     pub(crate) fn notify_job_activity(&self, generation: u64) {
         self.publish(ReconcileKind::JobActivity, generation);
     }
 
+    #[cfg(test)]
     pub(crate) fn notify_operation_result(&self, generation: u64) {
         self.publish(ReconcileKind::OperationResult, generation);
     }
@@ -223,6 +231,28 @@ impl EventSender {
             EventClass::Reply,
             LinkEvent::Satisfied { link, name, up },
         ));
+    }
+
+    /// Requests the current DHCPv4 endpoint status.
+    pub(crate) fn query_dhcp4(&self, task_id: TaskId, _deadline: Duration) {
+        self.notify_dhcp4(
+            Endpoint::Dhcp4,
+            task_id,
+            0,
+            EventClass::Request,
+            Dhcp4Event::Query,
+        );
+    }
+
+    /// Requests the current DHCPv6 endpoint status.
+    pub(crate) fn query_dhcp6(&self, task_id: TaskId, _deadline: Duration) {
+        self.notify_dhcp6(
+            Endpoint::Dhcp6,
+            task_id,
+            0,
+            EventClass::Request,
+            Dhcp6Event::Query,
+        );
     }
 
     /// Replaces the desired DHCPv4 session set.
@@ -457,6 +487,20 @@ impl EventSender {
         self.shutdown_to(Endpoint::Commander);
     }
 
+    /// Confirms that this endpoint stopped.
+    pub(crate) fn notify_stopped(&self) {
+        self.send_event(Event::new(
+            EventId::new(),
+            TaskId::new(),
+            self.endpoint,
+            Endpoint::Commander,
+            None,
+            0,
+            EventClass::Control,
+            EventPayload::EndpointStopped(self.endpoint),
+        ));
+    }
+
     /// Sends a shutdown control event to one endpoint.
     pub(crate) fn shutdown_to(&self, dst: Endpoint) {
         self.send_event(Event::new(
@@ -500,6 +544,7 @@ impl EventSender {
 }
 
 /// Failure to receive another switch event.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EventRecvError {
     Timeout,
@@ -513,6 +558,7 @@ pub(crate) struct EventReceiver {
 
 impl EventReceiver {
     /// Receives the next raw event, waiting no longer than `timeout`.
+    #[cfg(test)]
     pub(crate) async fn recv_event_until(
         &mut self,
         timeout: Duration,
@@ -638,6 +684,7 @@ fn reconcile_event(event: Event) -> Option<ReconcileEvent> {
         | EventPayload::Apply(_)
         | EventPayload::Ping { .. }
         | EventPayload::Pong { .. }
+        | EventPayload::EndpointStopped(_)
         | EventPayload::StopSwitch => return None,
     };
     Some(ReconcileEvent {

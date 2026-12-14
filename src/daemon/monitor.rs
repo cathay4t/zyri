@@ -199,7 +199,10 @@ impl MonitorEndpoint {
             ..
         } = event;
         match payload {
-            EventPayload::Shutdown => return false,
+            EventPayload::Shutdown => {
+                self.to_switch.notify_stopped();
+                return false;
+            }
             EventPayload::Link(LinkEvent::Observation { .. }) => {
                 self.check_waits();
             }
@@ -242,6 +245,7 @@ impl MonitorEndpoint {
             | EventPayload::Reconcile(_)
             | EventPayload::Ping { .. }
             | EventPayload::Pong { .. }
+            | EventPayload::EndpointStopped(_)
             | EventPayload::StopSwitch => {}
         }
         true

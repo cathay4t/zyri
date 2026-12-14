@@ -7,7 +7,7 @@ use zyri::{
     WifiLinkState, WifiObserved, WifiRfkillState,
 };
 
-use crate::{request::JobId, secret::SecretValue};
+use crate::secret::SecretValue;
 
 /// Peer identity and its selected authorization role.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,7 +87,6 @@ pub struct BootActivationStatus {
     pub state: BootActivationState,
     pub link: Option<LinkId>,
     pub link_name: Option<String>,
-    pub job_id: Option<JobId>,
     pub error: Option<Error>,
 }
 
@@ -131,7 +130,6 @@ pub struct Dhcp4SessionStatus {
     pub generation: u64,
     pub state: Dhcp4SessionState,
     pub lease: Option<DhcpLease4>,
-    pub job_id: Option<JobId>,
     pub attempts: u32,
     pub next_retry_at_unix_ms: Option<u64>,
     pub error: Option<Error>,
@@ -165,7 +163,6 @@ pub struct RaSessionStatus {
     pub generation: u64,
     pub state: RaSessionState,
     pub facts: Option<RouterAdvertisementFacts>,
-    pub job_id: Option<JobId>,
     pub attempts: u32,
     pub next_solicit_at_unix_ms: Option<u64>,
     pub dad_retry: u32,
@@ -199,7 +196,6 @@ pub struct Dhcp6SessionStatus {
     pub generation: u64,
     pub state: Dhcp6SessionState,
     pub lease: Option<DhcpLease6>,
-    pub job_id: Option<JobId>,
     pub attempts: u32,
     pub next_retry_at_unix_ms: Option<u64>,
     pub dad_retry: u32,
@@ -291,16 +287,6 @@ pub struct EventIngressStatus {
     pub dirty: bool,
 }
 
-/// Central finite activation-monitor status for one profile and link.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ActivationMonitorStatus {
-    pub profile: String,
-    pub link: LinkId,
-    pub generation: u64,
-    pub query_attempt: u32,
-    pub next_query_in_ms: u64,
-}
-
 /// Non-secret control-plane status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
@@ -310,15 +296,8 @@ pub struct Status {
     pub access: AccessInfo,
     pub configuration: String,
     pub configuration_revision: u64,
-    pub queue_capacity: usize,
-    pub event_capacity: usize,
-    pub dropped_events: u64,
     #[serde(default)]
     pub event_ingress: EventIngressStatus,
-    #[serde(default)]
-    pub activation_monitors: Vec<ActivationMonitorStatus>,
-    pub job_count: usize,
-    pub running_job_count: usize,
     pub secret_material: SecretValue,
     pub persistence: PersistenceStatus,
     pub dhcp: Dhcp4Status,
@@ -345,50 +324,4 @@ pub struct Capabilities {
     pub interface_types: Vec<String>,
     /// Commands available to the connected peer.
     pub commands: Vec<String>,
-}
-
-/// One item in the jobs listing.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct JobSummary {
-    pub id: JobId,
-    pub state: JobState,
-    pub stage: String,
-    pub created_at_ms: u64,
-    pub updated_at_ms: u64,
-}
-
-/// Detailed state of one job.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct JobDetails {
-    pub id: JobId,
-    pub state: JobState,
-    pub stage: String,
-    pub stages: Vec<String>,
-    pub attempts: u8,
-    pub created_at_ms: u64,
-    pub updated_at_ms: u64,
-    pub deadline_ms: u64,
-    pub error: Option<Error>,
-}
-
-/// Stable job lifecycle states.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum JobState {
-    Queued,
-    Running,
-    Succeeded,
-    Failed,
-    TimedOut,
-    Cancelled,
-}
-
-impl JobState {
-    /// Returns whether no future transition is expected.
-    pub const fn is_terminal(self) -> bool {
-        matches!(
-            self,
-            Self::Succeeded | Self::Failed | Self::TimedOut | Self::Cancelled
-        )
-    }
 }

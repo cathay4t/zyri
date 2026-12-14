@@ -12,7 +12,7 @@ use zyri::{
 
 use super::{
     Ipv6KernelState, dhcp6_kernel_state, plan_ipv6_kernel_state,
-    ra_kernel_state, ra_session_identity, sha256, slaac_address,
+    ra_kernel_state, sha256, slaac_address,
 };
 use crate::test_support::{interface, live_interface, running_state};
 
@@ -399,7 +399,6 @@ fn lifetime_refresh_replaces_the_route_without_removing_it() {
 fn identities_require_enabled_features() {
     let mut profile = profile();
     let link = observed_link();
-    assert!(ra_session_identity(&profile, &link).is_ok());
     profile.base_mut().ipv6.as_mut().expect("IPv6 config").dhcp = Some(false);
     assert!(super::dhcp6_session_identity(&profile, &link).is_err());
     let _ = Ipv4Addr::LOCALHOST;

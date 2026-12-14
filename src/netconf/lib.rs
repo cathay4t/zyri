@@ -18,8 +18,7 @@ pub use self::{
     },
     linux::{
         dhcp::{
-            Dhcp4Client, Dhcp4ExchangeRequest, Dhcp4Session,
-            Dhcp4SessionConfig,
+            Dhcp4Client, Dhcp4ExchangeRequest, Dhcp4Session, Dhcp4SessionConfig,
         },
         dns_probe::lookup_route_path,
         executor::NetworkExecutor,

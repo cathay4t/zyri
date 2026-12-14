@@ -143,7 +143,9 @@ impl fmt::Display for EventClass {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReconcileKind {
     Observation,
+    #[cfg(test)]
     JobActivity,
+    #[cfg(test)]
     OperationResult,
     #[allow(dead_code)]
     Control,
@@ -152,7 +154,10 @@ pub(crate) enum ReconcileKind {
 impl ReconcileKind {
     pub(crate) const fn class(self) -> EventClass {
         match self {
-            Self::Observation | Self::JobActivity => EventClass::Notification,
+            Self::Observation => EventClass::Notification,
+            #[cfg(test)]
+            Self::JobActivity => EventClass::Notification,
+            #[cfg(test)]
             Self::OperationResult => EventClass::Progress,
             Self::Control => EventClass::Control,
         }
@@ -319,12 +324,14 @@ pub(crate) enum WifiEvent {
 /// Progress or terminal result of one apply operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum OperationEvent {
-    Progress { operation: u64, stage: String },
+    Progress {
+        operation: u64,
+        stage: String,
+    },
     Completed {
         operation: u64,
         result: Result<(), zyri::Error>,
     },
-    Cancelled { operation: u64 },
 }
 
 /// Work submitted to the apply executor.
@@ -340,6 +347,12 @@ pub(crate) enum ApplyEvent {
     },
     Down {
         name: String,
+        snapshot: Box<zyri::NetworkState>,
+    },
+    WifiConnect {
+        ssid: String,
+        password: Option<String>,
+        hidden: bool,
         snapshot: Box<zyri::NetworkState>,
     },
     Cancel,
@@ -376,6 +389,8 @@ pub(crate) enum EventPayload {
         nonce: u64,
     },
     Shutdown,
+    /// Confirms that one endpoint finished its shutdown sequence.
+    EndpointStopped(Endpoint),
     /// Final internal request to stop the switch after endpoints stopped.
     StopSwitch,
 }
@@ -392,6 +407,27 @@ pub(crate) struct Event {
     pub(crate) class: EventClass,
     pub(crate) observed_at: Instant,
     pub(crate) payload: EventPayload,
+}
+
+impl EventPayload {
+    pub(crate) const fn variant_name(&self) -> &'static str {
+        match self {
+            Self::Reconcile(_) => "reconcile",
+            Self::Api(_) => "api",
+            Self::Link(_) => "link",
+            Self::Dhcp4(_) => "dhcp4",
+            Self::Dhcp6(_) => "dhcp6",
+            Self::Wifi(_) => "wifi",
+            Self::Operation(_) => "operation",
+            Self::Apply(_) => "apply",
+            Self::Log(_) => "log",
+            Self::Ping { .. } => "ping",
+            Self::Pong { .. } => "pong",
+            Self::Shutdown => "shutdown",
+            Self::EndpointStopped(_) => "endpoint-stopped",
+            Self::StopSwitch => "stop-switch",
+        }
+    }
 }
 
 impl Event {
@@ -653,9 +689,21 @@ impl Switch {
                 self.counters.record_fatal();
                 stop.store(true, Ordering::Release);
                 stop_notify.notify_one();
+                log::error!(
+                    target: "zyrid",
+                    "event switch destination {} disconnected: event {} \
+                     from {} class {} payload {}",
+                    event.dst,
+                    event.event_id,
+                    event.src,
+                    event.class,
+                    event.payload.variant_name()
+                );
                 return Err(SwitchError::DisconnectedDestination {
                     event_id: event.event_id,
+                    source: event.src,
                     destination: event.dst,
+                    payload: event.payload.variant_name(),
                 });
             }
             self.counters.record_routed();
@@ -674,7 +722,9 @@ pub(crate) enum SwitchError {
     },
     DisconnectedDestination {
         event_id: EventId,
+        source: Endpoint,
         destination: Endpoint,
+        payload: &'static str,
     },
 }
 
@@ -690,10 +740,13 @@ impl fmt::Display for SwitchError {
             ),
             Self::DisconnectedDestination {
                 event_id,
+                source,
                 destination,
+                payload,
             } => write!(
                 formatter,
-                "event {event_id} destination {destination} is disconnected"
+                "event {event_id} from {source} to {destination} ({payload}) \
+                 is disconnected"
             ),
         }
     }

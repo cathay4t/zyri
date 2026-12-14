@@ -1190,17 +1190,13 @@ impl Dhcp6Session {
 
     pub async fn next(&mut self) -> Result<DhcpLease6, Error> {
         loop {
-            match self
-                .client
-                .run()
-                .await
-                .map_err(|error| mozim6_error("run DHCPv6 session", error))?
+            if let DhcpV6State::Done(lease) =
+                self.client.run().await.map_err(|error| {
+                    mozim6_error("run DHCPv6 session", error)
+                })?
             {
-                DhcpV6State::Done(lease) => {
-                    self.last_lease = Some(lease.as_ref().clone());
-                    return lease6_from_mozim(&self.config, &lease);
-                }
-                _ => {}
+                self.last_lease = Some(lease.as_ref().clone());
+                return lease6_from_mozim(&self.config, &lease);
             }
         }
     }
@@ -1358,7 +1354,11 @@ fn mozim6_error(operation: &str, error: mozim::DhcpError) -> Error {
         | MozimV6ErrorKind::InvalidDhcpMessage => ErrorCode::InvalidRequest,
         _ => ErrorCode::DependencyUnavailable,
     };
-    Error::new(code, format!("{operation}: {error}"), Retryability::AfterDelay)
+    Error::new(
+        code,
+        format!("{operation}: {error}"),
+        Retryability::AfterDelay,
+    )
 }
 
 fn invalid(message: impl Into<String>) -> Error {
@@ -1382,7 +1382,9 @@ fn unhex(value: &str) -> Result<Vec<u8>, Error> {
     }
     value
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|chunk| {
             std::str::from_utf8(chunk)
                 .ok()

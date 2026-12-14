@@ -12,16 +12,13 @@ use std::{
 };
 
 use zyri::{
-    BaseInterface, Dhcp4Route, Dhcp6Mode, DhcpLease4, DummyInterface,
-    ErrorCode, EthernetInterface, Interface, InterfaceKind, InterfaceLinkState,
-    InterfaceState, IpPrefix, Ipv6Config, LinkId, LinkSelector, NetworkState,
-    ResourceLeaseKey, WifiConfig, WifiPhyInterface, WifiState,
+    BaseInterface, ErrorCode, EthernetInterface, Interface, InterfaceKind,
+    InterfaceLinkState, InterfaceState, IpPrefix, LinkId, LinkSelector,
+    NetworkState, ResourceLeaseKey, WifiConfig, WifiPhyInterface, WifiState,
 };
 
 use crate::{
-    configuration::ConfigurationService,
-    jobs::{JobManager, JobManagerConfig},
-    observation::ObservationService,
+    configuration::ConfigurationService, observation::ObservationService,
     persistence::PersistenceStore,
 };
 
@@ -68,20 +65,6 @@ fn live_wifi(name: &str, ifindex: u32) -> Interface {
         ..BaseInterface::default()
     };
     Interface::WifiPhy(WifiPhyInterface { base, wifi: None })
-}
-
-fn live_dummy(name: &str, ifindex: u32) -> Interface {
-    let base = BaseInterface {
-        name: name.to_owned(),
-        kernel_iface_name: name.to_owned(),
-        state: InterfaceState::Up,
-        link_state: Some(InterfaceLinkState::Up),
-        mtu: Some(1500),
-        ifindex,
-        carrier: true,
-        ..BaseInterface::default()
-    };
-    Interface::Dummy(DummyInterface { base })
 }
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -140,19 +123,16 @@ async fn invalid_configuration_is_rejected_before_job_creation() {
         Arc::new(ObservationService::start().await.expect("observer"));
     let (persistence, path) = persistence();
     let service = configuration(observation, persistence);
-    let manager = Arc::new(JobManager::new(JobManagerConfig::default()));
     let mut invalid = NetworkState::empty();
     invalid.version = 99;
+    let context = crate::operation::OperationHandle::detached(
+        1,
+        Instant::now() + Duration::from_secs(2),
+    );
     let error = service
-        .start_apply(
-            &manager,
-            invalid,
-            2_000,
-            zyri_ipc::ApplyOptions::default(),
-        )
+        .apply_direct(&context, invalid, zyri_ipc::ApplyOptions::default())
         .expect_err("invalid config");
     assert_eq!(error.code(), ErrorCode::InvalidRequest);
-    assert!(manager.list().is_empty());
     fs::remove_dir_all(path).expect("remove state directory");
 }
 
@@ -272,7 +252,7 @@ async fn boot_activation_skips_bare_wifi_phy_and_clears_stale_retry() {
         Arc::new(ObservationService::start().await.expect("observer"));
     let (persistence, path) = persistence();
     let service = configuration(observation, persistence);
-    let manager = Arc::new(JobManager::new(JobManagerConfig::default()));
+    let sender = crate::test_support::event_sender();
     let desired = crate::test_support::state(serde_json::json!({
         "version": 1,
         "interfaces": [
@@ -328,10 +308,9 @@ async fn boot_activation_skips_bare_wifi_phy_and_clears_stale_retry() {
     let observed = NetworkState::from_interfaces(vec![link]);
 
     service
-        .reconcile_boot_activation(&manager, &observed)
+        .reconcile_boot_activation(&observed, &sender)
         .expect("boot reconciliation");
 
-    assert!(manager.list().is_empty());
     assert!(
         service
             .persistence_status()
@@ -339,132 +318,7 @@ async fn boot_activation_skips_bare_wifi_phy_and_clears_stale_retry() {
             .iter()
             .all(|status| status.profile != "wlan0")
     );
-    assert!(
-        service.next_reconcile_timeout() >= Duration::from_secs(30),
-        "a skipped PHY must not leave a 10 ms reconcile timer"
-    );
 
-    fs::remove_dir_all(path).expect("remove state directory");
-}
-
-#[test]
-fn stateful_dhcp6_waits_for_ra_managed_flag() {
-    use super::{Ipv6JobKind, Ipv6Runtime, reconcile_dhcp6_session};
-
-    let profile = crate::test_support::interface(
-        "lan",
-        LinkSelector::Name("eth0".to_owned()),
-        InterfaceKind::Ethernet,
-        true,
-        true,
-        Some(1500),
-        Some("02:00:00:00:00:01".to_owned()),
-        Vec::new(),
-        None,
-        Some(Ipv6Config {
-            ra: true,
-            dhcp6: Dhcp6Mode::Stateful,
-            ..Ipv6Config::default()
-        }),
-    );
-    let mut link = live_ethernet("eth0", 7, true, true);
-    let mut runtime = Ipv6Runtime::default();
-    let mut actions = Vec::new();
-
-    reconcile_dhcp6_session(&mut runtime, &profile, &link, 1_000, &mut actions);
-    assert!(
-        actions.is_empty(),
-        "DHCPv6 must wait until the RA M flag is present"
-    );
-    assert_eq!(
-        runtime.dhcp6_sessions["lan"].state,
-        zyri_ipc::Dhcp6SessionState::RetryWait
-    );
-
-    link.base_mut().ipv6_ra_managed = true;
-    reconcile_dhcp6_session(&mut runtime, &profile, &link, 1_000, &mut actions);
-    assert_eq!(actions.len(), 1);
-    assert_eq!(actions[0].kind, Ipv6JobKind::Dhcp6Acquire);
-}
-
-#[test]
-fn dhcp6_does_not_start_without_autoconf() {
-    use super::{Ipv6Runtime, reconcile_dhcp6_session};
-
-    let profile = crate::test_support::interface(
-        "lan",
-        LinkSelector::Name("eth0".to_owned()),
-        InterfaceKind::Ethernet,
-        true,
-        true,
-        Some(1500),
-        Some("02:00:00:00:00:01".to_owned()),
-        Vec::new(),
-        None,
-        Some(Ipv6Config {
-            ra: false,
-            dhcp6: Dhcp6Mode::Stateful,
-            ..Ipv6Config::default()
-        }),
-    );
-    let mut link = live_ethernet("eth0", 7, true, true);
-    link.base_mut().ipv6_ra_managed = true;
-    let mut runtime = Ipv6Runtime::default();
-    let mut actions = Vec::new();
-
-    reconcile_dhcp6_session(&mut runtime, &profile, &link, 1_000, &mut actions);
-
-    assert!(
-        actions.is_empty(),
-        "DHCPv6 must not start when autoconf is disabled"
-    );
-    assert_eq!(
-        runtime.dhcp6_sessions["lan"].state,
-        zyri_ipc::Dhcp6SessionState::RetryWait
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn explicit_apply_does_not_schedule_redundant_auto_connect_job() {
-    let observation =
-        Arc::new(ObservationService::start().await.expect("observer"));
-    let (persistence, path) = persistence();
-    let service = configuration(observation, persistence);
-    let manager = Arc::new(JobManager::new(JobManagerConfig::default()));
-    manager.start_workers().expect("start job workers");
-    let desired = crate::test_support::state(serde_json::json!({
-        "version": 1,
-        "interfaces": [{
-            "name": "qgsaved",
-            "type": "dummy",
-            "state": "up",
-            "ipv4": {
-                "enabled": true,
-                "dhcp": false,
-                "address": [{
-                    "ip": "192.0.2.20",
-                    "prefix-length": 24
-                }]
-            }
-        }]
-    }));
-
-    service
-        .commit_apply(0, &desired, None, true)
-        .expect("initial configuration commit");
-    let snapshot =
-        NetworkState::from_interfaces(vec![live_dummy("qgsaved", 2)]);
-    service
-        .reconcile_boot_activation(&manager, &snapshot)
-        .expect("boot reconciliation");
-    service
-        .reconcile_auto_connect(&manager, &snapshot)
-        .expect("auto-connect reconciliation");
-
-    assert!(
-        manager.list().is_empty(),
-        "explicit apply must not schedule redundant auto-connect work"
-    );
     fs::remove_dir_all(path).expect("remove state directory");
 }
 
@@ -590,284 +444,23 @@ async fn absent_and_udev_pending_profiles_are_visible_without_jobs() {
         std::env::temp_dir().join("zyri-configuration-loaded-resolv.conf"),
         &std::env::temp_dir(),
     ));
-    let manager = Arc::new(JobManager::new(JobManagerConfig::default()));
-    manager.start_workers().expect("start job workers");
+    let sender = crate::test_support::event_sender();
     let empty = NetworkState::empty();
     service
-        .reconcile_boot_activation(&manager, &empty)
+        .reconcile_boot_activation(&empty, &sender)
         .expect("absent reconciliation");
     assert_eq!(
         service.persistence_status().boot_activations[0].state,
         zyri_ipc::BootActivationState::Absent
     );
-    assert!(manager.list().is_empty());
 
     let snapshot = NetworkState::from_interfaces(vec![live_ethernet(
         "eth0", 7, false, false,
     )]);
     service
-        .reconcile_boot_activation(&manager, &snapshot)
+        .reconcile_boot_activation(&snapshot, &sender)
         .expect("ready reconciliation");
-    assert_eq!(manager.list().len(), 1);
-    assert!(matches!(
-        service.persistence_status().boot_activations[0].state,
-        zyri_ipc::BootActivationState::Applying
-            | zyri_ipc::BootActivationState::Failed
-    ));
     fs::remove_dir_all(root).expect("remove state directory");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn shutdown_releases_persistence_for_an_active_saved_lease() {
-    use std::net::{IpAddr, Ipv4Addr};
-
-    use zyri_ipc::Dhcp4SessionState;
-
-    use crate::{
-        dhcp::ManagedDhcp4Session, dhcp_session::Dhcp4SessionIdentity,
-    };
-
-    let (persistence, path) = persistence();
-    let observation =
-        Arc::new(ObservationService::start().await.expect("observer"));
-    let service = configuration(observation, Arc::clone(&persistence));
-    let desired = crate::test_support::state(serde_json::json!({
-        "version": 1,
-        "interfaces": [{
-            "name": "eth0",
-            "profile-name": "lan",
-            "type": "ethernet",
-            "state": "up",
-            "auto-connect": true,
-            "ipv4": {"enabled": true, "dhcp": true}
-        }]
-    }));
-    service
-        .commit_apply(0, &desired, Some(1), true)
-        .expect("commit DHCP profile");
-    let identity = Dhcp4SessionIdentity {
-        profile: "lan".to_owned(),
-        link: LinkId::new(7),
-        network_key: "wired:mac:020000000001".to_owned(),
-        profile_generation: 9,
-    };
-    let lease = DhcpLease4 {
-        profile: "lan".to_owned(),
-        link: identity.link,
-        network_key: identity.network_key.clone(),
-        profile_generation: identity.profile_generation,
-        address: IpPrefix::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 24)
-            .expect("address"),
-        server: Ipv4Addr::new(192, 0, 2, 1),
-        routes: vec![Dhcp4Route {
-            destination: None,
-            gateway: Some(Ipv4Addr::new(192, 0, 2, 1)),
-        }],
-        dns_servers: Vec::new(),
-        search_domains: Vec::new(),
-        mtu: None,
-        original_mtu: None,
-        route_metric: 100,
-        lease_duration_seconds: 3600,
-        renewed_at_unix_ms: 1_000,
-        renew_at_unix_ms: 1_800_000,
-        rebind_at_unix_ms: 3_000_000,
-        expires_at_unix_ms: 3_600_000,
-    };
-    persistence
-        .commit_dhcp4_leases(std::slice::from_ref(&lease))
-        .expect("persist active lease");
-    {
-        let mut runtime = service
-            .dhcp
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        runtime.loaded = true;
-        let generation = runtime.tracker.select(identity.clone()).generation;
-        runtime.persisted.insert("lan".to_owned(), lease.clone());
-        runtime.sessions.insert(
-            "lan".to_owned(),
-            ManagedDhcp4Session {
-                identity,
-                generation,
-                state: Dhcp4SessionState::Bound,
-                lease: Some(lease),
-                obsolete_lease: None,
-                attempts: 1,
-                next_retry_at_unix_ms: None,
-                error: None,
-                restore_attempted: true,
-            },
-        );
-    }
-    let manager = JobManager::new(JobManagerConfig::default());
-    service
-        .shutdown_dhcp4(&manager)
-        .expect("shutdown DHCP cleanup");
-    assert!(
-        persistence
-            .load_dhcp4_leases()
-            .expect("saved leases")
-            .is_empty()
-    );
-    assert_eq!(
-        service.dhcp_status().sessions[0].state,
-        Dhcp4SessionState::Released
-    );
-    fs::remove_dir_all(path).expect("remove state directory");
-}
-
-#[test]
-fn missing_dhcp_lease_resources_request_replan() {
-    use std::net::{IpAddr, Ipv4Addr};
-
-    let link_id = LinkId::new(7);
-    let profile: Interface = crate::test_support::state(serde_json::json!({
-        "version": 1,
-        "interfaces": [{
-            "name": "eth0",
-            "profile-name": "lan",
-            "type": "ethernet",
-            "state": "up",
-            "ipv4": {"enabled": true, "dhcp": true}
-        }]
-    }))
-    .interfaces
-    .get("lan")
-    .expect("lan")
-    .clone();
-    let lease = DhcpLease4 {
-        profile: "lan".to_owned(),
-        link: link_id,
-        network_key: "wired:mac:020000000001".to_owned(),
-        profile_generation: 1,
-        address: IpPrefix::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 24)
-            .expect("address"),
-        server: Ipv4Addr::new(192, 0, 2, 1),
-        routes: vec![Dhcp4Route {
-            destination: None,
-            gateway: Some(Ipv4Addr::new(192, 0, 2, 1)),
-        }],
-        dns_servers: Vec::new(),
-        search_domains: Vec::new(),
-        mtu: Some(1400),
-        original_mtu: Some(1500),
-        route_metric: 100,
-        lease_duration_seconds: 3600,
-        renewed_at_unix_ms: 1_000,
-        renew_at_unix_ms: 1_800_000,
-        rebind_at_unix_ms: 3_000_000,
-        expires_at_unix_ms: 3_600_000,
-    };
-    let mut observed = NetworkState::from_interfaces(vec![live_ethernet(
-        "eth0",
-        link_id.ifindex,
-        true,
-        true,
-    )]);
-    assert!(super::dhcp4_lease_needs_replan(&profile, &lease, &observed));
-
-    let interface = observed.interfaces.get_mut("eth0").expect("eth0");
-    interface.base_mut().ipv4 = Some(zyri::InterfaceIpv4 {
-        enabled: Some(true),
-        addresses: Some(vec![zyri::InterfaceIpAddr {
-            ip: lease.address.address,
-            prefix_length: lease.address.prefix_len,
-            valid_life_time: None,
-            preferred_life_time: None,
-        }]),
-        ..zyri::InterfaceIpv4::default()
-    });
-    assert!(super::dhcp4_lease_needs_replan(&profile, &lease, &observed));
-
-    observed.routes.running = Some(vec![zyri::RouteEntry {
-        state: None,
-        destination: Some("0.0.0.0/0".to_owned()),
-        next_hop_interface: Some("eth0".to_owned()),
-        next_hop_address: Some("192.0.2.1".to_owned()),
-        metric: Some(i64::from(lease.route_metric)),
-        table_id: Some(254),
-        route_type: None,
-        source: None,
-    }]);
-    assert!(super::dhcp4_lease_needs_replan(&profile, &lease, &observed));
-    observed
-        .interfaces
-        .get_mut("eth0")
-        .expect("eth0")
-        .base_mut()
-        .mtu = Some(1400);
-    assert!(!super::dhcp4_lease_needs_replan(
-        &profile, &lease, &observed
-    ));
-}
-
-#[test]
-fn saved_lease_restore_matches_durable_identity_and_ignores_expiry() {
-    use std::net::{IpAddr, Ipv4Addr};
-
-    use crate::{dhcp::Dhcp4Runtime, dhcp_session::Dhcp4SessionIdentity};
-
-    let old_link = LinkId::new(7);
-    let live_link = LinkId::new(7);
-    let lease = DhcpLease4 {
-        profile: "lan".to_owned(),
-        link: old_link,
-        network_key: "wired:mac:020000000001".to_owned(),
-        profile_generation: 11,
-        address: IpPrefix::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 24)
-            .expect("address"),
-        server: Ipv4Addr::new(192, 0, 2, 1),
-        routes: Vec::new(),
-        dns_servers: Vec::new(),
-        search_domains: Vec::new(),
-        mtu: None,
-        original_mtu: None,
-        route_metric: 100,
-        lease_duration_seconds: 3600,
-        renewed_at_unix_ms: 1_000,
-        renew_at_unix_ms: 1_800_000,
-        rebind_at_unix_ms: 3_000_000,
-        expires_at_unix_ms: 3_600_000,
-    };
-    let identity = Dhcp4SessionIdentity {
-        profile: "lan".to_owned(),
-        link: live_link,
-        network_key: lease.network_key.clone(),
-        profile_generation: lease.profile_generation,
-    };
-    let mut runtime = Dhcp4Runtime::default();
-    runtime.persisted.insert("lan".to_owned(), lease.clone());
-
-    let restored = super::restored_saved_dhcp4_lease(
-        &runtime, &identity, live_link, 2_000,
-    )
-    .expect("valid saved lease");
-    assert_eq!(restored.link, live_link);
-
-    let mut changed_key = identity.clone();
-    changed_key.network_key = "wired:mac:020000000002".to_owned();
-    assert!(
-        super::restored_saved_dhcp4_lease(
-            &runtime,
-            &changed_key,
-            live_link,
-            2_000,
-        )
-        .is_none()
-    );
-    assert!(
-        super::restored_saved_dhcp4_lease(
-            &runtime, &identity, live_link, 3_600_000,
-        )
-        .is_none()
-    );
-    assert!(
-        super::expired_saved_dhcp4_lease(
-            &runtime, &identity, live_link, 3_600_000,
-        )
-        .is_some()
-    );
 }
 
 #[test]

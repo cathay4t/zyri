@@ -19,6 +19,7 @@ use std::{
 };
 
 use tokio::{
+    io::AsyncWriteExt,
     net::{UnixListener as TokioUnixListener, UnixStream},
     sync::{Notify, Semaphore, oneshot},
     task::JoinSet,
@@ -37,9 +38,8 @@ use crate::{
     configuration::ConfigurationService,
     control::DaemonPolicy,
     event::{EventBus, EventReceiver, EventSender},
-    jobs::{JobManager, JobManagerConfig},
     observation::ObservationService,
-    operation::PendingOperations,
+    operation::{CommanderState, PendingOperations, PendingQueries},
     persistence::PersistenceStore,
     switch::{
         ApiEvent, Endpoint, Event, EventClass, EventPayload, TaskId, WifiEvent,
@@ -48,7 +48,6 @@ use crate::{
 
 const IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CLIENTS: usize = 64;
-const JOB_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const OBSERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn runtime_directory(socket_path: &Path) -> PathBuf {
@@ -77,6 +76,19 @@ impl StopHandle {
     /// Loads the shutdown flag.
     pub fn load(&self, ordering: Ordering) -> bool {
         self.stop.load(ordering)
+    }
+}
+
+/// Readiness flag exposed to embedded lifecycle users and tests.
+#[derive(Clone)]
+pub struct ReadinessHandle {
+    ready: Arc<AtomicBool>,
+}
+
+impl ReadinessHandle {
+    /// Returns whether the daemon completed its API readiness self-check.
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
     }
 }
 
@@ -114,9 +126,6 @@ pub struct DaemonConfig {
     pub config_directory: Option<PathBuf>,
     pub resolver_path: PathBuf,
     pub restore_policy: RestorePolicy,
-    pub job_workers: usize,
-    pub job_queue_capacity: usize,
-    pub event_capacity: usize,
     pub max_clients: usize,
 }
 
@@ -128,9 +137,6 @@ impl Default for DaemonConfig {
             config_directory: None,
             resolver_path: PathBuf::from("/etc/resolv.conf"),
             restore_policy: RestorePolicy::Degraded,
-            job_workers: JobManagerConfig::default().worker_count,
-            job_queue_capacity: JobManagerConfig::default().queue_capacity,
-            event_capacity: JobManagerConfig::default().event_capacity,
             max_clients: MAX_CLIENTS,
         }
     }
@@ -140,7 +146,6 @@ impl Default for DaemonConfig {
 pub struct Daemon {
     config: DaemonConfig,
     listener: Option<UnixListener>,
-    manager: Arc<JobManager>,
     events: Option<EventReceiver>,
     api_events: Option<EventReceiver>,
     apply_events: Option<EventReceiver>,
@@ -155,6 +160,7 @@ pub struct Daemon {
     stop_notify: Arc<Notify>,
     epoch: Instant,
     socket_identity: SocketIdentity,
+    ready: Arc<AtomicBool>,
 }
 
 impl Daemon {
@@ -179,21 +185,6 @@ impl Daemon {
         let apply_events = Some(event_bus.take_receiver(Endpoint::Apply));
         let dhcp4_events = Some(event_bus.take_receiver(Endpoint::Dhcp4));
         let dhcp6_events = Some(event_bus.take_receiver(Endpoint::Dhcp6));
-        let manager = Arc::new(JobManager::try_new(JobManagerConfig {
-            worker_count: config.job_workers,
-            queue_capacity: config.job_queue_capacity,
-            event_capacity: config.event_capacity,
-        })?);
-        manager.set_event_sink({
-            let event_tx = event_bus.sender(Endpoint::Apply);
-            move |event: &crate::jobs::RuntimeEvent, generation| {
-                if event.state.is_terminal() {
-                    event_tx.notify_operation_result(generation);
-                } else {
-                    event_tx.notify_job_activity(generation);
-                }
-            }
-        });
         prepare_parent(&config.socket_path)?;
         remove_stale_socket(&config.socket_path)?;
 
@@ -252,7 +243,6 @@ impl Daemon {
         Ok(Self {
             config,
             listener: Some(listener),
-            manager,
             events,
             api_events,
             apply_events,
@@ -267,7 +257,15 @@ impl Daemon {
             stop_notify: Arc::new(Notify::new()),
             epoch: Instant::now(),
             socket_identity,
+            ready: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Returns a handle that observes API readiness.
+    pub fn readiness_handle(&self) -> ReadinessHandle {
+        ReadinessHandle {
+            ready: Arc::clone(&self.ready),
+        }
     }
 
     /// Returns a stop handle for tests or embedded lifecycle control.
@@ -276,11 +274,6 @@ impl Daemon {
             stop: Arc::clone(&self.stop),
             notify: Arc::clone(&self.stop_notify),
         }
-    }
-
-    /// Returns the daemon job manager for lifecycle integration tests.
-    pub fn jobs(&self) -> &Arc<JobManager> {
-        &self.manager
     }
 
     /// Runs the foreground lifecycle on a new Tokio runtime.
@@ -296,7 +289,6 @@ impl Daemon {
 
     /// Runs the asynchronous foreground lifecycle until shutdown.
     pub async fn run_async(mut self) -> Result<(), Error> {
-        self.manager.start_workers()?;
         let switch = self.event_bus.take_switch();
         let switch_stop = Arc::clone(&self.stop);
         let switch_notify = Arc::clone(&self.stop_notify);
@@ -322,7 +314,11 @@ impl Daemon {
             ObservationService::start_with_change(zyri::ChangeNotify::new({
                 let monitor_tx = self.event_bus.sender(Endpoint::Monitor);
                 let commander_tx = self.event_bus.sender(Endpoint::Commander);
+                let stop = Arc::clone(&self.stop);
                 move |generation| {
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
                     monitor_tx.notify_monitor_observation(generation);
                     commander_tx.notify_observation(generation);
                 }
@@ -359,9 +355,13 @@ impl Daemon {
         ));
         configuration.set_wifi_event_sink(Some(Arc::new({
             let event_tx = self.event_bus.sender(Endpoint::Wifi);
+            let stop = Arc::clone(&self.stop);
             let previous =
                 Arc::new(std::sync::Mutex::new(HashMap::<String, bool>::new()));
             move |change: zyri_netconf::WifiStateChange| {
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
                 let generation = change.revision.max(1);
                 let events = {
                     let mut previous = previous
@@ -428,12 +428,14 @@ impl Daemon {
             .events
             .take()
             .expect("event ingress is owned by the daemon");
-        let operations = Arc::new(PendingOperations::default());
+        let commander = CommanderState {
+            operations: Arc::new(PendingOperations::default()),
+            queries: Arc::new(PendingQueries::default()),
+        };
         let reconciler = configuration.start_reconciler(
-            Arc::clone(&self.manager),
             events,
             self.event_bus.sender(Endpoint::Commander),
-            Arc::clone(&operations),
+            commander,
             DaemonPolicy {
                 features: Arc::clone(&self.features),
                 privileged: self.privileged,
@@ -450,6 +452,7 @@ impl Daemon {
             Error::from_io("convert control listener to Tokio", &error)
         })?;
         let semaphore = Arc::new(Semaphore::new(self.config.max_clients));
+        let readiness_semaphore = Arc::clone(&semaphore);
         let pending: PendingApiRequests = Arc::default();
         let handler = RequestHandler {
             to_switch: self.event_bus.sender(Endpoint::Api),
@@ -471,6 +474,13 @@ impl Daemon {
         ));
         let readiness = async {
             api_self_check(&self.config.socket_path).await?;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while readiness_semaphore.available_permits()
+                < self.config.max_clients
+                && Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             crate::notify_ready()
         };
         if let Err(error) = readiness.await {
@@ -479,9 +489,9 @@ impl Daemon {
             let _ = api_task.await;
             return Err(error);
         }
+        self.ready.store(true, Ordering::Release);
         if configuration.has_saved_configuration() {
             let boot_configuration = Arc::clone(&configuration);
-            let boot_manager = Arc::clone(&self.manager);
             let boot_observation = Arc::clone(&observation);
             let boot_switch = self.event_bus.sender(Endpoint::Commander);
             tokio::task::spawn_blocking(move || {
@@ -506,7 +516,7 @@ impl Daemon {
                 }
                 boot_configuration.overlay_wifi(&mut snapshot);
                 if let Err(error) = boot_configuration
-                    .reconcile_initial_boot_activation(&boot_manager, &snapshot)
+                    .reconcile_initial_boot_activation(&snapshot, &boot_switch)
                 {
                     log::warn!(
                         target: "zyrid",
@@ -548,28 +558,6 @@ impl Daemon {
                 "the configuration reconciler panicked"
             );
         }
-        // Finish every detached job before protocol shutdown walks the
-        // kernel state. Otherwise a still-running apply can hold a link
-        // lease while DHCP/IPv6 cleanup tries to acquire the same resource.
-        self.manager.cancel_all_and_wait(JOB_SHUTDOWN_TIMEOUT);
-        self.manager.shutdown(JOB_SHUTDOWN_TIMEOUT).await;
-        let shutdown_configuration = Arc::clone(&configuration);
-        let shutdown_manager = Arc::clone(&self.manager);
-        tokio::task::spawn_blocking(move || {
-            shutdown_configuration.shutdown_dhcp4(&shutdown_manager)?;
-            shutdown_configuration.shutdown_ipv6(&shutdown_manager)
-        })
-        .await
-        .map_err(|error| {
-            Error::new(
-                ErrorCode::Internal,
-                format!("DHCP shutdown task failed: {error}"),
-                Retryability::Never,
-            )
-        })??;
-        self.event_bus
-            .sender(Endpoint::Dhcp4)
-            .shutdown_to(Endpoint::Dhcp4);
         match tokio::time::timeout(
             OBSERVER_SHUTDOWN_TIMEOUT,
             tokio::task::spawn_blocking(move || dhcp4_handle.join()),
@@ -591,9 +579,6 @@ impl Daemon {
                  {OBSERVER_SHUTDOWN_TIMEOUT:?}"
             ),
         }
-        self.event_bus
-            .sender(Endpoint::Dhcp6)
-            .shutdown_to(Endpoint::Dhcp6);
         match tokio::time::timeout(
             OBSERVER_SHUTDOWN_TIMEOUT,
             tokio::task::spawn_blocking(move || dhcp6_handle.join()),
@@ -615,9 +600,6 @@ impl Daemon {
                  {OBSERVER_SHUTDOWN_TIMEOUT:?}"
             ),
         }
-        self.event_bus
-            .sender(Endpoint::Apply)
-            .shutdown_to(Endpoint::Apply);
         match tokio::time::timeout(OBSERVER_SHUTDOWN_TIMEOUT, apply_handle)
             .await
         {
@@ -632,9 +614,6 @@ impl Daemon {
                  {OBSERVER_SHUTDOWN_TIMEOUT:?}; aborting"
             ),
         }
-        self.event_bus
-            .sender(Endpoint::Monitor)
-            .shutdown_to(Endpoint::Monitor);
         match tokio::time::timeout(OBSERVER_SHUTDOWN_TIMEOUT, monitor_handle)
             .await
         {
@@ -730,7 +709,10 @@ async fn api_self_check(socket_path: &Path) -> Result<(), Error> {
         .map_err(|error| error.into_error("read readiness pong"))?;
     match reply.result {
         ReplyResult::Success { payload } => match *payload {
-            ReplyPayload::Pong { .. } => Ok(()),
+            ReplyPayload::Pong { .. } => {
+                let _ = stream.shutdown().await;
+                Ok(())
+            }
             other => Err(Error::new(
                 ErrorCode::Internal,
                 format!(

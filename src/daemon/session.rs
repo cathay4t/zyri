@@ -98,12 +98,7 @@ impl<I: SessionIdentity> SessionGenerationTracker<I> {
     }
 
     /// Removes a profile after its session has been retired.
-    pub fn remove(&mut self, profile: &str) {
-        self.selected.remove(profile);
-    }
-
-    /// Invalidates all worker results for a profile while retaining its
-    /// identity for cleanup.
+    #[cfg(test)]
     pub fn invalidate(&mut self, profile: &str) -> Option<u64> {
         let (_, generation) = self.selected.get_mut(profile)?;
         self.next_generation = self.next_generation.wrapping_add(1).max(1);

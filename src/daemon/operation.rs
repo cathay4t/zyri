@@ -16,10 +16,10 @@ use std::{
 };
 
 use zyri::{Error, ErrorCode, ErrorContext, Retryability};
+use zyri_ipc::{Dhcp4Status, Ipv6Status};
 
 use crate::{
     event::EventSender,
-    jobs::JobContext,
     switch::{Endpoint, EventClass, OperationEvent, TaskId},
 };
 
@@ -37,7 +37,10 @@ pub(crate) trait OperationContext: Send + Sync {
         if self.is_cancelled() {
             return Err(Error::new(
                 ErrorCode::Cancelled,
-                format!("operation {} was cancelled during {operation}", self.id()),
+                format!(
+                    "operation {} was cancelled during {operation}",
+                    self.id()
+                ),
                 Retryability::AfterExternalChange,
             )
             .with_context(
@@ -62,29 +65,17 @@ pub(crate) trait OperationContext: Send + Sync {
     }
 }
 
-impl OperationContext for JobContext {
-    fn id(&self) -> u64 {
-        self.id().get()
-    }
+static NEXT_OPERATION_ID: AtomicU64 = AtomicU64::new(1);
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
-    fn deadline(&self) -> Instant {
-        self.deadline()
-    }
-
-    fn stage(&self, stage: &str) -> Result<(), Error> {
-        JobContext::stage(self, stage)
-    }
-
-    fn is_cancelled(&self) -> bool {
-        JobContext::is_cancelled(self)
-    }
-
-    fn check_active(&self, operation: &str) -> Result<(), Error> {
-        JobContext::check_active(self, operation)
-    }
+/// Marks the daemon shutdown phase for endpoint-local event filters.
+pub(crate) fn mark_shutting_down() {
+    SHUTTING_DOWN.store(true, Ordering::Release);
 }
 
-static NEXT_OPERATION_ID: AtomicU64 = AtomicU64::new(1);
+pub(crate) fn is_shutting_down() -> bool {
+    SHUTTING_DOWN.load(Ordering::Acquire)
+}
 
 /// Allocates a process-local operation identifier.
 pub(crate) fn next_operation_id() -> u64 {
@@ -133,18 +124,6 @@ impl OperationHandle {
 
     pub(crate) fn cancel_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.cancelled)
-    }
-
-    pub(crate) fn task_id(&self) -> TaskId {
-        self.task_id
-    }
-
-    pub(crate) fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    pub(crate) fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
     }
 }
 
@@ -250,11 +229,7 @@ impl PendingOperations {
         waiter
     }
 
-    pub(crate) fn complete(
-        &self,
-        task_id: TaskId,
-        result: Result<(), Error>,
-    ) {
+    pub(crate) fn complete(&self, task_id: TaskId, result: Result<(), Error>) {
         let waiter = self
             .map
             .lock()
@@ -262,6 +237,104 @@ impl PendingOperations {
             .remove(&task_id);
         if let Some(waiter) = waiter {
             waiter.complete(result);
+        }
+    }
+
+    pub(crate) fn remove(&self, task_id: TaskId) {
+        self.map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&task_id);
+    }
+}
+
+/// One terminal query response from a protocol endpoint.
+#[derive(Debug, Clone)]
+pub(crate) enum QueryReply {
+    Dhcp4(Box<Dhcp4Status>),
+    Dhcp6(Box<Ipv6Status>),
+}
+
+pub(crate) struct QueryWaiter {
+    reply: Mutex<Option<QueryReply>>,
+    changed: Condvar,
+}
+
+impl QueryWaiter {
+    fn new() -> Self {
+        Self {
+            reply: Mutex::new(None),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn complete(&self, reply: QueryReply) {
+        let mut slot = self
+            .reply
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(reply);
+            self.changed.notify_all();
+        }
+    }
+
+    pub(crate) fn wait(&self, deadline: Instant) -> Result<QueryReply, ()> {
+        let mut slot = self
+            .reply
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(reply) = slot.take() {
+                return Ok(reply);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(());
+            }
+            let (next, timeout) = self
+                .changed
+                .wait_timeout(slot, deadline - now)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot = next;
+            if timeout.timed_out() && slot.is_none() {
+                return Err(());
+            }
+        }
+    }
+}
+
+/// Shared commander-side request state.
+#[derive(Clone, Default)]
+pub(crate) struct CommanderState {
+    pub operations: Arc<PendingOperations>,
+    pub queries: Arc<PendingQueries>,
+}
+
+/// Query requests waiting for a protocol endpoint response.
+#[derive(Default)]
+pub(crate) struct PendingQueries {
+    map: Mutex<HashMap<TaskId, Arc<QueryWaiter>>>,
+}
+
+impl PendingQueries {
+    pub(crate) fn register(&self, task_id: TaskId) -> Arc<QueryWaiter> {
+        let waiter = Arc::new(QueryWaiter::new());
+        self.map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(task_id, Arc::clone(&waiter));
+        waiter
+    }
+
+    pub(crate) fn complete(&self, task_id: TaskId, reply: QueryReply) {
+        let waiter = self
+            .map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&task_id);
+        if let Some(waiter) = waiter {
+            waiter.complete(reply);
         }
     }
 

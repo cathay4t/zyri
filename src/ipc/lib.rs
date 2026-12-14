@@ -18,9 +18,9 @@ mod wifi_scan;
 
 pub use client::Client;
 pub use constants::{
-    DEFAULT_REQUEST_DEADLINE_MS, DEFAULT_SOCKET_PATH, EVENT_QUEUE_CAPACITY,
-    FRAME_READ_POLL_INTERVAL_MS, HANDSHAKE_TIMEOUT_MS, JOB_QUEUE_CAPACITY,
-    MAX_FRAME_BYTES, MAX_REQUEST_DEADLINE_MS, REDACTED_SECRET,
+    DEFAULT_REQUEST_DEADLINE_MS, DEFAULT_SOCKET_PATH,
+    FRAME_READ_POLL_INTERVAL_MS, HANDSHAKE_TIMEOUT_MS, MAX_FRAME_BYTES,
+    MAX_REQUEST_DEADLINE_MS, REDACTED_SECRET,
 };
 pub use encoding::to_json_pretty;
 pub use error::{ConnectionFailure, protocol_error};
@@ -37,13 +37,12 @@ pub use frame::{
 pub use handshake::{ClientHello, ServerHello};
 pub use logging::{trace_reply, trace_request};
 pub use reply::{Reply, ReplyPayload, ReplyResult};
-pub use request::{ApplyOptions, Command, JobId, Request, RequestId};
+pub use request::{ApplyOptions, Command, Request, RequestId};
 pub use secret::SecretValue;
 pub use status::{
-    AccessInfo, ActivationMonitorStatus, BootActivationState,
-    BootActivationStatus, Capabilities, Dhcp4SessionState, Dhcp4SessionStatus,
-    Dhcp4Status, Dhcp6SessionState, Dhcp6SessionStatus, EventIngressStatus,
-    Ipv6Status, JobDetails, JobState, JobSummary, MacsecLinkStatus,
+    AccessInfo, BootActivationState, BootActivationStatus, Capabilities,
+    Dhcp4SessionState, Dhcp4SessionStatus, Dhcp4Status, Dhcp6SessionState,
+    Dhcp6SessionStatus, EventIngressStatus, Ipv6Status, MacsecLinkStatus,
     MacsecStatus, OvsBridgeStatus, OvsPortStatus, OvsStatus, PersistenceSource,
     PersistenceState, PersistenceStatus, RaSessionState, RaSessionStatus,
     RestorePolicy, Status, WifiLinkStatus, WifiStatus,

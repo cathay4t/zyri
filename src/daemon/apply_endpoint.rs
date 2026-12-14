@@ -22,9 +22,7 @@ use crate::{
     configuration::ConfigurationService,
     event::{EventReceiver, EventSender},
     operation::OperationHandle,
-    switch::{
-        ApplyEvent, Endpoint, Event, EventPayload, TaskId,
-    },
+    switch::{ApplyEvent, Endpoint, EventPayload, TaskId},
 };
 
 const DEFAULT_APPLY_TIMEOUT: Duration = Duration::from_secs(120);
@@ -81,6 +79,7 @@ impl ApplyEndpoint {
             }
         }
         self.shutdown().await;
+        self.to_switch.notify_stopped();
     }
 
     fn submit(
@@ -113,10 +112,20 @@ impl ApplyEndpoint {
                 let result = match request {
                     ApplyEvent::Apply { desired, options } => configuration
                         .apply_direct(&operation, *desired, options),
-                    ApplyEvent::Up { name, snapshot } => configuration
-                        .up_direct(&operation, &name, &snapshot),
-                    ApplyEvent::Down { name, snapshot } => configuration
-                        .down_direct(&operation, &name, &snapshot),
+                    ApplyEvent::Up { name, snapshot } => {
+                        configuration.up_direct(&operation, &name, &snapshot)
+                    }
+                    ApplyEvent::Down { name, snapshot } => {
+                        configuration.down_direct(&operation, &name, &snapshot)
+                    }
+                    ApplyEvent::WifiConnect {
+                        ssid,
+                        password,
+                        hidden,
+                        snapshot,
+                    } => configuration.wifi_connect_direct(
+                        &operation, ssid, password, hidden, &snapshot,
+                    ),
                     ApplyEvent::Cancel => unreachable!("cancel handled above"),
                 };
                 to_switch.reply_operation(
@@ -221,7 +230,5 @@ pub(crate) fn start_apply_endpoint(
     to_switch: EventSender,
     configuration: Arc<ConfigurationService>,
 ) -> TokioJoinHandle<()> {
-    tokio::spawn(
-        ApplyEndpoint::new(events, to_switch, configuration).run(),
-    )
+    tokio::spawn(ApplyEndpoint::new(events, to_switch, configuration).run())
 }

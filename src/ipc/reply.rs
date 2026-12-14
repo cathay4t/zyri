@@ -5,7 +5,7 @@ use zyri::Error;
 
 use crate::{
     request::RequestId,
-    status::{Capabilities, JobDetails, JobSummary, Status},
+    status::{Capabilities, Status},
     wifi_scan::WifiScanResult,
 };
 
@@ -58,12 +58,6 @@ pub enum ReplyPayload {
     Capabilities {
         capabilities: Capabilities,
     },
-    Jobs {
-        jobs: Vec<JobSummary>,
-    },
-    Job {
-        job: JobDetails,
-    },
     Applied {
         revision: u64,
     },
@@ -72,6 +66,9 @@ pub enum ReplyPayload {
     },
     DownCompleted {
         name: String,
+    },
+    WifiConnectCompleted {
+        ssid: String,
     },
     DesiredConfiguration {
         revision: u64,

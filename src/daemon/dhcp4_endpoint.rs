@@ -17,9 +17,7 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 use zyri::{DhcpLease4, LinkId, LinkSelector};
-use zyri_ipc::{
-    Dhcp4SessionState, Dhcp4SessionStatus, Dhcp4Status,
-};
+use zyri_ipc::{Dhcp4SessionState, Dhcp4SessionStatus, Dhcp4Status};
 use zyri_netconf::{Dhcp4Session, Dhcp4SessionConfig};
 
 use crate::{
@@ -132,6 +130,7 @@ impl Dhcp4Endpoint {
             }
         }
         self.shutdown().await;
+        self.to_switch.notify_stopped();
     }
 
     fn sync(&mut self, desired: Vec<Dhcp4SessionSpec>) {
@@ -143,11 +142,9 @@ impl Dhcp4Endpoint {
         let stale = self
             .sessions
             .iter()
-            .filter_map(|(profile, session)| {
-                match desired.get(profile) {
-                    Some(spec) if SessionKey::new(spec) == session.key => None,
-                    _ => Some(profile.clone()),
-                }
+            .filter_map(|(profile, session)| match desired.get(profile) {
+                Some(spec) if SessionKey::new(spec) == session.key => None,
+                _ => Some(profile.clone()),
             })
             .collect::<Vec<_>>();
         for profile in stale {
@@ -172,8 +169,10 @@ impl Dhcp4Endpoint {
         );
         let generation = spec.generation;
         let (cancel, cancel_rx) = mpsc::unbounded_channel();
-        let mut initial = SessionSnapshot::default();
-        initial.session_generation = spec.generation;
+        let initial = SessionSnapshot {
+            session_generation: spec.generation,
+            ..SessionSnapshot::default()
+        };
         let snapshot = Arc::new(Mutex::new(initial));
         let to_switch = self.to_switch.clone();
         let task = tokio::spawn(run_session(
@@ -213,12 +212,9 @@ impl Dhcp4Endpoint {
     }
 
     fn link_down(&mut self, wait_task: TaskId) {
-        let profile = self
-            .sessions
-            .iter()
-            .find_map(|(profile, session)| {
-                (session.wait_task == wait_task).then(|| profile.clone())
-            });
+        let profile = self.sessions.iter().find_map(|(profile, session)| {
+            (session.wait_task == wait_task).then(|| profile.clone())
+        });
         if let Some(profile) = profile {
             self.stop(&profile, CancelReason::Stop);
         }
@@ -238,13 +234,13 @@ impl Dhcp4Endpoint {
                     link: session.link,
                     network_key: session.key.network_key.clone(),
                     profile_generation: session.key.profile_generation,
-                    generation: session.snapshot
+                    generation: session
+                        .snapshot
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .session_generation,
                     state: snapshot.state,
                     lease: snapshot.lease.clone(),
-                    job_id: None,
                     attempts: snapshot.attempts,
                     next_retry_at_unix_ms: None,
                     error: snapshot.error.clone(),
@@ -263,9 +259,7 @@ impl Dhcp4Endpoint {
                 let _ = session.task.await;
             });
         }
-        let wait = async {
-            while tasks.join_next().await.is_some() {}
-        };
+        let wait = async { while tasks.join_next().await.is_some() {} };
         if tokio::time::timeout(Duration::from_secs(5), wait)
             .await
             .is_err()
@@ -341,7 +335,8 @@ async fn run_session(
             }
         };
         {
-            let mut state = snapshot.lock()
+            let mut state = snapshot
+                .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.state = Dhcp4SessionState::Discovering;
             state.error = None;
@@ -413,7 +408,16 @@ async fn run_session(
         }
         let delay = retry_delay(attempts(&snapshot));
         if sleep_or_cancel(&mut cancel, delay).await.is_some() {
-            finish_session(&to_switch, generation, &profile, link, CancelReason::Stop, &snapshot, previous.as_ref()).await;
+            finish_session(
+                &to_switch,
+                generation,
+                &profile,
+                link,
+                CancelReason::Stop,
+                &snapshot,
+                previous.as_ref(),
+            )
+            .await;
             return;
         }
     }
@@ -428,7 +432,9 @@ fn attempts(snapshot: &Arc<Mutex<SessionSnapshot>>) -> u32 {
 
 fn retry_delay(attempts: u32) -> Duration {
     let exponent = attempts.min(6);
-    Duration::from_millis(1_000_u64.saturating_mul(1_u64 << exponent).min(60_000))
+    Duration::from_millis(
+        1_000_u64.saturating_mul(1_u64 << exponent).min(60_000),
+    )
 }
 
 async fn sleep_or_cancel(

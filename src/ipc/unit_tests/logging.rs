@@ -98,13 +98,7 @@ fn status_reply_trace_redacts_revealed_secret_material() {
                 },
                 configuration: "loaded".to_owned(),
                 configuration_revision: 1,
-                queue_capacity: 32,
-                event_capacity: 1024,
-                dropped_events: 0,
                 event_ingress: EventIngressStatus::default(),
-                activation_monitors: Vec::new(),
-                job_count: 0,
-                running_job_count: 0,
                 secret_material: SecretValue::revealed(SECRET.to_owned()),
                 persistence: PersistenceStatus {
                     state_directory: "/var/lib/zyri".to_owned(),

@@ -4,7 +4,6 @@
 
 mod access;
 mod apply_endpoint;
-mod activation;
 mod boot;
 mod capabilities;
 mod carrier_activation;
@@ -18,7 +17,6 @@ mod event;
 mod features;
 mod ipv6;
 mod ipv6_plan;
-mod jobs;
 mod leases;
 pub(crate) mod logging;
 mod monitor;
@@ -40,7 +38,6 @@ pub use capabilities::{
 };
 pub use features::{enabled_features, version_summary};
 pub use ipv6_plan::{Ipv6KernelState, plan_ipv6_kernel_state, ra_kernel_state};
-pub use jobs::{JobManager, JobManagerConfig, RuntimeEvent};
 pub use notify::{notify_ready, notify_stopping};
 pub use server::{DEFAULT_CONFIG_DIRECTORY, Daemon, DaemonConfig, StopHandle};
 

@@ -26,19 +26,25 @@ pub fn lookup_route_path(
     mark: Option<u32>,
     links: &HashMap<u32, LinkId>,
 ) -> Result<RoutePath, Error> {
+    let lookup = lookup(
+        address,
+        output_ifindex,
+        mark,
+        links,
+        Instant::now() + ROUTE_LOOKUP_TIMEOUT,
+    );
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        // The daemon calls this from its multi-thread runtime. Use the
+        // current runtime without nesting another runtime.
+        return tokio::task::block_in_place(|| handle.block_on(lookup));
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|error| {
             Error::from_io("create DNS route lookup runtime", &error)
         })?;
-    runtime.block_on(lookup(
-        address,
-        output_ifindex,
-        mark,
-        links,
-        Instant::now() + ROUTE_LOOKUP_TIMEOUT,
-    ))
+    runtime.block_on(lookup)
 }
 
 async fn lookup(

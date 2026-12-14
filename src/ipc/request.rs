@@ -31,48 +31,6 @@ impl RequestId {
     }
 }
 
-/// Stable job identifier.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    Serialize,
-    Deserialize,
-)]
-#[serde(transparent)]
-pub struct JobId(u64);
-
-impl JobId {
-    /// Constructs a job identifier.
-    pub const fn new(value: u64) -> Self {
-        Self(value)
-    }
-
-    /// Returns the wire value.
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-}
-
-impl std::fmt::Display for JobId {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(formatter)
-    }
-}
-
-impl std::str::FromStr for JobId {
-    type Err = std::num::ParseIntError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        value.parse().map(Self)
-    }
-}
-
 /// One request after a successful handshake.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
@@ -100,16 +58,6 @@ pub enum Command {
         fresh: bool,
     },
     Capabilities,
-    Jobs,
-    JobStatus {
-        job_id: JobId,
-    },
-    WaitForJob {
-        job_id: JobId,
-    },
-    Cancel {
-        job_id: JobId,
-    },
     /// Validates and applies a partial desired configuration asynchronously.
     Apply {
         /// Opaque public YAML network state.
@@ -159,12 +107,6 @@ pub enum Command {
         hidden: bool,
         job_deadline_ms: u64,
     },
-    /// Starts a control-plane-only staged job used to exercise the job
-    /// substrate. It performs no kernel or interface work.
-    StartControlJob {
-        stage_delay_ms: u64,
-        job_deadline_ms: u64,
-    },
 }
 
 /// Optional behavior for one apply transaction.
@@ -191,14 +133,12 @@ impl Command {
                 ..
             } | Self::ShowConfig {
                 include_secrets: true,
-            } | Self::Cancel { .. }
-                | Self::Apply { .. }
+            } | Self::Apply { .. }
                 | Self::Up { .. }
                 | Self::Down { .. }
                 | Self::WifiScan { dump: false, .. }
                 | Self::WifiControl { .. }
                 | Self::WifiConnect { .. }
-                | Self::StartControlJob { .. }
         )
     }
 
@@ -208,10 +148,6 @@ impl Command {
             Self::Ping => "ping",
             Self::Status { .. } => "status",
             Self::Capabilities => "capabilities",
-            Self::Jobs => "jobs",
-            Self::JobStatus { .. } => "job_status",
-            Self::WaitForJob { .. } => "wait_for_job",
-            Self::Cancel { .. } => "cancel",
             Self::Apply { .. } => "apply",
             Self::Up { .. } => "up",
             Self::Down { .. } => "down",
@@ -220,7 +156,6 @@ impl Command {
             Self::WifiScan { .. } => "wifi_scan",
             Self::WifiControl { .. } => "wifi_control",
             Self::WifiConnect { .. } => "wifi_connect",
-            Self::StartControlJob { .. } => "start_control_job",
         }
     }
 }
