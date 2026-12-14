@@ -71,6 +71,17 @@ pub(crate) async fn supervise(
             shared.set_monitor_connected(false, false);
             return;
         }
+        if !shared.monitor_active() {
+            // Drop the multicast socket while the monitor is idle. A new wait
+            // or the idle scanner wakes this task and reopens it.
+            session = None;
+            shared.set_monitor_connected(false, false);
+            tokio::select! {
+                _ = shared.shutdown.notified() => return,
+                _ = shared.monitor_wake.notified() => {}
+            }
+            continue;
+        }
         let Some(current) = session.take() else {
             match open_session() {
                 Ok(next) => {
@@ -112,6 +123,7 @@ pub(crate) async fn supervise(
             mut messages,
         } = current;
         let mut driver = tokio::spawn(connection);
+        let mut paused = false;
         loop {
             tokio::select! {
                 _ = shared.shutdown.notified() => {
@@ -121,6 +133,13 @@ pub(crate) async fn supervise(
                 }
                 _ = shared.force_disconnect.notified() => {
                     break;
+                }
+                _ = shared.monitor_wake.notified() => {
+                    if !shared.monitor_active() {
+                        paused = true;
+                        driver.abort();
+                        break;
+                    }
                 }
                 message = messages.next() => {
                     let Some((message, _address)) = message else {
@@ -141,6 +160,10 @@ pub(crate) async fn supervise(
             }
         }
         shared.set_monitor_connected(false, false);
+        if paused {
+            delay = config.initial_reconnect_delay;
+            continue;
+        }
         shared.fail(Error::new(
             ErrorCode::DependencyUnavailable,
             "rtnetlink monitor disconnected",

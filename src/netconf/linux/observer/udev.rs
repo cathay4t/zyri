@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use nl_udev::{UdevError, UdevMonitor};
 use udev::Device;
@@ -21,14 +21,54 @@ pub(crate) fn open_monitor() -> Result<UdevMonitor, UdevError> {
     Ok(monitor)
 }
 
-pub(super) async fn watch(shared: Arc<Shared>, mut monitor: UdevMonitor) {
+pub(super) async fn watch(shared: Arc<Shared>, monitor: UdevMonitor) {
+    let mut monitor = Some(monitor);
     loop {
         if shared.stop_requested() {
             return;
         }
+        if !shared.monitor_active() {
+            // Release the udev netlink socket while idle. Readiness probes
+            // use a direct device query and do not need the event stream.
+            monitor = None;
+            while !shared.monitor_active() {
+                tokio::select! {
+                    _ = shared.shutdown.notified() => return,
+                    _ = shared.monitor_wake.notified() => {}
+                }
+            }
+            match open_monitor() {
+                Ok(next) => {
+                    monitor = Some(next);
+                    shared.set_udev_available(true);
+                }
+                Err(error) => {
+                    shared.set_udev_available(false);
+                    shared.fail(Error::new(
+                        ErrorCode::DependencyUnavailable,
+                        format!("reopen udev monitor failed: {error}"),
+                        Retryability::AfterDelay,
+                    ));
+                    tokio::select! {
+                        _ = shared.shutdown.notified() => return,
+                        _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                    }
+                }
+            }
+            continue;
+        }
+        let Some(active_monitor) = monitor.as_mut() else {
+            continue;
+        };
         let event = tokio::select! {
             _ = shared.shutdown.notified() => return,
-            event = monitor.poll() => event,
+            _ = shared.monitor_wake.notified() => {
+                if !shared.monitor_active() {
+                    continue;
+                }
+                continue;
+            }
+            event = active_monitor.poll() => event,
         };
         match event {
             Ok(event) => {

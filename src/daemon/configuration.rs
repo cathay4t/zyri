@@ -45,11 +45,12 @@ use crate::{
         select_boot_non_nic_state,
     },
     carrier_activation::ActivationTracker,
+    control::{DaemonPolicy, RequestContext, process_request},
     dhcp::{Dhcp4JobKind, Dhcp4JobRequest, Dhcp4Runtime, retry_delay_ms},
     dhcp_session::{
         Dhcp4SessionIdentity, dhcp4_network_key, dhcp4_session_identity,
     },
-    event::{EventReceiver, EventRecvError, ReconcileKind},
+    event::{EventReceiver, EventRecvError, EventSender, ReconcileKind},
     ipv6::{
         Ipv6JobKind, Ipv6JobRequest, Ipv6Runtime, ManagedDhcp6Session,
         ipv6_retry_delay_ms,
@@ -67,6 +68,7 @@ use crate::{
     observation::ObservationService,
     persistence::{LoadedConfiguration, PendingTransaction, PersistenceStore},
     resume::ResumeMonitor,
+    switch::{ApiEvent, Event, EventPayload, LinkEvent, LogEvent, TaskId},
     transaction::{
         SimpleHooks, TransactionAdapter, TransactionHooks, execute_plan,
         execute_plan_without_verify,
@@ -163,6 +165,7 @@ struct BootRuntime {
     errors: BTreeMap<String, Error>,
     pending_virtuals: BTreeMap<String, BTreeSet<String>>,
     explicitly_applied_revision: Option<u64>,
+    link_waits: BTreeMap<String, (u64, TaskId)>,
 }
 
 #[derive(Debug, Clone)]
@@ -1001,6 +1004,9 @@ impl ConfigurationService {
         self: &Arc<Self>,
         manager: Arc<JobManager>,
         mut events: EventReceiver,
+        to_switch: EventSender,
+        policy: DaemonPolicy,
+        epoch: Instant,
         stop: Arc<AtomicBool>,
     ) -> tokio::task::JoinHandle<()> {
         let service = Arc::clone(self);
@@ -1022,23 +1028,34 @@ impl ConfigurationService {
                             .max(MIN_RECONCILE_DELAY),
                     )
                     .min(resume_deadline);
-                let first = match events.recv_until(timeout).await {
+                let first = match events.recv_event_until(timeout).await {
                     Ok(event) => Some(event),
                     Err(EventRecvError::Timeout) => None,
                     Err(EventRecvError::Disconnected) => break,
                 };
-                if first
+                let mut shutdown =
+                    first.as_ref().is_some_and(commander_event_is_shutdown);
+                let mut observed = first
                     .as_ref()
-                    .is_some_and(|event| event.kind() == ReconcileKind::Control)
-                {
+                    .is_some_and(commander_event_requests_reconcile);
+                let mut batch = Vec::new();
+                if let Some(event) = first {
+                    batch.push(event);
+                }
+                let drained = events.drain_events();
+                for event in drained {
+                    shutdown |= commander_event_is_shutdown(&event);
+                    observed |= commander_event_requests_reconcile(&event);
+                    batch.push(event);
+                }
+                if shutdown {
                     break;
                 }
-                let drained = events.drain();
-                if drained
-                    .iter()
-                    .any(|event| event.kind() == ReconcileKind::Control)
-                {
-                    break;
+                for event in batch {
+                    dispatch_commander_event(
+                        &service, &manager, &to_switch, &policy, epoch, &stop,
+                        event,
+                    );
                 }
                 let now = Instant::now();
                 let wifi_recovery = now >= wifi_deadline;
@@ -1084,8 +1101,7 @@ impl ConfigurationService {
                     });
                 }
                 let service_due = now >= service_deadline;
-                let should_reconcile = first.is_some()
-                    || !drained.is_empty()
+                let should_reconcile = observed
                     || service_due
                     || wifi_recovery
                     || resumed.is_some()
@@ -1118,7 +1134,6 @@ impl ConfigurationService {
                         .cached_for_reconcile()
                         .map(|(snapshot, _)| snapshot)
                 };
-                let _coalesced_observation = events.take_dirty();
                 if let Some(snapshot) = snapshot.as_mut() {
                     if transition_overflow {
                         // The monitor lost events, so it cannot name the
@@ -3042,6 +3057,43 @@ impl ConfigurationService {
             if let Err(error) = self.executor.execute(&operation, deadline) {
                 self.record_boot_error(profile.profile_id().to_owned(), error);
             }
+        }
+    }
+
+    /// Registers one-shot link-up waits for eligible physical profiles.
+    ///
+    /// This is boot step 3. The monitor checks the current link predicate
+    /// immediately, so an already-up link completes without waiting for a
+    /// later carrier transition.
+    pub(crate) fn register_boot_link_waits(
+        &self,
+        snapshot: &NetworkState,
+        revision: u64,
+        to_switch: &EventSender,
+    ) {
+        let (_, desired) = self.reconciler_desired(snapshot);
+        let Some(desired) = desired else {
+            return;
+        };
+        let boot_desired = boot_desired_state(&desired);
+        let mut boot = self
+            .boot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        boot.link_waits.retain(|_, (registered_revision, _)| {
+            *registered_revision == revision
+        });
+        for profile in physical_admin_up_profiles(&boot_desired) {
+            let profile_id = profile.profile_id().to_owned();
+            if boot.link_waits.contains_key(&profile_id) {
+                continue;
+            }
+            let Ok(selector) = profile.selector() else {
+                continue;
+            };
+            let task_id = TaskId::new();
+            to_switch.wait_link_up(task_id, revision, selector, None);
+            boot.link_waits.insert(profile_id, (revision, task_id));
         }
     }
 
@@ -8484,6 +8536,100 @@ fn parse_running_dns_resolver(content: &str) -> Option<DnsResolverClient> {
 fn warn_on_error<T>(operation: &str, result: Result<T, Error>) {
     if let Err(error) = result {
         log::warn!(target: "zyrid", "{operation} failed: {error}");
+    }
+}
+
+fn commander_event_is_shutdown(event: &Event) -> bool {
+    matches!(event.payload, EventPayload::Shutdown)
+        || matches!(
+            event.payload,
+            EventPayload::Reconcile(ReconcileKind::Control)
+        )
+}
+
+fn commander_event_requests_reconcile(event: &Event) -> bool {
+    matches!(
+        event.payload,
+        EventPayload::Reconcile(_)
+            | EventPayload::Link(LinkEvent::Observation { .. })
+            | EventPayload::Link(LinkEvent::Satisfied { .. })
+            | EventPayload::Wifi(_)
+    )
+}
+
+fn dispatch_commander_event(
+    service: &Arc<ConfigurationService>,
+    manager: &Arc<JobManager>,
+    to_switch: &EventSender,
+    policy: &DaemonPolicy,
+    epoch: Instant,
+    stop: &Arc<AtomicBool>,
+    event: Event,
+) {
+    match event.payload {
+        EventPayload::Api(ApiEvent::Request { request, peer }) => {
+            let task_id = event.task_id;
+            let generation = event.generation;
+            let received_at = event.observed_at;
+            let context = RequestContext {
+                peer,
+                manager: Arc::clone(manager),
+                observation: Arc::clone(&service.observation),
+                configuration: Arc::clone(service),
+                event_tx: to_switch.clone(),
+                policy: policy.clone(),
+                epoch,
+                received_at,
+                stop: Arc::clone(stop),
+            };
+            let reply_to = to_switch.clone();
+            tokio::task::spawn_blocking(move || {
+                let reply = process_request(context, request);
+                reply_to.send_api_reply(task_id, generation, reply);
+            });
+        }
+        EventPayload::Api(ApiEvent::Cancel { operation }) => {
+            log::debug!(
+                target: "zyrid",
+                "API task {} cancelled during {operation}",
+                event.task_id
+            );
+        }
+        EventPayload::Api(ApiEvent::Reply { .. }) => {
+            log::debug!(
+                target: "zyrid",
+                "commander ignored an API reply event"
+            );
+        }
+        EventPayload::Log(log_event) => {
+            write_log_event(event.task_id, &log_event);
+        }
+        EventPayload::Ping { .. }
+        | EventPayload::Pong { .. }
+        | EventPayload::StopSwitch => {}
+        EventPayload::Link(_)
+        | EventPayload::Dhcp4(_)
+        | EventPayload::Dhcp6(_)
+        | EventPayload::Wifi(_)
+        | EventPayload::Reconcile(_)
+        | EventPayload::Shutdown => {}
+    }
+}
+
+fn write_log_event(task_id: TaskId, event: &LogEvent) {
+    if task_id.is_nil() {
+        log::log!(target: &event.target, event.level, "{}", event.message);
+    } else {
+        // Client-visible streaming is not part of the current IPC frame
+        // contract. Keep the correlation identity in the daemon log until
+        // the API log sink is introduced.
+        log::log!(
+            target: &event.target,
+            event.level,
+            "task={} {}",
+            task_id,
+            event.message
+        );
     }
 }
 

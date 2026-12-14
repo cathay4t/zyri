@@ -43,6 +43,11 @@ impl ObservationService {
         self.inner.set_link_interest(link_interest(desired));
     }
 
+    /// Pauses or resumes the long-lived link-change monitors.
+    pub(crate) fn set_monitor_active(&self, active: bool) {
+        self.inner.set_monitor_active(active);
+    }
+
     pub(crate) fn cached(&self) -> Option<(NetworkState, ObservationHealth)> {
         self.inner
             .snapshot()

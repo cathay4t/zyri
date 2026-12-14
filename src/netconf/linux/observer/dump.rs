@@ -1045,7 +1045,10 @@ fn link_mtu(message: &LinkMessage) -> Option<u32> {
 }
 
 fn link_carrier(message: &LinkMessage) -> bool {
+    // Match nipart: lower-up is the primary carrier signal, and running is
+    // accepted for notification-less drivers that only report operstate.
     message.header.flags.contains(LinkFlags::LowerUp)
+        || message.header.flags.contains(LinkFlags::Running)
         || message
             .attributes
             .iter()

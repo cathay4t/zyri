@@ -134,6 +134,13 @@ impl ObserverHandle {
         self.shared.set_link_interest(selectors);
     }
 
+    /// Pauses or resumes the long-lived rtnetlink and udev monitors.
+    ///
+    /// One-shot snapshot queries keep working while the monitors are paused.
+    pub fn set_monitor_active(&self, active: bool) {
+        self.shared.set_monitor_active(active);
+    }
+
     /// Returns the latest active-interest snapshot for reconciliation.
     pub fn snapshot_for_reconcile(&self) -> Result<NetworkState, Error> {
         self.shared
@@ -430,6 +437,8 @@ pub(crate) struct Shared {
     pub(super) dirty: Notify,
     pub(super) shutdown: Notify,
     pub(super) force_disconnect: Notify,
+    pub(super) monitor_wake: Notify,
+    monitor_active: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -458,6 +467,8 @@ impl Shared {
             dirty: Notify::new(),
             shutdown: Notify::new(),
             force_disconnect: Notify::new(),
+            monitor_wake: Notify::new(),
+            monitor_active: AtomicBool::new(true),
         }
     }
 
@@ -715,6 +726,20 @@ impl Shared {
         self.stop.load(Ordering::Acquire)
     }
 
+    pub(super) fn monitor_active(&self) -> bool {
+        self.monitor_active.load(Ordering::Acquire)
+    }
+
+    pub(super) fn set_monitor_active(&self, active: bool) {
+        let previous = self.monitor_active.swap(active, Ordering::AcqRel);
+        if previous != active {
+            self.monitor_wake.notify_one();
+            if active {
+                self.dirty.notify_one();
+            }
+        }
+    }
+
     fn next_snapshot_generation(&self) -> u64 {
         self.refresh_count.load(Ordering::Acquire).saturating_add(1)
     }
@@ -886,7 +911,12 @@ async fn run_coordinator_inner(
             _ = shared.shutdown.notified() => break,
             request = fresh_rx.recv() => request.map(RefreshCause::Fresh),
             _ = shared.dirty.notified() => Some(RefreshCause::Dirty),
-            _ = interval.tick() => Some(RefreshCause::Periodic),
+            _ = interval.tick() => {
+                if !shared.monitor_active() {
+                    continue;
+                }
+                Some(RefreshCause::Periodic)
+            }
         };
         let Some(cause) = refresh else {
             break;
