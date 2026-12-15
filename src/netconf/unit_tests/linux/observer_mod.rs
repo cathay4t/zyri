@@ -4,7 +4,7 @@ use std::{sync::Arc, time::Duration};
 
 use zyri::{
     BaseInterface, ErrorCode, EthernetInterface, Interface, LinkSelector,
-    NetworkState, ObservationSource,
+    NetworkState, ObservationSource, WifiPhyInterface,
 };
 
 use super::{ObservationPhase, ObserverConfig, ObserverHandle, Shared};
@@ -112,6 +112,18 @@ fn observed_ethernet(ifindex: u32, name: &str, mac: &str) -> NetworkState {
     )])
 }
 
+fn observed_wifi(ifindex: u32, name: &str, mac: &str) -> NetworkState {
+    NetworkState::from_interfaces(vec![Interface::WifiPhy(WifiPhyInterface {
+        base: BaseInterface {
+            name: name.to_owned(),
+            ifindex,
+            permanent_mac_address: Some(mac.to_owned()),
+            ..BaseInterface::default()
+        },
+        wifi: None,
+    })])
+}
+
 fn observed_bridge(ifindex: u32, name: &str, mac: &str) -> NetworkState {
     NetworkState::from_interfaces(vec![Interface::LinuxBridge(
         zyri::LinuxBridgeInterface {
@@ -158,6 +170,29 @@ fn stable_ifindex_identity_keeps_its_incarnation() {
         .expect("eth0")
         .link_id();
     assert_eq!(first, second);
+}
+
+#[test]
+fn physical_link_rename_and_type_glitch_keep_the_incarnation() {
+    let shared = Arc::new(Shared::new(ObserverConfig::default()));
+    let first = shared
+        .prepare_state(observed_wifi(7, "wlp194s0", "02:00:00:00:00:01"))
+        .interface_by_name("wlp194s0")
+        .expect("wlp194s0")
+        .link_id();
+    let renamed = shared
+        .prepare_state(observed_wifi(7, "wlan0", "02:00:00:00:00:01"))
+        .interface_by_name("wlan0")
+        .expect("wlan0")
+        .link_id();
+    assert_eq!(first, renamed);
+
+    let misclassified = shared
+        .prepare_state(observed_ethernet(7, "wlan0", "02:00:00:00:00:01"))
+        .interface_by_name("wlan0")
+        .expect("wlan0")
+        .link_id();
+    assert_eq!(first, misclassified);
 }
 
 #[test]

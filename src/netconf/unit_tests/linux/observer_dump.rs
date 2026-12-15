@@ -1,13 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::{
+    fs,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use rtnetlink::packet_route::link::{
     AfSpecInet6, AfSpecUnspec, Inet6IfaceFlags, LinkAttribute, LinkMessage,
 };
 use zyri::HIDE_SECRET_STR;
 
-use super::{link_inet6_ra_flags, wireguard_observation_from_parsed};
+use super::{
+    find_sysfs_link_in, is_wifi_phy, link_inet6_ra_flags,
+    wireguard_observation_from_parsed,
+};
 
 #[test]
 fn inet6_iface_flags_expose_ra_managed_and_otherconf() {
@@ -93,4 +100,34 @@ fn wireguard_observation_reports_runtime_state_and_hides_keys() {
             prefix_length: 0,
         }
     );
+}
+
+#[test]
+fn sysfs_link_lookup_follows_the_ifindex_across_a_rename() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let root = std::env::temp_dir().join(format!(
+        "zyri-observer-sysfs-{}-{nonce}",
+        std::process::id()
+    ));
+    let old = root.join("wlp194s0");
+    fs::create_dir_all(old.join("phy80211")).expect("create fake sysfs link");
+    fs::write(old.join("ifindex"), "3\n").expect("write ifindex");
+
+    let found = find_sysfs_link_in(&root, 3).expect("lookup by ifindex");
+    assert_eq!(found.name, "wlp194s0");
+    assert!(is_wifi_phy(Some(&found.path)));
+
+    let renamed = root.join("wlan0");
+    fs::rename(&old, &renamed).expect("rename fake sysfs link");
+    let found = find_sysfs_link_in(&root, 3).expect("lookup after rename");
+    assert_eq!(found.name, "wlan0");
+    assert_eq!(
+        found.path.file_name().and_then(|name| name.to_str()),
+        Some("wlan0")
+    );
+    assert!(is_wifi_phy(Some(&found.path)));
+
+    fs::remove_dir_all(&root).expect("remove fake sysfs root");
 }

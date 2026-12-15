@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{sync::Arc, time::Duration};
+use std::{ffi::OsStr, path::Path, sync::Arc, time::Duration};
 
 use nl_udev::{UdevError, UdevMonitor};
 use udev::Device;
@@ -109,7 +109,11 @@ fn event_requires_refresh(
     is_events_lost || subsystem == Some("net")
 }
 
-pub(crate) fn probe(name: &str, available: bool) -> UdevProbe {
+pub(crate) fn probe(
+    sysfs_path: Option<&Path>,
+    name: &str,
+    available: bool,
+) -> UdevProbe {
     if !available {
         return UdevProbe {
             ready: true,
@@ -117,24 +121,29 @@ pub(crate) fn probe(name: &str, available: bool) -> UdevProbe {
         };
     }
 
-    let device =
-        match Device::from_subsystem_sysname("net".to_owned(), name.to_owned())
-        {
-            Ok(device) => device,
-            Err(error) => {
-                return UdevProbe {
-                    ready: false,
-                    warning: Some(format!(
-                        "udev data for link {name} is not available: {error}"
-                    )),
-                };
-            }
-        };
+    let device = match sysfs_path {
+        Some(path) => Device::from_syspath(path),
+        None => {
+            Device::from_subsystem_sysname("net".to_owned(), name.to_owned())
+        }
+    };
+    let device = match device {
+        Ok(device) => device,
+        Err(error) => {
+            return UdevProbe {
+                ready: false,
+                warning: Some(format!(
+                    "udev data for link {name} is not available: {error}"
+                )),
+            };
+        }
+    };
 
-    let name_matches = device
-        .property_value("ID_NET_NAME")
-        .and_then(|value| value.to_str())
-        .is_none_or(|value| value == name);
+    let name_matches = device.sysname() == OsStr::new(name)
+        && device
+            .property_value("ID_NET_NAME")
+            .and_then(|value| value.to_str())
+            .is_none_or(|value| value == name);
     let warning = (!name_matches).then(|| {
         format!("udev data for link {name} names a different current interface")
     });

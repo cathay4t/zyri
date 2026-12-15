@@ -4,7 +4,7 @@ use std::{
     collections::HashMap,
     fs,
     net::IpAddr,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -47,6 +47,12 @@ const MAX_RULES: usize = 512;
 const MAX_WARNINGS: usize = 64;
 const IFA_F_TENTATIVE: u32 = 0x40;
 const IFA_F_DADFAILED: u32 = 0x08;
+
+#[derive(Debug)]
+struct SysfsLink {
+    name: String,
+    path: PathBuf,
+}
 
 #[derive(Debug)]
 struct KernelLink {
@@ -160,30 +166,41 @@ async fn read_links(
         .map_err(|error| netlink_error("dump rtnetlink links", error))?
     {
         let index = message.header.index;
-        let Some(name) = link_name(&message) else {
+        let Some(netlink_name) = link_name(&message) else {
             push_warning(
                 warnings,
                 format!("link {index} has no readable interface name"),
             );
             continue;
         };
-        let sysfs_path = sysfs_link_path(&name);
+        // A link may be renamed between the rtnetlink dump and the sysfs
+        // lookups below. Resolve the sysfs device by ifindex so a transient
+        // name change cannot make a Wi-Fi PHY look like Ethernet.
+        let sysfs = find_sysfs_link(index);
+        let name = sysfs
+            .as_ref()
+            .map_or_else(|| netlink_name.clone(), |link| link.name.clone());
+        let sysfs_path =
+            sysfs.as_ref().map(|link| link.path.display().to_string());
         let mut hardware_address = link_address(&message);
         let mut permanent_mac = link_permanent_mac(&message);
         if hardware_address.is_none() {
-            let address_path =
-                Path::new("/sys/class/net").join(&name).join("address");
+            let address_path = sysfs.as_ref().map_or_else(
+                || Path::new("/sys/class/net").join(&name).join("address"),
+                |link| link.path.join("address"),
+            );
             hardware_address = read_trimmed(&address_path);
         }
         if permanent_mac.is_none() {
             permanent_mac = hardware_address.clone();
         }
-        let udev_probe = udev::probe(&name, udev_available);
+        let sysfs_device = sysfs.as_ref().map(|link| link.path.as_path());
+        let udev_probe = udev::probe(sysfs_device, &name, udev_available);
         if let Some(message) = udev_probe.warning {
             push_warning(warnings, message);
         }
-        let kind = link_kind(&name, &message);
-        let wifi_phy = is_wifi_phy(&name);
+        let kind = link_kind(sysfs_device, &message);
+        let wifi_phy = is_wifi_phy(sysfs_device);
         let (ra_managed, ra_otherconf) = link_inet6_ra_flags(&message);
         let udev_ready = (wifi_phy
             || matches!(kind.as_deref(), Some("ethernet")))
@@ -1079,11 +1096,34 @@ fn link_oper_state(message: &LinkMessage) -> String {
         .unwrap_or_else(|| "UNKNOWN".to_owned())
 }
 
-fn sysfs_link_path(name: &str) -> Option<String> {
-    let path = Path::new("/sys/class/net").join(name);
-    fs::canonicalize(path)
-        .ok()
-        .map(|path| path.display().to_string())
+fn find_sysfs_link(ifindex: u32) -> Option<SysfsLink> {
+    find_sysfs_link_in(Path::new("/sys/class/net"), ifindex)
+}
+
+fn find_sysfs_link_in(root: &Path, ifindex: u32) -> Option<SysfsLink> {
+    for _ in 0..4 {
+        if let Some(link) = scan_sysfs_links(root, ifindex) {
+            return Some(link);
+        }
+        std::thread::yield_now();
+    }
+    None
+}
+
+fn scan_sysfs_links(root: &Path, ifindex: u32) -> Option<SysfsLink> {
+    let entries = fs::read_dir(root).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let index = read_trimmed(&path.join("ifindex"))
+            .and_then(|value| value.parse::<u32>().ok());
+        if index != Some(ifindex) {
+            continue;
+        }
+        let name = entry.file_name().to_str()?.to_owned();
+        let path = fs::canonicalize(path).ok()?;
+        return Some(SysfsLink { name, path });
+    }
+    None
 }
 
 fn link_inet6_ra_flags(message: &LinkMessage) -> (bool, bool) {
@@ -1109,7 +1149,10 @@ fn link_inet6_ra_flags(message: &LinkMessage) -> (bool, bool) {
     (managed, otherconf)
 }
 
-fn link_kind(name: &str, message: &LinkMessage) -> Option<String> {
+fn link_kind(
+    sysfs_path: Option<&Path>,
+    message: &LinkMessage,
+) -> Option<String> {
     if let Some(kind) = message.attributes.iter().find_map(|attribute| {
         if let LinkAttribute::LinkInfo(infos) = attribute
             && let Some(LinkInfo::Kind(kind)) =
@@ -1122,10 +1165,7 @@ fn link_kind(name: &str, message: &LinkMessage) -> Option<String> {
     }) {
         return Some(kind);
     }
-    let uevent = fs::read_to_string(
-        Path::new("/sys/class/net").join(name).join("uevent"),
-    )
-    .ok()?;
+    let uevent = fs::read_to_string(sysfs_path?.join("uevent")).ok()?;
     let value = uevent.lines().find_map(|line| {
         line.strip_prefix("DEVTYPE=")
             .map(str::trim)
@@ -1137,11 +1177,8 @@ fn link_kind(name: &str, message: &LinkMessage) -> Option<String> {
     })
 }
 
-fn is_wifi_phy(name: &str) -> bool {
-    Path::new("/sys/class/net")
-        .join(name)
-        .join("phy80211")
-        .exists()
+fn is_wifi_phy(sysfs_path: Option<&Path>) -> bool {
+    sysfs_path.is_some_and(|path| path.join("phy80211").exists())
 }
 
 fn read_trimmed(path: &Path) -> Option<String> {

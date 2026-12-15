@@ -385,11 +385,9 @@ impl ObservedLinkIdentity {
     }
 
     fn same_link(&self, other: &Self) -> bool {
-        if self.iface_type != other.iface_type {
-            return false;
-        }
-        if !self.iface_type.is_physical() {
-            return self.name == other.name;
+        if !self.iface_type.is_physical() || !other.iface_type.is_physical() {
+            return self.iface_type == other.iface_type
+                && self.name == other.name;
         }
         match (&self.permanent_mac, &other.permanent_mac) {
             (Some(left), Some(right)) => left == right,
