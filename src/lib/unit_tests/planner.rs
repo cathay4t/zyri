@@ -237,6 +237,88 @@ fn wifi_static_layer3_waits_for_an_authorized_association() {
 }
 
 #[test]
+fn wifi_cfg_routes_apply_only_for_the_associated_ssid() {
+    let desired: NetworkState = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "interfaces": [
+            {
+                "name": "wlan0",
+                "type": "wifi-phy",
+                "state": "up",
+                "auto-connect": true
+            },
+            {
+                "name": "Home",
+                "type": "wifi-cfg",
+                "state": "up",
+                "wifi": {"ssid": "Home", "base-iface": "wlan0"}
+            },
+            {
+                "name": "Guest",
+                "type": "wifi-cfg",
+                "state": "up",
+                "wifi": {"ssid": "Guest", "base-iface": "wlan0"}
+            }
+        ],
+        "routes": {
+            "config": [
+                {
+                    "destination": "198.51.100.0/24",
+                    "next-hop-interface": "Home",
+                    "next-hop-address": "192.0.2.1"
+                },
+                {
+                    "destination": "203.0.113.0/24",
+                    "next-hop-interface": "Guest",
+                    "next-hop-address": "192.0.2.1"
+                },
+                {
+                    "destination": "192.0.2.128/25",
+                    "next-hop-interface": "wlan0",
+                    "next-hop-address": "192.0.2.1"
+                }
+            ]
+        }
+    }))
+    .expect("Wi-Fi route state");
+    let mut observed = running_state(vec![live_interface(
+        7,
+        "wlan0",
+        InterfaceKind::Wifi,
+        true,
+    )]);
+    if let Interface::WifiPhy(phy) =
+        observed.interfaces.get_mut("wlan0").expect("wlan0")
+    {
+        phy.wifi = Some(WifiConfig {
+            ssid: "Home".to_owned(),
+            state: Some(WifiState::Completed),
+            ..WifiConfig::default()
+        });
+    }
+
+    let plan = plan_profile_restore(&desired, &observed, "wlan0")
+        .expect("restore plan for the associated SSID");
+    let destinations = plan
+        .resources
+        .iter()
+        .flat_map(|resource| &resource.operations)
+        .filter_map(|operation| match &operation.operation {
+            NetworkOperation::AddRoute(route) => {
+                route.destination.map(|prefix| prefix.to_string())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(destinations.contains(&"198.51.100.0/24".to_owned()));
+    assert!(destinations.contains(&"192.0.2.128/25".to_owned()));
+    assert!(
+        !destinations.contains(&"203.0.113.0/24".to_owned()),
+        "inactive SSID route was planned on the PHY: {destinations:?}"
+    );
+}
+
+#[test]
 fn boot_classification_distinguishes_absent_and_ready_links() {
     let desired = desired();
     let profile = desired.profile("lan").expect("lan");

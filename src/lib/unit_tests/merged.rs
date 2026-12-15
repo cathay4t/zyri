@@ -6,7 +6,7 @@ use crate::{
     BaseInterface, DnsResolver, DnsResolverClient, EthernetInterface,
     Interface, InterfaceKind, InterfaceState, IpFamily, IpPrefix, LinkSelector,
     MergedNetworkState, NetworkOperation, NetworkState, RouteEntry,
-    RouteRuleEntry, RouteRules, Routes, StaticRoute,
+    RouteRuleEntry, RouteRules, Routes, StaticRoute, WifiConfig, WifiState,
     tests::support::{interface, live_interface, running_state},
 };
 
@@ -565,4 +565,91 @@ fn omitted_saved_profile_is_not_planned_by_partial_apply() {
     merged
         .plan()
         .expect("unrelated saved profile must not be resolved");
+}
+
+#[test]
+fn memory_only_wifi_l3_apply_ignores_saved_routes_for_other_ssids() {
+    let saved: NetworkState = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "interfaces": [
+            {
+                "name": "wlan0",
+                "type": "wifi-phy",
+                "state": "up",
+                "auto-connect": true
+            },
+            {
+                "name": "Connected",
+                "type": "wifi-cfg",
+                "state": "up",
+                "ipv4": {"enabled": true, "dhcp": true},
+                "wifi": {"ssid": "Connected", "base-iface": "wlan0"}
+            },
+            {
+                "name": "Disconnected",
+                "type": "wifi-cfg",
+                "state": "up",
+                "wifi": {"ssid": "Disconnected", "base-iface": "wlan0"}
+            }
+        ],
+        "routes": {
+            "config": [{
+                "destination": "198.51.100.0/24",
+                "next-hop-interface": "Disconnected",
+                "next-hop-address": "192.0.2.1"
+            }]
+        }
+    }))
+    .expect("saved Wi-Fi state");
+    let mut observed = running_state(vec![live_interface(
+        7,
+        "wlan0",
+        InterfaceKind::Wifi,
+        true,
+    )]);
+    if let Interface::WifiPhy(phy) =
+        observed.interfaces.get_mut("wlan0").expect("wlan0")
+    {
+        phy.wifi = Some(WifiConfig {
+            ssid: "Connected".to_owned(),
+            state: Some(WifiState::Completed),
+            ..WifiConfig::default()
+        });
+    }
+    let mut projected = saved.clone();
+    projected.bind_wifi_profiles(Some(&observed));
+    projected.project_connected_wifi_profiles(&observed);
+
+    let mut memory_only = NetworkState::empty();
+    memory_only.version = projected.version;
+    memory_only.interfaces.push(
+        projected
+            .interfaces
+            .wifi_cfg("Connected")
+            .expect("connected profile")
+            .clone(),
+    );
+    memory_only
+        .interfaces
+        .push(projected.profile("wlan0").expect("projected PHY").clone());
+    let merged =
+        MergedNetworkState::from_observed(memory_only, Some(saved), observed)
+            .expect("merged memory-only Wi-Fi state");
+    let plan = merged.plan().expect("plan");
+    let destinations = plan
+        .resources
+        .iter()
+        .flat_map(|resource| &resource.operations)
+        .filter_map(|operation| match &operation.operation {
+            NetworkOperation::AddRoute(route) => {
+                route.destination.map(|prefix| prefix.to_string())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        !destinations.contains(&DESTINATION.to_owned()),
+        "saved route for another SSID leaked into the projected apply: \
+         {destinations:?}"
+    );
 }

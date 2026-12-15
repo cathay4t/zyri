@@ -726,6 +726,31 @@ impl NetworkState {
     /// Converts configured route entries into planner routes.
     pub fn configured_routes(&self) -> Result<Vec<StaticRoute>, Error> {
         let aliases = self.route_profile_aliases();
+        self.configured_routes_with_aliases(&aliases)
+    }
+
+    /// Converts the configured routes that are active on one live link.
+    ///
+    /// A route targeting a `wifi-cfg` profile only belongs to the physical
+    /// PHY while that userspace profile is the one associated with the link.
+    /// Saved profiles for other SSIDs must not install their routes on the
+    /// currently connected PHY.
+    pub(crate) fn configured_routes_for_profile(
+        &self,
+        profile: &Interface,
+        observed_link: &Interface,
+    ) -> Result<Vec<StaticRoute>, Error> {
+        let aliases = self.route_aliases_for_profile(profile, observed_link);
+        let profile_id = profile.profile_id();
+        let mut routes = self.configured_routes_with_aliases(&aliases)?;
+        routes.retain(|route| route.profile == profile_id);
+        Ok(routes)
+    }
+
+    fn configured_routes_with_aliases(
+        &self,
+        aliases: &BTreeMap<String, String>,
+    ) -> Result<Vec<StaticRoute>, Error> {
         self.routes
             .config
             .as_deref()
@@ -1323,6 +1348,73 @@ impl NetworkState {
             }
             if let Some(profile_name) = &interface.base().profile_name {
                 aliases.insert(profile_name.clone(), profile);
+            }
+        }
+        aliases
+    }
+
+    /// Returns route aliases that currently resolve to one live link.
+    fn route_aliases_for_profile(
+        &self,
+        profile: &Interface,
+        observed_link: &Interface,
+    ) -> BTreeMap<String, String> {
+        let target = self.profile(profile.profile_id()).unwrap_or(profile);
+        let profile_id = target.profile_id().to_owned();
+        let mut aliases = BTreeMap::new();
+        for name in [
+            Some(target.name()),
+            Some(target.profile_id()),
+            target.base().profile_name.as_deref(),
+            (!target.base().kernel_iface_name.is_empty())
+                .then_some(target.base().kernel_iface_name.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|name| !name.is_empty())
+        {
+            aliases.insert(name.to_owned(), profile_id.clone());
+        }
+        if target.iface_type() != InterfaceType::WifiPhy {
+            return aliases;
+        }
+        let Some(observed_wifi) = observed_link.wifi() else {
+            return aliases;
+        };
+        if observed_link.iface_type() != InterfaceType::WifiPhy
+            || observed_wifi.state != Some(crate::WifiState::Completed)
+            || observed_wifi.ssid.is_empty()
+        {
+            return aliases;
+        }
+        for cfg in self.interfaces.wifi_profiles() {
+            if !cfg.up() {
+                continue;
+            }
+            let Some(wifi) = cfg.wifi() else {
+                continue;
+            };
+            if wifi.ssid != observed_wifi.ssid {
+                continue;
+            }
+            if let Some(base) =
+                wifi.base_iface.as_deref().filter(|base| !base.is_empty())
+                && !wifi_phy_matches_base(target, base)
+                && !wifi_phy_matches_base(observed_link, base)
+            {
+                continue;
+            }
+            for name in [
+                Some(cfg.name()),
+                Some(cfg.profile_id()),
+                cfg.base().profile_name.as_deref(),
+                Some(wifi.ssid.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|name| !name.is_empty())
+            {
+                aliases.insert(name.to_owned(), profile_id.clone());
             }
         }
         aliases

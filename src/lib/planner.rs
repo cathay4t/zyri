@@ -1532,19 +1532,12 @@ fn plan_previous_routes(
     observed: &NetworkState,
     group: &mut ResourcePlan,
 ) -> Result<(), Error> {
-    let desired_routes = desired.configured_routes()?;
-    let current_routes = desired_routes
-        .iter()
-        .filter(|route| route.profile == profile.profile_id())
-        .collect::<Vec<_>>();
+    let desired_routes =
+        desired.configured_routes_for_profile(profile, link.interface)?;
+    let current_routes = desired_routes.iter().collect::<Vec<_>>();
     let previous_routes = previous
         .map(|state| {
-            state.configured_routes().map(|routes| {
-                routes
-                    .into_iter()
-                    .filter(|route| route.profile == profile.profile_id())
-                    .collect::<Vec<_>>()
-            })
+            state.configured_routes_for_profile(profile, link.interface)
         })
         .transpose()?
         .unwrap_or_default();
@@ -1592,11 +1585,8 @@ fn plan_desired_routes(
     observed: &NetworkState,
     group: &mut ResourcePlan,
 ) -> Result<(), Error> {
-    let current_routes = desired
-        .configured_routes()?
-        .into_iter()
-        .filter(|route| route.profile == profile.profile_id())
-        .collect::<Vec<_>>();
+    let current_routes =
+        desired.configured_routes_for_profile(profile, link.interface)?;
     for route in current_routes {
         let managed =
             ManagedRoute::from_config(profile, link.id, link.name, &route)?;
@@ -1652,10 +1642,8 @@ fn plan_all_previous_routes(
     observed: &NetworkState,
     group: &mut ResourcePlan,
 ) -> Result<(), Error> {
-    for route in previous
-        .configured_routes()?
-        .iter()
-        .filter(|route| route.profile == profile.profile_id())
+    for route in
+        previous.configured_routes_for_profile(profile, link.interface)?
     {
         let family = route.family().map_err(|_| {
             invalid(format!(
@@ -1664,7 +1652,7 @@ fn plan_all_previous_routes(
             ))
         })?;
         let managed =
-            ManagedRoute::from_config(profile, link.id, link.name, route)?;
+            ManagedRoute::from_config(profile, link.id, link.name, &route)?;
         let Some(observed_route) = running_routes(observed)
             .iter()
             .find(|item| managed.matches(item))
@@ -1675,7 +1663,7 @@ fn plan_all_previous_routes(
             link.id,
             link.name,
             family,
-            route,
+            &route,
             observed_route,
         );
         group.operations.push(PlannedOperation::new(
