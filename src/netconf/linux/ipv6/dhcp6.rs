@@ -1286,12 +1286,36 @@ async fn stateless_next(
     Ok(lease)
 }
 
+/// Returns the interface's IPv6 link-local address, if one is present.
+pub fn ipv6_link_local_address(link: &Interface) -> Option<Ipv6Addr> {
+    link.base()
+        .ipv6
+        .as_ref()?
+        .addresses
+        .as_deref()?
+        .iter()
+        .find_map(|address| match address.ip {
+            IpAddr::V6(ip) if ip.is_unicast_link_local() => Some(ip),
+            _ => None,
+        })
+}
+
 fn mozim6_config(
     config: &Dhcp6SessionConfig,
 ) -> Result<MozimDhcp6Config, Error> {
     if config.link.base().ifindex == 0 {
         return Err(invalid("DHCPv6 cannot use an interface with index zero"));
     }
+    let Some(link_local) = ipv6_link_local_address(&config.link) else {
+        return Err(Error::new(
+            ErrorCode::DependencyUnavailable,
+            format!(
+                "DHCPv6 requires an IPv6 link-local address on {}",
+                config.link.name()
+            ),
+            Retryability::AfterDelay,
+        ));
+    };
     let mode = if config.request_prefix_delegation {
         MozimDhcp6Mode::PrefixDelegation(0)
     } else {
@@ -1300,6 +1324,7 @@ fn mozim6_config(
     let mut mozim = MozimDhcp6Config::new(config.link.name(), mode);
     mozim
         .set_iface_index(config.link.base().ifindex)
+        .set_link_local_ip(link_local)
         .set_iaid(config.iaid)
         .set_timeout_sec(config.timeout_sec);
     if let Some(mac) = config.link.base().mac_address.as_deref() {

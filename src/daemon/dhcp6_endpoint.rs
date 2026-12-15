@@ -7,6 +7,7 @@
 
 use std::{
     collections::BTreeMap,
+    net::Ipv6Addr,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -17,7 +18,7 @@ use tokio::{
 };
 use zyri::{DhcpLease6, LinkId, LinkSelector};
 use zyri_ipc::{Dhcp6SessionState, Dhcp6SessionStatus, Ipv6Status};
-use zyri_netconf::{Dhcp6Session, Dhcp6SessionConfig};
+use zyri_netconf::{Dhcp6Session, Dhcp6SessionConfig, ipv6_link_local_address};
 
 use crate::{
     event::{EventReceiver, EventSender},
@@ -33,6 +34,7 @@ const DHCP6_TIMEOUT_SEC: u32 = 20;
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SessionKey {
     link: LinkId,
+    link_local: Option<Ipv6Addr>,
     network_key: String,
     profile_generation: u64,
     stateless: bool,
@@ -43,6 +45,7 @@ impl SessionKey {
     fn new(spec: &Dhcp6SessionSpec) -> Self {
         Self {
             link: spec.link.link_id(),
+            link_local: ipv6_link_local_address(&spec.link),
             network_key: spec.network_key.clone(),
             profile_generation: spec.profile_generation,
             stateless: spec.stateless,

@@ -2,7 +2,10 @@
 
 use std::net::{IpAddr, Ipv6Addr};
 
-use zyri::{BaseInterface, Dhcp6Mode, EthernetInterface, Interface, IpPrefix};
+use zyri::{
+    BaseInterface, Dhcp6Mode, EthernetInterface, Interface, InterfaceIpAddr,
+    InterfaceIpv6, IpPrefix,
+};
 
 use super::{
     ADVERTISE, Dhcp6ExchangeRequest, Dhcp6Session, Dhcp6SessionConfig,
@@ -10,6 +13,7 @@ use super::{
     OPTION_IA_ADDRESS, OPTION_IA_NA, OPTION_IA_PD, OPTION_IA_PREFIX,
     OPTION_SERVER_ID, REPLY, decode_message, encode_message, ia_address_value,
     ia_na_value, ia_pd_value, ia_prefix_value, lease_from_message,
+    mozim6_config,
 };
 
 const XID: [u8; 3] = [1, 2, 3];
@@ -210,4 +214,59 @@ async fn stateless_session_does_not_require_a_mozim_stateful_client() {
     .await
     .expect("stateless session starts");
     drop(session);
+}
+
+fn link_with_ipv6_addresses(addresses: &[&str]) -> Interface {
+    let mut link = link();
+    link.base_mut().ipv6 = Some(InterfaceIpv6 {
+        enabled: Some(true),
+        addresses: Some(
+            addresses
+                .iter()
+                .map(|address| InterfaceIpAddr {
+                    ip: address.parse().expect("IPv6 address"),
+                    prefix_length: 64,
+                    valid_life_time: None,
+                    preferred_life_time: None,
+                })
+                .collect(),
+        ),
+        ..InterfaceIpv6::default()
+    });
+    link
+}
+
+fn stateful_config(link: Interface) -> Dhcp6SessionConfig {
+    Dhcp6SessionConfig {
+        profile: "lan".to_owned(),
+        link,
+        network_key: "wired:mac:020000000007".to_owned(),
+        profile_generation: 1,
+        iaid: 7,
+        stateless: false,
+        request_prefix_delegation: false,
+        previous: None,
+        timeout_sec: 2,
+    }
+}
+
+#[test]
+fn mozim_config_uses_the_observed_link_local_without_netlink_resolution() {
+    let config =
+        stateful_config(link_with_ipv6_addresses(&["2001:db8::10", "fe80::7"]));
+    let mozim = mozim6_config(&config).expect("mozim DHCPv6 config");
+    assert_eq!(mozim.iface_index, 7);
+    assert_eq!(
+        mozim.src_ip,
+        "fe80::7".parse::<std::net::Ipv6Addr>().expect("link-local")
+    );
+    assert_eq!(mozim.iaid, 7);
+}
+
+#[test]
+fn mozim_config_waits_for_an_ipv6_link_local_address() {
+    let config = stateful_config(link_with_ipv6_addresses(&["2001:db8::10"]));
+    let error = mozim6_config(&config).expect_err("missing link-local");
+    assert_eq!(error.code(), zyri::ErrorCode::DependencyUnavailable);
+    assert_eq!(error.retryability(), zyri::Retryability::AfterDelay);
 }

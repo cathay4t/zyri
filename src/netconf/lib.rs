@@ -25,7 +25,7 @@ pub use self::{
         ipv6::{
             dhcp6::{
                 Dhcp6Client, Dhcp6ExchangeRequest, Dhcp6Session,
-                Dhcp6SessionConfig,
+                Dhcp6SessionConfig, ipv6_link_local_address,
             },
             host::Ipv6Host,
             ra::{RaClient, RaSolicitRequest},
