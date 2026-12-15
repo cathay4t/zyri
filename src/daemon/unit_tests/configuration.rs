@@ -144,7 +144,7 @@ async fn carrier_activation_commit_does_not_rewrite_saved_configuration() {
     let service = configuration(observation, persistence);
     let desired = NetworkState::empty();
     service
-        .commit_apply(0, &desired, Some(1), true)
+        .commit_apply(0, &desired, Some(1), true, None)
         .expect("initial configuration commit");
     assert_eq!(service.show(), (1, Some(desired.clone())));
 
@@ -189,7 +189,7 @@ async fn reconciler_materializes_wifi_cfg_l3_after_association() {
         ]
     }));
     service
-        .commit_apply(0, &desired, None, true)
+        .commit_apply(0, &desired, None, true, None)
         .expect("commit saved Wi-Fi profile");
 
     let mut link = live_wifi("wlan0", 7);
@@ -279,7 +279,7 @@ async fn boot_activation_skips_bare_wifi_phy_and_clears_stale_retry() {
         ]
     }));
     service
-        .commit_apply(0, &desired, None, true)
+        .commit_apply(0, &desired, None, true, None)
         .expect("commit saved Wi-Fi profile");
     let revision = service.show().0;
     {
@@ -1310,4 +1310,92 @@ fn wifi_purge_retry_backoff_is_not_cleared_by_reconnect() {
         decision.purge_links,
         std::collections::BTreeSet::from([link])
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resolver_facts_include_dhcp_dns_for_projected_wifi_phy() {
+    use zyri::{DhcpLease4, IpPrefix, LinkId};
+
+    let observation =
+        Arc::new(ObservationService::start().await.expect("observer"));
+    let (persistence, path) = persistence();
+    let service = configuration(observation, persistence);
+    let desired = crate::test_support::state(serde_json::json!({
+        "version": 1,
+        "dns-resolver": {
+            "config": {"server": ["192.0.2.53"]}
+        },
+        "interfaces": [
+            {
+                "name": "wlan0",
+                "type": "wifi-phy",
+                "state": "up",
+                "auto-connect": true
+            },
+            {
+                "name": "Home",
+                "type": "wifi-cfg",
+                "state": "up",
+                "ipv4": {"enabled": true, "dhcp": true},
+                "wifi": {"ssid": "Home", "base-iface": "wlan0"}
+            }
+        ]
+    }));
+    service
+        .commit_apply(0, &desired, None, true, None)
+        .expect("commit saved Wi-Fi configuration");
+    let lease = DhcpLease4 {
+        profile: "wlan0".to_owned(),
+        link: LinkId::new(7),
+        network_key: "wifi:ssid:home".to_owned(),
+        profile_generation: 1,
+        address: IpPrefix::new("192.0.2.99".parse().expect("address"), 24)
+            .expect("prefix"),
+        server: "192.0.2.1".parse().expect("server"),
+        routes: Vec::new(),
+        dns_servers: vec!["192.0.2.54".parse().expect("DNS server")],
+        search_domains: Vec::new(),
+        mtu: None,
+        original_mtu: None,
+        route_metric: 100,
+        lease_duration_seconds: 3600,
+        renewed_at_unix_ms: 1_000,
+        renew_at_unix_ms: 1_800_000,
+        rebind_at_unix_ms: 3_000_000,
+        expires_at_unix_ms: 4_000_000_000_000,
+    };
+    service
+        .dhcp
+        .lock()
+        .expect("DHCP runtime")
+        .persisted
+        .insert("wlan0".to_owned(), lease);
+
+    let mut observed =
+        NetworkState::from_interfaces(vec![live_wifi("wlan0", 7)]);
+    if let Interface::WifiPhy(phy) =
+        observed.interfaces.get_mut("wlan0").expect("wlan0")
+    {
+        phy.wifi = Some(WifiConfig {
+            ssid: "Home".to_owned(),
+            state: Some(WifiState::Completed),
+            ..WifiConfig::default()
+        });
+    }
+
+    let facts = service.resolver_facts(Some(&observed));
+    assert!(
+        facts.profiles.iter().any(|profile| {
+            profile.profile == "wlan0"
+                && profile.servers.iter().any(|server| {
+                    server.address
+                        == "192.0.2.54"
+                            .parse::<std::net::IpAddr>()
+                            .expect("DNS")
+                })
+        }),
+        "projected Wi-Fi DHCP DNS was filtered out: {facts:?}"
+    );
+
+    fs::remove_dir_all(path).expect("remove state directory");
 }

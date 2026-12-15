@@ -536,7 +536,7 @@ impl ConfigurationService {
             self.reconcile_observation(Instant::now() + Duration::from_secs(2));
         let _rollback =
             self.prepare_dns(desired.as_ref(), observed.as_ref())?;
-        self.reconcile_resolver()
+        self.reconcile_resolver(observed.as_ref())
     }
 
     /// Returns the current non-secret resolver-file status.
@@ -764,8 +764,11 @@ impl ConfigurationService {
     }
 
     /// Rewrites or restores the resolver file from current facts.
-    pub(crate) fn reconcile_resolver(&self) -> Result<(), Error> {
-        let result = self.reconcile_resolver_inner();
+    pub(crate) fn reconcile_resolver(
+        &self,
+        snapshot: Option<&NetworkState>,
+    ) -> Result<(), Error> {
+        let result = self.reconcile_resolver_inner(snapshot);
         let mut error = self
             .resolver_error
             .lock()
@@ -777,7 +780,10 @@ impl ConfigurationService {
         result
     }
 
-    fn reconcile_resolver_inner(&self) -> Result<(), Error> {
+    fn reconcile_resolver_inner(
+        &self,
+        snapshot: Option<&NetworkState>,
+    ) -> Result<(), Error> {
         let _resolver = self
             .resolver_lock
             .lock()
@@ -798,7 +804,7 @@ impl ConfigurationService {
             }
             return Ok(());
         };
-        let facts = self.resolver_facts();
+        let facts = self.resolver_facts_for(Some(&desired), snapshot);
         let cache = desired.cache().ok().flatten();
         let cache_bind =
             if cache.as_ref().is_some_and(|cache| cache.bind_resolver) {
@@ -811,7 +817,11 @@ impl ConfigurationService {
         Ok(())
     }
 
-    fn write_resolver_file(&self, desired: &NetworkState) -> Result<(), Error> {
+    fn write_resolver_file(
+        &self,
+        desired: &NetworkState,
+        observed: Option<&NetworkState>,
+    ) -> Result<(), Error> {
         let resolver = desired.resolver();
         let Some(resolver) = resolver.as_ref() else {
             if self.resolver.is_managed() || self.resolver.has_saved_original()
@@ -820,7 +830,7 @@ impl ConfigurationService {
             }
             return Ok(());
         };
-        let facts = self.resolver_facts();
+        let facts = self.resolver_facts_for(Some(desired), observed);
         let cache = desired.cache().ok().flatten();
         let cache_bind =
             if cache.as_ref().is_some_and(|cache| cache.bind_resolver) {
@@ -1187,7 +1197,9 @@ impl ConfigurationService {
                     }
                     service.reconcile_dns(snapshot);
                 }
-                if let Err(error) = service.reconcile_resolver() {
+                if let Err(error) =
+                    service.reconcile_resolver(snapshot.as_ref())
+                {
                     log::warn!(
                         target: "zyrid",
                         "resolver reconciliation failed: {error}"
@@ -1619,6 +1631,7 @@ impl ConfigurationService {
                         committed_desired,
                         journal_transaction.then_some(transaction_id),
                         !options.memory_only,
+                        Some(&observed),
                     )
                 },
             )
@@ -1629,6 +1642,7 @@ impl ConfigurationService {
                     committed_desired,
                     journal_transaction.then_some(transaction_id),
                     !options.memory_only,
+                    Some(&observed),
                 )
             })
         }
@@ -1821,6 +1835,7 @@ impl ConfigurationService {
         desired: &NetworkState,
         transaction_id: Option<u64>,
         persist: bool,
+        observed: Option<&NetworkState>,
     ) -> Result<(), Error> {
         let _commit = self
             .commit_lock
@@ -1852,7 +1867,7 @@ impl ConfigurationService {
             .resolver_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.write_resolver_file(desired)?;
+        self.write_resolver_file(desired, observed)?;
         let mut state = self
             .state
             .write()
@@ -4031,9 +4046,25 @@ impl ConfigurationService {
     }
 
     /// Returns provider-neutral resolver facts from every dynamic source.
-    pub(crate) fn resolver_facts(&self) -> ResolverFacts {
-        let now = unix_time_ms();
+    pub(crate) fn resolver_facts(
+        &self,
+        snapshot: Option<&NetworkState>,
+    ) -> ResolverFacts {
         let (_, desired) = self.show();
+        self.resolver_facts_for(desired.as_ref(), snapshot)
+    }
+
+    fn resolver_facts_for(
+        &self,
+        desired: Option<&NetworkState>,
+        snapshot: Option<&NetworkState>,
+    ) -> ResolverFacts {
+        let now = unix_time_ms();
+        let mut desired = desired.cloned();
+        if let (Some(desired), Some(snapshot)) = (desired.as_mut(), snapshot) {
+            desired.bind_wifi_profiles(Some(snapshot));
+            desired.project_connected_wifi_profiles(snapshot);
+        }
         let dhcp4 = self
             .dhcp
             .lock()

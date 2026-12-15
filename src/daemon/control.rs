@@ -139,6 +139,7 @@ pub(crate) fn process_request(
                 }
                 Err(error) => return Reply::error(request_id, error),
             };
+            let resolver = configuration.resolver_facts(observed.as_ref());
             Ok(ReplyPayload::Status {
                 status: Box::new(Status {
                     daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -169,7 +170,7 @@ pub(crate) fn process_request(
                     wifi,
                     ovs: configuration.ovs_status(),
                     macsec: configuration.macsec_status(),
-                    resolver: configuration.resolver_facts(),
+                    resolver,
                     resolver_file: configuration.resolver_status(),
                     dns_cache: configuration.dns_status(),
                     observed,

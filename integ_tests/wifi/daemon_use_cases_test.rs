@@ -1517,6 +1517,7 @@ fn live_up_wifi_cfg_starts_dhcp_on_bound_phy(
                 "--dhcp-range",
                 "203.0.113.100,203.0.113.110,255.255.255.0,1h",
             ),
+            ("--dhcp-option", "6,203.0.113.1"),
         ]);
 
         session
@@ -1527,6 +1528,23 @@ fn live_up_wifi_cfg_starts_dhcp_on_bound_phy(
         let address = wait_for_address_prefix(&client, UP_DHCP_PREFIX);
         wait_for_dhcp_bound(&session, &client);
         assert!(!address.is_empty());
+        wait_for(
+            "the DHCP-provided DNS server to remain active after `up`",
+            common::WAIT,
+            || {
+                let status = session.status();
+                let dns_known = status.resolver.profiles.iter().any(|profile| {
+                    profile.servers.iter().any(|server| {
+                        server.address
+                            == "203.0.113.1"
+                                .parse::<std::net::IpAddr>()
+                                .expect("DHCP DNS")
+                    })
+                });
+                let file = fs::read_to_string(&resolver).unwrap_or_default();
+                dns_known && file.contains("nameserver 203.0.113.1")
+            },
+        );
 
         session.apply(EMPTY_CONFIGURATION);
         daemon.stop();
@@ -3301,6 +3319,10 @@ fn wifi_cfg_with_phy_without_ip(
     format!(
         r#"---
 version: 1
+dns-resolver:
+  config:
+    server:
+      - 203.0.113.2
 interfaces:
   - name: {interface}
     type: wifi-phy
