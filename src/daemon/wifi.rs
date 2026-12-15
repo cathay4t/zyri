@@ -74,6 +74,7 @@ impl WifiManager {
                 service.shutdown();
             }
             self.configs = configs;
+            self.preferred_networks.clear();
             return Ok(());
         }
 
@@ -320,6 +321,7 @@ impl WifiManager {
             service.shutdown();
         }
         self.configs.clear();
+        self.preferred_networks.clear();
     }
 }
 
@@ -344,16 +346,32 @@ fn network_keys(configs: &[WifiInterfaceConfig]) -> BTreeSet<(String, String)> {
 /// `wifi-cfg` profile leaves the previous ones in the PHY policy. The
 /// network list order alone cannot tell shuli to switch to the newly
 /// requested profile: boost profiles that were not part of the previous
-/// policy.
+/// policy. A reorder of existing networks is an explicit priority change,
+/// so stale boosts are cleared and the new order decides.
 fn update_preferred_networks(
     previous: &[WifiInterfaceConfig],
     configs: &mut [WifiInterfaceConfig],
     preferred: &mut BTreeSet<(String, String)>,
 ) {
-    let previous = network_keys(previous);
-    let current = network_keys(configs);
-    if previous != current {
-        *preferred = current.difference(&previous).cloned().collect();
+    let previous_keys = network_keys(previous);
+    let current_keys = network_keys(configs);
+    if previous_keys.is_empty() {
+        preferred.clear();
+    } else {
+        let added = current_keys
+            .difference(&previous_keys)
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        if !added.is_empty() {
+            *preferred = added;
+        } else if existing_networks_reordered(previous, configs) {
+            preferred.clear();
+        } else {
+            preferred.retain(|key| current_keys.contains(key));
+        }
+    }
+    if preferred.is_empty() {
+        return;
     }
     for config in configs.iter_mut() {
         let mut next = config
@@ -372,6 +390,47 @@ fn update_preferred_networks(
             }
         }
     }
+}
+
+fn existing_networks_reordered(
+    previous: &[WifiInterfaceConfig],
+    current: &[WifiInterfaceConfig],
+) -> bool {
+    for current_config in current {
+        let Some(previous_config) = previous
+            .iter()
+            .find(|config| config.interface == current_config.interface)
+        else {
+            continue;
+        };
+        let common: BTreeSet<&str> = previous_config
+            .networks
+            .iter()
+            .map(|network| network.ssid.as_str())
+            .filter(|ssid| {
+                current_config
+                    .networks
+                    .iter()
+                    .any(|network| network.ssid == *ssid)
+            })
+            .collect();
+        let previous_order = previous_config
+            .networks
+            .iter()
+            .map(|network| network.ssid.as_str())
+            .filter(|ssid| common.contains(*ssid))
+            .collect::<Vec<_>>();
+        let current_order = current_config
+            .networks
+            .iter()
+            .map(|network| network.ssid.as_str())
+            .filter(|ssid| common.contains(*ssid))
+            .collect::<Vec<_>>();
+        if previous_order != current_order {
+            return true;
+        }
+    }
+    false
 }
 
 fn recover_interfaces(

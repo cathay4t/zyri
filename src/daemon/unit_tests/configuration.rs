@@ -1399,3 +1399,110 @@ async fn resolver_facts_include_dhcp_dns_for_projected_wifi_phy() {
 
     fs::remove_dir_all(path).expect("remove state directory");
 }
+
+#[test]
+fn internal_l3_apply_preserves_wifi_profile_order() {
+    use super::restore_interface_order;
+
+    let previous = crate::test_support::state(serde_json::json!({
+        "version": 1,
+        "interfaces": [
+            {"name": "wlan0", "type": "wifi-phy", "state": "up"},
+            {
+                "name": "Fallback",
+                "type": "wifi-cfg",
+                "state": "up",
+                "wifi": {"ssid": "Fallback", "base-iface": "wlan0"}
+            },
+            {
+                "name": "Preferred",
+                "type": "wifi-cfg",
+                "state": "up",
+                "wifi": {"ssid": "Preferred", "base-iface": "wlan0"}
+            }
+        ]
+    }));
+    // A partial L3 apply places the connected profile ahead of the
+    // omitted saved profiles in the merged state.
+    let mut committed = crate::test_support::state(serde_json::json!({
+        "version": 1,
+        "interfaces": [
+            {
+                "name": "Preferred",
+                "type": "wifi-cfg",
+                "state": "up",
+                "wifi": {"ssid": "Preferred", "base-iface": "wlan0"}
+            },
+            {"name": "wlan0", "type": "wifi-phy", "state": "up"},
+            {
+                "name": "Fallback",
+                "type": "wifi-cfg",
+                "state": "up",
+                "wifi": {"ssid": "Fallback", "base-iface": "wlan0"}
+            }
+        ]
+    }));
+
+    restore_interface_order(&mut committed, Some(&previous));
+
+    assert_eq!(
+        committed
+            .interfaces
+            .iter()
+            .map(Interface::name)
+            .collect::<Vec<_>>(),
+        vec!["wlan0", "Fallback", "Preferred"]
+    );
+    let wifi = committed.wifi();
+    assert_eq!(
+        wifi[0].networks.last().expect("preferred network").ssid,
+        "Preferred"
+    );
+}
+
+#[test]
+fn restoring_interface_order_appends_new_profiles() {
+    use super::restore_interface_order;
+
+    let previous = crate::test_support::state(serde_json::json!({
+        "version": 1,
+        "interfaces": [
+            {"name": "wlan0", "type": "wifi-phy", "state": "up"},
+            {
+                "name": "Old",
+                "type": "wifi-cfg",
+                "state": "up",
+                "wifi": {"ssid": "Old", "base-iface": "wlan0"}
+            }
+        ]
+    }));
+    let mut committed = crate::test_support::state(serde_json::json!({
+        "version": 1,
+        "interfaces": [
+            {
+                "name": "New",
+                "type": "wifi-cfg",
+                "state": "up",
+                "wifi": {"ssid": "New", "base-iface": "wlan0"}
+            },
+            {
+                "name": "Old",
+                "type": "wifi-cfg",
+                "state": "up",
+                "wifi": {"ssid": "Old", "base-iface": "wlan0"}
+            },
+            {"name": "wlan0", "type": "wifi-phy", "state": "up"}
+        ]
+    }));
+
+    restore_interface_order(&mut committed, Some(&previous));
+
+    assert_eq!(
+        committed
+            .interfaces
+            .iter()
+            .map(Interface::name)
+            .collect::<Vec<_>>(),
+        vec!["wlan0", "Old", "New"]
+    );
+}

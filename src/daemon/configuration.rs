@@ -1268,6 +1268,31 @@ impl ConfigurationService {
         desired: &NetworkState,
         options: ApplyOptions,
     ) -> Result<(), Error> {
+        self.apply_with_interface_order(context, desired, options, false)
+    }
+
+    /// Applies an internal partial state without changing the runtime
+    /// interface order.
+    ///
+    /// Wi-Fi profile order is the generated priority order. Internal
+    /// layer-3 projection must not move the connected profile ahead of
+    /// the saved profiles in the committed desired state.
+    fn apply_preserving_interface_order(
+        self: &Arc<Self>,
+        context: &dyn OperationContext,
+        desired: &NetworkState,
+        options: ApplyOptions,
+    ) -> Result<(), Error> {
+        self.apply_with_interface_order(context, desired, options, true)
+    }
+
+    fn apply_with_interface_order(
+        self: &Arc<Self>,
+        context: &dyn OperationContext,
+        desired: &NetworkState,
+        options: ApplyOptions,
+        preserve_interface_order: bool,
+    ) -> Result<(), Error> {
         let _apply_gate = self
             .apply_gate
             .lock()
@@ -1298,9 +1323,12 @@ impl ConfigurationService {
                 return Err(with_operation(error, context.id()));
             }
         };
-        let committed_desired = preliminary_merged
+        let mut committed_desired = preliminary_merged
             .gen_state_for_save()
             .without_absent_profiles();
+        if preserve_interface_order {
+            restore_interface_order(&mut committed_desired, previous.as_ref());
+        }
         let mut runtime_desired = resolved_desired.clone();
         runtime_desired.bind_wifi_profiles(Some(&observed));
         self.apply_kernel_autoconf_policy(&runtime_desired, &observed)
@@ -2517,14 +2545,16 @@ impl ConfigurationService {
             );
             let result = (|| -> Result<(), Error> {
                 if let Some(purge_state) = purge_state {
-                    if let Err(error) = service.apply(
-                        &context,
-                        &purge_state,
-                        ApplyOptions {
-                            memory_only: true,
-                            ..ApplyOptions::default()
-                        },
-                    ) {
+                    if let Err(error) = service
+                        .apply_preserving_interface_order(
+                            &context,
+                            &purge_state,
+                            ApplyOptions {
+                                memory_only: true,
+                                ..ApplyOptions::default()
+                            },
+                        )
+                    {
                         cleanup_wifi_purge_failure(
                             &service,
                             &purge_links_for_operation,
@@ -2572,7 +2602,7 @@ impl ConfigurationService {
                 }
 
                 let result = if let Some(l3_state) = l3_state {
-                    service.apply(
+                    service.apply_preserving_interface_order(
                         &context,
                         &l3_state,
                         ApplyOptions {
@@ -6667,6 +6697,43 @@ fn parse_running_dns_resolver(content: &str) -> Option<DnsResolverClient> {
             options: (!options.is_empty()).then_some(options),
         })
     }
+}
+
+/// Restores the pre-apply interface order after an internal partial apply.
+///
+/// Partial applies place submitted interfaces ahead of omitted saved
+/// profiles. Wi-Fi profile order is the generated priority order, so
+/// internal Wi-Fi layer-3 work must not reorder existing profiles in the
+/// committed desired state.
+fn restore_interface_order(
+    desired: &mut NetworkState,
+    previous: Option<&NetworkState>,
+) {
+    let Some(previous) = previous else {
+        return;
+    };
+    let mut remaining = desired.interfaces.clone().into_vec();
+    let mut ordered = Vec::with_capacity(remaining.len());
+    for old in previous.interfaces.iter() {
+        let Some(index) = remaining
+            .iter()
+            .position(|candidate| same_interface(candidate, old))
+        else {
+            continue;
+        };
+        ordered.push(remaining.remove(index));
+    }
+    ordered.extend(remaining);
+    desired.interfaces = zyri::Interfaces::from_vec(ordered);
+}
+
+fn same_interface(left: &Interface, right: &Interface) -> bool {
+    left.iface_type() == right.iface_type()
+        && (left.profile_id() == right.profile_id()
+            || left.name() == right.name()
+            || (!left.base().kernel_iface_name.is_empty()
+                && left.base().kernel_iface_name
+                    == right.base().kernel_iface_name))
 }
 
 fn with_operation(error: Error, operation_id: u64) -> Error {

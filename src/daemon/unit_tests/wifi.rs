@@ -241,6 +241,118 @@ fn recovery_retries_missing_interfaces_but_not_auth_failures() {
     assert!(!super::should_retry(&auth));
 }
 
+fn multi_network_state(networks: &[(&str, &str)]) -> NetworkState {
+    let mut interfaces = vec![serde_json::json!({
+        "name": "wlan0",
+        "type": "wifi-phy",
+        "state": "up"
+    })];
+    for (name, ssid) in networks {
+        interfaces.push(serde_json::json!({
+            "name": name,
+            "type": "wifi-cfg",
+            "state": "up",
+            "wifi": {
+                "ssid": ssid,
+                "base-iface": "wlan0"
+            }
+        }));
+    }
+    crate::test_support::state(serde_json::json!({
+        "version": 1,
+        "interfaces": interfaces,
+    }))
+}
+
+#[test]
+fn initial_wifi_policy_uses_profile_order_without_synthetic_boost() {
+    use std::collections::BTreeSet;
+
+    use super::{configs_from_network_state, update_preferred_networks};
+
+    let state = multi_network_state(&[
+        ("Fallback", "Fallback"),
+        ("Preferred", "Preferred"),
+    ]);
+    let mut configs =
+        configs_from_network_state(&state, &NetworkState::empty());
+    let mut preferred =
+        BTreeSet::from([("wlan0".to_owned(), "stale".to_owned())]);
+
+    update_preferred_networks(&[], &mut configs, &mut preferred);
+
+    assert!(preferred.is_empty());
+    assert_eq!(
+        configs[0]
+            .networks
+            .iter()
+            .map(|network| (network.ssid.as_str(), network.priority))
+            .collect::<Vec<_>>(),
+        vec![("Fallback", 0), ("Preferred", 1)]
+    );
+}
+
+#[test]
+fn newly_applied_preference_survives_a_reconcile_without_reorder() {
+    use std::collections::BTreeSet;
+
+    use super::{configs_from_network_state, update_preferred_networks};
+
+    let old_state = multi_network_state(&[("Old-SSID", "Old-SSID")]);
+    let new_state = multi_network_state(&[
+        ("New-SSID", "New-SSID"),
+        ("Old-SSID", "Old-SSID"),
+    ]);
+    let mut preferred = BTreeSet::new();
+    let mut applied =
+        configs_from_network_state(&new_state, &NetworkState::empty());
+    update_preferred_networks(
+        &configs_from_network_state(&old_state, &NetworkState::empty()),
+        &mut applied,
+        &mut preferred,
+    );
+    let expected =
+        BTreeSet::from([("wlan0".to_owned(), "New-SSID".to_owned())]);
+    assert_eq!(preferred, expected);
+
+    let mut replayed =
+        configs_from_network_state(&new_state, &NetworkState::empty());
+    update_preferred_networks(&applied, &mut replayed, &mut preferred);
+
+    assert_eq!(preferred, expected);
+    assert_eq!(replayed, applied);
+}
+
+#[test]
+fn reordering_existing_networks_clears_stale_preference_boost() {
+    use std::collections::BTreeSet;
+
+    use super::{configs_from_network_state, update_preferred_networks};
+
+    let previous_state =
+        multi_network_state(&[("First", "First"), ("Second", "Second")]);
+    let previous =
+        configs_from_network_state(&previous_state, &NetworkState::empty());
+    let mut preferred =
+        BTreeSet::from([("wlan0".to_owned(), "Second".to_owned())]);
+    let reordered_state =
+        multi_network_state(&[("Second", "Second"), ("First", "First")]);
+    let mut configs =
+        configs_from_network_state(&reordered_state, &NetworkState::empty());
+
+    update_preferred_networks(&previous, &mut configs, &mut preferred);
+
+    assert!(preferred.is_empty());
+    assert_eq!(
+        configs[0]
+            .networks
+            .iter()
+            .map(|network| (network.ssid.as_str(), network.priority))
+            .collect::<Vec<_>>(),
+        vec![("Second", 0), ("First", 1)]
+    );
+}
+
 #[test]
 fn newly_applied_wifi_cfg_network_is_preferred_over_saved_networks() {
     use super::{configs_from_network_state, update_preferred_networks};
