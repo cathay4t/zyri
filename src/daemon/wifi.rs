@@ -17,6 +17,7 @@ pub(crate) struct WifiManager {
     service: Option<WifiService>,
     configs: Vec<WifiInterfaceConfig>,
     preferred_networks: BTreeSet<(String, String)>,
+    explicit_connect: Option<WifiInterfaceConfig>,
     enabled: bool,
     event_sink: Option<WifiEventSink>,
 }
@@ -33,6 +34,7 @@ impl WifiManager {
             service: None,
             configs: Vec::new(),
             preferred_networks: BTreeSet::new(),
+            explicit_connect: None,
             enabled: true,
             event_sink: None,
         }
@@ -58,6 +60,9 @@ impl WifiManager {
             return Ok(());
         }
         let mut configs = configs_from_network_state(desired, snapshot);
+        if let Some(target) = self.explicit_connect.as_ref() {
+            replace_explicit_connect_config(&mut configs, target.clone());
+        }
         let previous_preferred = self.preferred_networks.clone();
         update_preferred_networks(
             &self.configs,
@@ -92,10 +97,12 @@ impl WifiManager {
             service.configure(configs.clone())?;
             // shuli keeps a live association when its SSID is still in the
             // new network list. A profile that was just added must win over
-            // that saved network, so restart the client and let the new
-            // preference decide the first association.
-            for interface in reconnect_interfaces {
-                service.retry(&interface)?;
+            // that saved network, so restart selection with the same shuli
+            // interface handle and let the new preference decide.
+            if self.explicit_connect.is_none() {
+                for interface in reconnect_interfaces {
+                    service.reselect(&interface)?;
+                }
             }
             self.configs = configs;
             return Ok(());
@@ -110,14 +117,48 @@ impl WifiManager {
         Ok(())
     }
 
+    /// Installs a temporary one-SSID runtime policy for explicit connect.
+    ///
+    /// The durable desired profiles remain intact; only shuli's runtime
+    /// candidate list is restricted while the explicit attempt is active.
+    /// The next reconcile applies this focus to the Wi-Fi service.
+    pub(crate) fn begin_explicit_connect(
+        &mut self,
+        desired: &NetworkState,
+        snapshot: &NetworkState,
+        profile: &str,
+        ssid: &str,
+    ) -> Result<(), Error> {
+        if self.explicit_connect.is_some() {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "an explicit Wi-Fi connect is already in progress",
+                Retryability::AfterDelay,
+            ));
+        }
+        self.explicit_connect =
+            Some(explicit_connect_config(desired, snapshot, profile, ssid)?);
+        Ok(())
+    }
+
+    /// Clears the temporary connect policy and reconciles the requested
+    /// runtime profile state.
+    pub(crate) fn finish_explicit_connect(
+        &mut self,
+        desired: &NetworkState,
+        snapshot: &NetworkState,
+    ) -> Result<(), Error> {
+        self.explicit_connect = None;
+        self.reconcile(desired, snapshot, false)
+    }
+
     /// Forces a fresh association when an explicit activation targets an
     /// SSID other than the currently linked one.
     ///
     /// shuli intentionally keeps a live connection when a network-list update
     /// still contains that SSID, even if another SSID became preferred.
     /// Nipart's forced `up` clears and restores the network list to start a
-    /// fresh selection; removing and re-adding the interface here has the
-    /// same effect with the requested profile at the highest priority.
+    /// fresh selection without replacing the interface handle.
     pub(crate) fn reconnect_if_not_associated(
         &self,
         profile: &str,
@@ -138,7 +179,7 @@ impl WifiManager {
         if !wifi_ssid_needs_reconnect(linked.as_deref(), ssid) {
             return Ok(());
         }
-        service.retry(&config.interface)
+        service.reselect(&config.interface)
     }
 
     /// Applies the current Wi-Fi association overlay to an observed snapshot.
@@ -322,6 +363,7 @@ impl WifiManager {
         }
         self.configs.clear();
         self.preferred_networks.clear();
+        self.explicit_connect = None;
     }
 }
 
@@ -363,7 +405,24 @@ fn update_preferred_networks(
             .cloned()
             .collect::<BTreeSet<_>>();
         if !added.is_empty() {
-            *preferred = added;
+            // When an explicit connect finishes, restoring the previous saved
+            // network looks like an addition. Keep the requested network when
+            // it is already positioned after the restored ones; a genuinely
+            // appended network still takes precedence.
+            let added_priority = added
+                .iter()
+                .filter_map(|key| network_priority(configs, key))
+                .max()
+                .unwrap_or(0);
+            let existing_preference_wins = preferred.iter().any(|key| {
+                network_priority(configs, key)
+                    .is_some_and(|priority| priority > added_priority)
+            });
+            if existing_preference_wins {
+                preferred.retain(|key| current_keys.contains(key));
+            } else {
+                *preferred = added;
+            }
         } else if existing_networks_reordered(previous, configs) {
             preferred.clear();
         } else {
@@ -390,6 +449,85 @@ fn update_preferred_networks(
             }
         }
     }
+}
+
+fn network_priority(
+    configs: &[WifiInterfaceConfig],
+    key: &(String, String),
+) -> Option<u32> {
+    configs
+        .iter()
+        .find(|config| config.interface == key.0)
+        .and_then(|config| {
+            config.networks.iter().find(|network| network.ssid == key.1)
+        })
+        .map(|network| network.priority)
+}
+
+fn explicit_connect_config(
+    desired: &NetworkState,
+    snapshot: &NetworkState,
+    profile: &str,
+    ssid: &str,
+) -> Result<WifiInterfaceConfig, Error> {
+    let config = configs_from_network_state(desired, snapshot)
+        .into_iter()
+        .find(|config| config.profile == profile)
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::NotFound,
+                format!(
+                    "Wi-Fi profile {profile:?} is not present in the runtime \
+                     policy"
+                ),
+                Retryability::AfterExternalChange,
+            )
+        })?;
+    let mut target = config;
+    target.enabled = true;
+    target.networks.retain(|network| network.ssid == ssid);
+    if target.networks.is_empty() {
+        return Err(Error::new(
+            ErrorCode::NotFound,
+            format!(
+                "Wi-Fi network {ssid:?} is not present in profile {profile:?}"
+            ),
+            Retryability::AfterExternalChange,
+        ));
+    }
+    Ok(target)
+}
+
+fn replace_explicit_connect_config(
+    configs: &mut [WifiInterfaceConfig],
+    target: WifiInterfaceConfig,
+) -> bool {
+    let Some(index) = configs.iter().position(|config| {
+        config.profile == target.profile
+            && target.networks.iter().all(|network| {
+                config
+                    .networks
+                    .iter()
+                    .any(|candidate| same_connect_network(candidate, network))
+            })
+    }) else {
+        return false;
+    };
+    configs[index] = target;
+    true
+}
+
+fn same_connect_network(
+    left: &zyri::WifiProfile,
+    right: &zyri::WifiProfile,
+) -> bool {
+    left.ssid == right.ssid
+        && left.security == right.security
+        && left.password == right.password
+        && left.bssid == right.bssid
+        && left.hidden == right.hidden
+        && left.roaming == right.roaming
+        && left.roaming_threshold_dbm == right.roaming_threshold_dbm
 }
 
 fn existing_networks_reordered(

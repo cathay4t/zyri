@@ -49,6 +49,7 @@ const DHCP_A_PREFIX: &str = "192.0.2.";
 const DHCP_B_PREFIX: &str = "198.51.100.";
 const PRIORITY_SSID: &str = "Zyri-Priority";
 const FALLBACK_SSID: &str = "Zyri-Fallback";
+const SWITCH_SSID: &str = "Zyri-Switch";
 const PIN_SSID: &str = "Zyri-Pin";
 const LATE_SSID: &str = "Zyri-Later";
 const LONG_SSID: &str = "Zyri-Connect-Long-SSID-123456";
@@ -502,6 +503,74 @@ fn live_wifi_cfg_routes_by_profile_name(
         drop(ap);
         drop(hwsim);
     });
+}
+
+#[rstest]
+fn live_wifi_connect_switches_connected_profile_with_route(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run(
+        "live_wifi_connect_switches_connected_profile_with_route",
+        || {
+            let hwsim = Hwsim::start(3);
+            let client = hwsim.client().name.clone();
+            let ap = ApHandle::start(ApConfig {
+                control_socket: None,
+                radios: vec![
+                    ap_radio(hwsim.ap(0), 1, vec![wpa2_bss(SSID, PSK)]),
+                    ap_radio(hwsim.ap(1), 6, vec![wpa2_bss(SWITCH_SSID, PSK)]),
+                ],
+            });
+            add_ipv4_address(&hwsim.ap(0).name, "192.0.2.1/24");
+            wait_for_scan_ready(&client, SSID);
+            wait_for_scan_ready(&client, SWITCH_SSID);
+
+            let directory = test_directory.path();
+            let socket = directory.join("control.sock");
+            let state_directory = directory.join("state");
+            let resolver = directory.join("resolv.conf");
+            let mut daemon =
+                DaemonHandle::start(&socket, &state_directory, &resolver);
+            wait_for_socket(&socket);
+            let session = Session::new(&socket);
+
+            session.apply(&wifi_cfg_with_route(&client, SSID, PSK));
+            wait_for_wifi(&session, SSID);
+            wait_for_address(&client, STATIC_ADDRESS);
+            wait_for(
+                "the connected profile route to be installed",
+                common::WAIT,
+                || {
+                    interface_routes(&client)
+                        .contains("198.51.100.0/24 via 192.0.2.1")
+                },
+            );
+
+            session
+                .connect(SWITCH_SSID, Some(PSK), false, 60_000)
+                .expect("switch from a routed connected profile");
+            assert_eq!(connected_ssid(&client).as_deref(), Some(SWITCH_SSID));
+            wait_for(
+                "the old profile route to be removed",
+                common::WAIT,
+                || !interface_routes(&client).contains("198.51.100.0/24"),
+            );
+
+            // Restoring the old saved profile during the durable commit must
+            // not make it win priority over the explicitly requested SSID.
+            thread::sleep(Duration::from_secs(3));
+            assert_eq!(connected_ssid(&client).as_deref(), Some(SWITCH_SSID));
+            let saved = session.show_config();
+            assert!(saved.contains(SSID), "{saved}");
+            assert!(saved.contains(SWITCH_SSID), "{saved}");
+
+            session.apply(EMPTY_CONFIGURATION);
+            daemon.stop();
+            drop(ap);
+            drop(hwsim);
+        },
+    );
 }
 
 #[rstest]
@@ -1533,14 +1602,15 @@ fn live_up_wifi_cfg_starts_dhcp_on_bound_phy(
             common::WAIT,
             || {
                 let status = session.status();
-                let dns_known = status.resolver.profiles.iter().any(|profile| {
-                    profile.servers.iter().any(|server| {
-                        server.address
-                            == "203.0.113.1"
-                                .parse::<std::net::IpAddr>()
-                                .expect("DHCP DNS")
-                    })
-                });
+                let dns_known =
+                    status.resolver.profiles.iter().any(|profile| {
+                        profile.servers.iter().any(|server| {
+                            server.address
+                                == "203.0.113.1"
+                                    .parse::<std::net::IpAddr>()
+                                    .expect("DHCP DNS")
+                        })
+                    });
                 let file = fs::read_to_string(&resolver).unwrap_or_default();
                 dns_known && file.contains("nameserver 203.0.113.1")
             },

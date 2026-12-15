@@ -1414,10 +1414,17 @@ impl ConfigurationService {
         // Keep the durable desired state exactly as the user expressed it.
         // Wi-Fi `wifi-cfg` layer-3 intent is projected onto the associated PHY
         // by the event path instead of being written back into the saved
-        // document.
+        // document. Memory-only edits merge against runtime state so an
+        // internal reconciliation cannot discard an in-flight runtime change
+        // such as an explicit Wi-Fi connect.
+        let merge_base = if options.memory_only {
+            &previous
+        } else {
+            &saved_previous
+        };
         let preliminary_merged = match MergedNetworkState::from_observed(
             resolved_desired.clone(),
-            saved_previous.clone(),
+            merge_base.clone(),
             observed.clone(),
         ) {
             Ok(merged) => merged,
@@ -2267,6 +2274,54 @@ impl ConfigurationService {
             .reconnect_if_not_associated(profile, ssid)
     }
 
+    fn begin_explicit_wifi_connect(
+        &self,
+        desired: &NetworkState,
+        snapshot: &NetworkState,
+        profile: &str,
+        ssid: &str,
+    ) -> Result<(), Error> {
+        self.wifi
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .begin_explicit_connect(desired, snapshot, profile, ssid)
+    }
+
+    fn finish_explicit_wifi_connect(
+        &self,
+        desired: &NetworkState,
+        snapshot: &NetworkState,
+    ) -> Result<(), Error> {
+        self.wifi
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .finish_explicit_connect(desired, snapshot)
+    }
+
+    fn rollback_failed_wifi_connect(
+        self: &Arc<Self>,
+        context: &dyn OperationContext,
+        previous: Option<&NetworkState>,
+        attempted: &NetworkState,
+        snapshot: &NetworkState,
+        persist_rollback: bool,
+    ) {
+        let rollback = wifi_connect_rollback_state(previous, attempted);
+        let options = ApplyOptions {
+            memory_only: !persist_rollback,
+            ..ApplyOptions::default()
+        };
+        warn_on_error(
+            "roll back failed Wi-Fi connect state",
+            self.apply(context, &rollback, options),
+        );
+        let restore = previous.cloned().unwrap_or_default();
+        warn_on_error(
+            "restore Wi-Fi runtime policy",
+            self.finish_explicit_wifi_connect(&restore, snapshot),
+        );
+    }
+
     /// Runs one explicit Wi-Fi connect on the caller's operation context.
     pub(crate) fn wifi_connect_direct(
         self: &Arc<Self>,
@@ -2286,25 +2341,64 @@ impl ConfigurationService {
             hidden,
         )?;
         desired.validate()?;
-        let probe = wifi_connect_probe(&desired, &profile, &ssid);
-        let probe_options = ApplyOptions {
-            memory_only: true,
-            ..ApplyOptions::default()
-        };
-        self.apply(context, &probe, probe_options)?;
-        context.stage("connect")?;
+        self.begin_explicit_wifi_connect(&desired, snapshot, &profile, &ssid)?;
+        if let Err(error) = self.apply(
+            context,
+            &desired,
+            ApplyOptions {
+                memory_only: true,
+                ..ApplyOptions::default()
+            },
+        ) {
+            let previous = previous.unwrap_or_default();
+            warn_on_error(
+                "restore Wi-Fi runtime policy",
+                self.finish_explicit_wifi_connect(&previous, snapshot),
+            );
+            return Err(error);
+        }
+        if let Err(error) = context.stage("connect") {
+            self.rollback_failed_wifi_connect(
+                context,
+                previous.as_ref(),
+                &desired,
+                snapshot,
+                false,
+            );
+            return Err(error);
+        }
         if let Err(error) = self.wait_wifi_connected(context, &profile, &ssid) {
-            let rollback =
-                wifi_connect_rollback_state(previous.as_ref(), &probe);
-            let _ = self.apply(context, &rollback, ApplyOptions::default());
+            self.rollback_failed_wifi_connect(
+                context,
+                previous.as_ref(),
+                &desired,
+                snapshot,
+                false,
+            );
+            return Err(error);
+        }
+        if let Err(error) =
+            self.finish_explicit_wifi_connect(&desired, snapshot)
+        {
+            self.rollback_failed_wifi_connect(
+                context,
+                previous.as_ref(),
+                &desired,
+                snapshot,
+                false,
+            );
             return Err(error);
         }
         if let Err(error) =
             self.apply(context, &desired, ApplyOptions::default())
         {
-            let rollback =
-                wifi_connect_rollback_state(previous.as_ref(), &desired);
-            let _ = self.apply(context, &rollback, ApplyOptions::default());
+            self.rollback_failed_wifi_connect(
+                context,
+                previous.as_ref(),
+                &desired,
+                snapshot,
+                true,
+            );
             return Err(error);
         }
         self.wait_wifi_connected(context, &profile, &ssid)
@@ -6533,66 +6627,6 @@ fn wifi_activation_target(
         }
         _ => None,
     }
-}
-
-/// Removes fallback Wi-Fi networks from the target PHY while probing one
-/// requested SSID.
-///
-/// The probe keeps every unrelated interface and every network on other
-/// Wi-Fi PHYs. A `wifi-cfg` without `base-iface` is treated as targeting the
-/// probe PHY because it is eligible for any PHY.
-fn wifi_connect_probe(
-    desired: &NetworkState,
-    target_profile: &str,
-    ssid: &str,
-) -> NetworkState {
-    let mut probe = desired.clone();
-    let target_wifi = desired
-        .interfaces
-        .wifi_profiles()
-        .filter_map(Interface::wifi)
-        .find(|wifi| wifi.ssid == ssid)
-        .cloned();
-    for interface in probe.interfaces.iter_mut() {
-        match interface {
-            Interface::WifiCfg(cfg) => {
-                let Some(wifi) = cfg.wifi.as_ref() else {
-                    continue;
-                };
-                if wifi.ssid == ssid {
-                    continue;
-                }
-                let targets_profile =
-                    wifi.base_iface.as_deref().is_none_or(|base| {
-                        base == target_profile
-                            || desired.profile(base).is_some_and(|profile| {
-                                profile.profile_id() == target_profile
-                            })
-                    });
-                if targets_profile {
-                    // Partial apply preserves omitted profiles. Mark the
-                    // competing profiles absent so the merged probe state does
-                    // not reintroduce saved networks and hide a requested
-                    // network's authentication failure behind a fallback.
-                    cfg.base.state = InterfaceState::Absent;
-                }
-            }
-            Interface::WifiPhy(phy)
-                if phy.base.profile_id() == target_profile
-                    && phy
-                        .wifi
-                        .as_ref()
-                        .is_some_and(|wifi| wifi.ssid != ssid) =>
-            {
-                // An omitted `wifi` section inherits the saved one during
-                // partial merge, so clear the old SSID by replacing it with
-                // the requested network rather than dropping the section.
-                phy.wifi.clone_from(&target_wifi);
-            }
-            _ => {}
-        }
-    }
-    probe
 }
 
 fn wifi_connect_rollback_state(

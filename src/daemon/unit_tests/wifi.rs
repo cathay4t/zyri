@@ -72,6 +72,104 @@ fn desired_wifi_maps_to_one_worker_config_per_interface() {
 }
 
 #[test]
+fn explicit_connect_restricts_runtime_policy_to_requested_ssid() {
+    let desired = multi_network_state(&[
+        ("Old-SSID", "Old-SSID"),
+        ("Requested", "Requested"),
+    ]);
+    let snapshot = NetworkState::empty();
+    let target = super::explicit_connect_config(
+        &desired,
+        &snapshot,
+        "wlan0",
+        "Requested",
+    )
+    .expect("explicit connect policy");
+    assert!(target.enabled);
+    assert_eq!(
+        target
+            .networks
+            .iter()
+            .map(|network| network.ssid.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Requested"]
+    );
+
+    let mut configs = configs_from_network_state(&desired, &snapshot);
+    let mut unrelated = configs[0].clone();
+    unrelated.profile = "wlan1".to_owned();
+    unrelated.interface = "wlan1".to_owned();
+    unrelated.networks.truncate(1);
+    unrelated.networks[0].ssid = "Other".to_owned();
+    configs.push(unrelated);
+    assert!(super::replace_explicit_connect_config(
+        &mut configs,
+        target.clone()
+    ));
+    assert_eq!(configs.len(), 2);
+    let target = configs
+        .iter()
+        .find(|config| config.profile == "wlan0")
+        .expect("target config");
+    assert_eq!(
+        target
+            .networks
+            .iter()
+            .map(|network| network.ssid.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Requested"]
+    );
+    let unrelated = configs
+        .iter()
+        .find(|config| config.profile == "wlan1")
+        .expect("unrelated config");
+    assert_eq!(unrelated.networks[0].ssid, "Other");
+    let mut runtime_without_target =
+        configs_from_network_state(&desired, &snapshot);
+    runtime_without_target[0]
+        .networks
+        .retain(|network| network.ssid != "Requested");
+    assert!(!super::replace_explicit_connect_config(
+        &mut runtime_without_target,
+        super::explicit_connect_config(
+            &desired,
+            &snapshot,
+            "wlan0",
+            "Requested",
+        )
+        .expect("requested target"),
+    ));
+    assert_eq!(
+        super::explicit_connect_config(
+            &desired,
+            &snapshot,
+            "wlan0",
+            "Missing",
+        )
+        .expect_err("missing SSID")
+        .code(),
+        zyri::ErrorCode::NotFound
+    );
+}
+
+#[test]
+fn explicit_connect_rejects_overlapping_request() {
+    let desired = multi_network_state(&[
+        ("Old-SSID", "Old-SSID"),
+        ("Requested", "Requested"),
+    ]);
+    let snapshot = NetworkState::empty();
+    let mut manager = super::WifiManager::default();
+    manager
+        .begin_explicit_connect(&desired, &snapshot, "wlan0", "Requested")
+        .expect("first explicit connect focus");
+    let error = manager
+        .begin_explicit_connect(&desired, &snapshot, "wlan0", "Requested")
+        .expect_err("overlapping connect");
+    assert_eq!(error.code(), zyri::ErrorCode::Conflict);
+}
+
+#[test]
 fn down_profile_or_disabled_wifi_stays_attached_but_disabled() {
     let mut desired = desired();
     desired
@@ -351,6 +449,100 @@ fn reordering_existing_networks_clears_stale_preference_boost() {
             .collect::<Vec<_>>(),
         vec![("Second", 0), ("First", 1)]
     );
+}
+
+#[test]
+fn restoring_saved_network_keeps_explicit_connect_preference() {
+    use std::collections::BTreeSet;
+
+    use super::{configs_from_network_state, update_preferred_networks};
+
+    let saved = multi_network_state(&[("Old-SSID", "Old-SSID")]);
+    let connect = multi_network_state(&[("Requested", "Requested")]);
+    let committed = multi_network_state(&[
+        ("Old-SSID", "Old-SSID"),
+        ("Requested", "Requested"),
+    ]);
+    let saved_configs =
+        configs_from_network_state(&saved, &NetworkState::empty());
+    let mut connect_configs =
+        configs_from_network_state(&connect, &NetworkState::empty());
+    let mut preferred = BTreeSet::new();
+
+    update_preferred_networks(
+        &saved_configs,
+        &mut connect_configs,
+        &mut preferred,
+    );
+    assert_eq!(
+        preferred,
+        BTreeSet::from([("wlan0".to_owned(), "Requested".to_owned())])
+    );
+
+    let mut committed_configs =
+        configs_from_network_state(&committed, &NetworkState::empty());
+    update_preferred_networks(
+        &connect_configs,
+        &mut committed_configs,
+        &mut preferred,
+    );
+
+    assert_eq!(
+        preferred,
+        BTreeSet::from([("wlan0".to_owned(), "Requested".to_owned())])
+    );
+    let requested = committed_configs[0]
+        .networks
+        .iter()
+        .find(|network| network.ssid == "Requested")
+        .expect("requested network");
+    let restored = committed_configs[0]
+        .networks
+        .iter()
+        .find(|network| network.ssid == "Old-SSID")
+        .expect("restored network");
+    assert!(requested.priority > restored.priority);
+}
+
+#[test]
+fn appended_network_still_overrides_existing_preference() {
+    use std::collections::BTreeSet;
+
+    use super::{configs_from_network_state, update_preferred_networks};
+
+    let previous_state = multi_network_state(&[
+        ("Old-SSID", "Old-SSID"),
+        ("Current", "Current"),
+    ]);
+    let next_state = multi_network_state(&[
+        ("Old-SSID", "Old-SSID"),
+        ("Current", "Current"),
+        ("New-SSID", "New-SSID"),
+    ]);
+    let previous =
+        configs_from_network_state(&previous_state, &NetworkState::empty());
+    let mut configs =
+        configs_from_network_state(&next_state, &NetworkState::empty());
+    let mut preferred =
+        BTreeSet::from([("wlan0".to_owned(), "Current".to_owned())]);
+
+    update_preferred_networks(&previous, &mut configs, &mut preferred);
+
+    assert_eq!(
+        preferred,
+        BTreeSet::from([("wlan0".to_owned(), "New-SSID".to_owned())])
+    );
+    let new = configs[0]
+        .networks
+        .iter()
+        .find(|network| network.ssid == "New-SSID")
+        .expect("new network");
+    let current = configs[0]
+        .networks
+        .iter()
+        .find(|network| network.ssid == "Current")
+        .expect("existing network");
+    assert!(new.priority > current.priority);
 }
 
 #[test]

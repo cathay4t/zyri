@@ -331,7 +331,7 @@ async fn boot_activation_skips_bare_wifi_phy_and_clears_stale_retry() {
 }
 
 #[test]
-fn wifi_rollback_marks_probe_only_networks_absent() {
+fn wifi_rollback_marks_connect_only_network_absent() {
     let previous = crate::test_support::state(serde_json::json!({
         "version": 1,
         "interfaces": [
@@ -371,7 +371,7 @@ fn wifi_rollback_marks_probe_only_networks_absent() {
                 "name": "Home",
                 "profile-name": "Home",
                 "type": "wifi-cfg",
-                "state": "absent",
+                "state": "up",
                 "wifi": {
                     "ssid": "Home",
                     "password": "12345678",
@@ -408,7 +408,7 @@ fn wifi_rollback_marks_probe_only_networks_absent() {
         .find(|interface| {
             interface.wifi().is_some_and(|wifi| wifi.ssid == "Guest")
         })
-        .expect("probe Guest profile");
+        .expect("attempted Guest profile");
     assert_eq!(guest.base().state, InterfaceState::Absent);
 }
 
@@ -496,7 +496,7 @@ fn wifi_connect_builds_a_valid_persisted_profile() {
     merged
         .gen_state_for_apply()
         .validate()
-        .expect("probe apply state validates");
+        .expect("connect apply state validates");
 
     assert_eq!(profile, "Home");
     let profile = desired.profile("Home").expect("Wi-Fi profile");
@@ -511,79 +511,6 @@ fn wifi_connect_builds_a_valid_persisted_profile() {
     assert_eq!(wifi.networks[0].security, WifiSecurity::Wpa2Psk);
     assert!(wifi.networks[0].hidden);
     assert_eq!(wifi.networks[0].password.as_deref(), Some("12345678"));
-}
-
-#[test]
-fn wifi_connect_probe_removes_fallback_networks() {
-    use serde_json::json;
-
-    let desired: NetworkState = serde_json::from_value(json!({
-        "version": 1,
-        "interfaces": [
-            {
-                "name": "wlan0",
-                "profile-name": "wlan",
-                "type": "wifi-phy",
-                "state": "up",
-                "wifi": {"ssid": "First", "password": "12345678"}
-            },
-            {
-                "name": "first",
-                "profile-name": "first",
-                "type": "wifi-cfg",
-                "state": "up",
-                "wifi": {
-                    "ssid": "First",
-                    "password": "12345678",
-                    "base-iface": "wlan"
-                }
-            },
-            {
-                "name": "second",
-                "profile-name": "second",
-                "type": "wifi-cfg",
-                "state": "up",
-                "wifi": {
-                    "ssid": "Second",
-                    "password": "12345678",
-                    "base-iface": "wlan"
-                }
-            },
-            {
-                "name": "unbound",
-                "profile-name": "unbound",
-                "type": "wifi-cfg",
-                "state": "up",
-                "wifi": {"ssid": "Unbound", "password": "12345678"}
-            }
-        ]
-    }))
-    .expect("desired state");
-
-    let probe = super::wifi_connect_probe(&desired, "wlan", "Second");
-    let merged = zyri::MergedNetworkState::new(
-        probe,
-        NetworkState::empty(),
-        Some(desired),
-    )
-    .expect("merged probe state");
-    let probe = merged.gen_state_for_save().without_absent_profiles();
-    assert_eq!(
-        probe
-            .interfaces
-            .wifi_profiles()
-            .map(Interface::profile_id)
-            .collect::<Vec<_>>(),
-        vec!["second"]
-    );
-    let wifi = probe.wifi_for_profile("wlan").expect("wifi policy");
-    assert_eq!(
-        wifi.networks
-            .iter()
-            .map(|network| network.ssid.as_str())
-            .collect::<Vec<_>>(),
-        vec!["Second"]
-    );
 }
 
 #[test]

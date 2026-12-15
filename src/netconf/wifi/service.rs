@@ -77,6 +77,7 @@ struct ManagedWifi {
 enum WifiCommand {
     Configure(Vec<WifiInterfaceConfig>),
     Retry(String),
+    Reselect(String),
     Stop,
 }
 
@@ -166,6 +167,12 @@ impl WifiService {
     /// This is used by the daemon recovery audit, not by a background loop.
     pub fn retry(&self, interface: &str) -> Result<(), Error> {
         self.send(WifiCommand::Retry(interface.to_owned()), "wifi_retry")
+    }
+
+    /// Clears and restores one interface's shuli network list so the current
+    /// preferred network is selected without replacing the interface handle.
+    pub fn reselect(&self, interface: &str) -> Result<(), Error> {
+        self.send(WifiCommand::Reselect(interface.to_owned()), "wifi_reselect")
     }
 
     /// Returns current status, including a one-shot rfkill query.
@@ -349,12 +356,47 @@ fn run_worker(
                     )
                     .await;
                 }
+                WifiCommand::Reselect(interface) => {
+                    reselect_interface(
+                        &client,
+                        &shared,
+                        &mut managed,
+                        &mut applied,
+                        &mut errors,
+                        &desired,
+                        &interface,
+                    )
+                    .await;
+                }
                 WifiCommand::Stop => break,
             }
         }
 
         client.shutdown().await;
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reselect_interface(
+    client: &WifiClient,
+    shared: &Arc<RwLock<ManagedWifi>>,
+    managed: &mut BTreeMap<String, WifiInterface>,
+    applied: &mut BTreeMap<String, WifiInterfaceConfig>,
+    errors: &mut BTreeMap<String, Error>,
+    desired: &[WifiInterfaceConfig],
+    interface: &str,
+) {
+    if let Some(iface) = managed.get(interface).cloned()
+        && let Err(error) = iface.set_networks(Vec::new()).await
+    {
+        errors.insert(interface.to_owned(), map_shuli_error(interface, error));
+        let desired = index_configs(desired.to_vec());
+        publish_handles(shared, &desired, managed, errors);
+        return;
+    }
+    applied.remove(interface);
+    apply_configs(client, shared, managed, applied, errors, desired.to_vec())
+        .await;
 }
 
 async fn apply_configs(
