@@ -540,7 +540,7 @@ impl Daemon {
                     }
                 };
                 let (revision, _) = boot_configuration.show();
-                boot_configuration.register_boot_link_waits(
+                boot_configuration.register_link_waits(
                     &snapshot,
                     revision,
                     &boot_switch,

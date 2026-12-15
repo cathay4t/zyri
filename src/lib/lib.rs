@@ -103,8 +103,8 @@ pub use self::{
         ResourceLeaseKey, ResourcePlan, VerificationFailure, classify_profile,
         live_links, operation_is_satisfied, plan_apply, plan_boot_rules,
         plan_carrier_activation, plan_dhcp4_lease, plan_link_renames,
-        plan_profile_restore, resolve_profile, verification_error,
-        verify_plan_details,
+        plan_link_restore, plan_profile_restore, resolve_profile,
+        verification_error, verify_plan_details,
     },
     resolver::{
         ResolverFacts, ResolverProfileFacts, ResolverSearchDomain,

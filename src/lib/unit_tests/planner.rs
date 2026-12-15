@@ -6,7 +6,7 @@ use super::{
     NetworkExpectation, NetworkOperation, ProfileBootState, classify_profile,
     operation_is_satisfied, plan_apply, plan_boot_rules,
     plan_carrier_activation, plan_dhcp4_lease, plan_link_renames,
-    plan_profile_restore, verify_plan,
+    plan_link_restore, plan_profile_restore, verify_plan,
 };
 use crate::{
     Dhcp4Config, Dhcp4Route, Dhcp6Mode, DhcpLease4, Interface, InterfaceIpAddr,
@@ -445,6 +445,64 @@ fn mac_identifier_with_kernel_name_plans_a_rename() {
         &operation.0.operation,
         &after_rename
     ));
+}
+
+#[test]
+fn link_only_restore_renames_without_planning_layer3() {
+    let desired: NetworkState = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "interfaces": [{
+            "name": "uplink",
+            "type": "wifi-phy",
+            "identifier": "mac-address",
+            "mac-address": "02:00:00:00:00:01",
+            "kernel-iface-name": "wlan0",
+            "state": "up",
+            "ipv4": {
+                "enabled": true,
+                "dhcp": false,
+                "address": [{
+                    "ip": "192.0.2.99",
+                    "prefix-length": 24
+                }]
+            }
+        }]
+    }))
+    .expect("desired link-only state");
+    let mut observed = NetworkState::from_interfaces(vec![live_interface(
+        7,
+        "wlp0",
+        InterfaceKind::Wifi,
+        false,
+    )]);
+
+    let plan = plan_link_restore(&desired, &observed, "uplink")
+        .expect("link restore plan");
+    assert!(plan.resources.iter().all(|resource| {
+        resource.operations.iter().all(|operation| {
+            !matches!(operation.operation, NetworkOperation::AddAddress(_))
+        })
+    }));
+    assert!(plan.resources.iter().any(|resource| {
+        resource.operations.iter().any(|operation| {
+            matches!(
+                &operation.operation,
+                NetworkOperation::SetLinkName { name, .. } if name == "wlan0"
+            )
+        })
+    }));
+
+    observed
+        .interfaces
+        .get_mut("wlp0")
+        .expect("observed link")
+        .base_mut()
+        .name = "wlan0".to_owned();
+    assert!(
+        plan_link_restore(&desired, &observed, "uplink")
+            .expect("settled link restore plan")
+            .is_empty()
+    );
 }
 
 #[test]

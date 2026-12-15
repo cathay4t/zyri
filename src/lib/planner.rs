@@ -818,6 +818,36 @@ pub fn plan_profile_restore(
     })
 }
 
+/// Plans link-level restoration for one profile without layer-3 work.
+///
+/// A bare Wi-Fi PHY owns no saved Wi-Fi activation policy and gets its
+/// layer-3 state projected from a `wifi-cfg` only after association. Its
+/// requested kernel name and administrative state still have to be restored
+/// at boot, before the Wi-Fi worker can start on the final interface name.
+pub fn plan_link_restore(
+    desired: &NetworkState,
+    observed: &NetworkState,
+    profile_id: &str,
+) -> Result<Plan, Error> {
+    desired.validate()?;
+    let profile = desired.profile(profile_id).ok_or_else(|| {
+        invalid(format!("desired profile {profile_id:?} does not exist"))
+    })?;
+    let link = resolve_profile(profile, observed)?;
+    let lease = ResourceLeaseKey::Link(link.id);
+    let mut groups = BTreeMap::new();
+    let group = groups.entry(lease).or_insert_with(|| {
+        ResourcePlan::new(lease, Some(profile.profile_id().to_owned()))
+    });
+    plan_link(profile, link, group)?;
+    Ok(Plan {
+        resources: groups
+            .into_values()
+            .filter(|resource| !resource.operations.is_empty())
+            .collect(),
+    })
+}
+
 /// Plans global and currently active profile-gated rules as one namespace
 /// resource.
 pub fn plan_boot_rules(

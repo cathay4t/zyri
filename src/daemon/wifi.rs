@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use zyri::{
     Error, ErrorCode, ErrorContext, Interface, InterfaceIdentifier,
-    InterfaceKind, LinkSelector, NetworkState, Retryability, WifiLinkState,
-    classify_profile,
+    InterfaceKind, InterfaceType, LinkSelector, NetworkState, Retryability,
+    WifiLinkState, classify_profile,
 };
 use zyri_ipc::{WifiLinkStatus, WifiStatus};
 use zyri_netconf::{
@@ -81,6 +81,10 @@ impl WifiManager {
             if configs == self.configs {
                 if recovery_audit {
                     recover_interfaces(service, &configs)?;
+                } else {
+                    recover_present_missing_interfaces(
+                        service, &configs, snapshot,
+                    )?;
                 }
                 return Ok(());
             }
@@ -381,6 +385,43 @@ fn recover_interfaces(
             continue;
         };
         if should_retry(facts) {
+            service.retry(&config.interface)?;
+        }
+    }
+    Ok(())
+}
+
+/// Retries interfaces which were absent when the policy was last applied.
+///
+/// A saved `wifi-cfg` can be bound to a PHY that only appears after the apply
+/// (driver probe or hotplug). shuli's `add_interface` failed with `NotFound`
+/// at that time, so once the kernel PHY is observed the existing failed
+/// handle must be recreated without disturbing healthy or transitioning
+/// interfaces.
+fn recover_present_missing_interfaces(
+    service: &WifiService,
+    configs: &[WifiInterfaceConfig],
+    snapshot: &NetworkState,
+) -> Result<(), Error> {
+    for config in configs.iter().filter(|config| config.active()) {
+        let present = snapshot.interfaces.iter().any(|interface| {
+            interface.iface_type() == InterfaceType::WifiPhy
+                && interface.name() == config.interface
+        });
+        if !present {
+            continue;
+        }
+        let Some(facts) = service.link(&config.interface) else {
+            continue;
+        };
+        if facts.error.as_ref().is_some_and(|error| {
+            matches!(
+                error.code(),
+                ErrorCode::NotFound
+                    | ErrorCode::DependencyUnavailable
+                    | ErrorCode::Io
+            )
+        }) {
             service.retry(&config.interface)?;
         }
     }

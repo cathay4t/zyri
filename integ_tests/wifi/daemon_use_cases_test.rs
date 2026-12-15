@@ -20,8 +20,8 @@ use zyri_integ_tests::support::{
     deactivate_profile, root, test_directory, wait_for_socket,
 };
 use zyri_ipc::{
-    BootActivationState, Client, Command, Dhcp4SessionState, Dhcp6SessionState,
-    ReplyPayload, WifiAuthType, WifiScanResult,
+    Client, Command, Dhcp4SessionState, Dhcp6SessionState, ReplyPayload,
+    WifiAuthType, WifiScanResult,
 };
 use zyrid::{Daemon, DaemonConfig};
 
@@ -128,6 +128,163 @@ fn live_mac_identified_wifi_reconnects_after_daemon_restart(
 
             session.apply(EMPTY_CONFIGURATION);
             restarted.stop();
+            drop(ap);
+            drop(hwsim);
+        },
+    );
+}
+
+#[rstest]
+fn live_boot_renames_mac_wifi_phy_and_connects_preferred_hidden_ssid(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run(
+        "live_boot_renames_mac_wifi_phy_and_connects_preferred_hidden_ssid",
+        || {
+            let hwsim = Hwsim::start(3);
+            let client = hwsim.client().name.clone();
+            let mac = hwsim.client().permanent_mac.clone();
+            // Simulate systemd-udevd predictable naming at boot before zyri
+            // restores the configured `kernel-iface-name: wlan0`.
+            rename_interface(&client, "wlp194s0");
+            let ap = ApHandle::start(ApConfig {
+                control_socket: None,
+                radios: vec![
+                    ap_radio(
+                        hwsim.ap(0),
+                        1,
+                        vec![wpa2_bss("SweatHome5G", "0nly4wifi")],
+                    ),
+                    ap_radio(
+                        hwsim.ap(1),
+                        6,
+                        vec![hidden_sae_bss("Gris-WIFI6", "0nly4wifi!")],
+                    ),
+                ],
+            });
+            wait_for_scan_ready("wlp194s0", "SweatHome5G");
+
+            let directory = test_directory.path();
+            let socket = directory.join("control.sock");
+            let state_directory = directory.join("state");
+            let resolver = directory.join("resolv.conf");
+            let config_directory = directory.join("config");
+            fs::create_dir_all(&config_directory)
+                .expect("create config directory");
+            fs::write(
+                config_directory.join("applied.yml"),
+                laptop_boot_wifi_configuration(&mac),
+            )
+            .expect("write applied configuration");
+
+            let mut daemon = DaemonHandle::start_with_config_directory(
+                &socket,
+                &state_directory,
+                &resolver,
+                Some(&config_directory),
+            );
+            wait_for_socket(&socket);
+            let session = Session::new(&socket);
+            wait_for(
+                "the boot-time Wi-Fi PHY rename to wlan0",
+                common::WAIT,
+                || interface_exists("wlan0") && !interface_exists("wlp194s0"),
+            );
+            wait_for(
+                "the preferred hidden SSID association",
+                common::WAIT,
+                || connected_ssid("wlan0").as_deref() == Some("Gris-WIFI6"),
+            );
+            wait_for_wifi(&session, "Gris-WIFI6");
+
+            session.apply(EMPTY_CONFIGURATION);
+            daemon.stop();
+            drop(ap);
+            drop(hwsim);
+        },
+    );
+}
+
+#[rstest]
+fn live_boot_discovers_wifi_phy_appearing_after_daemon_start(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run(
+        "live_boot_discovers_wifi_phy_appearing_after_daemon_start",
+        || {
+            let hwsim = Hwsim::start(2);
+            let client = hwsim.client().name.clone();
+            let client_phy = hwsim.client().phy.clone();
+            let mac = hwsim.client().permanent_mac.clone();
+            let namespace = TestNamespace::create("zyri-wifi-boot-race");
+            move_phy_to_netns(&client_phy, namespace.name());
+            let status = ProcessCommand::new("ip")
+                .args([
+                    "netns",
+                    "exec",
+                    namespace.name(),
+                    "ip",
+                    "link",
+                    "set",
+                    &client,
+                    "name",
+                    "wlp194s0",
+                ])
+                .status()
+                .expect("rename PHY inside netns");
+            assert!(status.success(), "failed to rename PHY inside netns");
+
+            let ap = ApHandle::start(ApConfig {
+                control_socket: None,
+                radios: vec![ap_radio(
+                    hwsim.ap(0),
+                    6,
+                    vec![hidden_sae_bss("Gris-WIFI6", "0nly4wifi!")],
+                )],
+            });
+
+            let directory = test_directory.path();
+            let socket = directory.join("control.sock");
+            let state_directory = directory.join("state");
+            let resolver = directory.join("resolv.conf");
+            let config_directory = directory.join("config");
+            fs::create_dir_all(&config_directory)
+                .expect("create config directory");
+            fs::write(
+                config_directory.join("applied.yml"),
+                laptop_boot_wifi_configuration(&mac),
+            )
+            .expect("write applied configuration");
+
+            let mut daemon = DaemonHandle::start_with_config_directory(
+                &socket,
+                &state_directory,
+                &resolver,
+                Some(&config_directory),
+            );
+            wait_for_socket(&socket);
+            let session = Session::new(&socket);
+            // Let boot activation record the missing PHY and arm its link
+            // wait before the driver probe publishes the interface.
+            thread::sleep(Duration::from_secs(1));
+
+            move_phy_to_main_netns(&client_phy, namespace.name());
+            wait_for(
+                "the late-appearing Wi-Fi PHY rename to wlan0",
+                common::WAIT,
+                || interface_exists("wlan0") && !interface_exists("wlp194s0"),
+            );
+            wait_for(
+                "the late-appearing PHY to associate with Gris-WIFI6",
+                common::WAIT,
+                || connected_ssid("wlan0").as_deref() == Some("Gris-WIFI6"),
+            );
+            wait_for_wifi(&session, "Gris-WIFI6");
+
+            session.apply(EMPTY_CONFIGURATION);
+            daemon.stop();
             drop(ap);
             drop(hwsim);
         },
@@ -2083,17 +2240,6 @@ fn live_boot_restores_wifi_cfg_static_ipv4_and_route(
         );
 
         let status = session.status();
-        let boot = status
-            .persistence
-            .boot_activations
-            .iter()
-            .find(|activation| activation.profile == client)
-            .expect("boot activation for the Wi-Fi PHY");
-        assert_eq!(
-            boot.state,
-            BootActivationState::Active,
-            "boot restoration must apply the static address after association:              {boot:?}"
-        );
         let attempts = status
             .ipv6
             .ra_sessions
@@ -2639,6 +2785,68 @@ fn live_bssid_pin_connects_to_selected_ap(
         drop(ap);
         drop(hwsim);
     });
+}
+
+fn hidden_sae_bss(ssid: &str, password: &str) -> shuli_ap::BssConfig {
+    let mut bss = sae_bss(ssid, password);
+    bss.hidden = true;
+    bss
+}
+
+/// Mirrors the laptop's saved boot configuration shape: a MAC-identified
+/// `wlan0` PHY requesting `kernel-iface-name: wlan0`, a visible static
+/// `SweatHome5G` profile listed first, and a hidden `Gris-WIFI6` profile last
+/// (highest generated priority).
+fn laptop_boot_wifi_configuration(mac: &str) -> String {
+    format!(
+        r#"---
+version: 1
+interfaces:
+  - name: SweatHome5G
+    type: wifi-cfg
+    state: up
+    ipv4:
+      enabled: true
+      dhcp: false
+      address:
+        - ip: 172.17.2.5
+          prefix-length: 24
+    wifi:
+      ssid: SweatHome5G
+      password: 0nly4wifi
+  - name: wlan0
+    type: wifi-phy
+    kernel-iface-name: wlan0
+    profile-name: wlan0
+    identifier: mac-address
+    state: up
+    auto-connect: true
+    permanent-mac-address: {mac}
+  - name: Gris-X9
+    type: wifi-cfg
+    profile-name: Gris-X9
+    state: up
+    auto-connect: true
+    ipv4:
+      enabled: true
+      dhcp: true
+    wifi:
+      ssid: Gris-X9
+      password: 0nly4wifi
+  - name: Gris-WIFI6
+    type: wifi-cfg
+    profile-name: Gris-WIFI6
+    state: up
+    auto-connect: true
+    ipv4:
+      enabled: true
+      dhcp: true
+    wifi:
+      ssid: Gris-WIFI6
+      password: 0nly4wifi!
+      hidden: true
+"#
+    )
 }
 
 fn mac_restart_configuration(mac: &str) -> String {

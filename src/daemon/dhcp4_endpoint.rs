@@ -234,11 +234,7 @@ impl Dhcp4Endpoint {
                     link: session.link,
                     network_key: session.key.network_key.clone(),
                     profile_generation: session.key.profile_generation,
-                    generation: session
-                        .snapshot
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .session_generation,
+                    generation: snapshot.session_generation,
                     state: snapshot.state,
                     lease: snapshot.lease.clone(),
                     attempts: snapshot.attempts,

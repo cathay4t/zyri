@@ -25,7 +25,8 @@ use zyri::{
     ResourcePlan, Retryability, RouteRuleState, RouteRules, RouteState,
     WifiAuthType, WifiCfgInterface, WifiConfig, WifiState, classify_profile,
     plan_apply, plan_boot_rules, plan_carrier_activation, plan_dhcp4_lease,
-    plan_link_renames, plan_profile_restore, resolve_profile,
+    plan_link_renames, plan_link_restore, plan_profile_restore,
+    resolve_profile,
 };
 use zyri_ipc::{
     ApplyOptions, BootActivationState, BootActivationStatus, Dhcp4SessionState,
@@ -1002,7 +1003,7 @@ impl ConfigurationService {
         let service = Arc::clone(self);
         tokio::spawn(async move {
             let mut shutdown_wait: Option<(Instant, BTreeSet<Endpoint>)> = None;
-            while !stop.load(Ordering::Acquire) || shutdown_wait.is_some() {
+            loop {
                 let first = if let Some((deadline, _)) = shutdown_wait.as_ref()
                 {
                     let timeout =
@@ -1015,6 +1016,20 @@ impl ConfigurationService {
                             };
                             Some(event)
                         }
+                    }
+                } else if stop.load(Ordering::Acquire) {
+                    // Wait for the server's Shutdown control event instead of
+                    // dropping the commander receiver immediately. Endpoints
+                    // may still publish queued replies, and the switch treats
+                    // a disconnected commander destination as fatal.
+                    match tokio::time::timeout(
+                        Duration::from_secs(5),
+                        events.recv_event(),
+                    )
+                    .await
+                    {
+                        Ok(Some(event)) => Some(event),
+                        Ok(None) | Err(_) => break,
                     }
                 } else {
                     let Some(event) = events.recv_event().await else {
@@ -1087,7 +1102,10 @@ impl ConfigurationService {
                 {
                     break;
                 }
-                if !observed {
+                if !observed
+                    || shutdown_wait.is_some()
+                    || stop.load(Ordering::Acquire)
+                {
                     continue;
                 }
                 let mut snapshot = match service
@@ -1104,7 +1122,12 @@ impl ConfigurationService {
                         None
                     }
                 };
+                if stop.load(Ordering::Acquire) {
+                    continue;
+                }
                 if let Some(snapshot) = snapshot.as_mut() {
+                    let revision = service.show().0;
+                    service.register_link_waits(snapshot, revision, &to_switch);
                     if let Err(error) = service.reconcile_wifi(snapshot, false)
                     {
                         log::warn!(
@@ -2871,8 +2894,14 @@ impl ConfigurationService {
     ///
     /// This is boot step 3. The monitor checks the current link predicate
     /// immediately, so an already-up link completes without waiting for a
-    /// later carrier transition.
-    pub(crate) fn register_boot_link_waits(
+    /// later carrier transition. It runs again on later reconciliations so a
+    /// saved physical profile added by an apply also wakes the observer when
+    /// its device appears.
+    ///
+    /// Bare `wifi-phy` profiles are included: their layer-3 restore waits for
+    /// association, but their link appearance still has to wake the daemon so
+    /// the requested kernel rename and admin-up can run before shuli starts.
+    pub(crate) fn register_link_waits(
         &self,
         snapshot: &NetworkState,
         revision: u64,
@@ -2882,7 +2911,6 @@ impl ConfigurationService {
         let Some(desired) = desired else {
             return;
         };
-        let boot_desired = boot_desired_state(&desired);
         let mut boot = self
             .boot
             .lock()
@@ -2890,7 +2918,7 @@ impl ConfigurationService {
         boot.link_waits.retain(|_, (registered_revision, _)| {
             *registered_revision == revision
         });
-        for profile in physical_admin_up_profiles(&boot_desired) {
+        for profile in physical_admin_up_profiles(&desired) {
             let profile_id = profile.profile_id().to_owned();
             if boot.link_waits.contains_key(&profile_id) {
                 continue;
@@ -2978,6 +3006,82 @@ impl ConfigurationService {
         self.reconcile_boot_activation(&observed, to_switch)
     }
 
+    /// Restores only the kernel link attributes of a bare Wi-Fi PHY.
+    ///
+    /// A bare `wifi-phy` has no layer-3 policy of its own. Layer-3 is owned
+    /// by a matching `wifi-cfg` and applied by the association event, but the
+    /// requested kernel rename and admin-up must still happen before shuli
+    /// can start on the final interface name. Keeping this separate from
+    /// `plan_profile_restore` prevents boot from duplicating the projected
+    /// `wifi-cfg` layer-3 work.
+    #[allow(clippy::too_many_arguments)]
+    fn reconcile_bare_wifi_phy_link(
+        self: &Arc<Self>,
+        profile: &Interface,
+        readiness: &zyri::ProfileBootObservation,
+        desired: &NetworkState,
+        snapshot: &NetworkState,
+        revision: u64,
+        explicitly_applied: bool,
+        to_switch: &EventSender,
+    ) {
+        let link_key = readiness.link.map(ResourceLeaseKey::Link);
+        if explicitly_applied
+            || readiness.state != zyri::ProfileBootState::Ready
+            || !profile.up()
+            || !profile.auto_connect()
+        {
+            if let Some(key) = link_key {
+                self.clear_boot_retries(key, revision);
+            }
+            self.boot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .errors
+                .remove(profile.profile_id());
+            return;
+        }
+        match plan_link_restore(desired, snapshot, profile.profile_id()) {
+            Ok(plan) if plan.is_empty() => {
+                if let Some(key) = link_key {
+                    self.clear_boot_retries(key, revision);
+                }
+                self.boot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .errors
+                    .remove(profile.profile_id());
+            }
+            Ok(plan) => {
+                for resource in plan.resources {
+                    let lease = resource.lease;
+                    if let Err(error) = self.start_boot_resource(
+                        revision,
+                        Plan {
+                            resources: vec![resource],
+                        },
+                        BootResourceMetadata {
+                            lease,
+                            resource_name: profile.profile_id().to_owned(),
+                            generation: 0,
+                            active_after_success: false,
+                            carrier_ready: false,
+                        },
+                        to_switch,
+                    ) {
+                        self.record_boot_error(
+                            profile.profile_id().to_owned(),
+                            error,
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                self.record_boot_error(profile.profile_id().to_owned(), error);
+            }
+        }
+    }
+
     fn reconcile_boot_activation_for(
         self: &Arc<Self>,
         to_switch: &EventSender,
@@ -2996,17 +3100,15 @@ impl ConfigurationService {
         for profile in desired.profiles() {
             let readiness = classify_profile(profile, snapshot);
             if profile.is_bare_wifi_phy() {
-                if let Some(link) = readiness.link {
-                    self.clear_boot_retries(
-                        ResourceLeaseKey::Link(link),
-                        revision,
-                    );
-                }
-                self.boot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .errors
-                    .remove(profile.profile_id());
+                self.reconcile_bare_wifi_phy_link(
+                    profile,
+                    &readiness,
+                    desired,
+                    snapshot,
+                    revision,
+                    explicitly_applied,
+                    to_switch,
+                );
                 continue;
             }
             if readiness.state == zyri::ProfileBootState::Ready {
