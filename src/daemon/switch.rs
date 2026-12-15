@@ -21,7 +21,10 @@ use tokio::sync::{
     mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
 };
 use uuid::{Timestamp, Uuid};
-use zyri::{DhcpLease4, DhcpLease6, LinkId, LinkSelector};
+use zyri::{
+    DhcpLease4, DhcpLease6, LinkId, LinkSelector, NetworkState,
+    ObservationHealth,
+};
 use zyri_ipc::{Reply, Request};
 
 use crate::access::PeerIdentity;
@@ -39,10 +42,11 @@ pub(crate) enum Endpoint {
     Macsec = 6,
     Apply = 7,
     Log = 8,
+    Observe = 9,
 }
 
 impl Endpoint {
-    pub(crate) const COUNT: usize = 9;
+    pub(crate) const COUNT: usize = 10;
     pub(crate) const ALL: [Self; Self::COUNT] = [
         Self::Api,
         Self::Commander,
@@ -53,6 +57,7 @@ impl Endpoint {
         Self::Macsec,
         Self::Apply,
         Self::Log,
+        Self::Observe,
     ];
 
     pub(crate) const fn index(self) -> usize {
@@ -71,6 +76,7 @@ impl fmt::Display for Endpoint {
             Self::Wifi => "wifi",
             Self::Macsec => "macsec",
             Self::Apply => "apply",
+            Self::Observe => "observe",
             Self::Log => "log",
         };
         formatter.write_str(name)
@@ -220,6 +226,40 @@ pub(crate) enum LinkEvent {
         name: String,
         up: bool,
     },
+}
+
+/// Scope of one live network-state query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ObserveMode {
+    /// Return every interface in the current network namespace.
+    Full,
+    /// Apply the observer's active reconciliation link filter.
+    Reconcile,
+}
+
+/// One live snapshot returned by the commander.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ObservationSnapshot {
+    pub(crate) state: Box<NetworkState>,
+    pub(crate) health: ObservationHealth,
+}
+
+/// Live observation requests and observer control messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum ObserveEvent {
+    /// Query current kernel state through the commander.
+    Query { mode: ObserveMode },
+    /// Correlated response to [`Self::Query`].
+    Reply {
+        result: Result<ObservationSnapshot, zyri::Error>,
+    },
+    /// Update the interface selector used by reconciliation observations.
+    SetLinkInterest {
+        selectors: Option<Vec<LinkSelector>>,
+    },
+    /// Pause or resume the long-lived kernel change monitors.
+    SetMonitorActive { active: bool },
 }
 
 /// Desired long-lived DHCPv4 session.
@@ -469,6 +509,7 @@ pub(crate) struct LogEvent {
 pub(crate) enum EventPayload {
     /// Temporary reconciliation hint retained during the migration.
     Reconcile(ReconcileKind),
+    Observe(ObserveEvent),
     Api(ApiEvent),
     Link(LinkEvent),
     Dhcp4(Dhcp4Event),
@@ -509,6 +550,7 @@ impl EventPayload {
     pub(crate) const fn variant_name(&self) -> &'static str {
         match self {
             Self::Reconcile(_) => "reconcile",
+            Self::Observe(_) => "observe",
             Self::Api(_) => "api",
             Self::Link(_) => "link",
             Self::Dhcp4(_) => "dhcp4",

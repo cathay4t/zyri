@@ -42,8 +42,11 @@ use crate::{
     configuration::ConfigurationService,
     control::DaemonPolicy,
     event::{EventBus, EventReceiver, EventSender},
-    observation::ObservationService,
-    operation::{CommanderState, PendingOperations, PendingQueries},
+    observation::{ObservationClient, ObservationService},
+    operation::{
+        CommanderState, PendingObservationQueries, PendingOperations,
+        PendingQueries,
+    },
     persistence::PersistenceStore,
     switch::{
         ApiEvent, Endpoint, Event, EventClass, EventPayload, TaskId, WifiEvent,
@@ -320,6 +323,21 @@ impl Daemon {
                 ),
             ],
         );
+        let operations = Arc::new(PendingOperations::default());
+        let protocol_queries = Arc::new(PendingQueries::default());
+        let observation_queries =
+            Arc::new(PendingObservationQueries::default());
+        let observation_client = ObservationClient::new(
+            self.event_bus.sender(Endpoint::Observe),
+            Arc::clone(&observation_queries),
+        );
+        let observation_events =
+            self.event_bus.take_receiver(Endpoint::Observe);
+        let observation_handle = crate::observation::start_observation_endpoint(
+            observation_events,
+            self.event_bus.sender(Endpoint::Observe),
+            Arc::clone(&observation_queries),
+        );
         let observation = Arc::new(
             ObservationService::start_with_change(zyri::ChangeNotify::new({
                 let monitor_tx = self.event_bus.sender(Endpoint::Monitor);
@@ -340,7 +358,7 @@ impl Daemon {
         let monitor_handle = crate::monitor::start_monitor(
             monitor_events,
             self.event_bus.sender(Endpoint::Monitor),
-            Arc::clone(&observation),
+            observation_client.clone(),
         );
         let runtime_directory = runtime_directory(&self.config.socket_path);
         let (persistence, loaded) =
@@ -357,7 +375,7 @@ impl Daemon {
             );
         }
         let configuration = Arc::new(ConfigurationService::new(
-            Arc::clone(&observation),
+            observation_client.clone(),
             persistence,
             loaded,
             self.config.resolver_path.clone(),
@@ -391,10 +409,9 @@ impl Daemon {
             }
         })));
         self.configuration = Some(Arc::clone(&configuration));
-        let macsec_queries = Arc::new(PendingQueries::default());
         configuration.set_macsec_client(
             self.event_bus.sender(Endpoint::Macsec),
-            Arc::clone(&macsec_queries),
+            Arc::clone(&protocol_queries),
         );
         let macsec_events = self
             .macsec_events
@@ -438,6 +455,30 @@ impl Daemon {
             self.event_bus.sender(Endpoint::Wifi),
             Arc::clone(&configuration),
         );
+        let events = self
+            .events
+            .take()
+            .expect("event ingress is owned by the daemon");
+        let commander = CommanderState {
+            operations,
+            queries: protocol_queries,
+            observations: observation_queries,
+        };
+        let reconciler = configuration.start_reconciler(
+            events,
+            self.event_bus.sender(Endpoint::Commander),
+            commander,
+            Arc::clone(&observation),
+            Arc::clone(&self.ready),
+            DaemonPolicy {
+                features: Arc::clone(&self.features),
+                privileged: self.privileged,
+            },
+            self.epoch,
+            Arc::clone(&self.stop),
+        );
+        // The commander must already be answering state queries while startup
+        // recovery and DNS initialization perform their own fresh reads.
         let startup_configuration = Arc::clone(&configuration);
         tokio::task::spawn_blocking(move || -> Result<(), Error> {
             startup_configuration.validate_capabilities()?;
@@ -456,25 +497,6 @@ impl Daemon {
                 Retryability::Never,
             )
         })??;
-        let events = self
-            .events
-            .take()
-            .expect("event ingress is owned by the daemon");
-        let commander = CommanderState {
-            operations: Arc::new(PendingOperations::default()),
-            queries: macsec_queries,
-        };
-        let reconciler = configuration.start_reconciler(
-            events,
-            self.event_bus.sender(Endpoint::Commander),
-            commander,
-            DaemonPolicy {
-                features: Arc::clone(&self.features),
-                privileged: self.privileged,
-            },
-            self.epoch,
-            Arc::clone(&self.stop),
-        );
         let listener = TokioUnixListener::from_std(
             self.listener
                 .take()
@@ -522,11 +544,14 @@ impl Daemon {
             return Err(error);
         }
         self.ready.store(true, Ordering::Release);
-        if configuration.has_saved_configuration() {
+        self.event_bus
+            .sender(Endpoint::Commander)
+            .notify_observation(0);
+        let boot_task = if configuration.has_saved_configuration() {
             let boot_configuration = Arc::clone(&configuration);
-            let boot_observation = Arc::clone(&observation);
+            let boot_observation = observation_client.clone();
             let boot_switch = self.event_bus.sender(Endpoint::Commander);
-            tokio::task::spawn_blocking(move || {
+            Some(tokio::task::spawn_blocking(move || {
                 let mut snapshot = match boot_observation
                     .fresh_for_reconcile(Duration::from_secs(2))
                 {
@@ -562,8 +587,10 @@ impl Daemon {
                         "initial boot activation failed: {error}"
                     );
                 }
-            });
-        }
+            }))
+        } else {
+            None
+        };
         let api_result = tokio::select! {
             _ = self.stop_notify.notified() => {
                 self.stop.store(true, Ordering::Release);
@@ -589,6 +616,20 @@ impl Daemon {
             }
         };
         api_result?;
+        if let Some(boot_task) = boot_task {
+            let timeout = Duration::from_secs(2);
+            match tokio::time::timeout(timeout, boot_task).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => log::warn!(
+                    target: "zyrid",
+                    "boot activation task failed during shutdown: {error}"
+                ),
+                Err(_) => log::warn!(
+                    target: "zyrid",
+                    "boot activation task did not finish within {timeout:?}"
+                ),
+            }
+        }
         let switch_wake = self.event_bus.sender(Endpoint::Commander);
         switch_wake.shutdown().await;
         if reconciler.await.is_err() {
@@ -650,6 +691,23 @@ impl Daemon {
             Err(_) => log::warn!(
                 target: "zyrid",
                 "apply endpoint did not stop within \
+                 {OBSERVER_SHUTDOWN_TIMEOUT:?}; aborting"
+            ),
+        }
+        match tokio::time::timeout(
+            OBSERVER_SHUTDOWN_TIMEOUT,
+            observation_handle,
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => log::warn!(
+                target: "zyrid",
+                "observation endpoint task failed during shutdown: {error}"
+            ),
+            Err(_) => log::warn!(
+                target: "zyrid",
+                "observation endpoint did not stop within \
                  {OBSERVER_SHUTDOWN_TIMEOUT:?}; aborting"
             ),
         }

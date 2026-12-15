@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -18,8 +18,16 @@ use zyri::{
 };
 
 use crate::{
-    configuration::ConfigurationService, observation::ObservationService,
+    configuration::ConfigurationService,
+    control::DaemonPolicy,
+    event::EventBus,
+    observation::{ObservationClient, ObservationService},
+    operation::{PendingObservationQueries, PendingOperations, PendingQueries},
     persistence::PersistenceStore,
+    switch::{
+        ApplyEvent, Endpoint, EventPayload, ObserveEvent, OperationEvent,
+        TaskId,
+    },
 };
 
 fn live_ethernet(
@@ -98,7 +106,7 @@ fn configuration(
     ));
     let _ = fs::remove_file(&resolver);
     Arc::new(ConfigurationService::new(
-        observation,
+        ObservationClient::direct(observation),
         persistence,
         None,
         resolver,
@@ -438,7 +446,7 @@ async fn absent_and_udev_pending_profiles_are_visible_without_operations() {
     let observation =
         Arc::new(ObservationService::start().await.expect("observer"));
     let service = Arc::new(ConfigurationService::new(
-        observation,
+        ObservationClient::direct(observation),
         persistence,
         loaded,
         std::env::temp_dir().join("zyri-configuration-loaded-resolv.conf"),
@@ -1505,4 +1513,278 @@ fn restoring_interface_order_appends_new_profiles() {
             .collect::<Vec<_>>(),
         vec!["wlan0", "Old", "New"]
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn commander_answers_observe_query_while_apply_is_blocked() {
+    let observation =
+        Arc::new(ObservationService::start().await.expect("observer"));
+    let (persistence, root) = persistence();
+    let mut bus = EventBus::new();
+    let mut commander_events = bus.take_receiver(Endpoint::Commander);
+    let observation_events = bus.take_receiver(Endpoint::Observe);
+    let apply_events = bus.take_receiver(Endpoint::Apply);
+    let commander_tx = bus.sender(Endpoint::Commander);
+    let observation_tx = bus.sender(Endpoint::Observe);
+    let apply_tx = bus.sender(Endpoint::Apply);
+    let pending_observations = Arc::new(PendingObservationQueries::default());
+    let observation_endpoint = crate::observation::start_observation_endpoint(
+        observation_events,
+        observation_tx.clone(),
+        Arc::clone(&pending_observations),
+    );
+    let switch = bus.take_switch();
+    let switch_stop = Arc::new(AtomicBool::new(false));
+    let switch_notify = Arc::new(tokio::sync::Notify::new());
+    let switch_stop_for_thread = Arc::clone(&switch_stop);
+    let switch_notify_for_thread = Arc::clone(&switch_notify);
+    let switch_thread = std::thread::spawn(move || {
+        switch.run(switch_stop_for_thread, switch_notify_for_thread)
+    });
+
+    let observation_client = ObservationClient::new(
+        observation_tx.clone(),
+        Arc::clone(&pending_observations),
+    );
+    let service = Arc::new(ConfigurationService::new(
+        observation_client.clone(),
+        persistence,
+        None,
+        root.join("resolv.conf"),
+        &root.join("runtime"),
+    ));
+    let apply_handle = crate::apply_endpoint::start_apply_endpoint(
+        apply_events,
+        apply_tx.clone(),
+        Arc::clone(&service),
+    );
+
+    let (gate_held_tx, gate_held_rx) = tokio::sync::oneshot::channel();
+    let (release_gate_tx, release_gate_rx) = std::sync::mpsc::channel::<()>();
+    let gate_service = Arc::clone(&service);
+    let gate_holder = std::thread::spawn(move || {
+        let _guard = gate_service
+            .apply_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = gate_held_tx.send(());
+        let _ = release_gate_rx.recv();
+    });
+    gate_held_rx.await.expect("apply gate held");
+    let apply_task = TaskId::new();
+    apply_tx.send_apply(
+        apply_task,
+        0,
+        Some(Duration::from_secs(1)),
+        ApplyEvent::Apply {
+            desired: Box::new(NetworkState::empty()),
+            options: zyri_ipc::ApplyOptions::default(),
+        },
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(service.show(), (0, None), "blocked apply must not commit");
+
+    let operations = Arc::new(PendingOperations::default());
+    let queries = Arc::new(PendingQueries::default());
+    let policy = DaemonPolicy {
+        features: Arc::new(Vec::new()),
+        privileged: true,
+    };
+    let query_client = observation_client.clone();
+    let query = tokio::spawn(async move {
+        query_client.fresh_async(Duration::from_secs(2)).await
+    });
+    loop {
+        let event = commander_events
+            .recv_event_until(Duration::from_secs(1))
+            .await
+            .expect("observe event reached commander");
+        let is_query = matches!(
+            &event.payload,
+            EventPayload::Observe(ObserveEvent::Query {
+                mode: crate::switch::ObserveMode::Full,
+            })
+        );
+        super::dispatch_commander_event(
+            &service,
+            &observation,
+            &commander_tx,
+            &operations,
+            &queries,
+            &pending_observations,
+            &policy,
+            Instant::now(),
+            event,
+        )
+        .await;
+        if is_query {
+            break;
+        }
+    }
+    let (snapshot, _) = tokio::time::timeout(Duration::from_secs(1), query)
+        .await
+        .expect("query must not wait for apply")
+        .expect("query task")
+        .expect("fresh observation");
+    assert!(!snapshot.interfaces.is_empty());
+
+    apply_tx.cancel_apply(apply_task);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    release_gate_tx.send(()).expect("release apply gate");
+    gate_holder.join().expect("apply gate holder");
+    loop {
+        let event = commander_events
+            .recv_event_until(Duration::from_secs(2))
+            .await
+            .expect("apply completion");
+        if event.task_id == apply_task
+            && let EventPayload::Operation(OperationEvent::Completed {
+                result,
+                ..
+            }) = event.payload
+        {
+            assert!(result.is_err(), "cancelled apply must not succeed");
+            break;
+        }
+    }
+
+    commander_tx.shutdown_to(Endpoint::Apply);
+    commander_tx.shutdown_to(Endpoint::Observe);
+    let mut stopped = std::collections::BTreeSet::new();
+    while stopped.len() < 2 {
+        let event = commander_events
+            .recv_event_until(Duration::from_secs(2))
+            .await
+            .expect("endpoint shutdown acknowledgement");
+        if let EventPayload::EndpointStopped(endpoint) = event.payload {
+            stopped.insert(endpoint);
+        }
+    }
+    apply_handle.await.expect("apply endpoint");
+    observation_endpoint.await.expect("observation endpoint");
+    observation.shutdown(Duration::from_secs(2)).await;
+
+    drop(observation_client);
+    drop(service);
+    drop(observation);
+    drop(observation_tx);
+    drop(apply_tx);
+    drop(commander_tx);
+    drop(commander_events);
+    bus.close();
+    switch_thread
+        .join()
+        .expect("switch thread")
+        .expect("switch");
+    fs::remove_dir_all(root).expect("remove state directory");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconciliation_worker_queries_commander_over_observe_events() {
+    let observation =
+        Arc::new(ObservationService::start().await.expect("observer"));
+    let (persistence, root) = persistence();
+    let mut bus = EventBus::new();
+    let mut commander_events = bus.take_receiver(Endpoint::Commander);
+    let observation_events = bus.take_receiver(Endpoint::Observe);
+    let commander_tx = bus.sender(Endpoint::Commander);
+    let observation_tx = bus.sender(Endpoint::Observe);
+    let pending_observations = Arc::new(PendingObservationQueries::default());
+    let observation_endpoint = crate::observation::start_observation_endpoint(
+        observation_events,
+        observation_tx.clone(),
+        Arc::clone(&pending_observations),
+    );
+    let switch = bus.take_switch();
+    let switch_stop = Arc::new(AtomicBool::new(false));
+    let switch_notify = Arc::new(tokio::sync::Notify::new());
+    let switch_stop_for_thread = Arc::clone(&switch_stop);
+    let switch_notify_for_thread = Arc::clone(&switch_notify);
+    let switch_thread = std::thread::spawn(move || {
+        switch.run(switch_stop_for_thread, switch_notify_for_thread)
+    });
+
+    let observation_client = ObservationClient::new(
+        observation_tx.clone(),
+        Arc::clone(&pending_observations),
+    );
+    let service = Arc::new(ConfigurationService::new(
+        observation_client.clone(),
+        persistence,
+        None,
+        root.join("resolv.conf"),
+        &root.join("runtime"),
+    ));
+    let (trigger_tx, trigger_rx) = tokio::sync::mpsc::channel(1);
+    let worker = tokio::spawn(super::run_reconciliation_worker(
+        Arc::clone(&service),
+        trigger_rx,
+        commander_tx.clone(),
+        Arc::new(AtomicBool::new(false)),
+    ));
+    trigger_tx.send(()).await.expect("trigger reconciliation");
+
+    let operations = Arc::new(PendingOperations::default());
+    let queries = Arc::new(PendingQueries::default());
+    let policy = DaemonPolicy {
+        features: Arc::new(Vec::new()),
+        privileged: true,
+    };
+    loop {
+        let event = commander_events
+            .recv_event_until(Duration::from_secs(1))
+            .await
+            .expect("reconciliation query reached commander");
+        let is_reconcile_query = matches!(
+            &event.payload,
+            EventPayload::Observe(ObserveEvent::Query {
+                mode: crate::switch::ObserveMode::Reconcile,
+            })
+        );
+        super::dispatch_commander_event(
+            &service,
+            &observation,
+            &commander_tx,
+            &operations,
+            &queries,
+            &pending_observations,
+            &policy,
+            Instant::now(),
+            event,
+        )
+        .await;
+        if is_reconcile_query {
+            break;
+        }
+    }
+    drop(trigger_tx);
+    tokio::time::timeout(Duration::from_secs(3), worker)
+        .await
+        .expect("reconciliation worker must finish")
+        .expect("reconciliation worker task");
+
+    commander_tx.shutdown_to(Endpoint::Observe);
+    let stopped = commander_events
+        .recv_event_until(Duration::from_secs(1))
+        .await
+        .expect("observation endpoint stopped");
+    assert!(matches!(
+        stopped.payload,
+        EventPayload::EndpointStopped(Endpoint::Observe)
+    ));
+    observation_endpoint.await.expect("observation endpoint");
+    observation.shutdown(Duration::from_secs(2)).await;
+
+    drop(observation_client);
+    drop(service);
+    drop(observation);
+    drop(observation_tx);
+    drop(commander_tx);
+    drop(commander_events);
+    bus.close();
+    switch_thread
+        .join()
+        .expect("switch thread")
+        .expect("switch");
+    fs::remove_dir_all(root).expect("remove state directory");
 }

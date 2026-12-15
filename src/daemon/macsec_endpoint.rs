@@ -85,6 +85,7 @@ impl MacsecEndpoint {
                 | EventPayload::Apply(_)
                 | EventPayload::Log(_)
                 | EventPayload::Reconcile(_)
+                | EventPayload::Observe(_)
                 | EventPayload::Ping { .. }
                 | EventPayload::Pong { .. }
                 | EventPayload::EndpointStopped(_)

@@ -54,15 +54,16 @@ use crate::{
         dhcp6_session_identity, plan_ipv6_kernel_state,
     },
     leases::ResourceLeaseManager,
-    observation::ObservationService,
+    observation::{ObservationClient, ObservationService},
     operation::{
-        CommanderState, OperationContext, PendingOperations, PendingQueries,
-        QueryReply,
+        CommanderState, OperationContext, PendingObservationQueries,
+        PendingOperations, PendingQueries, QueryReply,
     },
     persistence::{LoadedConfiguration, PendingTransaction, PersistenceStore},
     switch::{
         ApiEvent, Endpoint, Event, EventPayload, LinkEvent, LogEvent,
-        MacsecEvent, OperationEvent, TaskId, WifiEvent,
+        MacsecEvent, ObservationSnapshot, ObserveEvent, ObserveMode,
+        OperationEvent, TaskId, WifiEvent,
     },
     transaction::{
         SimpleHooks, TransactionAdapter, TransactionHooks, execute_plan,
@@ -340,7 +341,7 @@ pub(crate) struct ConfigurationService {
     /// an apply is still building the new one. MACsec workers must survive
     /// the whole transaction.
     apply_gate: Mutex<()>,
-    observation: Arc<ObservationService>,
+    observation: ObservationClient,
     persistence: Arc<PersistenceStore>,
     leases: ResourceLeaseManager,
     activation: Mutex<ActivationTracker>,
@@ -360,9 +361,10 @@ pub(crate) struct ConfigurationService {
 }
 
 impl ConfigurationService {
-    /// Creates the coordinator around the daemon observation service.
+    /// Creates the coordinator around the commander-backed observation
+    /// client.
     pub(crate) fn new(
-        observation: Arc<ObservationService>,
+        observation: ObservationClient,
         persistence: Arc<PersistenceStore>,
         loaded: Option<LoadedConfiguration>,
         resolver_path: PathBuf,
@@ -1000,31 +1002,74 @@ impl ConfigurationService {
         )
     }
 
-    /// Starts the asynchronous daemon reconciliation task.
+    /// Starts the commander event loop and its separate reconciliation worker.
+    ///
+    /// The loop answers live observation queries and dispatches work. All
+    /// observation reads from workers, and all mutating work, are forked so
+    /// queries never wait on an apply.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_reconciler(
         self: &Arc<Self>,
         mut events: EventReceiver,
         to_switch: EventSender,
         commander: CommanderState,
+        observation: Arc<ObservationService>,
+        reconcile_ready: Arc<AtomicBool>,
         policy: DaemonPolicy,
         epoch: Instant,
         stop: Arc<AtomicBool>,
     ) -> tokio::task::JoinHandle<()> {
         let service = Arc::clone(self);
         tokio::spawn(async move {
+            let (reconcile_tx, reconcile_rx) =
+                tokio::sync::mpsc::channel::<()>(1);
+            let worker_service = Arc::clone(&service);
+            let worker_switch = to_switch.clone();
+            let worker_stop = Arc::clone(&stop);
+            let worker_done = Arc::new(tokio::sync::Notify::new());
+            let worker_done_signal = Arc::clone(&worker_done);
+            let mut reconcile_worker = tokio::spawn(async move {
+                run_reconciliation_worker(
+                    worker_service,
+                    reconcile_rx,
+                    worker_switch,
+                    worker_stop,
+                )
+                .await;
+                worker_done_signal.notify_one();
+            });
+            let mut reconcile_tx = Some(reconcile_tx);
+            let mut reconcile_draining = false;
+            let mut observation_stopping = false;
             let mut shutdown_wait: Option<(Instant, BTreeSet<Endpoint>)> = None;
             loop {
-                let first = if let Some((deadline, _)) = shutdown_wait.as_ref()
-                {
+                enum CommanderWake {
+                    Event(Event),
+                    WorkerDone,
+                    Timeout,
+                }
+                let wake = if let Some((deadline, _)) = shutdown_wait.as_ref() {
                     let timeout =
                         deadline.saturating_duration_since(Instant::now());
                     tokio::select! {
-                        _ = tokio::time::sleep(timeout) => None,
+                        _ = tokio::time::sleep(timeout) => {
+                            CommanderWake::Timeout
+                        }
                         event = events.recv_event() => {
                             let Some(event) = event else {
                                 break;
                             };
-                            Some(event)
+                            CommanderWake::Event(event)
+                        }
+                    }
+                } else if reconcile_draining {
+                    tokio::select! {
+                        _ = worker_done.notified() => CommanderWake::WorkerDone,
+                        event = events.recv_event() => {
+                            let Some(event) = event else {
+                                break;
+                            };
+                            CommanderWake::Event(event)
                         }
                     }
                 } else if stop.load(Ordering::Acquire) {
@@ -1038,73 +1083,120 @@ impl ConfigurationService {
                     )
                     .await
                     {
-                        Ok(Some(event)) => Some(event),
+                        Ok(Some(event)) => CommanderWake::Event(event),
                         Ok(None) | Err(_) => break,
                     }
                 } else {
                     let Some(event) = events.recv_event().await else {
                         break;
                     };
-                    Some(event)
+                    CommanderWake::Event(event)
                 };
-                if let Some((deadline, pending)) = shutdown_wait.as_ref()
-                    && Instant::now() >= *deadline
-                {
-                    log::warn!(
-                        target: "zyrid",
-                        "endpoints did not stop before the shutdown \
-                         deadline: {pending:?}"
-                    );
-                    break;
-                }
-                let mut observed = first
-                    .as_ref()
-                    .is_some_and(commander_event_requests_reconcile);
-                let mut batch = Vec::new();
-                if let Some(event) = first {
-                    batch.push(event);
-                }
+                let first = match wake {
+                    CommanderWake::Timeout => {
+                        if let Some((_, pending)) = shutdown_wait.as_ref() {
+                            log::warn!(
+                                target: "zyrid",
+                                "endpoints did not stop before the shutdown \
+                                 deadline: {pending:?}"
+                            );
+                        }
+                        break;
+                    }
+                    CommanderWake::WorkerDone => {
+                        reconcile_draining = false;
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        let mut pending = BTreeSet::new();
+                        for endpoint in [
+                            Endpoint::Monitor,
+                            Endpoint::Dhcp4,
+                            Endpoint::Dhcp6,
+                            Endpoint::Wifi,
+                            Endpoint::Macsec,
+                            Endpoint::Apply,
+                        ] {
+                            to_switch.shutdown_to(endpoint);
+                            pending.insert(endpoint);
+                        }
+                        shutdown_wait = Some((deadline, pending));
+                        continue;
+                    }
+                    CommanderWake::Event(event) => event,
+                };
+                let mut observed = commander_event_requests_reconcile(&first);
+                let mut batch = vec![first];
                 batch.extend(events.drain_events());
                 for event in batch {
                     if commander_event_is_shutdown(&event) {
-                        if shutdown_wait.is_none() {
+                        if shutdown_wait.is_none() && !reconcile_draining {
+                            drop(reconcile_tx.take());
+                            stop.store(true, Ordering::Release);
                             to_switch.begin_shutdown();
-                            let deadline =
-                                Instant::now() + Duration::from_secs(5);
-                            let mut pending = BTreeSet::new();
-                            for endpoint in [
-                                Endpoint::Monitor,
-                                Endpoint::Dhcp4,
-                                Endpoint::Dhcp6,
-                                Endpoint::Wifi,
-                                Endpoint::Macsec,
-                                Endpoint::Apply,
-                            ] {
-                                to_switch.shutdown_to(endpoint);
-                                pending.insert(endpoint);
-                            }
-                            shutdown_wait = Some((deadline, pending));
+                            reconcile_draining = true;
+                        }
+                        continue;
+                    }
+                    if reconcile_draining {
+                        if matches!(&event.payload, EventPayload::Observe(_)) {
+                            dispatch_commander_event(
+                                &service,
+                                &observation,
+                                &to_switch,
+                                &commander.operations,
+                                &commander.queries,
+                                &commander.observations,
+                                &policy,
+                                epoch,
+                                event,
+                            )
+                            .await;
                         }
                         continue;
                     }
                     if let Some((_, pending)) = shutdown_wait.as_mut() {
                         if let EventPayload::EndpointStopped(endpoint) =
-                            event.payload
+                            &event.payload
                         {
-                            pending.remove(&endpoint);
+                            pending.remove(endpoint);
+                            if pending.is_empty() && !observation_stopping {
+                                observation_stopping = true;
+                                to_switch.shutdown_to(Endpoint::Observe);
+                                pending.insert(Endpoint::Observe);
+                            }
+                        } else if matches!(
+                            &event.payload,
+                            EventPayload::Observe(_)
+                        ) {
+                            // Keep answering in-flight state queries until the
+                            // apply and protocol endpoints have stopped.
+                            dispatch_commander_event(
+                                &service,
+                                &observation,
+                                &to_switch,
+                                &commander.operations,
+                                &commander.queries,
+                                &commander.observations,
+                                &policy,
+                                epoch,
+                                event,
+                            )
+                            .await;
                         }
                         continue;
                     }
                     observed |= commander_event_requests_reconcile(&event);
                     dispatch_commander_event(
                         &service,
+                        &observation,
                         &to_switch,
                         &commander.operations,
                         &commander.queries,
+                        &commander.observations,
                         &policy,
                         epoch,
                         event,
-                    );
+                    )
+                    .await;
                 }
                 if shutdown_wait
                     .as_ref()
@@ -1113,100 +1205,110 @@ impl ConfigurationService {
                     break;
                 }
                 if !observed
+                    || !reconcile_ready.load(Ordering::Acquire)
                     || shutdown_wait.is_some()
                     || stop.load(Ordering::Acquire)
                 {
                     continue;
                 }
-                let mut snapshot = match service
-                    .observation
-                    .fresh_for_reconcile_async(Duration::from_secs(2))
-                    .await
-                {
-                    Ok((snapshot, _)) => Some(snapshot),
-                    Err(error) => {
-                        log::warn!(
-                            target: "zyrid",
-                            "reconciliation observation failed: {error}"
-                        );
-                        None
-                    }
-                };
-                if stop.load(Ordering::Acquire) {
-                    continue;
-                }
-                if let Some(snapshot) = snapshot.as_mut() {
-                    let revision = service.show().0;
-                    service.register_link_waits(snapshot, revision, &to_switch);
-                    if let Err(error) = service.reconcile_wifi(snapshot, false)
-                    {
-                        log::warn!(
-                            target: "zyrid",
-                            "Wi-Fi reconciliation failed: {error}"
-                        );
-                    }
-                    if let Err(error) = service.reconcile_macsec(snapshot) {
-                        log::warn!(
-                            target: "zyrid",
-                            "MACsec reconciliation failed: {error}"
-                        );
-                    }
-                    service.overlay_wifi(snapshot);
-                    if let Err(error) =
-                        service.reconcile_wifi_l3(snapshot, &to_switch)
-                    {
-                        log::warn!(
-                            target: "zyrid",
-                            "Wi-Fi layer-3 event reconciliation failed: \
-                             {error}"
-                        );
-                    }
-                    if let Err(error) =
-                        service.reconcile_boot_activation(snapshot, &to_switch)
-                    {
-                        log::warn!(
-                            target: "zyrid",
-                            "boot activation reconciliation failed: \
-                             {error}"
-                        );
-                    }
-                    if let Err(error) =
-                        service.reconcile_auto_connect(snapshot, &to_switch)
-                    {
-                        log::warn!(
-                            target: "zyrid",
-                            "auto-connect reconciliation failed: {error}"
-                        );
-                    }
-                    let revision = service.show().0;
-                    if let Err(error) = service
-                        .sync_dhcp4_sessions(snapshot, revision, &to_switch)
-                    {
-                        log::warn!(
-                            target: "zyrid",
-                            "DHCPv4 endpoint sync failed: {error}"
-                        );
-                    }
-                    if let Err(error) = service
-                        .sync_dhcp6_sessions(snapshot, revision, &to_switch)
-                    {
-                        log::warn!(
-                            target: "zyrid",
-                            "DHCPv6 endpoint sync failed: {error}"
-                        );
-                    }
-                    service.reconcile_dns(snapshot);
-                }
-                if let Err(error) =
-                    service.reconcile_resolver(snapshot.as_ref())
+                if let Some(reconcile_tx) = reconcile_tx.as_ref()
+                    && let Err(error) = reconcile_tx.try_send(())
+                    && !matches!(
+                        error,
+                        tokio::sync::mpsc::error::TrySendError::Full(())
+                    )
                 {
                     log::warn!(
                         target: "zyrid",
-                        "resolver reconciliation failed: {error}"
+                        "reconciliation worker is unavailable"
                     );
                 }
             }
+            drop(reconcile_tx);
+            if tokio::time::timeout(
+                Duration::from_secs(5),
+                &mut reconcile_worker,
+            )
+            .await
+            .is_err()
+            {
+                log::warn!(
+                    target: "zyrid",
+                    "reconciliation worker did not stop before shutdown"
+                );
+                reconcile_worker.abort();
+                let _ = reconcile_worker.await;
+            }
         })
+    }
+
+    fn reconcile_snapshot(
+        self: &Arc<Self>,
+        mut snapshot: Option<NetworkState>,
+        to_switch: &EventSender,
+    ) {
+        if let Some(snapshot) = snapshot.as_mut() {
+            let revision = self.show().0;
+            self.register_link_waits(snapshot, revision, to_switch);
+            if let Err(error) = self.reconcile_wifi(snapshot, false) {
+                log::warn!(
+                    target: "zyrid",
+                    "Wi-Fi reconciliation failed: {error}"
+                );
+            }
+            if let Err(error) = self.reconcile_macsec(snapshot) {
+                log::warn!(
+                    target: "zyrid",
+                    "MACsec reconciliation failed: {error}"
+                );
+            }
+            self.overlay_wifi(snapshot);
+            if let Err(error) = self.reconcile_wifi_l3(snapshot, to_switch) {
+                log::warn!(
+                    target: "zyrid",
+                    "Wi-Fi layer-3 event reconciliation failed: {error}"
+                );
+            }
+            if let Err(error) =
+                self.reconcile_boot_activation(snapshot, to_switch)
+            {
+                log::warn!(
+                    target: "zyrid",
+                    "boot activation reconciliation failed: {error}"
+                );
+            }
+            if let Err(error) = self.reconcile_auto_connect(snapshot, to_switch)
+            {
+                log::warn!(
+                    target: "zyrid",
+                    "auto-connect reconciliation failed: {error}"
+                );
+            }
+            let revision = self.show().0;
+            if let Err(error) =
+                self.sync_dhcp4_sessions(snapshot, revision, to_switch)
+            {
+                log::warn!(
+                    target: "zyrid",
+                    "DHCPv4 endpoint sync failed: {error}"
+                );
+            }
+            if let Err(error) =
+                self.sync_dhcp6_sessions(snapshot, revision, to_switch)
+            {
+                log::warn!(
+                    target: "zyrid",
+                    "DHCPv6 endpoint sync failed: {error}"
+                );
+            }
+            self.reconcile_dns(snapshot);
+        }
+        if let Err(error) = self.reconcile_resolver(snapshot.as_ref()) {
+            log::warn!(
+                target: "zyrid",
+                "resolver reconciliation failed: {error}"
+            );
+        }
     }
 
     /// Applies nipart's kernel-owned IPv6 autoconf policy.
@@ -5463,7 +5565,7 @@ fn boot_status(
 }
 
 struct HostAdapter<'a> {
-    observation: &'a ObservationService,
+    observation: &'a ObservationClient,
     executor: &'a zyri_netconf::NetworkExecutor,
 }
 
@@ -6748,6 +6850,46 @@ fn warn_on_error<T>(operation: &str, result: Result<T, Error>) {
     }
 }
 
+async fn run_reconciliation_worker(
+    service: Arc<ConfigurationService>,
+    mut triggers: tokio::sync::mpsc::Receiver<()>,
+    to_switch: EventSender,
+    stop: Arc<AtomicBool>,
+) {
+    while triggers.recv().await.is_some() {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let snapshot = match service
+            .observation
+            .fresh_for_reconcile_async(Duration::from_secs(2))
+            .await
+        {
+            Ok((snapshot, _)) => Some(snapshot),
+            Err(error) => {
+                log::warn!(
+                    target: "zyrid",
+                    "reconciliation observation failed: {error}"
+                );
+                None
+            }
+        };
+        if stop.load(Ordering::Acquire) {
+            continue;
+        }
+        let reconcile_service = Arc::clone(&service);
+        let reconcile_switch = to_switch.clone();
+        if tokio::task::spawn_blocking(move || {
+            reconcile_service.reconcile_snapshot(snapshot, &reconcile_switch);
+        })
+        .await
+        .is_err()
+        {
+            log::warn!(target: "zyrid", "reconciliation worker panicked");
+        }
+    }
+}
+
 fn commander_event_is_shutdown(event: &Event) -> bool {
     matches!(event.payload, EventPayload::Shutdown)
         || matches!(
@@ -6766,30 +6908,35 @@ fn commander_event_requests_reconcile(event: &Event) -> bool {
     }
 }
 
-fn dispatch_commander_event(
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_commander_event(
     service: &Arc<ConfigurationService>,
+    observation: &Arc<ObservationService>,
     to_switch: &EventSender,
     operations: &Arc<PendingOperations>,
     queries: &Arc<PendingQueries>,
+    observations: &Arc<PendingObservationQueries>,
     policy: &DaemonPolicy,
     epoch: Instant,
     event: Event,
 ) {
     let task_id = event.task_id;
     let generation = event.generation;
+    let source = event.src;
+    let observed_at = event.observed_at;
+    let timeout = event.timeout;
     match event.payload {
         EventPayload::Api(ApiEvent::Request { request, peer }) => {
-            let received_at = event.observed_at;
             let context = RequestContext {
                 peer,
-                observation: Arc::clone(&service.observation),
+                observation: service.observation.clone(),
                 configuration: Arc::clone(service),
                 event_tx: to_switch.clone(),
                 operations: Arc::clone(operations),
                 queries: Arc::clone(queries),
                 policy: policy.clone(),
                 epoch,
-                received_at,
+                received_at: observed_at,
             };
             let reply_to = to_switch.clone();
             tokio::task::spawn_blocking(move || {
@@ -6858,12 +7005,76 @@ fn dispatch_commander_event(
             }
             queries.complete(task_id, QueryReply::Macsec(Ok(event)));
         }
+        EventPayload::Observe(event) => {
+            dispatch_observe_event(
+                observation,
+                to_switch,
+                observations,
+                task_id,
+                source,
+                observed_at,
+                timeout,
+                event,
+            )
+            .await;
+        }
         EventPayload::Link(_)
         | EventPayload::Operation(OperationEvent::Progress { .. })
         | EventPayload::Apply(_)
         | EventPayload::EndpointStopped(_)
         | EventPayload::Reconcile(_)
         | EventPayload::Shutdown => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_observe_event(
+    observation: &ObservationService,
+    to_switch: &EventSender,
+    pending: &PendingObservationQueries,
+    task_id: TaskId,
+    source: Endpoint,
+    observed_at: Instant,
+    timeout: Option<Duration>,
+    event: ObserveEvent,
+) {
+    match event {
+        ObserveEvent::Query { mode } => {
+            let timeout = timeout.unwrap_or(Duration::from_secs(2));
+            let remaining = timeout.saturating_sub(
+                Instant::now().saturating_duration_since(observed_at),
+            );
+            let result = if remaining.is_zero() {
+                Err(Error::new(
+                    ErrorCode::Timeout,
+                    "observed-state query was queued past its deadline",
+                    Retryability::AfterDelay,
+                ))
+            } else {
+                match mode {
+                    ObserveMode::Full => {
+                        observation.fresh_async(remaining).await
+                    }
+                    ObserveMode::Reconcile => {
+                        observation.fresh_for_reconcile_async(remaining).await
+                    }
+                }
+                .map(|(state, health)| ObservationSnapshot {
+                    state: Box::new(state),
+                    health,
+                })
+            };
+            to_switch.reply_observation(source, task_id, result);
+        }
+        ObserveEvent::Reply { result } => {
+            pending.complete(task_id, result);
+        }
+        ObserveEvent::SetLinkInterest { selectors } => {
+            observation.set_link_interest_selectors(selectors);
+        }
+        ObserveEvent::SetMonitorActive { active } => {
+            observation.set_monitor_active(active);
+        }
     }
 }
 

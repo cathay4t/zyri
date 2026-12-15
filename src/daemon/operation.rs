@@ -11,17 +11,20 @@ use std::{
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{self, SyncSender},
     },
     time::Instant,
 };
 
+use tokio::sync::oneshot;
 use zyri::{Error, ErrorCode, ErrorContext, Retryability};
 use zyri_ipc::{Dhcp4Status, Ipv6Status};
 
 use crate::{
     event::EventSender,
     switch::{
-        Endpoint, EventClass, MacsecEvent, OperationEvent, TaskId, WifiReply,
+        Endpoint, EventClass, MacsecEvent, ObservationSnapshot, OperationEvent,
+        TaskId, WifiReply,
     },
 };
 
@@ -303,6 +306,7 @@ impl QueryWaiter {
 pub(crate) struct CommanderState {
     pub operations: Arc<PendingOperations>,
     pub queries: Arc<PendingQueries>,
+    pub observations: Arc<PendingObservationQueries>,
 }
 
 /// Query requests waiting for a protocol endpoint response.
@@ -329,6 +333,70 @@ impl PendingQueries {
             .remove(&task_id);
         if let Some(waiter) = waiter {
             waiter.complete(reply);
+        }
+    }
+
+    pub(crate) fn remove(&self, task_id: TaskId) {
+        self.map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&task_id);
+    }
+}
+
+type ObservationResult = Result<ObservationSnapshot, Error>;
+
+enum ObservationWaiter {
+    Async(oneshot::Sender<ObservationResult>),
+    Blocking(SyncSender<ObservationResult>),
+}
+
+/// Live state queries waiting for the commander's observation reply.
+#[derive(Default)]
+pub(crate) struct PendingObservationQueries {
+    map: Mutex<HashMap<TaskId, ObservationWaiter>>,
+}
+
+impl PendingObservationQueries {
+    pub(crate) fn register_async(
+        &self,
+        task_id: TaskId,
+    ) -> oneshot::Receiver<ObservationResult> {
+        let (reply, receiver) = oneshot::channel();
+        self.map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(task_id, ObservationWaiter::Async(reply));
+        receiver
+    }
+
+    pub(crate) fn register_blocking(
+        &self,
+        task_id: TaskId,
+    ) -> mpsc::Receiver<ObservationResult> {
+        let (reply, receiver) = mpsc::sync_channel(1);
+        self.map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(task_id, ObservationWaiter::Blocking(reply));
+        receiver
+    }
+
+    pub(crate) fn complete(&self, task_id: TaskId, result: ObservationResult) {
+        let waiter = self
+            .map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&task_id);
+        if let Some(waiter) = waiter {
+            match waiter {
+                ObservationWaiter::Async(reply) => {
+                    let _ = reply.send(result);
+                }
+                ObservationWaiter::Blocking(reply) => {
+                    let _ = reply.send(result);
+                }
+            }
         }
     }
 

@@ -8,7 +8,6 @@
 
 use std::{
     collections::BTreeMap,
-    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -20,7 +19,7 @@ use zyri::{
 
 use crate::{
     event::{EventReceiver, EventSender},
-    observation::ObservationService,
+    observation::ObservationClient,
     switch::{Endpoint, Event, EventId, EventPayload, LinkEvent, TaskId},
 };
 
@@ -133,7 +132,7 @@ struct Satisfied {
 struct MonitorEndpoint {
     events: EventReceiver,
     to_switch: EventSender,
-    observation: Arc<ObservationService>,
+    observation: ObservationClient,
     waits: BTreeMap<TaskId, WaitEntry>,
     active: bool,
 }
@@ -142,7 +141,7 @@ impl MonitorEndpoint {
     fn new(
         events: EventReceiver,
         to_switch: EventSender,
-        observation: Arc<ObservationService>,
+        observation: ObservationClient,
     ) -> Self {
         Self {
             events,
@@ -229,6 +228,7 @@ impl MonitorEndpoint {
             | EventPayload::Dhcp6(_)
             | EventPayload::Wifi(_)
             | EventPayload::Macsec(_)
+            | EventPayload::Observe(_)
             | EventPayload::Operation(_)
             | EventPayload::Apply(_)
             | EventPayload::Log(_)
@@ -327,7 +327,7 @@ async fn wait_until(deadline: Option<Instant>) {
 pub(crate) fn start_monitor(
     events: EventReceiver,
     to_switch: EventSender,
-    observation: Arc<ObservationService>,
+    observation: ObservationClient,
 ) -> JoinHandle<()> {
     tokio::spawn(MonitorEndpoint::new(events, to_switch, observation).run())
 }

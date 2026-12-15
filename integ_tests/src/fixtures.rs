@@ -14,6 +14,8 @@ use std::{
 use rstest::fixture;
 
 static DIRECTORY_COUNTER: AtomicU64 = AtomicU64::new(0);
+const NETNS_SYSFS_SETUP: &str =
+    "mount --make-rprivate / && mount -t sysfs sysfs /sys && exec \"$@\"";
 
 /// A temporary directory removed when the test fixture is dropped.
 pub struct TestDirectory {
@@ -92,6 +94,7 @@ impl NetworkNamespace {
             let mut command = Command::new("unshare");
             command.env("ZYRI_INTEG_NETNS_CHILD", "1");
             command.args(["--net", "--mount", "--fork", "--mount-proc"]);
+            command.args(["sh", "-c", NETNS_SYSFS_SETUP, "zyri-integ-test"]);
             command.arg(executable);
             command
         } else {
@@ -105,6 +108,10 @@ impl NetworkNamespace {
                 "--mount",
                 "--fork",
                 "--mount-proc",
+                "sh",
+                "-c",
+                NETNS_SYSFS_SETUP,
+                "zyri-integ-test",
             ]);
             command.arg(executable);
             command

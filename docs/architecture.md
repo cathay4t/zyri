@@ -42,6 +42,8 @@ The `zyrid` daemon:
 - owns the durable desired-state configuration;
 - authorizes non-root reads and root-only mutations;
 - routes typed events through one dedicated event switch thread;
+- routes live network-state queries through the commander without caching
+  kernel state;
 - validates and schedules apply work under one global apply lock;
 - applies kernel and resolver changes through built-in workers;
 - observes links, addresses, routes, udev events, and Wi-Fi state;

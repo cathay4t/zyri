@@ -28,8 +28,8 @@ use crate::{
     switch::{
         self, ApplyEvent, Dhcp4Event, Dhcp4SessionSpec, Dhcp6Event,
         Dhcp6SessionSpec, Endpoint, Event, EventClass, EventId, EventPayload,
-        LinkEvent, LogEvent, MacsecEvent, OperationEvent, Switch,
-        SwitchCounters, TaskId, WifiEvent,
+        LinkEvent, LogEvent, MacsecEvent, ObservationSnapshot, ObserveEvent,
+        ObserveMode, OperationEvent, Switch, SwitchCounters, TaskId, WifiEvent,
     },
 };
 
@@ -75,6 +75,7 @@ impl EventSender {
             && self.endpoint == Endpoint::Commander
             && event.dst == Endpoint::Commander
             && event.class != EventClass::Control
+            && !matches!(&event.payload, EventPayload::Observe(_))
         {
             return;
         }
@@ -233,6 +234,75 @@ impl EventSender {
             generation,
             EventClass::Reply,
             LinkEvent::Satisfied { link, name, up },
+        ));
+    }
+
+    /// Requests one live network-state snapshot from the commander.
+    pub(crate) fn query_observation(
+        &self,
+        task_id: TaskId,
+        timeout: Duration,
+        mode: ObserveMode,
+    ) {
+        self.send_event(Event::new(
+            EventId::new(),
+            task_id,
+            self.endpoint,
+            Endpoint::Commander,
+            Some(timeout),
+            0,
+            EventClass::Request,
+            EventPayload::Observe(ObserveEvent::Query { mode }),
+        ));
+    }
+
+    /// Replies to one live network-state query.
+    pub(crate) fn reply_observation(
+        &self,
+        dst: Endpoint,
+        task_id: TaskId,
+        result: Result<ObservationSnapshot, zyri::Error>,
+    ) {
+        self.send_event(Event::new(
+            EventId::new(),
+            task_id,
+            self.endpoint,
+            dst,
+            None,
+            0,
+            EventClass::Reply,
+            EventPayload::Observe(ObserveEvent::Reply { result }),
+        ));
+    }
+
+    /// Updates the observer's reconciliation link filter.
+    pub(crate) fn set_observation_link_interest(
+        &self,
+        selectors: Option<Vec<LinkSelector>>,
+    ) {
+        self.send_event(Event::new(
+            EventId::new(),
+            TaskId::new(),
+            self.endpoint,
+            Endpoint::Commander,
+            None,
+            0,
+            EventClass::Notification,
+            EventPayload::Observe(ObserveEvent::SetLinkInterest { selectors }),
+        ));
+    }
+
+    /// Pauses or resumes the observer's long-lived kernel monitors.
+    pub(crate) fn set_observation_monitor_active(&self, active: bool) {
+        self.send_event(Event::new(
+            EventId::new(),
+            TaskId::new(),
+            self.endpoint,
+            Endpoint::Commander,
+            None,
+            0,
+            EventClass::Control,
+            EventPayload::Observe(ObserveEvent::SetMonitorActive { active }),
         ));
     }
 
@@ -783,6 +853,7 @@ fn reconcile_event(event: Event) -> Option<ReconcileEvent> {
         | EventPayload::Dhcp6(_)
         | EventPayload::Wifi(_)
         | EventPayload::Macsec(_)
+        | EventPayload::Observe(_)
         | EventPayload::Log(_)
         | EventPayload::Operation(_)
         | EventPayload::Apply(_)

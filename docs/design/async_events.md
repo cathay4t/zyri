@@ -4,9 +4,9 @@
 
 The event-switch transport, API task routing, link waits, DHCPv4/DHCPv6
 endpoints, Wi-Fi commands and association notifications, MACsec supervision,
-the apply executor and boot activation are implemented. Client-visible log
-relay is part of the IPC contract. Only IPsec supervision remains; the IPsec
-module is still an empty product boundary.
+the apply executor, boot activation and commander-routed live observation are
+implemented. Client-visible log relay is part of the IPC contract. Only IPsec
+supervision remains; the IPsec module is still an empty product boundary.
 
 ## Goals
 
@@ -17,6 +17,8 @@ module is still an empty product boundary.
 - keep a stable network idle at low CPU and memory cost;
 - make routing failures fatal instead of silently falling back;
 - keep query handling independent of the apply lock.
+- make every live network-state read an explicit request/reply event handled
+  by the commander.
 
 ## Events, tasks and operations
 
@@ -29,9 +31,9 @@ module is still an empty product boundary.
   apply transaction or one DHCP lease application.
 
 The switch does not create tasks. The endpoint that starts a causal unit
-allocates the `TaskId`: the API endpoint for a client request, or a protocol
-endpoint for a one-way notification. Events carry that ID; they do not generate
-a task object.
+allocates the `TaskId`: the API endpoint for a client request, the `Observe`
+endpoint for a live state query, or a protocol endpoint for a one-way
+notification. Events carry that ID; they do not generate a task object.
 
 ## Topology
 
@@ -39,19 +41,19 @@ There is one event-switch thread. Every endpoint owns a stable `to_switch`
 sender clone and one dedicated `from_switch` receiver.
 
 ```text
- Api       Commander     Monitor      Dhcp4       Dhcp6       Wifi      Macsec    Apply      Log
-  |            |            |           |           |           |          |         |         |
-  +------------+------------+-----------+-----------+-----------+----------+---------+---------+
-                                      |
-                          shared switch ingress (MPSC)
-                                      |
-                             [ event switch thread ]
-                                      |
-      +------------+------------+-----------+-----------+-----------+----------+---------+---------+
-      |            |            |           |           |           |          |         |         |
- from_switch  from_switch  from_switch from_switch from_switch from_switch from_switch from_switch from_switch
-      |            |            |           |           |           |          |         |         |
-     Api       Commander     Monitor      Dhcp4       Dhcp6       Wifi      Macsec    Apply      Log
+ Api    Commander  Monitor  Dhcp4  Dhcp6  Wifi  Macsec  Apply  Observe  Log
+  |         |         |       |      |      |       |       |       |      |
+  +---------+---------+-------+------+------+-------+-------+-------+------+
+                                  |
+                      shared switch ingress (MPSC)
+                                  |
+                         [ event switch thread ]
+                                  |
+      +---------+---------+-------+------+------+-------+-------+-------+------+
+      |         |         |       |      |      |       |       |       |      |
+     from_switch receivers (one per endpoint)
+      |         |         |       |      |      |       |       |       |      |
+     Api    Commander  Monitor  Dhcp4  Dhcp6  Wifi  Macsec  Apply  Observe  Log
 ```
 
 The endpoint table is created at startup and never changes. There is no
@@ -95,6 +97,8 @@ request. The commander writes those lines to daemon stderr.
 The switch carries typed domain payloads:
 
 - API request, reply and cancellation;
+- live observation requests, replies, link-interest updates and monitor
+  activation controls;
 - link wait requests, satisfied replies and observation hints;
 - DHCPv4/DHCPv6 session and lease events;
 - Wi-Fi configured, link-up, link-down and failure events;
@@ -113,6 +117,9 @@ private state.
 - Any endpoint may send directly to any other endpoint.
 - The commander is not a required relay. For example, a DHCP thread may send a
   `WaitDown` request directly to the monitor and receive the reply itself.
+- Live network-state queries are the exception: callers send them to the
+  commander, which performs one fresh netlink/sysfs observation and returns a
+  task-correlated reply. Raw kernel network state is never cached.
 - An unregistered destination is fatal.
 - A closed destination channel is fatal.
 - The switch never retries, never buffers policy state and never drops an
@@ -165,14 +172,27 @@ daemon's standard error stream.
 ## Commander Endpoint
 
 The commander owns saved and boot desired state, the current revision, client
-operations, local subtasks, boot phase and wait purposes. It does not own live
-link state, DHCP leases or Wi-Fi association facts.
+operations, local subtasks, boot phase and wait purposes. It does not retain
+live link state, DHCP leases or Wi-Fi association facts.
 
-Today the commander loop also runs the remaining reconciliation pass. API
-requests are executed on blocking workers and their replies are published back
-to the API endpoint with the original task ID. The commander uses a local
-MACsec client to request generation-fenced worker synchronization and status;
-the MACsec endpoint owns the service.
+The commander's event loop answers `Observe` queries without taking the apply
+gate. It forwards API work and all mutating actions to forked blocking workers,
+so a slow apply cannot block live state queries or replies. The commander uses
+a local MACsec client to request generation-fenced worker synchronization and
+status; the MACsec endpoint owns the service.
+
+Reconciliation runs in a coalescing worker task outside the commander loop.
+That worker requests each reconciliation snapshot through the same
+commander-routed `Observe` request/reply path, then runs its planning and
+side-effecting work off the commander task. State that can be read directly
+from netlink or sysfs is always re-read; only DHCP and Wi-Fi runtime state may
+remain in memory to speed subsystem queries.
+
+The `Observe` endpoint is the client boundary for those requests. It registers
+a pending waiter using the event task ID, sends the query to the commander,
+and completes the waiter from the correlated `ObserveEvent::Reply`. Both async
+callers and blocking apply workers use the same request/reply transport;
+timeouts remove their pending entry and late replies are ignored.
 
 ## Monitor Endpoint
 
@@ -189,10 +209,11 @@ The link-up predicate is:
 (IFF_LOWER_UP || IFF_RUNNING) and udev initialized
 ```
 
-The monitor performs a fresh kernel observation immediately when a wait is
-registered and whenever an observation event arrives. A satisfied wait
-produces a reply addressed to the original requester. Hold deadlines schedule
-one more fresh observation; there is no periodic audit while the link is idle.
+The monitor requests a fresh kernel observation from the commander
+immediately when a wait is registered and whenever an observation event
+arrives. A satisfied wait produces a reply addressed to the original requester.
+Hold deadlines schedule one more fresh observation; there is no periodic audit
+while the link is idle.
 
 When every registered wait is satisfied, the monitor pauses the long-lived
 rtnetlink multicast session and the udev event monitor. One-shot observations
@@ -271,9 +292,11 @@ thread, acquires one global apply lock, executes one transaction with
 verification and rollback, publishes progress and the final reply, then
 releases the lock.
 
-The global `apply_gate` serializes applies, and queries do not take it. The
-former detached-work scheduler and its public status/cancel commands have
-been removed. There is no retained work registry: each apply is correlated by
+The global `apply_gate` serializes applies, and observation queries do not take
+it. Every apply path is forked off the commander loop before acquiring that
+gate, so queries remain responsive while an apply is queued or running. The
+former detached-work scheduler and its public status/cancel commands have been
+removed. There is no retained work registry: each apply is correlated by
 `TaskId` and `OperationEvent`.
 
 Boot virtual restoration, boot resource restoration and carrier activation
@@ -284,11 +307,16 @@ building its plan.
 ## Shutdown
 
 1. main requests shutdown;
-2. the commander stops accepting new mutations;
-3. endpoints stop their timers and protocol work;
-4. apply work finishes or is cancelled within the shutdown deadline;
+2. the commander stops accepting new mutations and drains any active
+   reconciliation pass while continuing to answer observation queries;
+3. protocol, monitor, and apply endpoints stop their timers and work;
+4. pending observation queries and apply work finish or are cancelled within
+   the shutdown deadline;
 5. durable state is flushed;
 6. the switch is stopped last.
+
+The observation client endpoint stops after apply, protocol, and monitor
+endpoints so their in-flight state queries can still receive replies.
 
 The switch must never be stopped while an endpoint may still publish an event.
 
@@ -314,6 +342,9 @@ Implemented:
 - fatal unknown and disconnected destinations, with endpoint shutdown
   acknowledgements before the commander exits;
 - typed API, link, log, DHCPv4/DHCPv6, Wi-Fi, operation and apply payloads;
+- commander-routed live observation request/reply payloads with async and
+  blocking callers, timeout cleanup and late-reply dropping;
+- reconciliation in a coalescing worker outside the commander event loop;
 - API endpoint local pending map, timeouts, cancellation and closed-client
   reply dropping;
 - `ServerFrame::Log` relay to the waiting API connection with request-ID

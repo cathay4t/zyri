@@ -18,7 +18,7 @@ use crate::{
     access::{PeerIdentity, authorize},
     configuration::ConfigurationService,
     event::EventSender,
-    observation::ObservationService,
+    observation::ObservationClient,
     operation::{PendingOperations, PendingQueries, QueryReply},
     switch::{ApplyEvent, TaskId, WifiEvent, WifiReply},
 };
@@ -33,7 +33,7 @@ pub(crate) struct DaemonPolicy {
 /// Execution context for one control request received from the API endpoint.
 pub(crate) struct RequestContext {
     pub(crate) peer: PeerIdentity,
-    pub(crate) observation: Arc<ObservationService>,
+    pub(crate) observation: ObservationClient,
     pub(crate) configuration: Arc<ConfigurationService>,
     pub(crate) event_tx: EventSender,
     pub(crate) operations: Arc<PendingOperations>,
