@@ -56,7 +56,7 @@ The kernel and userspace state includes:
 - DHCPv4, IPv6 router advertisements, SLAAC, and DHCPv6;
 - Wi-Fi association and rfkill state;
 - resolver files and the DNS cache;
-- Open vSwitch and MACsec state where those capability groups are enabled.
+- MACsec state where its capability group is enabled.
 
 ## Transaction model
 

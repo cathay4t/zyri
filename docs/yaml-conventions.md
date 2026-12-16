@@ -82,8 +82,7 @@ interfaces:
 - `name` is the logical profile name. For a name-identified interface, it is
   also the kernel interface name.
 - `type` selects the interface implementation, for example `ethernet`,
-  `vlan`, `bond`, `linux-bridge`, `vxlan`, `wireguard`, `wifi-phy`, or
-  `ovs-bridge`.
+  `vlan`, `bond`, `linux-bridge`, `vxlan`, `wireguard`, or `wifi-phy`.
 - `state` is one of `up`, `down`, `absent`, `ignore`, `up-ignore`, or
   `down-ignore`.
 - `identifier: mac-address` selects an interface by MAC address, which is

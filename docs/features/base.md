@@ -154,8 +154,6 @@ The interface implementation. Supported values include:
 - `macsec`
 - `wifi-phy`
 - `wifi-cfg`
-- `ovs-bridge`
-- `ovs-interface`
 - `unknown`
 
 The exact set available on a host is reported by `zyri capabilities`.

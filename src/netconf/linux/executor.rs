@@ -196,12 +196,6 @@ async fn execute_with_handle(
                 .or_else(ignore_missing)
         }
         NetworkOperation::CreateVirtualLink(link) => {
-            if matches!(link.interface, zyri::Interface::OvsBridge(_)) {
-                let mut client = crate::ovs::OvsClient::connect(
-                    std::path::Path::new(crate::ovs::DEFAULT_OVSDB_SOCKET),
-                )?;
-                return client.create_bridge(link);
-            }
             let message = virtual_link_message(handle, link).await?;
             handle
                 .link()
@@ -211,12 +205,6 @@ async fn execute_with_handle(
                 .map_err(netlink_error)
         }
         NetworkOperation::DeleteVirtualLink(link) => {
-            if matches!(link.interface, zyri::Interface::OvsBridge(_)) {
-                let mut client = crate::ovs::OvsClient::connect(
-                    std::path::Path::new(crate::ovs::DEFAULT_OVSDB_SOCKET),
-                )?;
-                return client.delete_bridge(&link.name);
-            }
             let index = match link_index_by_name(handle, &link.name).await {
                 Ok(index) => index,
                 Err(error) if error.code() == ErrorCode::NotFound => {
@@ -455,13 +443,6 @@ async fn virtual_link_message(
             return Err(Error::new(
                 ErrorCode::Internal,
                 "MACsec links are managed by the MACsec worker",
-                Retryability::Never,
-            ));
-        }
-        Interface::OvsBridge(_) => {
-            return Err(Error::new(
-                ErrorCode::Internal,
-                "OVS bridge must be created through OVSDB",
                 Retryability::Never,
             ));
         }

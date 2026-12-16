@@ -112,7 +112,6 @@ fn status_reply_trace_redacts_revealed_secret_material() {
                 dhcp: Default::default(),
                 ipv6: Default::default(),
                 wifi: Default::default(),
-                ovs: Default::default(),
                 macsec: Default::default(),
                 resolver: Default::default(),
                 resolver_file: Default::default(),

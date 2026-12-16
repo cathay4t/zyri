@@ -24,7 +24,6 @@ nix.workspace = true
 rmsd_yaml.workspace = true
 rtnetlink.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 shuli-wifi.workspace = true
 shuli-wired.workspace = true
 socket2.workspace = true

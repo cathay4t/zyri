@@ -6,7 +6,6 @@ const CAPABILITY_GROUPS: &[&str] = &[
     "virtual-l3",
     "wifi",
     "dns-cache",
-    "ovs",
     "macsec",
     "ipsec",
 ];

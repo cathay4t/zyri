@@ -54,17 +54,13 @@ pub use self::{
         ipvlan::{IpVlanConfig, IpVlanInterface, IpVlanMode},
         linux_bridge::{
             LinuxBridgeConfig, LinuxBridgeInterface, LinuxBridgeOptions,
-            LinuxBridgePortConfig, LinuxBridgeStpOptions,
+            LinuxBridgePortConfig, LinuxBridgePortVlan, LinuxBridgeStpOptions,
         },
         loopback::LoopbackInterface,
         macsec::{MacsecConfig, MacsecInterface},
         merged::{
             ApplyDelta, AuxiliaryApplyState, MergedInterface, MergedInterfaces,
             MergedNetworkState,
-        },
-        ovs_bridge::{
-            OvsBond, OvsBridgeConfig, OvsBridgeInterface, OvsBridgePortConfig,
-            OvsVlan,
         },
         unknown::UnknownInterface,
         vlan::{VlanConfig, VlanInterface},

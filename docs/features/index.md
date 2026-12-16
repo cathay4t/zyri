@@ -17,6 +17,5 @@
 - [VXLAN](vxlan.md): UDP tunnel endpoints, FDB learning, and checksums.
 - [Bond](bond.md): link aggregation and failover.
 - [Linux Bridge](bridge.md): bridge ports, STP, and VLAN filtering.
-- [Open vSwitch](ovs.md): OVS bridges, ports, and internal interfaces.
 - [WireGuard](wireguard.md): encrypted VPN interfaces and peers.
 - [MACsec](macsec.md): protected Ethernet links and MKA key material.

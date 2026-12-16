@@ -45,9 +45,9 @@ pub use status::{
     AccessInfo, BootActivationState, BootActivationStatus, Capabilities,
     Dhcp4SessionState, Dhcp4SessionStatus, Dhcp4Status, Dhcp6SessionState,
     Dhcp6SessionStatus, EventIngressStatus, Ipv6Status, MacsecLinkStatus,
-    MacsecStatus, OvsBridgeStatus, OvsPortStatus, OvsStatus, PersistenceSource,
-    PersistenceState, PersistenceStatus, RaSessionState, RaSessionStatus,
-    RestorePolicy, Status, WifiLinkStatus, WifiStatus,
+    MacsecStatus, PersistenceSource, PersistenceState, PersistenceStatus,
+    RaSessionState, RaSessionStatus, RestorePolicy, Status, WifiLinkStatus,
+    WifiStatus,
 };
 pub use wifi_scan::{
     WifiAuthType, WifiAuthTypeDetailed, WifiScanResult, format_wifi_scan_table,

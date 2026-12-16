@@ -31,6 +31,6 @@ single daemon, `zyrid`, and one command-line client, `zyri`.
 
 ## Deferred
 
-- P1 virtual interface, OVS, MACsec, and IPsec milestones.
+- P1 virtual interface and IPsec milestones.
 - DNSSEC validation and DNS-over-TLS or DNS-over-HTTPS.
 - Runtime plugin loading or helper executables.

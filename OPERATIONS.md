@@ -88,8 +88,7 @@ make unit-test
 
 The integration suite lives in `integ_tests/` and runs serially, including
 tests marked ignored for optional host resources. It requires passwordless
-sudo, `dnsmasq`, a working Open vSwitch datapath, and `mac80211_hwsim` for
-the live cases:
+sudo, `dnsmasq`, and `mac80211_hwsim` for the live cases:
 
 ```console
 make integ-test

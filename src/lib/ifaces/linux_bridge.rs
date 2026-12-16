@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{BaseInterface, ovs_bridge::OvsVlan};
+use super::BaseInterface;
 
 /// Linux bridge controller.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,7 +30,19 @@ pub struct LinuxBridgeConfig {
 pub struct LinuxBridgePortConfig {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vlan: Option<OvsVlan>,
+    pub vlan: Option<LinuxBridgePortVlan>,
+}
+
+/// Linux bridge port VLAN filtering configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct LinuxBridgePortVlan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub trunks: Vec<u16>,
 }
 
 /// Linux bridge options used by Zyri.

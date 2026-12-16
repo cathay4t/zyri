@@ -143,7 +143,6 @@ the daemon was started with a different path.
 - [VXLAN](features/vxlan.md)
 - [Bond](features/bond.md)
 - [Linux Bridge](features/bridge.md)
-- [Open vSwitch](features/ovs.md)
 - [WireGuard](features/wireguard.md)
 - [MACsec](features/macsec.md)
 

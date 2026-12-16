@@ -54,9 +54,6 @@ pub enum InterfaceKind {
     WireGuard,
     /// MACsec secured Ethernet interface.
     Macsec,
-    /// Open vSwitch bridge.
-    #[serde(rename = "ovs-bridge")]
-    OvsBridge,
 }
 
 /// One statically configured route.

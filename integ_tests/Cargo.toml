@@ -93,14 +93,6 @@ name = "macsec_daemon"
 path = "macsec/daemon_test.rs"
 
 [[test]]
-name = "ovs_bridge"
-path = "ovs/bridge_test.rs"
-
-[[test]]
-name = "ovs_daemon"
-path = "ovs/daemon_test.rs"
-
-[[test]]
 name = "wifi_daemon_use_cases"
 path = "wifi/daemon_use_cases_test.rs"
 

@@ -31,11 +31,10 @@ use zyri::{
     InterfaceIpv6, InterfaceLinkState, InterfaceState, InterfaceType,
     Interfaces, IpFamily, IpPrefix, IpVlanInterface, LinuxBridgeConfig,
     LinuxBridgeInterface, LinuxBridgePortConfig, LoopbackInterface,
-    NetworkState, OvsBridgeConfig, OvsBridgePortConfig, RouteEntry,
-    RouteRuleEntry, RouteRules, Routes, UnknownInterface, VethInterface,
-    VlanInterface, VrfInterface, VxlanInterface, WifiPhyInterface,
-    WireguardConfig, WireguardInterface, WireguardIpAddress,
-    WireguardPeerConfig,
+    NetworkState, RouteEntry, RouteRuleEntry, RouteRules, Routes,
+    UnknownInterface, VethInterface, VlanInterface, VrfInterface,
+    VxlanInterface, WifiPhyInterface, WireguardConfig, WireguardInterface,
+    WireguardIpAddress, WireguardPeerConfig,
 };
 
 use super::{Shared, lifecycle::ObservationPhase, udev};
@@ -306,7 +305,6 @@ fn interface_from_link(
             Some("veth") => InterfaceType::Veth,
             Some("vlan") => InterfaceType::Vlan,
             Some("vrf") => InterfaceType::Vrf,
-            Some("openvswitch") | Some("ovs") => InterfaceType::OvsBridge,
             Some("vxlan") => InterfaceType::Vxlan,
             Some("wireguard") => InterfaceType::Wireguard,
             _ => InterfaceType::Ethernet,
@@ -411,23 +409,6 @@ fn interface_from_link(
         }
         InterfaceType::Macsec => {
             Interface::Macsec(zyri::MacsecInterface { base, macsec: None })
-        }
-        InterfaceType::OvsBridge => {
-            Interface::OvsBridge(zyri::OvsBridgeInterface {
-                base,
-                bridge: Some(OvsBridgeConfig {
-                    ports: Some(
-                        ports()
-                            .into_iter()
-                            .map(|name| OvsBridgePortConfig {
-                                name,
-                                ..OvsBridgePortConfig::default()
-                            })
-                            .collect(),
-                    ),
-                    ..OvsBridgeConfig::default()
-                }),
-            })
         }
         InterfaceType::Ethernet => {
             Interface::Ethernet(EthernetInterface { base })

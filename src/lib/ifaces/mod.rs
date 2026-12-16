@@ -14,7 +14,6 @@ pub(crate) mod linux_bridge;
 pub(crate) mod loopback;
 pub(crate) mod macsec;
 pub(crate) mod merged;
-pub(crate) mod ovs_bridge;
 pub(crate) mod unknown;
 pub(crate) mod vlan;
 pub(crate) mod vrf;
@@ -33,7 +32,6 @@ pub(crate) use self::{
     linux_bridge::LinuxBridgeInterface,
     loopback::LoopbackInterface,
     macsec::MacsecInterface,
-    ovs_bridge::OvsBridgeInterface,
     unknown::UnknownInterface,
     vlan::VlanInterface,
     vrf::VrfInterface,

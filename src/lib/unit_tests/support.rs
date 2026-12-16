@@ -161,12 +161,6 @@ pub(crate) fn interface(
         InterfaceKind::Macsec => {
             Interface::Macsec(crate::MacsecInterface { base, macsec: None })
         }
-        InterfaceKind::OvsBridge => {
-            Interface::OvsBridge(crate::OvsBridgeInterface {
-                base,
-                bridge: Some(crate::OvsBridgeConfig::default()),
-            })
-        }
     }
 }
 

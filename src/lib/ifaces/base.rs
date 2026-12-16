@@ -43,7 +43,6 @@ pub enum InterfaceType {
     Wireguard,
     #[serde(rename = "macsec")]
     Macsec,
-    OvsBridge,
     Tun,
     Unknown,
 }
@@ -66,7 +65,6 @@ impl InterfaceType {
             Self::Vxlan => "vxlan",
             Self::Wireguard => "wireguard",
             Self::Macsec => "macsec",
-            Self::OvsBridge => "ovs-bridge",
             Self::Tun => "tun",
             Self::Unknown => "unknown",
         }

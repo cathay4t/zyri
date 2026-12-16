@@ -366,16 +366,6 @@ fn link_interest(desired: Option<&NetworkState>) -> Option<Vec<LinkSelector>> {
                 push_name(&mut selectors, port);
             }
         }
-        if let Interface::OvsBridge(iface) = &link
-            && let Some(ports) = iface
-                .bridge
-                .as_ref()
-                .and_then(|bridge| bridge.ports.as_ref())
-        {
-            for port in ports {
-                push_name(&mut selectors, &port.name);
-            }
-        }
     }
     for route in desired.routes.config.iter().flatten() {
         if let Some(interface) = route.next_hop_interface.as_deref() {

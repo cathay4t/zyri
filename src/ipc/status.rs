@@ -243,30 +243,6 @@ pub struct MacsecStatus {
     pub links: Vec<MacsecLinkStatus>,
 }
 
-/// Non-secret OVS port status.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OvsPortStatus {
-    pub name: String,
-    pub interfaces: Vec<String>,
-    pub external_ids: std::collections::BTreeMap<String, String>,
-}
-
-/// Non-secret OVS bridge status.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OvsBridgeStatus {
-    pub name: String,
-    pub ports: Vec<OvsPortStatus>,
-    pub external_ids: std::collections::BTreeMap<String, String>,
-}
-
-/// Aggregate Open vSwitch runtime health.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OvsStatus {
-    pub bridges: Vec<OvsBridgeStatus>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<Error>,
-}
-
 /// Aggregate Wi-Fi runtime health.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WifiStatus {
@@ -303,8 +279,6 @@ pub struct Status {
     pub dhcp: Dhcp4Status,
     pub ipv6: Ipv6Status,
     pub wifi: WifiStatus,
-    #[serde(default)]
-    pub ovs: OvsStatus,
     #[serde(default)]
     pub macsec: MacsecStatus,
     pub resolver: ResolverFacts,

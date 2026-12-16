@@ -3,9 +3,8 @@
 use super::{
     BaseInterface, BondInterface, DummyInterface, EthernetInterface, Interface,
     IpVlanInterface, LinuxBridgeInterface, LoopbackInterface, MacsecInterface,
-    OvsBridgeInterface, UnknownInterface, VethInterface, VlanInterface,
-    VrfInterface, VxlanInterface, WifiCfgInterface, WifiPhyInterface,
-    WireguardInterface,
+    UnknownInterface, VethInterface, VlanInterface, VrfInterface,
+    VxlanInterface, WifiCfgInterface, WifiPhyInterface, WireguardInterface,
 };
 
 /// Trait implemented by every concrete interface type.
@@ -262,49 +261,6 @@ impl NipartInterface for MacsecInterface {
     }
 }
 
-impl NipartInterface for OvsBridgeInterface {
-    impl_base_iface!();
-
-    fn is_virtual(&self) -> bool {
-        true
-    }
-
-    fn is_controller(&self) -> bool {
-        true
-    }
-
-    fn ports(&self) -> Option<Vec<&str>> {
-        self.bridge.as_ref().and_then(|bridge| {
-            bridge.ports.as_ref().map(|ports| {
-                ports.iter().map(|port| port.name.as_str()).collect()
-            })
-        })
-    }
-
-    fn dependencies(&self) -> Vec<&str> {
-        let mut dependencies = Vec::new();
-        for port in self
-            .bridge
-            .as_ref()
-            .and_then(|bridge| bridge.ports.as_ref())
-            .into_iter()
-            .flatten()
-        {
-            dependencies.push(port.name.as_str());
-            if let Some(bond) = port.link_aggregation.as_ref() {
-                dependencies.extend(
-                    bond.ports.iter().map(|member| member.name.as_str()),
-                );
-            }
-        }
-        dependencies
-    }
-
-    fn need_delete_before_change(&self, current: &Self) -> bool {
-        self.bridge != current.bridge
-    }
-}
-
 impl NipartInterface for WifiPhyInterface {
     impl_base_iface!();
 }
@@ -338,7 +294,6 @@ impl NipartInterface for Interface {
             Self::Vxlan(iface) => iface.is_virtual(),
             Self::Wireguard(iface) => iface.is_virtual(),
             Self::Macsec(iface) => iface.is_virtual(),
-            Self::OvsBridge(iface) => iface.is_virtual(),
             Self::Loopback(_)
             | Self::Ethernet(_)
             | Self::WifiPhy(_)
@@ -353,7 +308,6 @@ impl NipartInterface for Interface {
             Self::LinuxBridge(iface) => iface.is_controller(),
             Self::Bond(iface) => iface.is_controller(),
             Self::Vrf(iface) => iface.is_controller(),
-            Self::OvsBridge(iface) => iface.is_controller(),
             _ => false,
         }
     }
@@ -362,7 +316,6 @@ impl NipartInterface for Interface {
         match self {
             Self::LinuxBridge(iface) => iface.ports(),
             Self::Bond(iface) => iface.ports(),
-            Self::OvsBridge(iface) => iface.ports(),
             _ => None,
         }
     }
@@ -380,7 +333,6 @@ impl NipartInterface for Interface {
     fn dependencies(&self) -> Vec<&str> {
         match self {
             Self::Veth(iface) => iface.dependencies(),
-            Self::OvsBridge(iface) => iface.dependencies(),
             _ => {
                 let mut dependencies = Vec::new();
                 if let Some(parent) = self.parent() {
@@ -424,9 +376,6 @@ impl NipartInterface for Interface {
                 desired.need_delete_before_change(current)
             }
             (Self::Macsec(desired), Self::Macsec(current)) => {
-                desired.need_delete_before_change(current)
-            }
-            (Self::OvsBridge(desired), Self::OvsBridge(current)) => {
                 desired.need_delete_before_change(current)
             }
             _ => true,

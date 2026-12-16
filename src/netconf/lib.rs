@@ -7,7 +7,6 @@ mod dns;
 mod ipsec;
 mod linux;
 mod macsec;
-mod ovs;
 mod wifi;
 
 pub use self::{
@@ -33,7 +32,6 @@ pub use self::{
         observer::lifecycle::{ObserverConfig, ObserverHandle},
     },
     macsec::{MacsecInterfaceConfig, MacsecRuntimeStatus, MacsecService},
-    ovs::{DEFAULT_OVSDB_SOCKET, OvsBridgeStatus, OvsClient, OvsPortStatus},
     wifi::{
         config::{highest_priority_network, shuli_config},
         scan::scan,

@@ -218,12 +218,6 @@ pub(crate) fn interface(
         InterfaceKind::Macsec => {
             Interface::Macsec(zyri::MacsecInterface { base, macsec: None })
         }
-        InterfaceKind::OvsBridge => {
-            Interface::OvsBridge(zyri::OvsBridgeInterface {
-                base,
-                bridge: Some(zyri::OvsBridgeConfig::default()),
-            })
-        }
     }
 }
 

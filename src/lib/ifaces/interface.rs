@@ -6,9 +6,9 @@ use zyri_derive::JsonDisplayHideSecrets;
 use super::{
     BaseInterface, BondInterface, DummyInterface, EthernetInterface,
     IpVlanInterface, LinuxBridgeInterface, LoopbackInterface, MacsecInterface,
-    OvsBridgeInterface, UnknownInterface, VethInterface, VlanInterface,
-    VrfInterface, VxlanInterface, WifiCfgInterface, WifiPhyInterface,
-    WireguardInterface, base::invalid,
+    UnknownInterface, VethInterface, VlanInterface, VrfInterface,
+    VxlanInterface, WifiCfgInterface, WifiPhyInterface, WireguardInterface,
+    base::invalid,
 };
 use crate::{Error, ErrorCode, InterfaceKind, LinkSelector, Retryability};
 
@@ -32,7 +32,6 @@ pub enum Interface {
     Wireguard(WireguardInterface),
     #[serde(rename = "macsec")]
     Macsec(MacsecInterface),
-    OvsBridge(OvsBridgeInterface),
     Tun(UnknownInterface),
     Unknown(UnknownInterface),
 }
@@ -84,9 +83,6 @@ impl Serialize for Interface {
                 serialize_interface(self.name(), iface_type, iface, serializer)
             }
             Self::Macsec(iface) => {
-                serialize_interface(self.name(), iface_type, iface, serializer)
-            }
-            Self::OvsBridge(iface) => {
                 serialize_interface(self.name(), iface_type, iface, serializer)
             }
             Self::Tun(iface) | Self::Unknown(iface) => {
@@ -141,7 +137,6 @@ impl Interface {
             Self::Vxlan(iface) => &iface.base,
             Self::Wireguard(iface) => &iface.base,
             Self::Macsec(iface) => &iface.base,
-            Self::OvsBridge(iface) => &iface.base,
             Self::Tun(iface) | Self::Unknown(iface) => &iface.base,
         }
     }
@@ -163,7 +158,6 @@ impl Interface {
             Self::Vxlan(iface) => &mut iface.base,
             Self::Wireguard(iface) => &mut iface.base,
             Self::Macsec(iface) => &mut iface.base,
-            Self::OvsBridge(iface) => &mut iface.base,
             Self::Tun(iface) | Self::Unknown(iface) => &mut iface.base,
         }
     }
@@ -185,7 +179,6 @@ impl Interface {
             Self::Vxlan(_) => super::InterfaceType::Vxlan,
             Self::Wireguard(_) => super::InterfaceType::Wireguard,
             Self::Macsec(_) => super::InterfaceType::Macsec,
-            Self::OvsBridge(_) => super::InterfaceType::OvsBridge,
             Self::Tun(_) => super::InterfaceType::Tun,
             Self::Unknown(_) => super::InterfaceType::Unknown,
         }
@@ -207,7 +200,6 @@ impl Interface {
             super::InterfaceType::Vxlan => InterfaceKind::Vxlan,
             super::InterfaceType::Wireguard => InterfaceKind::WireGuard,
             super::InterfaceType::Macsec => InterfaceKind::Macsec,
-            super::InterfaceType::OvsBridge => InterfaceKind::OvsBridge,
             super::InterfaceType::WifiCfg
             | super::InterfaceType::Tun
             | super::InterfaceType::Unknown => {
@@ -330,8 +322,7 @@ impl Interface {
             | Self::Vrf(_)
             | Self::Vxlan(_)
             | Self::Wireguard(_)
-            | Self::Macsec(_)
-            | Self::OvsBridge(_) => {
+            | Self::Macsec(_) => {
                 crate::virtual_link::validate_virtual_link(self)?;
             }
             Self::Tun(_) | Self::Unknown(_) => {

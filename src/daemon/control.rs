@@ -168,7 +168,6 @@ pub(crate) fn process_request(
                         Err(error) => return Reply::error(request_id, error),
                     },
                     wifi,
-                    ovs: configuration.ovs_status(),
                     macsec: configuration.macsec_status(),
                     resolver,
                     resolver_file: configuration.resolver_status(),
