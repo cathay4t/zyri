@@ -122,6 +122,21 @@ fn ipv6_configuration_defaults_to_ra_and_validates_metric() {
 }
 
 #[test]
+fn ipv6_auto_route_metric_rejects_invalid_values() {
+    let mut ipv6 = crate::InterfaceIpv6 {
+        enabled: Some(true),
+        autoconf: Some(true),
+        auto_route_metric: Some(-2),
+        ..crate::InterfaceIpv6::default()
+    };
+    assert!(ipv6.validate().is_err());
+    ipv6.auto_route_metric = Some(i64::from(u32::MAX) + 1);
+    assert!(ipv6.validate().is_err());
+    ipv6.auto_route_metric = Some(-1);
+    ipv6.validate().expect("-1 selects automatic metric");
+}
+
+#[test]
 fn dhcp6_requires_autoconf_for_ra_authorization() {
     let invalid = Ipv6Config {
         ra: false,

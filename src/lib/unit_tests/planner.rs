@@ -153,6 +153,40 @@ fn desired() -> NetworkState {
     )
 }
 
+fn two_ethernet_static_route_state() -> (NetworkState, NetworkState) {
+    let mut desired = desired();
+    desired.interfaces.push(interface(
+        "wan",
+        LinkSelector::Name("eth1".to_owned()),
+        InterfaceKind::Ethernet,
+        true,
+        true,
+        None,
+        None,
+        Vec::new(),
+        None,
+        None,
+    ));
+    let mut routes = desired.configured_routes().expect("routes");
+    routes.push(StaticRoute {
+        profile: "wan".to_owned(),
+        destination: None,
+        gateway: Some("198.51.100.1".parse().expect("gateway")),
+        preferred_source: None,
+        table: 254,
+        metric: None,
+    });
+    desired.set_configured_routes(routes).expect("set routes");
+    let mut observed = snapshot(true);
+    observed.interfaces.push(live_interface(
+        8,
+        "eth1",
+        InterfaceKind::Ethernet,
+        true,
+    ));
+    (desired, observed)
+}
+
 fn clear_l3(state: &mut NetworkState, profile: &str) {
     let interface = state.interfaces.get_mut(profile).expect("profile");
     interface.base_mut().ipv4 = None;
@@ -381,7 +415,7 @@ fn unchanged_state_is_a_no_op() {
     let desired = desired();
     let mut observed = snapshot(true);
     add_test_address(&mut observed, "eth0", address().address, 24);
-    add_test_route(&mut observed, "0.0.0.0/0", "192.0.2.1", 254, None);
+    add_test_route(&mut observed, "0.0.0.0/0", "192.0.2.1", 254, Some(100));
 
     let plan = plan_apply(&desired, Some(&desired), &observed)
         .expect("plan unchanged state");
@@ -423,7 +457,7 @@ fn carrier_down_still_cleans_up_l3_resources_removed_from_network_state() {
     clear_l3(&mut desired, "lan");
     let mut observed = snapshot(false);
     add_test_address(&mut observed, "eth0", address().address, 24);
-    add_test_route(&mut observed, "0.0.0.0/0", "192.0.2.1", 254, None);
+    add_test_route(&mut observed, "0.0.0.0/0", "192.0.2.1", 254, Some(100));
 
     let plan = plan_apply(&desired, Some(&previous), &observed)
         .expect("deferred cleanup plan");
@@ -454,7 +488,7 @@ fn l3_removal_plans_routes_before_addresses() {
     clear_l3(&mut desired, "lan");
     let mut observed = snapshot(true);
     add_test_address(&mut observed, "eth0", address().address, 24);
-    add_test_route(&mut observed, "0.0.0.0/0", "192.0.2.1", 254, None);
+    add_test_route(&mut observed, "0.0.0.0/0", "192.0.2.1", 254, Some(100));
 
     let plan = plan_apply(&desired, Some(&previous), &observed)
         .expect("L3 removal plan");
@@ -744,7 +778,7 @@ fn removed_profile_plans_managed_address_and_route_cleanup() {
     let previous = desired();
     let mut observed = snapshot(true);
     add_test_address(&mut observed, "eth0", address().address, 24);
-    add_test_route(&mut observed, "0.0.0.0/0", "192.0.2.1", 254, None);
+    add_test_route(&mut observed, "0.0.0.0/0", "192.0.2.1", 254, Some(100));
 
     let plan = plan_apply(&NetworkState::empty(), Some(&previous), &observed)
         .expect("cleanup plan");
@@ -790,7 +824,7 @@ fn boot_route_satisfies_desired_static_route_and_verifies() {
     let desired = desired();
     let mut observed = snapshot(true);
     add_test_address(&mut observed, "eth0", address().address, 24);
-    add_test_route(&mut observed, "0.0.0.0/0", "192.0.2.1", 254, None);
+    add_test_route(&mut observed, "0.0.0.0/0", "192.0.2.1", 254, Some(100));
 
     let plan = plan_apply(&desired, None, &observed).expect("plan");
     assert!(
@@ -811,11 +845,226 @@ fn boot_route_satisfies_desired_static_route_and_verifies() {
 
 #[test]
 fn conflicting_preexisting_route_fails_before_replacement() {
+    let mut desired = desired();
+    desired.routes.config.as_mut().expect("routes")[0].metric = Some(100);
     let mut observed = snapshot(true);
-    add_test_route(&mut observed, "0.0.0.0/0", "192.0.2.2", 254, None);
-    let error = plan_apply(&desired(), None, &observed)
+    add_test_route(&mut observed, "0.0.0.0/0", "192.0.2.2", 254, Some(100));
+    let error = plan_apply(&desired, None, &observed)
         .expect_err("conflicting route must fail");
     assert_eq!(error.code(), crate::ErrorCode::Conflict);
+}
+
+#[test]
+fn static_route_without_metric_uses_interface_type_default() {
+    let plan = plan_apply(&desired(), None, &snapshot(true)).expect("plan");
+    let metrics = plan
+        .resources
+        .iter()
+        .flat_map(|resource| &resource.operations)
+        .filter_map(|operation| match &operation.operation {
+            NetworkOperation::AddRoute(route) => route.metric,
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(metrics, [100]);
+}
+
+#[test]
+fn static_route_without_metric_uses_profile_auto_route_metric() {
+    let mut desired = desired();
+    desired
+        .interfaces
+        .get_mut("lan")
+        .expect("lan")
+        .base_mut()
+        .ipv4
+        .as_mut()
+        .expect("ipv4")
+        .auto_route_metric = Some(42);
+    let plan = plan_apply(&desired, None, &snapshot(true)).expect("plan");
+    let metrics = plan
+        .resources
+        .iter()
+        .flat_map(|resource| &resource.operations)
+        .filter_map(|operation| match &operation.operation {
+            NetworkOperation::AddRoute(route) => route.metric,
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(metrics, [42]);
+}
+
+#[test]
+fn static_route_without_metric_bumps_occupied_metric() {
+    let mut observed = snapshot(true);
+    add_test_route(&mut observed, "0.0.0.0/0", "192.0.2.2", 254, Some(100));
+    let plan = plan_apply(&desired(), None, &observed).expect("plan");
+    let metrics = plan
+        .resources
+        .iter()
+        .flat_map(|resource| &resource.operations)
+        .filter_map(|operation| match &operation.operation {
+            NetworkOperation::AddRoute(route) => route.metric,
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(metrics, [101]);
+}
+
+#[test]
+fn static_routes_without_metric_get_distinct_metrics_per_interface() {
+    let (desired, observed) = two_ethernet_static_route_state();
+    let plan = plan_apply(&desired, None, &observed).expect("plan");
+    let mut metrics = plan
+        .resources
+        .iter()
+        .flat_map(|resource| &resource.operations)
+        .filter_map(|operation| match &operation.operation {
+            NetworkOperation::AddRoute(route) => {
+                Some((route.link_name.clone(), route.metric))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    metrics.sort();
+    assert_eq!(
+        metrics,
+        [
+            ("eth0".to_owned(), Some(100)),
+            ("eth1".to_owned(), Some(101)),
+        ]
+    );
+}
+
+#[test]
+fn static_route_without_metric_avoids_explicit_metric_claim() {
+    let (mut desired, observed) = two_ethernet_static_route_state();
+    let mut routes = desired.configured_routes().expect("routes");
+    routes
+        .iter_mut()
+        .find(|route| route.profile == "wan")
+        .expect("wan route")
+        .metric = Some(100);
+    desired.set_configured_routes(routes).expect("set routes");
+    let plan = plan_apply(&desired, None, &observed).expect("plan");
+    let mut metrics = plan
+        .resources
+        .iter()
+        .flat_map(|resource| &resource.operations)
+        .filter_map(|operation| match &operation.operation {
+            NetworkOperation::AddRoute(route) => {
+                Some((route.link_name.clone(), route.metric))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    metrics.sort();
+    assert_eq!(
+        metrics,
+        [
+            ("eth0".to_owned(), Some(101)),
+            ("eth1".to_owned(), Some(100)),
+        ]
+    );
+}
+
+#[test]
+fn profile_restore_uses_global_static_route_metric_allocation() {
+    let (desired, observed) = two_ethernet_static_route_state();
+    let mut metrics = Vec::new();
+    for profile in ["lan", "wan"] {
+        let plan = plan_profile_restore(&desired, &observed, profile)
+            .expect("profile restore plan");
+        metrics.extend(plan.resources.iter().flat_map(|resource| {
+            resource
+                .operations
+                .iter()
+                .filter_map(|operation| match &operation.operation {
+                    NetworkOperation::AddRoute(route) => {
+                        Some((route.link_name.clone(), route.metric))
+                    }
+                    _ => None,
+                })
+        }));
+    }
+    metrics.sort();
+    assert_eq!(
+        metrics,
+        [
+            ("eth0".to_owned(), Some(100)),
+            ("eth1".to_owned(), Some(101)),
+        ]
+    );
+}
+
+#[test]
+fn static_route_without_metric_reuses_its_metric_on_gateway_change() {
+    let previous = desired();
+    let mut desired = previous.clone();
+    desired.routes.config.as_mut().expect("routes")[0].next_hop_address =
+        Some("192.0.2.2".to_owned());
+    let mut observed = snapshot(true);
+    add_test_address(&mut observed, "eth0", address().address, 24);
+    add_test_route(&mut observed, "0.0.0.0/0", "192.0.2.1", 254, Some(100));
+
+    let plan = plan_apply(&desired, Some(&previous), &observed)
+        .expect("gateway change plan");
+    let operations = plan
+        .resources
+        .iter()
+        .flat_map(|resource| &resource.operations)
+        .map(|operation| &operation.operation)
+        .collect::<Vec<_>>();
+    assert!(operations.iter().any(|operation| matches!(
+        operation,
+        NetworkOperation::RemoveRoute(route)
+            if route.metric == Some(100)
+                && route.gateway
+                    == Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)))
+    )));
+    assert!(operations.iter().any(|operation| matches!(
+        operation,
+        NetworkOperation::AddRoute(route)
+            if route.metric == Some(100)
+                && route.gateway
+                    == Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)))
+    )));
+}
+
+#[test]
+fn ipv6_static_route_without_metric_uses_interface_type_default() {
+    let mut desired = desired();
+    let mut routes = desired.configured_routes().expect("routes");
+    routes.push(StaticRoute {
+        profile: "lan".to_owned(),
+        destination: Some(
+            IpPrefix::new(
+                IpAddr::V6("2001:db8:2::".parse().expect("prefix")),
+                64,
+            )
+            .expect("prefix"),
+        ),
+        gateway: None,
+        preferred_source: None,
+        table: 254,
+        metric: None,
+    });
+    desired.set_configured_routes(routes).expect("routes");
+    let plan = plan_apply(&desired, None, &snapshot(true)).expect("IPv6 plan");
+    let metrics = plan
+        .resources
+        .iter()
+        .flat_map(|resource| &resource.operations)
+        .filter_map(|operation| match &operation.operation {
+            NetworkOperation::AddRoute(route)
+                if route.family == IpFamily::Ipv6 =>
+            {
+                route.metric
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(metrics, [100]);
 }
 
 #[test]
@@ -825,7 +1074,7 @@ fn selector_change_cleans_the_previous_link_before_using_the_new_one() {
     set_selector_name(desired.interfaces.get_mut("lan").expect("lan"), "eth1");
     let mut observed = snapshot(true);
     add_test_address(&mut observed, "eth0", address().address, 24);
-    add_test_route(&mut observed, "0.0.0.0/0", "192.0.2.1", 254, None);
+    add_test_route(&mut observed, "0.0.0.0/0", "192.0.2.1", 254, Some(100));
     observed.interfaces.push(live_interface(
         8,
         "eth1",

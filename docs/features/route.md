@@ -145,8 +145,14 @@ without a `next-hop-address`.
 
 ### `metric`: Route metric
 
-The route metric (priority). Default is backend-defined. Lower metric is
-preferred.
+The route metric (priority). Lower metric is preferred.
+
+When omitted or set to `-1`, Zyri uses the automatic base metric of the target
+interface: `ipv4.auto-route-metric` or `ipv6.auto-route-metric` when configured,
+otherwise the NetworkManager-compatible interface-type default (for example
+WireGuard/VPN `50`, Ethernet `100`, and Wi-Fi `600`). If that metric is already
+occupied for the same destination and table, the next available metric is
+selected.
 
 ### `table-id`: Route table ID
 

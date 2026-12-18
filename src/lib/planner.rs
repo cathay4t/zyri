@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     net::IpAddr,
 };
 
@@ -249,6 +249,387 @@ impl ManagedRoute {
             && observed.metric == self.metric.map(i64::from)
             && observed.route_type.is_none()
     }
+}
+
+/// Route-table lookup scope for automatic static-route metric allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct StaticRouteDomain {
+    family: IpFamily,
+    table: u32,
+    destination: Option<(IpAddr, u8)>,
+}
+
+#[derive(Debug, Default)]
+struct StaticRouteDomainState {
+    explicit: BTreeSet<u32>,
+    observed: BTreeSet<u32>,
+    assigned: BTreeSet<u32>,
+}
+
+#[derive(Debug, Clone)]
+struct ObservedStaticRoute {
+    link_name: Option<String>,
+    gateway: Option<IpAddr>,
+    preferred_source: Option<IpAddr>,
+    domain: StaticRouteDomain,
+    reported_metric: Option<u32>,
+    effective_metric: u32,
+}
+
+#[derive(Debug, Clone)]
+struct StaticRouteCandidate<'a> {
+    profile: &'a Interface,
+    link_name: String,
+    route: StaticRoute,
+}
+
+#[derive(Debug, Default)]
+struct StaticRouteMetricPlan {
+    desired: HashMap<StaticRoute, u32>,
+    previous: HashMap<StaticRoute, u32>,
+}
+
+impl StaticRouteMetricPlan {
+    fn resolve(
+        desired: &NetworkState,
+        previous: Option<&NetworkState>,
+        observed: &NetworkState,
+    ) -> Result<Self, Error> {
+        let observed_routes = observed_static_routes(observed);
+        let previous_metrics = match previous {
+            Some(previous) => resolve_static_route_metrics(
+                previous,
+                observed,
+                &observed_routes,
+                None,
+            )?,
+            None => HashMap::new(),
+        };
+        let desired_metrics = resolve_static_route_metrics(
+            desired,
+            observed,
+            &observed_routes,
+            previous.map(|_| &previous_metrics),
+        )?;
+        Ok(Self {
+            desired: desired_metrics,
+            previous: previous_metrics,
+        })
+    }
+}
+
+fn static_route_domain(
+    profile: &Interface,
+    route: &StaticRoute,
+) -> Result<StaticRouteDomain, Error> {
+    Ok(StaticRouteDomain {
+        family: StaticRoute::family(route).map_err(|_| {
+            invalid(format!(
+                "route on profile {:?} does not identify one address family",
+                profile.profile_id()
+            ))
+        })?,
+        table: route.table,
+        destination: route
+            .destination
+            .map(|prefix| (prefix.address, prefix.prefix_len)),
+    })
+}
+
+fn observed_route_domain(route: &RouteEntry) -> Option<StaticRouteDomain> {
+    let destination = route.destination.as_deref().and_then(parse_prefix);
+    let family = destination
+        .map(IpPrefix::family)
+        .or_else(|| route_gateway(route).map(IpFamily::of))
+        .or_else(|| {
+            route
+                .next_hop_address
+                .as_deref()
+                .and_then(|value| value.parse::<IpAddr>().ok())
+                .filter(|address| !address.is_unspecified())
+                .map(IpFamily::of)
+        })?;
+    let destination = destination.and_then(|prefix| {
+        if prefix.prefix_len == 0 && prefix.address.is_unspecified() {
+            None
+        } else {
+            Some((prefix.address, prefix.prefix_len))
+        }
+    });
+    Some(StaticRouteDomain {
+        family,
+        table: route.table_id.unwrap_or(crate::MAIN_ROUTE_TABLE),
+        destination,
+    })
+}
+
+fn observed_static_routes(observed: &NetworkState) -> Vec<ObservedStaticRoute> {
+    observed
+        .routes
+        .running
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|route| {
+            if route.state.is_some() {
+                return None;
+            }
+            let domain = observed_route_domain(route)?;
+            let reported_metric =
+                route.metric.and_then(|metric| u32::try_from(metric).ok());
+            let effective_metric =
+                reported_metric.unwrap_or(match domain.family {
+                    IpFamily::Ipv4 => 0,
+                    IpFamily::Ipv6 => 1024,
+                });
+            Some(ObservedStaticRoute {
+                link_name: route.next_hop_interface.clone(),
+                gateway: route_gateway(route),
+                preferred_source: route
+                    .source
+                    .as_deref()
+                    .and_then(|value| value.parse().ok()),
+                domain,
+                reported_metric,
+                effective_metric,
+            })
+        })
+        .collect()
+}
+
+fn static_route_candidates<'a>(
+    state: &'a NetworkState,
+    observed: &NetworkState,
+) -> Result<Vec<StaticRouteCandidate<'a>>, Error> {
+    let mut candidates = Vec::new();
+    for profile in state.profiles() {
+        let Ok(link) = resolve_profile(profile, observed) else {
+            continue;
+        };
+        for route in
+            state.configured_routes_for_profile(profile, link.interface)?
+        {
+            candidates.push(StaticRouteCandidate {
+                profile,
+                link_name: link.name.to_owned(),
+                route,
+            });
+        }
+    }
+    Ok(candidates)
+}
+
+fn static_route_auto_metric(
+    profile: &Interface,
+    family: IpFamily,
+) -> Option<u32> {
+    let auto_metric = match family {
+        IpFamily::Ipv4 => profile
+            .base()
+            .ipv4
+            .as_ref()
+            .and_then(|ipv4| ipv4.auto_route_metric),
+        IpFamily::Ipv6 => profile
+            .base()
+            .ipv6
+            .as_ref()
+            .and_then(|ipv6| ipv6.auto_route_metric),
+    }?;
+    let metric = u32::try_from(auto_metric).ok()?;
+    (family == IpFamily::Ipv4 || metric != 0).then_some(metric)
+}
+
+fn static_route_base_metric(
+    profile: &Interface,
+    route: &StaticRoute,
+) -> Result<u32, Error> {
+    let family = StaticRoute::family(route).map_err(|_| {
+        invalid(format!(
+            "route on profile {:?} does not identify one address family",
+            profile.profile_id()
+        ))
+    })?;
+    Ok(static_route_auto_metric(profile, family)
+        .unwrap_or_else(|| profile.iface_type().default_route_metric()))
+}
+
+fn previous_metric_for_route(
+    previous: &HashMap<StaticRoute, u32>,
+    route: &StaticRoute,
+) -> Option<u32> {
+    if let Some(metric) = previous.get(route) {
+        return Some(*metric);
+    }
+    let mut matches = previous.iter().filter(|(previous_route, _)| {
+        previous_route.profile == route.profile
+            && previous_route.destination == route.destination
+            && previous_route.preferred_source == route.preferred_source
+            && previous_route.table == route.table
+            && previous_route.metric == route.metric
+    });
+    let (_, metric) = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some(*metric)
+}
+
+fn observed_conflict_elsewhere(
+    observed: &[ObservedStaticRoute],
+    domain: &StaticRouteDomain,
+    link_name: &str,
+    metric: u32,
+) -> bool {
+    observed.iter().any(|route| {
+        route.domain == *domain
+            && route.link_name.as_deref() != Some(link_name)
+            && (route.effective_metric == metric
+                || route.reported_metric == Some(metric))
+    })
+}
+
+fn observed_preserved_metric(
+    observed: &[ObservedStaticRoute],
+    link_name: &str,
+    domain: &StaticRouteDomain,
+    gateway: Option<IpAddr>,
+    preferred_source: Option<IpAddr>,
+    occupancy: &StaticRouteDomainState,
+) -> Option<u32> {
+    observed
+        .iter()
+        .filter_map(|route| {
+            if route.link_name.as_deref() != Some(link_name)
+                || route.domain != *domain
+                || route.gateway != gateway
+            {
+                return None;
+            }
+            if preferred_source.is_some()
+                && route.preferred_source != preferred_source
+            {
+                return None;
+            }
+            let metric = route.reported_metric?;
+            if occupancy.explicit.contains(&metric)
+                || occupancy.assigned.contains(&metric)
+            {
+                return None;
+            }
+            Some(metric)
+        })
+        .min()
+}
+
+fn resolve_static_route_metrics(
+    state: &NetworkState,
+    observed: &NetworkState,
+    observed_routes: &[ObservedStaticRoute],
+    previous_metrics: Option<&HashMap<StaticRoute, u32>>,
+) -> Result<HashMap<StaticRoute, u32>, Error> {
+    let candidates = static_route_candidates(state, observed)?;
+    let mut domains: BTreeMap<StaticRouteDomain, StaticRouteDomainState> =
+        BTreeMap::new();
+    for observed_route in observed_routes {
+        domains
+            .entry(observed_route.domain)
+            .or_default()
+            .observed
+            .insert(observed_route.effective_metric);
+    }
+
+    let mut resolved = HashMap::new();
+    for candidate in &candidates {
+        if let Some(metric) = candidate.route.metric {
+            let domain =
+                static_route_domain(candidate.profile, &candidate.route)?;
+            domains.entry(domain).or_default().explicit.insert(metric);
+            resolved.insert(candidate.route.clone(), metric);
+        }
+    }
+
+    for candidate in &candidates {
+        if candidate.route.metric.is_some() {
+            continue;
+        }
+        let domain = static_route_domain(candidate.profile, &candidate.route)?;
+        let base_metric =
+            static_route_base_metric(candidate.profile, &candidate.route)?;
+        let has_explicit_base =
+            static_route_auto_metric(candidate.profile, domain.family)
+                .is_some();
+        let occupancy = domains.entry(domain).or_default();
+        let mut chosen = None;
+        if let Some(previous_metrics) = previous_metrics
+            && let Some(metric) =
+                previous_metric_for_route(previous_metrics, &candidate.route)
+            && (!has_explicit_base || metric == base_metric)
+            && !occupancy.explicit.contains(&metric)
+            && !occupancy.assigned.contains(&metric)
+            && !observed_conflict_elsewhere(
+                observed_routes,
+                &domain,
+                &candidate.link_name,
+                metric,
+            )
+        {
+            chosen = Some(metric);
+        }
+        if chosen.is_none()
+            && let Some(metric) = observed_preserved_metric(
+                observed_routes,
+                &candidate.link_name,
+                &domain,
+                candidate.route.gateway,
+                candidate.route.preferred_source,
+                occupancy,
+            )
+            && (!has_explicit_base || metric == base_metric)
+        {
+            chosen = Some(metric);
+        }
+        let metric = match chosen {
+            Some(metric) => metric,
+            None => {
+                let mut metric = base_metric;
+                loop {
+                    if !occupancy.explicit.contains(&metric)
+                        && !occupancy.assigned.contains(&metric)
+                        && !occupancy.observed.contains(&metric)
+                    {
+                        break metric;
+                    }
+                    metric = metric.checked_add(1).ok_or_else(|| {
+                        invalid(format!(
+                            "no available route metric for profile {:?}",
+                            candidate.profile.profile_id()
+                        ))
+                    })?;
+                }
+            }
+        };
+        occupancy.assigned.insert(metric);
+        resolved.insert(candidate.route.clone(), metric);
+    }
+    Ok(resolved)
+}
+
+fn resolved_profile_routes(
+    state: &NetworkState,
+    profile: &Interface,
+    observed_link: &Interface,
+    metrics: &HashMap<StaticRoute, u32>,
+) -> Result<Vec<StaticRoute>, Error> {
+    let mut routes =
+        state.configured_routes_for_profile(profile, observed_link)?;
+    for route in &mut routes {
+        if route.metric.is_none()
+            && let Some(metric) = metrics.get(route)
+        {
+            route.metric = Some(*metric);
+        }
+    }
+    Ok(routes)
 }
 
 /// A policy routing rule resolved to the current namespace.
@@ -590,6 +971,8 @@ pub fn plan_apply(
     if let Some(previous) = previous {
         previous.validate()?;
     }
+    let route_metrics =
+        StaticRouteMetricPlan::resolve(desired, previous, observed)?;
 
     let mut groups = BTreeMap::new();
     let mut claimed_links = BTreeSet::new();
@@ -632,6 +1015,7 @@ pub fn plan_apply(
             link,
             true,
             include_l3,
+            &route_metrics,
             &mut groups,
         )?;
     }
@@ -664,6 +1048,7 @@ pub fn plan_apply(
                 previous_profile,
                 old_link,
                 observed,
+                &route_metrics.previous,
                 group,
             )?;
             plan_addresses(
@@ -683,6 +1068,7 @@ pub fn plan_apply(
         previous,
         observed,
         &claimed_links,
+        &route_metrics,
         &mut groups,
     )?;
     plan_rule_changes(
@@ -713,6 +1099,8 @@ pub fn plan_carrier_activation(
     link: LinkId,
 ) -> Result<Option<Plan>, Error> {
     desired.validate()?;
+    let route_metrics =
+        StaticRouteMetricPlan::resolve(desired, previous, observed)?;
     let mut groups = BTreeMap::new();
     let mut active_profiles = BTreeSet::new();
     for profile in desired.profiles() {
@@ -737,6 +1125,7 @@ pub fn plan_carrier_activation(
             observed_link,
             false,
             true,
+            &route_metrics,
             &mut groups,
         )?;
     }
@@ -772,6 +1161,8 @@ pub fn plan_profile_restore(
     profile_id: &str,
 ) -> Result<Plan, Error> {
     desired.validate()?;
+    let route_metrics =
+        StaticRouteMetricPlan::resolve(desired, None, observed)?;
     let profile = desired.profile(profile_id).ok_or_else(|| {
         invalid(format!("desired profile {profile_id:?} does not exist"))
     })?;
@@ -788,6 +1179,7 @@ pub fn plan_profile_restore(
         link,
         true,
         include_l3,
+        &route_metrics,
         &mut groups,
     )?;
     // A newly created virtual link starts with no WireGuard keys or peers.
@@ -1265,6 +1657,7 @@ fn plan_profile(
     link: LiveLink<'_>,
     include_link: bool,
     include_l3: bool,
+    route_metrics: &StaticRouteMetricPlan,
     groups: &mut BTreeMap<ResourceLeaseKey, ResourcePlan>,
 ) -> Result<(), Error> {
     let lease = ResourceLeaseKey::Link(link.id);
@@ -1277,9 +1670,28 @@ fn plan_profile(
     }
     let previous_profile =
         previous.and_then(|state| state.profile(profile.profile_id()));
+    let previous_routes = previous
+        .map(|state| {
+            resolved_profile_routes(
+                state,
+                profile,
+                link.interface,
+                &route_metrics.previous,
+            )
+        })
+        .transpose()?
+        .unwrap_or_default();
     // Remove routes before their addresses. The transaction rolls operations
     // back in reverse order, so this also restores addresses before routes.
-    plan_previous_routes(desired, previous, profile, link, observed, group)?;
+    plan_previous_routes(
+        desired,
+        previous,
+        profile,
+        link,
+        observed,
+        route_metrics,
+        group,
+    )?;
     let addresses = profile.addresses();
     plan_addresses(
         &addresses,
@@ -1291,7 +1703,15 @@ fn plan_profile(
         include_l3,
     );
     if include_l3 {
-        plan_desired_routes(desired, profile, link, observed, group)?;
+        plan_desired_routes(
+            desired,
+            profile,
+            link,
+            observed,
+            &route_metrics.desired,
+            &previous_routes,
+            group,
+        )?;
     }
     Ok(())
 }
@@ -1527,14 +1947,24 @@ fn plan_previous_routes(
     profile: &Interface,
     link: LiveLink<'_>,
     observed: &NetworkState,
+    route_metrics: &StaticRouteMetricPlan,
     group: &mut ResourcePlan,
 ) -> Result<(), Error> {
-    let desired_routes =
-        desired.configured_routes_for_profile(profile, link.interface)?;
+    let desired_routes = resolved_profile_routes(
+        desired,
+        profile,
+        link.interface,
+        &route_metrics.desired,
+    )?;
     let current_routes = desired_routes.iter().collect::<Vec<_>>();
     let previous_routes = previous
         .map(|state| {
-            state.configured_routes_for_profile(profile, link.interface)
+            resolved_profile_routes(
+                state,
+                profile,
+                link.interface,
+                &route_metrics.previous,
+            )
         })
         .transpose()?
         .unwrap_or_default();
@@ -1580,20 +2010,32 @@ fn plan_desired_routes(
     profile: &Interface,
     link: LiveLink<'_>,
     observed: &NetworkState,
+    route_metrics: &HashMap<StaticRoute, u32>,
+    previous_routes: &[StaticRoute],
     group: &mut ResourcePlan,
 ) -> Result<(), Error> {
-    let current_routes =
-        desired.configured_routes_for_profile(profile, link.interface)?;
-    for route in current_routes {
+    let current_routes = resolved_profile_routes(
+        desired,
+        profile,
+        link.interface,
+        route_metrics,
+    )?;
+    for route in &current_routes {
         let managed =
-            ManagedRoute::from_config(profile, link.id, link.name, &route)?;
+            ManagedRoute::from_config(profile, link.id, link.name, route)?;
         if !running_routes(observed)
             .iter()
             .any(|item| managed.matches(item))
         {
             if running_routes(observed).iter().any(|item| {
-                item.next_hop_interface.as_deref()
-                    == Some(managed.link_name.as_str())
+                let is_replaced_previous = previous_routes.iter().any(|old| {
+                    !current_routes.contains(old)
+                        && ManagedRoute::from_config(
+                            profile, link.id, link.name, old,
+                        )
+                        .is_ok_and(|old| old.matches(item))
+                });
+                !is_replaced_previous
                     && route_destination_matches(
                         managed.destination,
                         item.destination.as_deref(),
@@ -1625,7 +2067,7 @@ fn plan_desired_routes(
             ));
         }
         group.expectations.push(NetworkExpectation::Route {
-            route: managed,
+            route: managed.clone(),
             present: true,
         });
     }
@@ -1637,11 +2079,15 @@ fn plan_all_previous_routes(
     profile: &Interface,
     link: LiveLink<'_>,
     observed: &NetworkState,
+    route_metrics: &HashMap<StaticRoute, u32>,
     group: &mut ResourcePlan,
 ) -> Result<(), Error> {
-    for route in
-        previous.configured_routes_for_profile(profile, link.interface)?
-    {
+    for route in resolved_profile_routes(
+        previous,
+        profile,
+        link.interface,
+        route_metrics,
+    )? {
         let family = route.family().map_err(|_| {
             invalid(format!(
                 "previous route on profile {:?} has no family",
@@ -1680,6 +2126,7 @@ fn plan_removed_profiles(
     previous: Option<&NetworkState>,
     observed: &NetworkState,
     claimed_links: &BTreeSet<LinkId>,
+    route_metrics: &StaticRouteMetricPlan,
     groups: &mut BTreeMap<ResourceLeaseKey, ResourcePlan>,
 ) -> Result<(), Error> {
     let Some(previous) = previous else {
@@ -1705,6 +2152,7 @@ fn plan_removed_profiles(
             profile,
             link,
             observed,
+            route_metrics,
             group,
         )?;
         plan_addresses(&[], None, Some(profile), link, observed, group, false);

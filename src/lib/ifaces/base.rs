@@ -341,6 +341,15 @@ impl InterfaceIpv6 {
                  addresses",
             ));
         }
+        if let Some(metric) = self.auto_route_metric
+            && !(-1..=i64::from(u32::MAX)).contains(&metric)
+        {
+            return Err(invalid(format!(
+                "Invalid value for ipv6.auto-route-metric: {metric}, should \
+                 be in the range of [-1; {}]",
+                u32::MAX
+            )));
+        }
         for address in self.addresses.as_deref().unwrap_or_default() {
             address.validate(true)?;
         }

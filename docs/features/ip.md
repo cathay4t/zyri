@@ -138,14 +138,16 @@ numeric priority ordering.
 
 ### `auto-route-metric`: Automatic route metric
 
-IPv4-only. The base metric assigned to routes installed from the DHCPv4 lease.
-Use it to control which DHCP interface becomes the preferred default path.
+The base metric for automatic routes on this interface: routes installed from
+the DHCPv4 lease and static routes without an explicit `metric`. For IPv6 it
+applies to static routes without an explicit `metric`; router-advertised
+routes remain kernel-managed.
 
 When omitted or set to `-1`, Zyri chooses a base metric from the interface type,
 matching NetworkManager's ordering: WireGuard/VPN `50`, Ethernet/veth `100`,
 MACsec `125`, bond `300`, VLAN `400`, bridge `425`, VRF `470`, VXLAN `500`,
 dummy `550`, and Wi-Fi `600`. If that base metric is already occupied, Zyri
 selects the next available metric. Multiple default routes learned in the same
-lease receive successive metrics above the base.
+DHCPv4 lease receive successive metrics above the base.
 
 Valid explicit values are `0` to `4294967295`; `0` is a valid IPv4 metric.
