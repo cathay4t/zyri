@@ -675,13 +675,17 @@ fn cli() -> clap::Command {
         )
         .subcommand(
             clap::Command::new("edit")
-                .about("Edit a saved interface or profile and apply it")
+                .about("Edit an interface or profile and apply it")
                 .arg(
                     clap::Arg::new("ifname-or-profile")
                         .value_name("IFNAME_OR_PROFILE")
                         .index(1)
                         .required(true)
-                        .help("Saved interface or profile name"),
+                        .help(
+                            "Interface or profile name; uses the saved \
+                             configuration when present, otherwise current \
+                             running state",
+                        ),
                 ),
         )
         .subcommand(
@@ -781,7 +785,10 @@ fn render_edit(
         return Err(invalid_argument("zyri edit requires root permission"));
     }
 
-    let edit_state = filter_edit_state(&saved_state, name)?.redacted();
+    let edit_state = select_edit_state(&saved_state, name, || {
+        query_state(client, deadline_ms, false)
+    })?
+    .redacted();
     let original_yaml = edit_state.to_yaml()?;
     let edit_path = create_edit_file(&original_yaml)?;
     let editor = select_editor();
@@ -947,9 +954,29 @@ fn render_iface_action(
     Ok(())
 }
 
+fn select_edit_state(
+    saved_state: &NetworkState,
+    name: &str,
+    load_running_state: impl FnOnce() -> Result<NetworkState, Error>,
+) -> Result<NetworkState, Error> {
+    match filter_edit_state(saved_state, name, "saved") {
+        Ok(state) => Ok(state),
+        Err(_) => {
+            let running_state = load_running_state()?;
+            filter_edit_state(&running_state, name, "running").map_err(|_| {
+                invalid_argument(format!(
+                    "No interface or profile '{name}' found in saved or \
+                     running state"
+                ))
+            })
+        }
+    }
+}
+
 fn filter_edit_state(
     state: &NetworkState,
     name: &str,
+    source: &str,
 ) -> Result<NetworkState, Error> {
     let mut interfaces = state
         .interfaces
@@ -966,7 +993,7 @@ fn filter_edit_state(
             .collect::<Vec<_>>();
         if interfaces.is_empty() {
             return Err(invalid_argument(format!(
-                "No interface or profile '{name}' found in saved state"
+                "No interface or profile '{name}' found in {source} state"
             )));
         }
         return Ok(filter_state_with_interfaces(state, interfaces, &[name]));

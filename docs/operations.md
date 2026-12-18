@@ -78,6 +78,10 @@ configuration, validates the effective result, executes one task through the
 event switch, applies changes in dependency order, verifies the result, and
 commits or rolls back. Omitted resources keep their saved configuration.
 
+`zyri edit` starts from the saved configuration of the selected interface or
+profile. If that interface has no saved configuration, it starts from the
+interface's current running state and saves the edited result.
+
 `zyri apply` and `zyri edit` wait for the terminal reply and print a
 `NetworkState` diff after a successful operation. Added and changed resources
 are shown in full; removed resources use `state: absent`. No-op operations

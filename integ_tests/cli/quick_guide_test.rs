@@ -594,6 +594,152 @@ interfaces:
 }
 
 #[rstest]
+fn quick_guide_edit_uses_running_state_for_unsaved_interface(
+    netns: NetworkNamespace,
+    test_directory: TestDirectory,
+) {
+    netns.run(
+        "quick_guide_edit_uses_running_state_for_unsaved_interface",
+        || {
+            let directory = test_directory.path();
+            let socket = directory.join("control.sock");
+            let state_directory = directory.join("state");
+            let resolver = directory.join("resolv.conf");
+            let _daemon =
+                RunningDaemon::start(&socket, &state_directory, &resolver);
+
+            let host = write_config(
+                directory,
+                "edit-running-host.yml",
+                r#"version: 1
+interfaces:
+- name: qgrunkeep0
+  type: dummy
+  state: up
+"#,
+            );
+            zyri_apply(&socket, &[path(&host), "--timeout", "60s"]);
+
+            let transient = write_config(
+                directory,
+                "edit-running-transient.yml",
+                r#"version: 1
+interfaces:
+- name: qgrunedit0
+  type: dummy
+  state: up
+  ipv4:
+    enabled: true
+    dhcp: false
+    address:
+    - ip: 192.0.2.60
+      prefix-length: 24
+  ipv6:
+    enabled: false
+"#,
+            );
+            let output = zyri_output(
+                &socket,
+                &[
+                    "apply",
+                    path(&transient),
+                    "--memory-only",
+                    "--timeout",
+                    "60s",
+                ],
+            );
+            assert!(
+                output.status.success(),
+                "memory-only apply failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let saved = zyri_state(&socket, &["show", "-s"]);
+            assert!(
+                !saved
+                    .interfaces
+                    .iter()
+                    .any(|interface| interface.name() == "qgrunedit0"),
+                "memory-only interface must not be in saved configuration"
+            );
+
+            let editor = directory.join("edit-qgrun0.sh");
+            fs::write(
+                &editor,
+                "#!/bin/sh\nsed -i 's/192.0.2.60/192.0.2.61/' \"$1\"\n",
+            )
+            .expect("write editor script");
+            fs::set_permissions(&editor, fs::Permissions::from_mode(0o755))
+                .expect("make editor script executable");
+
+            let output = zyri_edit_output(
+                &socket,
+                &["edit", "qgrunedit0"],
+                Some(&editor),
+            );
+            assert!(
+                output.status.success(),
+                "zyri edit failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(stdout.contains("Changed state"), "{stdout}");
+            assert!(stdout.contains("192.0.2.61"), "{stdout}");
+
+            let saved = zyri_state(&socket, &["show", "-s"]);
+            assert_eq!(
+                saved
+                    .interfaces
+                    .iter()
+                    .find(|interface| interface.name() == "qgrunedit0")
+                    .expect("edited interface was saved")
+                    .addresses()
+                    .into_iter()
+                    .map(|address| address.to_string())
+                    .collect::<Vec<_>>(),
+                ["192.0.2.61/24"]
+            );
+            assert!(
+                saved
+                    .interfaces
+                    .iter()
+                    .any(|interface| interface.name() == "qgrunkeep0"),
+                "unrelated saved interface must be preserved"
+            );
+            let running = zyri_state(&socket, &["show", "qgrunedit0"]);
+            assert_eq!(
+                running
+                    .interfaces
+                    .iter()
+                    .find(|interface| interface.name() == "qgrunedit0")
+                    .expect("edited interface is running")
+                    .addresses()
+                    .into_iter()
+                    .map(|address| address.to_string())
+                    .collect::<Vec<_>>(),
+                ["192.0.2.61/24"]
+            );
+
+            let unchanged = zyri_edit_output(
+                &socket,
+                &["edit", "qgrunedit0"],
+                Some(Path::new("true")),
+            );
+            assert!(
+                unchanged.status.success(),
+                "no-op edit failed: {}",
+                String::from_utf8_lossy(&unchanged.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&unchanged.stdout)
+                    .contains("Nothing changed"),
+                "{}",
+                String::from_utf8_lossy(&unchanged.stdout)
+            );
+        },
+    );
+}
+
+#[rstest]
 fn quick_guide_up_activates_a_saved_manual_profile(
     netns: NetworkNamespace,
     test_directory: TestDirectory,

@@ -8,7 +8,8 @@ use zyri_ipc::{Command, MAX_REQUEST_DEADLINE_MS};
 use super::{
     DEFAULT_TASK_DEADLINE_MS, OutputMode, ShowQuery, ShowSection,
     ShowSelection, create_edit_file, filter_edit_state, parse_args,
-    parse_duration_value, wait_online_request_deadline, wait_online_timeout,
+    parse_duration_value, select_edit_state, wait_online_request_deadline,
+    wait_online_timeout,
 };
 
 fn options(arguments: &[&str]) -> super::Options {
@@ -284,7 +285,8 @@ route-rules:
     )
     .expect("parse state");
 
-    let filtered = filter_edit_state(&state, "eth0").expect("filtered state");
+    let filtered =
+        filter_edit_state(&state, "eth0", "saved").expect("filtered state");
     assert_eq!(
         filtered
             .interfaces
@@ -318,6 +320,98 @@ route-rules:
 }
 
 #[test]
+fn edit_falls_back_to_running_state_when_saved_config_is_missing() {
+    let saved = NetworkState::from_yaml(
+        br#"version: 1
+interfaces:
+- name: eth0
+  type: dummy
+  state: up
+"#,
+    )
+    .expect("parse saved state");
+    let running = NetworkState::from_yaml(
+        br#"version: 1
+interfaces:
+- name: eth0
+  type: dummy
+  state: up
+- name: eth1
+  type: dummy
+  state: up
+  ipv4:
+    enabled: true
+    dhcp: false
+    address:
+    - ip: 198.51.100.10
+      prefix-length: 24
+"#,
+    )
+    .expect("parse running state");
+
+    let mut queried_running = false;
+    let saved_selected = select_edit_state(&saved, "eth0", || {
+        queried_running = true;
+        Ok(running.clone())
+    })
+    .expect("saved state selected");
+    assert!(
+        !queried_running,
+        "a saved match must not query running state"
+    );
+    assert_eq!(
+        saved_selected
+            .interfaces
+            .iter()
+            .map(|interface| interface.name())
+            .collect::<Vec<_>>(),
+        ["eth0"]
+    );
+
+    let running_selected =
+        select_edit_state(&saved, "eth1", || Ok(running.clone()))
+            .expect("running state selected");
+    assert_eq!(
+        running_selected
+            .interfaces
+            .iter()
+            .map(|interface| interface.name())
+            .collect::<Vec<_>>(),
+        ["eth1"]
+    );
+    assert_eq!(
+        running_selected
+            .interfaces
+            .iter()
+            .next()
+            .expect("selected interface")
+            .addresses()
+            .into_iter()
+            .map(|address| address.to_string())
+            .collect::<Vec<_>>(),
+        ["198.51.100.10/24"]
+    );
+
+    let error = select_edit_state(&saved, "missing", || Ok(running.clone()))
+        .expect_err("missing interface must fail");
+    assert!(
+        error.to_string().contains(
+            "No interface or profile 'missing' found in saved or running state"
+        ),
+        "{error}"
+    );
+
+    let error = select_edit_state(&saved, "missing", || {
+        Err(super::invalid_argument("running state unavailable"))
+    })
+    .expect_err("running-state query failure must propagate");
+    assert!(
+        error.to_string().contains("running state unavailable"),
+        "{error}"
+    );
+}
+
+#[test]
 fn edit_filter_matches_profile_name_and_rejects_missing_names() {
     let state = NetworkState::from_yaml(
         br#"version: 1
@@ -330,12 +424,12 @@ interfaces:
     )
     .expect("parse state");
 
-    let filtered =
-        filter_edit_state(&state, "office").expect("profile should match");
+    let filtered = filter_edit_state(&state, "office", "saved")
+        .expect("profile should match");
     assert_eq!(filtered.interfaces.len(), 1);
     assert_eq!(filtered.interfaces.iter().next().unwrap().name(), "eth0");
 
-    let error = filter_edit_state(&state, "missing")
+    let error = filter_edit_state(&state, "missing", "saved")
         .expect_err("missing profile must fail");
     assert!(
         error
@@ -374,7 +468,8 @@ interfaces:
     )
     .expect("parse state");
 
-    let filtered = filter_edit_state(&state, "wlan0").expect("filtered state");
+    let filtered =
+        filter_edit_state(&state, "wlan0", "saved").expect("filtered state");
     assert_eq!(
         filtered
             .interfaces
@@ -403,7 +498,7 @@ interfaces:
         .as_bytes(),
     )
     .expect("parse state");
-    let edit_state = filter_edit_state(&state, "HomeWiFi")
+    let edit_state = filter_edit_state(&state, "HomeWiFi", "saved")
         .expect("filtered state")
         .redacted();
     let yaml = edit_state.to_yaml().expect("serialize edit state");
@@ -431,7 +526,8 @@ routes:
     )
     .expect("parse state");
 
-    let filtered = filter_edit_state(&state, "wlan0").expect("filtered state");
+    let filtered =
+        filter_edit_state(&state, "wlan0", "saved").expect("filtered state");
     assert_eq!(
         filtered
             .interfaces

@@ -6,7 +6,7 @@
 - [Show full running state](#show-full-running-state)
 - [Show one interface or section](#show-one-interface-or-section)
 - [Show saved state](#show-saved-state)
-- [Edit a saved interface or profile](#edit-a-saved-interface-or-profile)
+- [Edit an interface or profile](#edit-an-interface-or-profile)
 - [Apply desired state](#apply-desired-state)
   - [Verification and rollback](#verification-and-rollback)
 
@@ -78,17 +78,19 @@ sudo zyri show --show-secrets
 current running state, subject to the brief-output limitation described above.
 `--show-secrets` implies `--saved` and requires root authorization.
 
-## Edit a saved interface or profile
+## Edit an interface or profile
 
 ```bash
 sudo zyri edit eth1
 sudo zyri edit office-wifi
 ```
 
-`zyri edit` loads the selected saved interface or profile into `$VISUAL`,
-`$EDITOR`, or `vim` when neither variable is set. The temporary YAML file is
-created with owner-only permissions. Secret values are always replaced by
-`<_hidden_>`; they are never written to the editor file. After the editor
+`zyri edit` loads the selected interface or profile into `$VISUAL`,
+`$EDITOR`, or `vim` when neither variable is set. The editable document starts
+from the saved configuration when the selected interface or profile has one;
+otherwise it uses the interface's current running state. The temporary YAML
+file is created with owner-only permissions. Secret values are always replaced
+by `<_hidden_>`; they are never written to the editor file. After the editor
 exits successfully, the edited document is applied. Leaving `<_hidden_>` in
 place preserves the saved secret. If the document is unchanged, Zyri prints
 `Nothing changed` and does not start an apply. After a successful apply, Zyri
