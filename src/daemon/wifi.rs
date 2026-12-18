@@ -18,7 +18,6 @@ pub(crate) struct WifiManager {
     configs: Vec<WifiInterfaceConfig>,
     preferred_networks: BTreeSet<(String, String)>,
     explicit_connect: Option<WifiInterfaceConfig>,
-    enabled: bool,
     event_sink: Option<WifiEventSink>,
 }
 
@@ -35,7 +34,6 @@ impl WifiManager {
             configs: Vec::new(),
             preferred_networks: BTreeSet::new(),
             explicit_connect: None,
-            enabled: true,
             event_sink: None,
         }
     }
@@ -54,8 +52,9 @@ impl WifiManager {
         desired: &NetworkState,
         snapshot: &NetworkState,
         recovery_audit: bool,
+        radio_enabled: bool,
     ) -> Result<(), Error> {
-        if !self.enabled {
+        if !radio_enabled {
             self.shutdown();
             return Ok(());
         }
@@ -147,9 +146,10 @@ impl WifiManager {
         &mut self,
         desired: &NetworkState,
         snapshot: &NetworkState,
+        radio_enabled: bool,
     ) -> Result<(), Error> {
         self.explicit_connect = None;
-        self.reconcile(desired, snapshot, false)
+        self.reconcile(desired, snapshot, false, radio_enabled)
     }
 
     /// Forces a fresh association when an explicit activation targets an
@@ -187,27 +187,6 @@ impl WifiManager {
         if let Some(service) = self.service.as_ref() {
             service.overlay(snapshot);
         }
-    }
-
-    /// Enables or disables all Wi-Fi activity without changing desired state.
-    pub(crate) fn control(
-        &mut self,
-        enabled: bool,
-        desired: &NetworkState,
-        snapshot: &NetworkState,
-    ) -> Result<(), Error> {
-        self.enabled = enabled;
-        if enabled {
-            self.reconcile(desired, snapshot, false)
-        } else {
-            self.shutdown();
-            Ok(())
-        }
-    }
-
-    /// Returns whether global Wi-Fi activity is enabled.
-    pub(crate) fn is_enabled(&self) -> bool {
-        self.enabled
     }
 
     /// Returns whether the requested profile is associated with `ssid`.
@@ -257,6 +236,7 @@ impl WifiManager {
         &self,
         desired: &NetworkState,
         snapshot: &NetworkState,
+        radio_enabled: bool,
         mut l3_status: F,
     ) -> WifiStatus
     where
@@ -299,7 +279,7 @@ impl WifiManager {
                         networks: wifi.networks.clone(),
                     })
                 });
-            if !self.enabled || !profile.up() || !wifi.enabled {
+            if !radio_enabled || !profile.up() || !wifi.enabled {
                 facts.state = WifiLinkState::Disabled;
                 facts.observed = None;
                 facts.network_key = None;

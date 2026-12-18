@@ -116,7 +116,7 @@ pub(crate) fn process_request(
                 Ok(observation) => observation,
                 Err(error) => return Reply::error(request_id, error),
             };
-            let (wifi, observed) = match query_wifi(
+            let (wifi, mut observed) = match query_wifi(
                 &event_tx,
                 &queries,
                 request_deadline,
@@ -139,6 +139,10 @@ pub(crate) fn process_request(
                 }
                 Err(error) => return Reply::error(request_id, error),
             };
+            if let Some(observed) = observed.as_mut() {
+                configuration.overlay_radio(observed);
+            }
+            let radio = configuration.radio_status();
             let resolver = configuration.resolver_facts(observed.as_ref());
             Ok(ReplyPayload::Status {
                 status: Box::new(Status {
@@ -168,6 +172,7 @@ pub(crate) fn process_request(
                         Err(error) => return Reply::error(request_id, error),
                     },
                     wifi,
+                    radio,
                     macsec: configuration.macsec_status(),
                     resolver,
                     resolver_file: configuration.resolver_status(),
@@ -331,6 +336,7 @@ pub(crate) fn process_request(
                 Err(error) => return Reply::error(request_id, error),
             };
             configuration.overlay_wifi(&mut observed);
+            configuration.overlay_radio(&mut observed);
             let mut state = observed;
             state.dns_resolver =
                 configuration.running_dns_resolver().map(|running| {
@@ -376,33 +382,6 @@ pub(crate) fn process_request(
                 Ok(_) => Err(Error::new(
                     ErrorCode::Internal,
                     "Wi-Fi endpoint returned the wrong scan reply",
-                    Retryability::Never,
-                )),
-                Err(error) => Err(error),
-            }
-        }
-        Command::WifiControl { enabled } => {
-            let remaining =
-                request_deadline.saturating_duration_since(Instant::now());
-            let observed = match observation.fresh(remaining) {
-                Ok((snapshot, _)) => snapshot,
-                Err(error) => return Reply::error(request_id, error),
-            };
-            match query_wifi(
-                &event_tx,
-                &queries,
-                request_deadline,
-                WifiEvent::Control {
-                    enabled,
-                    snapshot: Box::new(observed),
-                },
-            ) {
-                Ok(WifiReply::Control) => {
-                    Ok(ReplyPayload::WifiControl { enabled })
-                }
-                Ok(_) => Err(Error::new(
-                    ErrorCode::Internal,
-                    "Wi-Fi endpoint returned the wrong control reply",
                     Retryability::Never,
                 )),
                 Err(error) => Err(error),

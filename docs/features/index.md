@@ -6,6 +6,7 @@
 - [Route](route.md): static routes, default gateways, ECMP, and policy tables.
 - [Route Rules](route-rules.md): policy-routing rules and rule actions.
 - [DNS Resolver](dns.md): resolver-file ownership, caching, and split DNS.
+- [Radio Control](radio.md): rfkill-backed radio power policy and commands.
 - [Wi-Fi](wifi.md): scan, connect, saved profiles, and Wi-Fi properties.
 - [Conditional Activation](conditional-activation.md): carrier, boot, and
   Wi-Fi activation conditions.

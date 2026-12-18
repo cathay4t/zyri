@@ -99,15 +99,18 @@ sudo zyri down ExampleNetwork
 durable configuration. They are useful after a profile was added with
 `zyri wifi connect` or applied from YAML.
 
-### Global Wi-Fi control
+### Wi-Fi radio control
 
 ```bash
-sudo zyri wifi off
-sudo zyri wifi on
+sudo zyri radio wifi off
+sudo zyri radio wifi on
 ```
 
-`zyri wifi off` disables Wi-Fi activity without changing saved profiles.
-`zyri wifi on` allows saved profiles to scan, connect, and reconnect again.
+`radio wifi off` soft-blocks all WLAN rfkill switches and stops Wi-Fi activity
+without changing saved profiles. `radio wifi on` unblocks WLAN and allows saved
+profiles to scan, connect, and reconnect again. Other radio subsystems are not
+changed. See [Radio Control](radio.md) for the complete policy and command
+surface.
 
 ### Inspect
 
@@ -119,9 +122,10 @@ zyri status
 ```
 
 `zyri show wlan0` reports the current association and IP state for one PHY.
-`zyri show --all` returns the full running state. `zyri show -s` reports saved
-Wi-Fi profiles. `zyri status` reports association state, scan state, rfkill
-state, and retry information.
+`zyri radio` and `zyri show` report the top-level radio state. `zyri show
+--all` returns the full running state. `zyri show -s` reports saved Wi-Fi
+profiles. `zyri status` reports association state, scan state, rfkill state,
+and retry information.
 
 ## Common YAML configurations
 
@@ -384,7 +388,8 @@ including detailed authentication types:
   profile's IP configuration is applied again.
 - If an AP appears later, a saved profile remains queued for activation and
   connects when the PHY observes it.
-- `wifi off` disables all Wi-Fi activity without deleting profiles. `wifi on`
-  resumes saved profile handling.
+- `radio wifi off` disables Wi-Fi activity without deleting profiles.
+  `radio wifi on` resumes saved profile handling. `zyri up <SSID>` fails while
+  the Wi-Fi radio is off or hard-blocked.
 - `state: ignore`, `state: up-ignore`, and `state: down-ignore` for PHYs are
   reserved for profiles that must remain untouched by Wi-Fi activation.

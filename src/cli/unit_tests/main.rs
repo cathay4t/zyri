@@ -2,14 +2,16 @@
 
 use std::{ffi::OsString, os::unix::fs::PermissionsExt};
 
-use zyri::{HIDE_SECRET_STR, NetworkState};
+use zyri::{
+    HIDE_SECRET_STR, NetworkState, RadioConfig, RadioPower, RadioSubsystem,
+};
 use zyri_ipc::{Command, MAX_REQUEST_DEADLINE_MS};
 
 use super::{
     DEFAULT_TASK_DEADLINE_MS, OutputMode, ShowQuery, ShowSection,
-    ShowSelection, create_edit_file, filter_edit_state, parse_args,
-    parse_duration_value, select_edit_state, wait_online_request_deadline,
-    wait_online_timeout,
+    ShowSelection, brief_state, create_edit_file, filter_edit_state,
+    parse_args, parse_duration_value, select_edit_state,
+    wait_online_request_deadline, wait_online_timeout,
 };
 
 fn options(arguments: &[&str]) -> super::Options {
@@ -630,12 +632,112 @@ fn wifi_scan_accepts_yaml_and_interface() {
     assert_eq!(options.deadline_ms, MAX_REQUEST_DEADLINE_MS);
 }
 
-#[test]
-fn wifi_on_and_off_map_to_control() {
-    let off = options(&["wifi", "down"]);
-    assert_eq!(off.command, Command::WifiControl { enabled: false });
-    assert_eq!(off.output_mode, OutputMode::WifiControl);
+fn applied_radio(options: &super::Options) -> (NetworkState, bool) {
+    let Command::Apply {
+        configuration_yaml,
+        options: apply_options,
+        ..
+    } = &options.command
+    else {
+        panic!("expected apply command, got {:?}", options.command);
+    };
+    let state = NetworkState::from_yaml(configuration_yaml.as_bytes())
+        .expect("radio YAML");
+    (state, apply_options.memory_only)
+}
 
-    let on = options(&["wifi", "up"]);
-    assert_eq!(on.command, Command::WifiControl { enabled: true });
+#[test]
+fn radio_without_arguments_shows_state() {
+    let radio = options(&["radio"]);
+    assert_eq!(radio.command, Command::ShowRunning);
+    assert_eq!(radio.output_mode, OutputMode::Radio);
+
+    let alias = options(&["r"]);
+    assert_eq!(alias.command, Command::ShowRunning);
+    assert_eq!(alias.output_mode, OutputMode::Radio);
+}
+
+#[test]
+fn radio_control_maps_to_memory_only_apply() {
+    let all = options(&["radio", "all", "off"]);
+    assert_eq!(all.output_mode, OutputMode::Radio);
+    let (state, memory_only) = applied_radio(&all);
+    assert!(memory_only);
+    let radio = state.radio.expect("radio");
+    assert_eq!(radio.all, Some(RadioPower::Off));
+    assert!(radio.wifi.is_none());
+
+    let wifi = options(&["r", "wifi", "on"]);
+    let (state, memory_only) = applied_radio(&wifi);
+    assert!(memory_only);
+    let radio = state.radio.expect("radio");
+    assert_eq!(radio.wifi, Some(RadioPower::On));
+    assert!(radio.all.is_none());
+
+    let bth = options(&["radio", "bth", "off"]);
+    let (state, _) = applied_radio(&bth);
+    assert_eq!(
+        state
+            .radio
+            .expect("radio")
+            .subsystem(RadioSubsystem::Bluetooth),
+        Some(RadioPower::Off)
+    );
+
+    let bluetooth = options(&["radio", "bluetooth", "on"]);
+    let (state, _) = applied_radio(&bluetooth);
+    assert_eq!(state.radio.expect("radio").bluetooth, Some(RadioPower::On));
+}
+
+#[test]
+fn show_radio_selects_top_level_radio_section() {
+    let show = options(&["show", "radio"]);
+    let OutputMode::Show(query) = show.output_mode else {
+        panic!("expected show mode");
+    };
+    assert_eq!(query.selection, ShowSelection::Section(ShowSection::Radio));
+}
+
+#[test]
+fn radio_requires_action_and_rejects_deprecated_wimax() {
+    assert!(
+        parse_args(["radio", "wifi"].into_iter().map(OsString::from)).is_err()
+    );
+    assert!(
+        parse_args(["radio", "wimax", "on"].into_iter().map(OsString::from))
+            .is_err()
+    );
+    assert!(
+        parse_args(["radio", "on"].into_iter().map(OsString::from)).is_err()
+    );
+    assert_eq!(
+        options(&["radio", "all", "on"]).deadline_ms,
+        MAX_REQUEST_DEADLINE_MS
+    );
+}
+
+#[test]
+fn wifi_on_and_off_are_removed() {
+    assert!(
+        parse_args(["wifi", "on"].into_iter().map(OsString::from)).is_err()
+    );
+    assert!(
+        parse_args(["wifi", "off"].into_iter().map(OsString::from)).is_err()
+    );
+}
+
+#[test]
+fn brief_show_uses_running_radio_state_at_top_level() {
+    let mut saved = NetworkState::empty();
+    saved.radio = Some(RadioConfig::with_all(RadioPower::Off));
+    let mut running = NetworkState::empty();
+    running.radio = Some(RadioConfig {
+        all: Some(RadioPower::On),
+        wifi: Some(RadioPower::On),
+        bluetooth: Some(RadioPower::On),
+        ..RadioConfig::default()
+    });
+
+    let brief = brief_state(&saved, &running);
+    assert_eq!(brief.radio, running.radio);
 }

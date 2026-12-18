@@ -102,11 +102,7 @@ pub fn command_capabilities(
         "show_running".to_owned(),
     ];
     if features.iter().any(|feature| feature == "wifi") {
-        commands.extend([
-            "wifi_scan".to_owned(),
-            "wifi_control".to_owned(),
-            "wifi_connect".to_owned(),
-        ]);
+        commands.extend(["wifi_scan".to_owned(), "wifi_connect".to_owned()]);
     }
     if privileged && features.iter().any(|feature| feature == "core-network") {
         commands.extend([
@@ -147,11 +143,15 @@ pub fn validate_configuration(
             .as_ref()
             .and_then(|rules| rules.config.as_ref())
             .is_some_and(|rules| !rules.is_empty())
+        || desired
+            .radio
+            .as_ref()
+            .is_some_and(|radio| !radio.is_empty())
     {
         require(
             "core-network",
-            "network interfaces, routes, and rules require the core-network \
-             capability",
+            "network interfaces, routes, rules, and radio control require the \
+             core-network capability",
             None,
         )?;
     }

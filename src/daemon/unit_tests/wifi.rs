@@ -48,9 +48,12 @@ fn missing_phy_is_reported_without_secret_material() {
     wifi.base_mut().name = "wlan-missing".to_owned();
     wifi.base_mut().kernel_iface_name = "wlan-missing".to_owned();
     let snapshot = NetworkState::empty();
-    let status =
-        super::WifiManager::default()
-            .status(&desired, &snapshot, |_, _| (true, None));
+    let status = super::WifiManager::default().status(
+        &desired,
+        &snapshot,
+        true,
+        |_, _| (true, None),
+    );
     assert_eq!(status.links.len(), 1);
     assert_eq!(status.links[0].profile, "wlan");
     assert_eq!(status.links[0].state, WifiLinkState::Degraded);

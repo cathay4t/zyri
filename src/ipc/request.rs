@@ -92,10 +92,6 @@ pub enum Command {
         #[serde(default)]
         dump: bool,
     },
-    /// Enables or disables all Wi-Fi activity without changing saved state.
-    WifiControl {
-        enabled: bool,
-    },
     /// Connects one Wi-Fi network and waits for association.
     WifiConnect {
         ssid: String,
@@ -135,7 +131,6 @@ impl Command {
                 | Self::Up { .. }
                 | Self::Down { .. }
                 | Self::WifiScan { dump: false, .. }
-                | Self::WifiControl { .. }
                 | Self::WifiConnect { .. }
         )
     }
@@ -152,7 +147,6 @@ impl Command {
             Self::ShowConfig { .. } => "show_config",
             Self::ShowRunning => "show_running",
             Self::WifiScan { .. } => "wifi_scan",
-            Self::WifiControl { .. } => "wifi_control",
             Self::WifiConnect { .. } => "wifi_connect",
         }
     }

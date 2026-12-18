@@ -571,6 +571,14 @@ impl Daemon {
                     &boot_switch,
                 );
                 if let Err(error) =
+                    boot_configuration.apply_saved_radio_policy()
+                {
+                    log::warn!(
+                        target: "zyrid",
+                        "initial radio policy apply failed: {error}"
+                    );
+                }
+                if let Err(error) =
                     boot_configuration.reconcile_wifi(&snapshot, false)
                 {
                     log::warn!(

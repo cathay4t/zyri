@@ -56,7 +56,6 @@ fn non_root_cannot_request_secrets_or_mutate() {
             hidden_ssids: Vec::new(),
             dump: false,
         },
-        Command::WifiControl { enabled: false },
         Command::WifiConnect {
             ssid: "test".to_owned(),
             password: None,
@@ -104,7 +103,6 @@ fn root_can_use_every_command() {
             hidden_ssids: Vec::new(),
             dump: false,
         },
-        Command::WifiControl { enabled: true },
         Command::WifiConnect {
             ssid: "test".to_owned(),
             password: None,

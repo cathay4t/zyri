@@ -3,8 +3,9 @@
 use serde::{Deserialize, Serialize};
 use zyri::{
     DhcpLease4, DhcpLease6, DnsCacheStatus, Error, LinkId, NetworkState,
-    ObservationHealth, ResolverFacts, ResolverStatus, RouterAdvertisementFacts,
-    WifiLinkState, WifiObserved, WifiRfkillState,
+    ObservationHealth, RadioPower, RadioSubsystem, ResolverFacts,
+    ResolverStatus, RouterAdvertisementFacts, WifiLinkState, WifiObserved,
+    WifiRfkillState,
 };
 
 use crate::secret::SecretValue;
@@ -227,6 +228,40 @@ pub struct WifiLinkStatus {
     pub error: Option<Error>,
 }
 
+/// One kernel rfkill switch reported in daemon status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RadioSwitchStatus {
+    pub index: u32,
+    pub name: String,
+    pub soft_blocked: bool,
+    pub hard_blocked: bool,
+}
+
+/// Aggregated rfkill facts for one present subsystem.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RadioSubsystemStatus {
+    pub subsystem: RadioSubsystem,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<RadioPower>,
+    pub hard_blocked: bool,
+    pub switches: Vec<RadioSwitchStatus>,
+}
+
+/// Aggregate radio control-plane status.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RadioStatus {
+    #[serde(default)]
+    pub available: bool,
+    /// True only when rfkill exposes independent Wi-Fi and Bluetooth
+    /// switches.
+    #[serde(default)]
+    pub wifi_bluetooth_separable: bool,
+    #[serde(default)]
+    pub subsystems: Vec<RadioSubsystemStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<Error>,
+}
+
 /// Non-secret MACsec worker status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MacsecLinkStatus {
@@ -279,6 +314,8 @@ pub struct Status {
     pub dhcp: Dhcp4Status,
     pub ipv6: Ipv6Status,
     pub wifi: WifiStatus,
+    #[serde(default)]
+    pub radio: RadioStatus,
     #[serde(default)]
     pub macsec: MacsecStatus,
     pub resolver: ResolverFacts,

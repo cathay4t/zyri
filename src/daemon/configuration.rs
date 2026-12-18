@@ -21,12 +21,12 @@ use zyri::{
     InterfaceKind, InterfaceState, InterfaceType, IpFamily, IpPrefix, LinkId,
     LinkSelector, MAIN_ROUTE_TABLE, ManagedRoute, ManagedRouteProtocol,
     MergedNetworkState, NetworkOperation, NetworkState, NipartInterface, Plan,
-    PlannedOperation, ResolverFacts, ResolverStatus, ResourceLeaseKey,
-    ResourcePlan, Retryability, RouteRuleState, RouteRules, RouteState,
-    WifiAuthType, WifiCfgInterface, WifiConfig, WifiState, classify_profile,
-    plan_apply, plan_boot_rules, plan_carrier_activation, plan_dhcp4_lease,
-    plan_link_renames, plan_link_restore, plan_profile_restore,
-    resolve_profile,
+    PlannedOperation, RadioConfig, RadioPower, RadioSubsystem, ResolverFacts,
+    ResolverStatus, ResourceLeaseKey, ResourcePlan, Retryability,
+    RouteRuleState, RouteRules, RouteState, WifiAuthType, WifiCfgInterface,
+    WifiConfig, WifiState, classify_profile, plan_apply, plan_boot_rules,
+    plan_carrier_activation, plan_dhcp4_lease, plan_link_renames,
+    plan_link_restore, plan_profile_restore, resolve_profile,
 };
 use zyri_ipc::{
     ApplyOptions, BootActivationState, BootActivationStatus, Dhcp4SessionState,
@@ -108,6 +108,43 @@ struct WifiLinkRuntime {
     l3_retry_deadline: Option<Instant>,
 }
 
+/// Restores rfkill soft states when an apply transaction fails after changing
+/// the radio.
+struct RadioRollbackGuard {
+    rfkill: zyri_netconf::Rfkill,
+    record: Option<zyri_netconf::RadioApplyRecord>,
+}
+
+impl RadioRollbackGuard {
+    fn new(
+        rfkill: zyri_netconf::Rfkill,
+        record: zyri_netconf::RadioApplyRecord,
+    ) -> Self {
+        Self {
+            rfkill,
+            record: Some(record),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.record = None;
+    }
+}
+
+impl Drop for RadioRollbackGuard {
+    fn drop(&mut self) {
+        let Some(record) = self.record.take() else {
+            return;
+        };
+        if let Err(error) = self.rfkill.restore(&record) {
+            log::error!(
+                target: "zyrid",
+                "failed to roll back radio state after apply failure: {error}"
+            );
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct WifiPurgeDecision {
     purge_links: BTreeSet<LinkId>,
@@ -165,6 +202,7 @@ struct BootActivationView<'a> {
     boot_desired: &'a NetworkState,
     selection: Option<&'a BootNonNicSelection>,
     explicitly_applied: bool,
+    wifi_allowed: bool,
 }
 
 #[derive(Default)]
@@ -349,6 +387,7 @@ pub(crate) struct ConfigurationService {
     boot: Mutex<BootRuntime>,
     dhcp: Mutex<Dhcp4Runtime>,
     ipv6: Mutex<Ipv6Runtime>,
+    radio: zyri_netconf::Rfkill,
     wifi: Mutex<WifiManager>,
     wifi_l3: Mutex<BTreeMap<LinkId, WifiL3Attempt>>,
     wifi_links: Mutex<BTreeMap<LinkId, WifiLinkRuntime>>,
@@ -369,6 +408,24 @@ impl ConfigurationService {
         loaded: Option<LoadedConfiguration>,
         resolver_path: PathBuf,
         runtime_directory: &Path,
+    ) -> Self {
+        Self::new_with_rfkill(
+            observation,
+            persistence,
+            loaded,
+            resolver_path,
+            runtime_directory,
+            zyri_netconf::Rfkill::default(),
+        )
+    }
+
+    fn new_with_rfkill(
+        observation: ObservationClient,
+        persistence: Arc<PersistenceStore>,
+        loaded: Option<LoadedConfiguration>,
+        resolver_path: PathBuf,
+        runtime_directory: &Path,
+        radio: zyri_netconf::Rfkill,
     ) -> Self {
         let initial_desired =
             loaded.as_ref().map(|loaded| loaded.desired.clone());
@@ -393,6 +450,7 @@ impl ConfigurationService {
             boot: Mutex::new(BootRuntime::default()),
             dhcp: Mutex::new(Dhcp4Runtime::default()),
             ipv6: Mutex::new(Ipv6Runtime::default()),
+            radio,
             wifi: Mutex::new(WifiManager::new()),
             wifi_l3: Mutex::new(BTreeMap::new()),
             wifi_links: Mutex::new(BTreeMap::new()),
@@ -900,8 +958,18 @@ impl ConfigurationService {
         })?;
         let desired = up_state_for_profile(&saved, profile);
         let wifi_wait = wifi_activation_target(&saved, profile);
-        if wifi_wait.is_some() && !self.wifi_enabled() {
-            return Err(up_error(ErrorCode::Conflict, "WIFI is off", name));
+        let wifi_profile = matches!(
+            profile.iface_type(),
+            InterfaceType::WifiCfg | InterfaceType::WifiPhy
+        );
+        if wifi_wait.is_some() || wifi_profile {
+            let runtime = self.show().1.unwrap_or_else(|| saved.clone());
+            self.ensure_wifi_radio_on(
+                &runtime,
+                ErrorContext::default()
+                    .with_operation("up")
+                    .with_resource_id(name),
+            )?;
         }
         desired.validate()?;
         crate::capabilities::validate_configuration(
@@ -1432,6 +1500,32 @@ impl ConfigurationService {
                 )
                 .map_err(|error| with_operation(error, context.id()))?;
         }
+        let mut radio_guard = None;
+        if let Some(radio) = resolved_desired
+            .radio
+            .as_ref()
+            .filter(|radio| !radio.is_empty())
+        {
+            match self.radio.apply(radio) {
+                Ok(record) => {
+                    if record.changed() {
+                        radio_guard = Some(RadioRollbackGuard::new(
+                            self.radio.clone(),
+                            record,
+                        ));
+                    }
+                }
+                Err(error) => {
+                    if journal_transaction {
+                        warn_on_error(
+                            "finish apply transaction",
+                            self.persistence.finish_transaction(transaction_id),
+                        );
+                    }
+                    return Err(with_operation(error, context.id()));
+                }
+            }
+        }
         let mut compensation = Vec::new();
         let rename_plan = match plan_link_renames(&resolved_desired, &observed)
         {
@@ -1788,6 +1882,9 @@ impl ConfigurationService {
             ),
         }
         if result.is_ok() {
+            if let Some(guard) = radio_guard.as_mut() {
+                guard.disarm();
+            }
             let mut wifi_desired = committed_desired.clone();
             wifi_desired.bind_wifi_profiles(Some(&observed));
             wifi_desired.project_connected_wifi_profiles(&observed);
@@ -2159,10 +2256,11 @@ impl ConfigurationService {
             wifi.shutdown();
             return Ok(());
         };
+        let radio_enabled = self.wifi_radio_allowed(&desired)?;
         self.wifi
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .reconcile(&desired, snapshot, recovery_audit)
+            .reconcile(&desired, snapshot, recovery_audit, radio_enabled)
     }
 
     /// Installs the shuli state-change sink used to wake the reconciler.
@@ -2194,34 +2292,153 @@ impl ConfigurationService {
         let Some(desired) = desired else {
             return zyri_ipc::WifiStatus::default();
         };
+        let radio_enabled = self.wifi_radio_allowed_or_log(&desired);
         self.wifi
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .status(&desired, snapshot, |profile, link| {
+            .status(&desired, snapshot, radio_enabled, |profile, link| {
                 self.wifi_l3_status(profile, link, snapshot)
             })
     }
 
-    /// Enables or disables all Wi-Fi activity without changing saved state.
-    pub(crate) fn wifi_control(
-        &self,
-        enabled: bool,
-        snapshot: &NetworkState,
-    ) -> Result<(), Error> {
-        let (_, desired) = self.reconciler_desired(snapshot);
-        let desired = desired.unwrap_or_default();
-        self.wifi
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .control(enabled, &desired, snapshot)
+    /// Returns detailed rfkill facts without caching them.
+    pub(crate) fn radio_status(&self) -> zyri_ipc::RadioStatus {
+        match self.radio.inventory() {
+            Ok(inventory) => {
+                let present = inventory.present_subsystems();
+                zyri_ipc::RadioStatus {
+                    available: inventory.available,
+                    wifi_bluetooth_separable: present
+                        .contains(&RadioSubsystem::Wifi)
+                        && present.contains(&RadioSubsystem::Bluetooth),
+                    subsystems: inventory
+                        .subsystem_facts()
+                        .into_iter()
+                        .map(|facts| zyri_ipc::RadioSubsystemStatus {
+                            subsystem: facts.subsystem,
+                            state: facts.state,
+                            hard_blocked: facts.hard_blocked,
+                            switches: facts
+                                .switches
+                                .into_iter()
+                                .map(|switch| zyri_ipc::RadioSwitchStatus {
+                                    index: switch.index,
+                                    name: switch.name,
+                                    soft_blocked: switch.soft_blocked,
+                                    hard_blocked: switch.hard_blocked,
+                                })
+                                .collect(),
+                        })
+                        .collect(),
+                    error: None,
+                }
+            }
+            Err(error) => zyri_ipc::RadioStatus {
+                available: false,
+                wifi_bluetooth_separable: false,
+                subsystems: Vec::new(),
+                error: Some(error),
+            },
+        }
     }
 
-    /// Returns whether global Wi-Fi activity is enabled.
-    pub(crate) fn wifi_enabled(&self) -> bool {
-        self.wifi
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_enabled()
+    /// Adds the observed radio state to one running snapshot.
+    pub(crate) fn overlay_radio(&self, snapshot: &mut NetworkState) {
+        match self.radio.observed_config() {
+            Ok(radio) => snapshot.radio = radio,
+            Err(error) => {
+                log::warn!(
+                    target: "zyrid",
+                    "failed to query rfkill state: {error}"
+                );
+                snapshot.radio = None;
+            }
+        }
+    }
+
+    /// Applies saved radio policy during daemon startup.
+    pub(crate) fn apply_saved_radio_policy(&self) -> Result<(), Error> {
+        let (_, desired) = self.show();
+        let Some(radio) = desired.and_then(|state| state.radio) else {
+            return Ok(());
+        };
+        if radio.is_empty() {
+            return Ok(());
+        }
+        self.radio.apply(&radio).map(|_| ())
+    }
+
+    /// Returns the reason Wi-Fi cannot currently be activated, when blocked.
+    fn wifi_radio_blocked(
+        &self,
+        desired: &NetworkState,
+    ) -> Result<Option<String>, Error> {
+        if desired.radio.as_ref().and_then(RadioConfig::wifi_power)
+            == Some(RadioPower::Off)
+        {
+            return Ok(Some("Wi-Fi radio is off".to_owned()));
+        }
+        let inventory = self.radio.inventory()?;
+        let wlan = inventory
+            .switches
+            .iter()
+            .filter(|switch| switch.subsystem == RadioSubsystem::Wifi)
+            .collect::<Vec<_>>();
+        if wlan.is_empty() || wlan.iter().any(|switch| !switch.blocked()) {
+            return Ok(None);
+        }
+        if wlan.iter().all(|switch| switch.hard_blocked) {
+            Ok(Some("Wi-Fi radio is hard-blocked by hardware".to_owned()))
+        } else {
+            Ok(Some("Wi-Fi radio is off".to_owned()))
+        }
+    }
+
+    pub(crate) fn wifi_radio_allowed(
+        &self,
+        desired: &NetworkState,
+    ) -> Result<bool, Error> {
+        Ok(self.wifi_radio_blocked(desired)?.is_none())
+    }
+
+    fn wifi_radio_allowed_or_log(&self, desired: &NetworkState) -> bool {
+        match self.wifi_radio_allowed(desired) {
+            Ok(allowed) => allowed,
+            Err(error) => {
+                log::warn!(
+                    target: "zyrid",
+                    "failed to query rfkill for Wi-Fi reconciliation: {error}"
+                );
+                false
+            }
+        }
+    }
+
+    /// Rejects Wi-Fi activation while the radio is off or hard-blocked.
+    pub(crate) fn ensure_wifi_radio_on(
+        &self,
+        desired: &NetworkState,
+        context: ErrorContext,
+    ) -> Result<(), Error> {
+        if let Some(message) = self.wifi_radio_blocked(desired)? {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                message,
+                Retryability::AfterExternalChange,
+            )
+            .with_context(context));
+        }
+        Ok(())
+    }
+
+    /// Checks runtime radio policy and live rfkill before Wi-Fi activation.
+    pub(crate) fn ensure_runtime_wifi_radio_on(
+        &self,
+        context: ErrorContext,
+    ) -> Result<(), Error> {
+        let (_, desired) = self.show();
+        let desired = desired.unwrap_or_default();
+        self.ensure_wifi_radio_on(&desired, context)
     }
 
     /// Starts a fresh association for an explicit Wi-Fi profile activation
@@ -2255,10 +2472,11 @@ impl ConfigurationService {
         desired: &NetworkState,
         snapshot: &NetworkState,
     ) -> Result<(), Error> {
+        let radio_enabled = self.wifi_radio_allowed_or_log(desired);
         self.wifi
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .finish_explicit_connect(desired, snapshot)
+            .finish_explicit_connect(desired, snapshot, radio_enabled)
     }
 
     fn rollback_failed_wifi_connect(
@@ -2296,6 +2514,14 @@ impl ConfigurationService {
     ) -> Result<(), Error> {
         let (_, previous) = self.show();
         let mut desired = previous.clone().unwrap_or_default();
+        self.ensure_wifi_radio_on(
+            &desired,
+            ErrorContext::default().with_operation("wifi_connect"),
+        )?;
+        // Runtime radio controls are memory-only; a later persistent Wi-Fi
+        // profile apply must preserve the saved radio policy instead of
+        // persisting the current runtime override.
+        desired.radio = None;
         let profile = prepare_wifi_connect(
             &mut desired,
             snapshot,
@@ -2878,10 +3104,11 @@ impl ConfigurationService {
         desired: &NetworkState,
         snapshot: &NetworkState,
     ) -> Result<(), Error> {
+        let radio_enabled = self.wifi_radio_allowed(desired)?;
         self.wifi
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .reconcile(desired, snapshot, false)
+            .reconcile(desired, snapshot, false, radio_enabled)
     }
 
     fn wifi_l3_status(
@@ -3056,6 +3283,7 @@ impl ConfigurationService {
         {
             self.record_boot_error(BOOT_NON_NIC_RESOURCE.to_owned(), error);
         }
+        let wifi_allowed = self.wifi_radio_allowed_or_log(&desired);
         self.reconcile_boot_activation_for(
             to_switch,
             BootActivationView {
@@ -3065,6 +3293,7 @@ impl ConfigurationService {
                 boot_desired: &boot_desired,
                 selection: selection.as_ref(),
                 explicitly_applied,
+                wifi_allowed,
             },
         )
     }
@@ -3298,23 +3527,30 @@ impl ConfigurationService {
             boot_desired,
             selection,
             explicitly_applied,
+            wifi_allowed,
         } = view;
         let mut statuses = Vec::with_capacity(desired.profiles().count());
         let mut active_rule_profiles = BTreeSet::new();
         for profile in desired.profiles() {
             let readiness = classify_profile(profile, snapshot);
             if profile.is_bare_wifi_phy() {
-                self.reconcile_bare_wifi_phy_link(
-                    profile,
-                    &readiness,
-                    desired,
-                    snapshot,
-                    revision,
-                    explicitly_applied,
-                    to_switch,
-                );
+                if wifi_allowed {
+                    self.reconcile_bare_wifi_phy_link(
+                        profile,
+                        &readiness,
+                        desired,
+                        snapshot,
+                        revision,
+                        explicitly_applied,
+                        to_switch,
+                    );
+                }
                 continue;
             }
+            let wifi_profile = matches!(
+                profile.iface_type(),
+                InterfaceType::WifiPhy | InterfaceType::WifiCfg
+            );
             if readiness.state == zyri::ProfileBootState::Ready {
                 let carrier = readiness
                     .link
@@ -3339,7 +3575,8 @@ impl ConfigurationService {
                     && boot_desired.profile(profile.profile_id()).is_some()
                     && profile.auto_connect()
                     && carrier
-                    && l3_authorized;
+                    && l3_authorized
+                    && (!wifi_profile || wifi_allowed);
                 if auto_active {
                     active_rule_profiles
                         .insert(profile.profile_id().to_owned());
@@ -3354,6 +3591,7 @@ impl ConfigurationService {
                     && boot_desired.profile(profile.profile_id()).is_some()
                     && profile.up()
                     && profile.auto_connect()
+                    && (!wifi_profile || wifi_allowed)
                 {
                     match plan_profile_restore(
                         boot_desired,

@@ -17,7 +17,7 @@ use std::{
 };
 
 use tokio::task::JoinHandle as TokioJoinHandle;
-use zyri::{Error, ErrorCode, Retryability};
+use zyri::{Error, ErrorCode, ErrorContext, Retryability};
 
 use crate::{
     configuration::ConfigurationService,
@@ -96,14 +96,6 @@ impl WifiEndpoint {
                                 dump,
                             )
                         },
-                    )
-                    .await;
-                }
-                WifiEvent::Control { enabled, snapshot } => {
-                    self.run_query(
-                        event.task_id,
-                        event.generation,
-                        move |service| control(service, enabled, *snapshot),
                     )
                     .await;
                 }
@@ -191,17 +183,15 @@ impl WifiEndpoint {
         let handle = thread::Builder::new()
             .name(format!("zyri-wifi-{operation_id}"))
             .spawn(move || {
-                let result = if !configuration.wifi_enabled() {
-                    Err(Error::new(
-                        ErrorCode::Conflict,
-                        "WIFI is off",
-                        Retryability::AfterExternalChange,
-                    ))
-                } else {
-                    configuration.wifi_connect_direct(
-                        &operation, ssid, password, hidden, &snapshot,
+                let result = configuration
+                    .ensure_runtime_wifi_radio_on(
+                        ErrorContext::default().with_operation("wifi_connect"),
                     )
-                };
+                    .and_then(|()| {
+                        configuration.wifi_connect_direct(
+                            &operation, ssid, password, hidden, &snapshot,
+                        )
+                    });
                 to_switch.reply_operation(
                     Endpoint::Commander,
                     task_id,
@@ -318,12 +308,10 @@ fn scan(
     mut hidden_ssids: Vec<String>,
     dump: bool,
 ) -> Result<WifiReply, Error> {
-    if !dump && !service.wifi_enabled() {
-        return Err(Error::new(
-            ErrorCode::Conflict,
-            "WIFI is off",
-            Retryability::AfterExternalChange,
-        ));
+    if !dump {
+        service.ensure_runtime_wifi_radio_on(
+            ErrorContext::default().with_operation("wifi_scan"),
+        )?;
     }
     service.overlay_wifi(&mut snapshot);
     let wifi = service.wifi_status(Some(&snapshot));
@@ -370,16 +358,6 @@ fn scan(
         results,
         active_ssids,
     })
-}
-
-fn control(
-    service: &ConfigurationService,
-    enabled: bool,
-    mut snapshot: zyri::NetworkState,
-) -> Result<WifiReply, Error> {
-    service.overlay_wifi(&mut snapshot);
-    service.wifi_control(enabled, &snapshot)?;
-    Ok(WifiReply::Control)
 }
 
 /// Starts the Wi-Fi command endpoint on the current Tokio runtime.

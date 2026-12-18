@@ -14,8 +14,9 @@ use crate::{
     BaseInterface, DnsCacheDesired, DnsGroupDesired, DnsUpstreamDesired, Error,
     ErrorCode, Interface, InterfaceIdentifier, InterfaceState, InterfaceType,
     Interfaces, IpFamily, IpPrefix, LinkId, NipartInterface, NipartWaitOnline,
-    ResolverDesired, Retryability, StaticRoute, StaticRule, UnknownInterface,
-    WifiConfig, WifiDesired, WifiProfile, WifiSecurity, WifiState,
+    RadioConfig, ResolverDesired, Retryability, StaticRoute, StaticRule,
+    UnknownInterface, WifiConfig, WifiDesired, WifiProfile, WifiSecurity,
+    WifiState, merge_radio_config,
 };
 
 /// Network-state schema version emitted and accepted by Zyri.
@@ -57,6 +58,8 @@ pub struct NetworkState {
         skip_serializing_if = "Option::is_none"
     )]
     pub dns_resolver: Option<DnsResolver>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radio: Option<RadioConfig>,
     #[serde(default)]
     pub interfaces: Interfaces,
 }
@@ -84,6 +87,7 @@ impl NetworkState {
             },
             route_rules: None,
             dns_resolver: None,
+            radio: None,
             interfaces: Interfaces::new(),
         }
     }
@@ -235,6 +239,7 @@ impl NetworkState {
                 .dns_resolver
                 .as_ref()
                 .is_none_or(|dns| dns.config.is_none() && dns.cache.is_none())
+            && self.radio.as_ref().is_none_or(RadioConfig::is_empty)
     }
 
     /// Returns whether this document contains no desired or running changes.
@@ -250,6 +255,7 @@ impl NetworkState {
                 .and_then(|rules| rules.config.as_ref())
                 .is_none_or(Vec::is_empty)
             && self.dns_resolver.is_none()
+            && self.radio.as_ref().is_none_or(RadioConfig::is_empty)
     }
 
     /// Returns virtual-link interfaces with parent references rewritten to
@@ -947,6 +953,9 @@ impl NetworkState {
         }
         if self.wait_online != previous.wait_online {
             diff.wait_online = self.wait_online.clone();
+        }
+        if self.radio != previous.radio {
+            diff.radio = self.radio.clone();
         }
 
         let mut matched_previous = vec![false; previous.interfaces.len()];
@@ -2089,6 +2098,9 @@ impl NetworkState {
             NetworkStateSection::Dns => rmsd_yaml::to_string(&DnsSection {
                 dns_resolver: &self.dns_resolver,
             }),
+            NetworkStateSection::Radio => {
+                rmsd_yaml::to_string(&RadioSection { radio: &self.radio })
+            }
             NetworkStateSection::Route => {
                 rmsd_yaml::to_string(&RoutesSection {
                     routes: &self.routes,
@@ -2114,6 +2126,7 @@ impl NetworkState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetworkStateSection {
     Dns,
+    Radio,
     Route,
     RouteRules,
 }
@@ -2122,6 +2135,11 @@ pub enum NetworkStateSection {
 struct DnsSection<'a> {
     #[serde(rename = "dns-resolver")]
     dns_resolver: &'a Option<DnsResolver>,
+}
+
+#[derive(Serialize)]
+struct RadioSection<'a> {
+    radio: &'a Option<RadioConfig>,
 }
 
 #[derive(Serialize)]
@@ -2152,6 +2170,7 @@ pub fn merge_network_states(
     if next.wait_online.is_some() {
         base.wait_online = next.wait_online;
     }
+    base.radio = merge_radio_config(base.radio.as_ref(), next.radio.as_ref());
     for interface in next.interfaces {
         if let Some(existing) = base
             .interfaces

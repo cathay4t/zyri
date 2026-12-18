@@ -13,8 +13,8 @@ Zyri is a Rust-based Linux network management service. It provides one
 long-running daemon, `zyrid`, and one command-line client, `zyri`.
 
 Zyri uses the version 1 YAML schema shared by nipart and nmstate. A single
-document describes interfaces, addresses, routes, route rules, resolver
-settings, and Wi-Fi profiles. Each apply is merged into the committed
+document describes interfaces, addresses, routes, route rules, radio state,
+resolver settings, and Wi-Fi profiles. Each apply is merged into the committed
 configuration, so omitted resources keep their saved value. Zyri applies the
 effective document transactionally, persists the merged state, and restores it
 after a daemon restart.
@@ -115,6 +115,15 @@ sudo zyri show --show-secrets
 sudo zyri apply <file.yml> [file2.yml ...]
 sudo zyri edit <profile-or-interface>
 
+# Radio
+zyri radio
+sudo zyri radio all on
+sudo zyri radio all off
+sudo zyri radio wifi on
+sudo zyri radio wifi off
+sudo zyri radio bluetooth on
+sudo zyri radio bluetooth off
+
 # Wi-Fi
 zyri wifi
 zyri wifi scan wlan0
@@ -122,8 +131,6 @@ zyri wifi scan --yaml wlan0
 sudo zyri wifi connect <SSID>
 sudo zyri up <SSID>
 sudo zyri down <SSID>
-sudo zyri wifi off
-sudo zyri wifi on
 ```
 
 The default control socket is `/run/zyri/zyri.sock`. Use `--socket PATH` when
@@ -136,6 +143,7 @@ the daemon was started with a different path.
 - [Route](features/route.md)
 - [Route Rules](features/route-rules.md)
 - [DNS Resolver](features/dns.md)
+- [Radio Control](features/radio.md)
 - [Wi-Fi](features/wifi.md)
 - [Conditional Activation](features/conditional-activation.md)
 - [MAC Address Identifier](features/mac-identifier.md)

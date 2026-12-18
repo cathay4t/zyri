@@ -1715,3 +1715,288 @@ async fn reconciliation_worker_queries_commander_over_observe_events() {
         .expect("switch");
     fs::remove_dir_all(root).expect("remove state directory");
 }
+
+fn radio_tree(label: &str) -> PathBuf {
+    let sequence = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        "zyri-radio-{label}-{}-{sequence}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).expect("create fake rfkill root");
+    root
+}
+
+fn add_radio_switch(
+    root: &std::path::Path,
+    index: u32,
+    kind: &str,
+    name: &str,
+    soft: bool,
+    hard: bool,
+) {
+    let dir = root.join(format!("rfkill{index}"));
+    fs::create_dir_all(&dir).expect("create rfkill entry");
+    fs::write(dir.join("type"), format!("{kind}\n")).expect("write type");
+    fs::write(dir.join("name"), format!("{name}\n")).expect("write name");
+    fs::write(dir.join("soft"), format!("{}\n", u8::from(soft)))
+        .expect("write soft");
+    fs::write(dir.join("hard"), format!("{}\n", u8::from(hard)))
+        .expect("write hard");
+}
+
+fn read_switch_soft(root: &std::path::Path, index: u32) -> bool {
+    fs::read_to_string(root.join(format!("rfkill{index}")).join("soft"))
+        .expect("read soft")
+        .trim()
+        == "1"
+}
+
+fn configuration_with_radio(
+    observation: Arc<ObservationService>,
+    persistence: Arc<PersistenceStore>,
+    loaded: Option<crate::persistence::LoadedConfiguration>,
+    radio_root: PathBuf,
+) -> Arc<ConfigurationService> {
+    let sequence = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let resolver = std::env::temp_dir().join(format!(
+        "zyri-configuration-radio-resolv-{}-{sequence}.conf",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&resolver);
+    Arc::new(ConfigurationService::new_with_rfkill(
+        ObservationClient::direct(observation),
+        persistence,
+        loaded,
+        resolver,
+        &std::env::temp_dir(),
+        zyri_netconf::Rfkill::new(radio_root),
+    ))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn radio_apply_persists_and_subsystem_control_preserves_others() {
+    use zyri::{RadioConfig, RadioPower, RadioSubsystem};
+
+    let observation =
+        Arc::new(ObservationService::start().await.expect("observer"));
+    let (persistence, state_root) = persistence();
+    let radio_root = radio_tree("apply");
+    add_radio_switch(&radio_root, 0, "wlan", "phy0", false, false);
+    add_radio_switch(&radio_root, 1, "bluetooth", "hci0", false, false);
+    let service = configuration_with_radio(
+        observation,
+        persistence,
+        None,
+        radio_root.clone(),
+    );
+    let context = crate::operation::OperationHandle::detached(
+        1,
+        Instant::now() + Duration::from_secs(5),
+    );
+
+    let mut desired = NetworkState::empty();
+    desired.radio = Some(RadioConfig::with_all(RadioPower::Off));
+    service
+        .apply_direct(&context, desired, zyri_ipc::ApplyOptions::default())
+        .expect("persistent radio apply");
+    assert!(read_switch_soft(&radio_root, 0));
+    assert!(read_switch_soft(&radio_root, 1));
+    assert_eq!(
+        service
+            .show_saved()
+            .1
+            .and_then(|state| state.radio)
+            .and_then(|radio| radio.all),
+        Some(RadioPower::Off)
+    );
+
+    let mut wifi_on = NetworkState::empty();
+    wifi_on.radio = Some(RadioConfig::with_subsystem(
+        RadioSubsystem::Wifi,
+        RadioPower::On,
+    ));
+    service
+        .apply_direct(
+            &context,
+            wifi_on,
+            zyri_ipc::ApplyOptions {
+                memory_only: true,
+                ..zyri_ipc::ApplyOptions::default()
+            },
+        )
+        .expect("runtime radio override");
+    assert!(!read_switch_soft(&radio_root, 0));
+    assert!(read_switch_soft(&radio_root, 1));
+
+    let saved_radio = service
+        .show_saved()
+        .1
+        .and_then(|state| state.radio)
+        .expect("saved radio");
+    assert_eq!(saved_radio.all, Some(RadioPower::Off));
+    assert_eq!(saved_radio.wifi, None);
+
+    let runtime_radio = service
+        .show()
+        .1
+        .and_then(|state| state.radio)
+        .expect("runtime radio");
+    assert_eq!(runtime_radio.all, Some(RadioPower::Off));
+    assert_eq!(runtime_radio.wifi, Some(RadioPower::On));
+
+    fs::remove_dir_all(state_root).expect("remove state root");
+    fs::remove_dir_all(radio_root).expect("remove radio root");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn up_wifi_fails_when_radio_is_off_without_applying_profile() {
+    use zyri::{RadioConfig, RadioPower};
+
+    let observation =
+        Arc::new(ObservationService::start().await.expect("observer"));
+    let (persistence, state_root) = persistence();
+    let radio_root = radio_tree("up-off");
+    add_radio_switch(&radio_root, 0, "wlan", "phy0", true, false);
+
+    let mut saved = crate::test_support::wifi_state(
+        "wlan", "wlan0", "Home", None, "OPEN", true,
+    );
+    saved.radio = Some(RadioConfig::with_all(RadioPower::Off));
+    let service = configuration_with_radio(
+        observation,
+        persistence,
+        Some(crate::persistence::LoadedConfiguration::new(1, saved)),
+        radio_root.clone(),
+    );
+    let revision = service.show().0;
+    let context = crate::operation::OperationHandle::detached(
+        2,
+        Instant::now() + Duration::from_secs(5),
+    );
+    let snapshot = NetworkState::empty();
+    let error = service
+        .up_direct(&context, "Home", &snapshot)
+        .expect_err("radio off must reject Wi-Fi up");
+    assert_eq!(error.code(), ErrorCode::Conflict);
+    assert!(error.message().contains("Wi-Fi radio is off"), "{error}");
+    assert_eq!(service.show().0, revision);
+    assert!(read_switch_soft(&radio_root, 0));
+
+    fs::remove_dir_all(state_root).expect("remove state root");
+    fs::remove_dir_all(radio_root).expect("remove radio root");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn radio_status_reports_hard_block_and_present_subsystems() {
+    let observation =
+        Arc::new(ObservationService::start().await.expect("observer"));
+    let (persistence, state_root) = persistence();
+    let radio_root = radio_tree("status");
+    add_radio_switch(&radio_root, 0, "wlan", "phy0", false, true);
+    add_radio_switch(&radio_root, 1, "bluetooth", "hci0", false, false);
+    let service = configuration_with_radio(
+        observation,
+        persistence,
+        None,
+        radio_root.clone(),
+    );
+
+    let status = service.radio_status();
+    assert!(status.available);
+    assert!(status.wifi_bluetooth_separable);
+    assert_eq!(status.subsystems.len(), 2);
+    let wifi = status
+        .subsystems
+        .iter()
+        .find(|item| item.subsystem == zyri::RadioSubsystem::Wifi)
+        .expect("wifi status");
+    assert!(wifi.hard_blocked);
+    assert_eq!(wifi.state, Some(zyri::RadioPower::Off));
+
+    fs::remove_dir_all(state_root).expect("remove state root");
+    fs::remove_dir_all(radio_root).expect("remove radio root");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn overlay_radio_shows_all_with_present_details_or_omits_all_when_mixed()
+{
+    use zyri::{RadioConfig, RadioPower};
+
+    let observation =
+        Arc::new(ObservationService::start().await.expect("observer"));
+    let (persistence, state_root) = persistence();
+    let radio_root = radio_tree("overlay");
+    add_radio_switch(&radio_root, 0, "wlan", "phy0", false, false);
+    add_radio_switch(&radio_root, 1, "bluetooth", "hci0", false, false);
+    let service = configuration_with_radio(
+        observation,
+        persistence,
+        None,
+        radio_root.clone(),
+    );
+
+    let mut state = NetworkState::empty();
+    service.overlay_radio(&mut state);
+    assert_eq!(
+        state.radio,
+        Some(RadioConfig {
+            all: Some(RadioPower::On),
+            wifi: Some(RadioPower::On),
+            bluetooth: Some(RadioPower::On),
+            ..RadioConfig::default()
+        })
+    );
+
+    fs::write(radio_root.join("rfkill1").join("soft"), "1\n")
+        .expect("soft-block bluetooth");
+    service.overlay_radio(&mut state);
+    assert_eq!(
+        state.radio,
+        Some(RadioConfig {
+            all: None,
+            wifi: Some(RadioPower::On),
+            bluetooth: Some(RadioPower::Off),
+            ..RadioConfig::default()
+        })
+    );
+
+    fs::remove_dir_all(state_root).expect("remove state root");
+    fs::remove_dir_all(radio_root).expect("remove radio root");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn radio_apply_reports_missing_subsystem_without_touching_existing_switches()
+ {
+    use zyri::{RadioConfig, RadioPower, RadioSubsystem};
+
+    let observation =
+        Arc::new(ObservationService::start().await.expect("observer"));
+    let (persistence, state_root) = persistence();
+    let radio_root = radio_tree("missing");
+    add_radio_switch(&radio_root, 0, "wlan", "phy0", false, false);
+    let service = configuration_with_radio(
+        observation,
+        persistence,
+        None,
+        radio_root.clone(),
+    );
+    let context = crate::operation::OperationHandle::detached(
+        3,
+        Instant::now() + Duration::from_secs(5),
+    );
+    let mut desired = NetworkState::empty();
+    desired.radio = Some(RadioConfig::with_subsystem(
+        RadioSubsystem::Bluetooth,
+        RadioPower::Off,
+    ));
+    let error = service
+        .apply_direct(&context, desired, zyri_ipc::ApplyOptions::default())
+        .expect_err("missing bluetooth must fail");
+    assert_eq!(error.code(), ErrorCode::UnsupportedCapability);
+    assert!(error.message().contains("bluetooth"), "{error}");
+    assert!(!read_switch_soft(&radio_root, 0));
+
+    fs::remove_dir_all(state_root).expect("remove state root");
+    fs::remove_dir_all(radio_root).expect("remove radio root");
+}

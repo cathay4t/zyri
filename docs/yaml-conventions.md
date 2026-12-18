@@ -26,6 +26,10 @@ route-rules:
 dns-resolver:
   config: {}
   cache: {}
+radio:
+  all: on
+  wifi: on
+  bluetooth: on
 ```
 
 ## Top-level sections
@@ -37,6 +41,8 @@ dns-resolver:
   a rule.
 - `dns-resolver.config` describes the resolver file that Zyri owns.
 - `dns-resolver.cache` describes the built-in DNS cache.
+- `radio` describes rfkill power policy for `all`, `wifi`, `bluetooth`,
+  `wwan`, `gps`, `fm`, `nfc`, and `uwb`.
 - `wait-online` describes the conditions used by `zyri wait-online` and the
   packaged `network-online.target` unit.
 
@@ -64,6 +70,10 @@ An empty document is a no-op. The merge rules are:
 - `description`: an omitted description keeps the saved description.
 - `wait-online`: a defined section replaces the saved section. An omitted
   section keeps the saved `wait-online` settings.
+- `radio`: field-level merge. An explicit `all` sets a fresh baseline and
+  clears saved subsystem overrides; explicit subsystem fields in the same
+  fragment override it. Without `all`, omitted subsystem fields keep their
+  saved values.
 
 Use `state: absent` to remove an interface, route, or route rule. To stop DNS
 resolver ownership, apply an explicit empty `dns-resolver: {}` object.

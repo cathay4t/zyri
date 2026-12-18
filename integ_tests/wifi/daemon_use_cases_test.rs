@@ -370,13 +370,7 @@ fn live_static_ipv4_connects_and_unrelated_apply_keeps_link(
             // A global Wi-Fi off drops the association; active scans are
             // rejected while off. Enabling again reconnects the saved
             // profile and restores its address.
-            match session
-                .execute(Command::WifiControl { enabled: false }, 30_000)
-                .expect("disable Wi-Fi")
-            {
-                ReplyPayload::WifiControl { enabled: false } => {}
-                reply => panic!("unexpected Wi-Fi control reply: {reply:?}"),
-            }
+            session.wifi_radio(false);
             wait_for("Wi-Fi to disconnect", common::WAIT, || {
                 connected_ssid(&client).is_none()
             });
@@ -391,13 +385,7 @@ fn live_static_ipv4_connects_and_unrelated_apply_keeps_link(
                 )
                 .expect_err("Wi-Fi scan must fail while off");
             assert_eq!(error.code(), ErrorCode::Conflict);
-            match session
-                .execute(Command::WifiControl { enabled: true }, 30_000)
-                .expect("enable Wi-Fi")
-            {
-                ReplyPayload::WifiControl { enabled: true } => {}
-                reply => panic!("unexpected Wi-Fi control reply: {reply:?}"),
-            }
+            session.wifi_radio(true);
             wait_for_wifi(&session, SSID);
             wait_for_address(&client, STATIC_ADDRESS);
 
@@ -1166,13 +1154,7 @@ fn live_wifi_connect_is_rejected_while_wifi_is_off(
         wait_for_socket(&socket);
         let session = Session::new(&socket);
 
-        match session
-            .execute(Command::WifiControl { enabled: false }, 30_000)
-            .expect("disable Wi-Fi")
-        {
-            ReplyPayload::WifiControl { enabled: false } => {}
-            reply => panic!("unexpected Wi-Fi control reply: {reply:?}"),
-        }
+        session.wifi_radio(false);
         let started = std::time::Instant::now();
         let error = session
             .connect(SSID, Some(PSK), false, 2_000)
@@ -1184,13 +1166,7 @@ fn live_wifi_connect_is_rejected_while_wifi_is_off(
         );
         assert!(session.show_config().is_empty());
 
-        match session
-            .execute(Command::WifiControl { enabled: true }, 30_000)
-            .expect("enable Wi-Fi")
-        {
-            ReplyPayload::WifiControl { enabled: true } => {}
-            reply => panic!("unexpected Wi-Fi control reply: {reply:?}"),
-        }
+        session.wifi_radio(true);
         daemon.stop();
         drop(hwsim);
     });
@@ -1318,23 +1294,11 @@ fn live_ignoring_connected_phy_disconnects_it(
         );
 
         // A Wi-Fi off/on cycle must not re-adopt the ignored PHY.
-        match session
-            .execute(Command::WifiControl { enabled: false }, 30_000)
-            .expect("disable Wi-Fi")
-        {
-            ReplyPayload::WifiControl { enabled: false } => {}
-            reply => panic!("unexpected Wi-Fi control reply: {reply:?}"),
-        }
+        session.wifi_radio(false);
         wait_for("Wi-Fi to disconnect", common::WAIT, || {
             connected_ssid(&kept).is_none()
         });
-        match session
-            .execute(Command::WifiControl { enabled: true }, 30_000)
-            .expect("enable Wi-Fi")
-        {
-            ReplyPayload::WifiControl { enabled: true } => {}
-            reply => panic!("unexpected Wi-Fi control reply: {reply:?}"),
-        }
+        session.wifi_radio(true);
         wait_for("the managed PHY to reconnect", common::WAIT, || {
             connected_ssid(&kept).as_deref() == Some(IGNORE_CONNECTED_SSID)
         });
@@ -3543,6 +3507,30 @@ impl Session {
     fn apply(&self, yaml: &str) {
         let mut client = Client::connect(&self.socket).expect("connect");
         apply_yaml(&mut client, yaml).expect("apply");
+    }
+
+    fn wifi_radio(&self, on: bool) {
+        let yaml = format!(
+            "version: 1\nradio:\n  wifi: {}\n",
+            if on { "on" } else { "off" }
+        );
+        let reply = self
+            .execute(
+                Command::Apply {
+                    configuration_yaml: yaml,
+                    task_deadline_ms: 30_000,
+                    options: zyri_ipc::ApplyOptions {
+                        memory_only: true,
+                        ..zyri_ipc::ApplyOptions::default()
+                    },
+                },
+                30_000,
+            )
+            .expect("apply runtime Wi-Fi radio state");
+        assert!(
+            matches!(reply, ReplyPayload::Applied { .. }),
+            "unexpected radio apply reply: {reply:?}"
+        );
     }
 
     fn up(

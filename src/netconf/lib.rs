@@ -7,6 +7,7 @@ mod dns;
 mod ipsec;
 mod linux;
 mod macsec;
+mod radio;
 mod wifi;
 
 pub use self::{
@@ -32,6 +33,10 @@ pub use self::{
         observer::lifecycle::{ObserverConfig, ObserverHandle},
     },
     macsec::{MacsecInterfaceConfig, MacsecRuntimeStatus, MacsecService},
+    radio::{
+        RadioApplyRecord, RadioSubsystemFacts, RadioSwitch, Rfkill,
+        RfkillInventory, wifi_rfkill_state,
+    },
     wifi::{
         config::{highest_priority_network, shuli_config},
         scan::scan,

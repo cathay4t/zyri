@@ -13,6 +13,7 @@ mod merged;
 mod network_state;
 mod observed;
 mod planner;
+mod radio;
 mod resolver;
 mod route_config;
 mod virtual_link;
@@ -102,6 +103,7 @@ pub use self::{
         plan_link_restore, plan_profile_restore, resolve_profile,
         verification_error, verify_plan_details,
     },
+    radio::{RadioConfig, RadioPower, RadioSubsystem, merge_radio_config},
     resolver::{
         ResolverFacts, ResolverProfileFacts, ResolverSearchDomain,
         ResolverServer, ResolverSource, ResolverStatus,

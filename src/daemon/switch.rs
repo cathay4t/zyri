@@ -396,11 +396,6 @@ pub(crate) enum WifiEvent {
         hidden_ssids: Vec<String>,
         dump: bool,
     },
-    /// Enable or disable all Wi-Fi activity.
-    Control {
-        enabled: bool,
-        snapshot: Box<zyri::NetworkState>,
-    },
     /// Run one explicit Wi-Fi connect transaction.
     Connect {
         ssid: String,
@@ -410,7 +405,7 @@ pub(crate) enum WifiEvent {
     },
     /// Cancel the running connect operation for the event's task.
     Cancel,
-    /// Reply to a status, scan or control command.
+    /// Reply to a status or scan command.
     Reply(Result<WifiReply, zyri::Error>),
 }
 
@@ -439,7 +434,6 @@ pub(crate) enum WifiReply {
         results: Vec<zyri_ipc::WifiScanResult>,
         active_ssids: Vec<String>,
     },
-    Control,
 }
 
 /// One command handled by the supervised MACsec endpoint.

@@ -111,7 +111,7 @@ Mutation requires root privileges:
 sudo zyri apply host.yml
 sudo zyri edit eth1
 sudo zyri wifi connect ExampleNetwork
-sudo zyri wifi off
+sudo zyri radio wifi off
 ```
 
 Denied mutations return a typed permission error and do not change kernel or
@@ -131,6 +131,23 @@ error, loads no desired configuration, and performs no restore action. In
 degraded mode the control plane remains available so an operator can inspect
 status and apply a replacement configuration. In fail-closed mode startup is
 refused.
+
+## Radio control
+
+```bash
+zyri radio
+sudo zyri radio all on
+sudo zyri radio all off
+sudo zyri radio wifi on
+sudo zyri radio wifi off
+sudo zyri radio bluetooth on
+sudo zyri radio bluetooth off
+```
+
+`radio all` applies to every rfkill-supported subsystem present on the host.
+A subsystem command changes only that subsystem. These commands are
+runtime-only; persist policy with a top-level `radio:` section through
+`zyri apply`. At boot, saved radio policy is applied before Wi-Fi activation.
 
 ## Boot activation
 

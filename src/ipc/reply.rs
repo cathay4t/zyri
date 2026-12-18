@@ -81,7 +81,4 @@ pub enum ReplyPayload {
         results: Vec<WifiScanResult>,
         active_ssids: Vec<String>,
     },
-    WifiControl {
-        enabled: bool,
-    },
 }

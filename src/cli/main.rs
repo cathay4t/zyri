@@ -15,8 +15,9 @@ use std::{
 
 use zyri::{
     Error, ErrorCode, ErrorContext, Interface, Interfaces, NetworkState,
-    NetworkStateSection, NipartWaitOnline, Retryability, RouteEntry,
-    RouteRuleEntry, RouteRules, merge_network_states,
+    NetworkStateSection, NipartWaitOnline, RadioConfig, RadioPower,
+    RadioSubsystem, Retryability, RouteEntry, RouteRuleEntry, RouteRules,
+    merge_network_states,
 };
 use zyri_ipc::{
     ApplyOptions, Client, Command, DEFAULT_REQUEST_DEADLINE_MS,
@@ -160,15 +161,7 @@ fn run() -> Result<(), Error> {
             }
             Ok(())
         }
-        OutputMode::WifiControl => {
-            let ReplyPayload::WifiControl { enabled } = payload else {
-                return Err(invalid_argument(
-                    "daemon returned an unexpected Wi-Fi control reply",
-                ));
-            };
-            println!("WIFI is {}", if enabled { "on" } else { "off" });
-            Ok(())
-        }
+        OutputMode::Radio => render_radio(payload, &mut client, deadline_ms),
         OutputMode::WifiConnect => {
             if !matches!(payload, ReplyPayload::WifiConnectCompleted { .. }) {
                 return Err(invalid_argument(
@@ -286,7 +279,7 @@ enum OutputMode {
     Down { name: String },
     Edit { name: String, task_deadline_ms: u64 },
     WifiScan { yaml: bool },
-    WifiControl,
+    Radio,
     WifiConnect,
     WaitOnline,
 }
@@ -308,6 +301,7 @@ enum ShowSelection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShowSection {
     Dns,
+    Radio,
     Route,
     RouteRules,
 }
@@ -423,6 +417,7 @@ fn parse_args(
             } else {
                 match matches.get_one::<String>("name").map(String::as_str) {
                     Some("dns") => ShowSelection::Section(ShowSection::Dns),
+                    Some("radio") => ShowSelection::Section(ShowSection::Radio),
                     Some("route") => ShowSelection::Section(ShowSection::Route),
                     Some("route-rule" | "route-rules") => {
                         ShowSelection::Section(ShowSection::RouteRules)
@@ -456,6 +451,46 @@ fn parse_args(
             };
             Command::ShowConfig {
                 include_secrets: false,
+            }
+        }
+        "radio" => {
+            output_mode = OutputMode::Radio;
+            if let Some(target) = matches.get_one::<String>("subsystem") {
+                let action = matches
+                    .get_one::<String>("action")
+                    .expect("clap requires radio action");
+                let power = match action.as_str() {
+                    "on" => RadioPower::On,
+                    "off" => RadioPower::Off,
+                    _ => {
+                        return Err(invalid_argument(format!(
+                            "invalid radio action {action:?}"
+                        )));
+                    }
+                };
+                let radio = if target == "all" {
+                    RadioConfig::with_all(power)
+                } else {
+                    let subsystem =
+                        RadioSubsystem::parse(target).ok_or_else(|| {
+                            invalid_argument(format!(
+                                "unknown radio subsystem {target:?}"
+                            ))
+                        })?;
+                    RadioConfig::with_subsystem(subsystem, power)
+                };
+                let mut state = NetworkState::empty();
+                state.radio = Some(radio);
+                Command::Apply {
+                    configuration_yaml: state.to_yaml()?,
+                    task_deadline_ms: DEFAULT_TASK_DEADLINE_MS,
+                    options: ApplyOptions {
+                        memory_only: true,
+                        no_verify: false,
+                    },
+                }
+            } else {
+                Command::ShowRunning
             }
         }
         "wifi" => match matches.subcommand() {
@@ -502,14 +537,6 @@ fn parse_args(
                     task_deadline_ms,
                 }
             }
-            Some(("off", _)) => {
-                output_mode = OutputMode::WifiControl;
-                Command::WifiControl { enabled: false }
-            }
-            Some(("on", _)) => {
-                output_mode = OutputMode::WifiControl;
-                Command::WifiControl { enabled: true }
-            }
             Some((name, _)) => {
                 return Err(invalid_argument(format!(
                     "unknown wifi subcommand {name:?}"
@@ -523,7 +550,9 @@ fn parse_args(
         }
     };
     if !deadline_explicit
-        && matches!(&command, Command::WifiScan { dump: false, .. })
+        && (matches!(&command, Command::WifiScan { dump: false, .. })
+            || (matches!(&output_mode, OutputMode::Radio)
+                && matches!(&command, Command::Apply { .. })))
     {
         deadline_ms = MAX_REQUEST_DEADLINE_MS;
     }
@@ -698,7 +727,7 @@ fn cli() -> clap::Command {
                         .index(1)
                         .help(
                             "Show one interface/profile, or the `dns`, \
-                             `route`, or `route-rules` section",
+                             `radio`, `route`, or `route-rules` section",
                         ),
                 )
                 .arg(
@@ -758,6 +787,7 @@ fn cli() -> clap::Command {
                         ),
                 ),
         )
+        .subcommand(radio_command())
         .subcommand(wifi_command())
 }
 
@@ -1110,9 +1140,44 @@ fn preserve_edit_file(
     );
 }
 
+fn radio_command() -> clap::Command {
+    clap::Command::new("radio")
+        .visible_alias("r")
+        .about("Show or control radio subsystems")
+        .arg(
+            clap::Arg::new("subsystem")
+                .value_name("SUBSYSTEM")
+                .index(1)
+                .value_parser([
+                    "all",
+                    "wifi",
+                    "bluetooth",
+                    "bth",
+                    "wwan",
+                    "gps",
+                    "fm",
+                    "nfc",
+                    "uwb",
+                ])
+                .requires("action")
+                .help(
+                    "Subsystem to control: all, wifi, bluetooth|bth, wwan, \
+                     gps, fm, nfc, or uwb",
+                ),
+        )
+        .arg(
+            clap::Arg::new("action")
+                .value_name("ACTION")
+                .index(2)
+                .value_parser(["on", "off"])
+                .requires("subsystem")
+                .help("Turn the selected radio on or off"),
+        )
+}
+
 fn wifi_command() -> clap::Command {
     clap::Command::new("wifi")
-        .about("Query or control Wi-Fi")
+        .about("Query or connect to Wi-Fi")
         .subcommand(
             clap::Command::new("scan")
                 .visible_alias("s")
@@ -1161,16 +1226,6 @@ fn wifi_command() -> clap::Command {
                         .value_parser(clap::value_parser!(u64))
                         .help("Connection task deadline in milliseconds"),
                 ),
-        )
-        .subcommand(
-            clap::Command::new("off")
-                .visible_alias("down")
-                .about("Disable Wi-Fi"),
-        )
-        .subcommand(
-            clap::Command::new("on")
-                .visible_alias("up")
-                .about("Enable Wi-Fi"),
         )
 }
 
@@ -1257,11 +1312,41 @@ fn print_section(
 ) -> Result<(), Error> {
     let section = match section {
         ShowSection::Dns => NetworkStateSection::Dns,
+        ShowSection::Radio => return print_radio(state),
         ShowSection::Route => NetworkStateSection::Route,
         ShowSection::RouteRules => NetworkStateSection::RouteRules,
     };
     print!("{}", state.section_to_yaml(section)?);
     Ok(())
+}
+
+fn print_radio(state: &NetworkState) -> Result<(), Error> {
+    if state.radio.is_none() {
+        println!("radio: {{}}");
+        return Ok(());
+    }
+    print!("{}", state.section_to_yaml(NetworkStateSection::Radio)?);
+    Ok(())
+}
+
+fn render_radio(
+    payload: ReplyPayload,
+    client: &mut Client,
+    deadline_ms: u64,
+) -> Result<(), Error> {
+    let state = match payload {
+        ReplyPayload::RunningState { .. } => running_state(payload)?,
+        ReplyPayload::Applied { .. } => {
+            let reply = client.execute(Command::ShowRunning, deadline_ms)?;
+            running_state(reply)?
+        }
+        _ => {
+            return Err(invalid_argument(
+                "daemon returned an unexpected radio reply",
+            ));
+        }
+    };
+    print_radio(&state)
 }
 
 fn filter_state(state: &NetworkState, name: &str) -> NetworkState {
@@ -1316,6 +1401,7 @@ fn filter_state_with_interfaces(
         routes,
         route_rules,
         dns_resolver: None,
+        radio: None,
         interfaces: Interfaces::from_vec(interfaces),
     }
 }
@@ -1353,6 +1439,7 @@ fn interface_matches(interface: &Interface, name: &str) -> bool {
 
 fn brief_state(saved: &NetworkState, running: &NetworkState) -> NetworkState {
     let mut state = saved.clone();
+    state.radio = running.radio.clone();
     for running_interface in &running.interfaces {
         if let Some(interface) = state
             .interfaces

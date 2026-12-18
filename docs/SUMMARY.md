@@ -13,6 +13,7 @@
 - [Route](features/route.md)
 - [Route Rules](features/route-rules.md)
 - [DNS Resolver](features/dns.md)
+- [Radio Control](features/radio.md)
 - [Wi-Fi](features/wifi.md)
 - [Conditional Activation](features/conditional-activation.md)
 - [Wait Online](features/wait-online.md)

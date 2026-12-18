@@ -2,8 +2,6 @@
 
 use std::{
     collections::BTreeMap,
-    fs,
-    path::Path,
     sync::{Arc, RwLock, mpsc},
     thread::{self, JoinHandle},
     time::Duration,
@@ -578,7 +576,7 @@ fn build_facts(
     }
 
     if include_rfkill {
-        facts.rfkill = read_rfkill(&config.interface);
+        facts.rfkill = crate::radio::wifi_rfkill_state(&config.interface);
     }
     if matches!(
         facts.rfkill,
@@ -738,43 +736,6 @@ fn index_configs(
         .into_iter()
         .map(|config| (config.interface.clone(), config))
         .collect()
-}
-
-fn read_rfkill(interface: &str) -> WifiRfkillState {
-    let phy = fs::read_link(format!("/sys/class/net/{interface}/phy80211"))
-        .ok()
-        .and_then(|path| {
-            path.file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-        });
-    let Ok(entries) = fs::read_dir("/sys/class/rfkill") else {
-        return WifiRfkillState::Unknown;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = read_trimmed(&path.join("name"));
-        if name.as_deref() != Some(interface)
-            && phy.as_deref() != name.as_deref()
-        {
-            continue;
-        }
-        let hard = read_trimmed(&path.join("hard")).as_deref() == Some("1");
-        let soft = read_trimmed(&path.join("soft")).as_deref() == Some("1");
-        return if hard {
-            WifiRfkillState::HardBlocked
-        } else if soft {
-            WifiRfkillState::SoftBlocked
-        } else {
-            WifiRfkillState::Unblocked
-        };
-    }
-    WifiRfkillState::Unknown
-}
-
-fn read_trimmed(path: &Path) -> Option<String> {
-    fs::read_to_string(path)
-        .ok()
-        .map(|value| value.trim().to_owned())
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@ use serde_json::Value;
 use super::{Interface, Interfaces};
 use crate::{
     Error, LinkSelector, MergedDnsResolver, MergedRouteRules, MergedRoutes,
-    NetworkState, NipartInterface,
+    NetworkState, NipartInterface, RadioConfig, merge_radio_config,
     planner::{Plan, plan_merged},
 };
 
@@ -244,6 +244,7 @@ pub struct MergedNetworkState {
     pub(crate) routes: MergedRoutes,
     pub(crate) route_rules: MergedRouteRules,
     pub(crate) dns_resolver: MergedDnsResolver,
+    pub(crate) radio: Option<RadioConfig>,
 }
 
 impl MergedNetworkState {
@@ -270,6 +271,10 @@ impl MergedNetworkState {
             desired.dns_resolver.as_ref(),
             saved.as_ref(),
         );
+        let radio = merge_radio_config(
+            saved.as_ref().and_then(|saved| saved.radio.as_ref()),
+            desired.radio.as_ref(),
+        );
         let merged = Self {
             desired,
             current,
@@ -278,6 +283,7 @@ impl MergedNetworkState {
             routes,
             route_rules,
             dns_resolver,
+            radio,
         };
         merged
             .gen_state_for_save()
@@ -393,6 +399,18 @@ impl MergedNetworkState {
             routes: self.routes.gen_state_for_apply(),
             route_rules: self.route_rules.gen_state_for_apply(),
             dns_resolver: self.dns_resolver.gen_state_for_apply(),
+            radio: if self
+                .desired
+                .radio
+                .as_ref()
+                .is_some_and(|radio| !radio.is_empty())
+                && self.radio
+                    != self.saved.as_ref().and_then(|saved| saved.radio.clone())
+            {
+                self.radio.clone()
+            } else {
+                None
+            },
             interfaces: self.ifaces.gen_state_for_apply(),
         }
     }
@@ -414,6 +432,7 @@ impl MergedNetworkState {
             routes: self.routes.for_save.clone(),
             route_rules: self.route_rules.for_save.clone(),
             dns_resolver: self.dns_resolver.gen_state_for_save(),
+            radio: self.radio.clone(),
             interfaces: self.ifaces.gen_state_for_save(),
         }
     }

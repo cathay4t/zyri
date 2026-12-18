@@ -11,7 +11,7 @@
   - [auto-connect: Activation policy](#auto-connect-activation-policy)
   - [Boot and manual behavior](#boot-and-manual-behavior)
   - [Wi-Fi conditions](#wi-fi-conditions)
-  - [Interaction with wifi off](#interaction-with-wifi-off)
+  - [Interaction with radio wifi off](#interaction-with-radio-wifi-off)
 - [Behavior notes](#behavior-notes)
 
 The `auto-connect` property controls when Zyri activates an interface. It is
@@ -147,11 +147,11 @@ If no Wi-Fi PHY is available, the condition remains pending instead of
 flapping the profile between active and inactive states. When a PHY appears,
 the saved profile is evaluated again.
 
-### Interaction with `wifi off`
+### Interaction with `radio wifi off`
 
-`zyri wifi off` disables Wi-Fi activity but does not delete profiles. A
-Wi-Fi-conditioned profile should remain in a reported wait state while Wi-Fi is
-globally disabled. `zyri wifi on` re-evaluates saved profiles.
+`zyri radio wifi off` disables Wi-Fi activity but does not delete profiles. A
+Wi-Fi-conditioned profile remains in a reported wait state while the Wi-Fi
+radio is off. `zyri radio wifi on` re-evaluates saved profiles.
 
 ## Behavior notes
 
