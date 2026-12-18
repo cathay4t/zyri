@@ -12,14 +12,17 @@ use std::{
 };
 
 use zyri::{
-    BaseInterface, ErrorCode, EthernetInterface, Interface, InterfaceKind,
-    InterfaceLinkState, InterfaceState, IpPrefix, LinkId, LinkSelector,
-    NetworkState, ResourceLeaseKey, WifiConfig, WifiPhyInterface, WifiState,
+    BaseInterface, Dhcp4Config, Dhcp4Route, DhcpLease4, ErrorCode,
+    EthernetInterface, Interface, InterfaceKind, InterfaceLinkState,
+    InterfaceState, IpPrefix, LinkId, LinkSelector, NetworkState,
+    ResourceLeaseKey, WifiConfig, WifiPhyInterface, WifiState,
+    WireguardInterface,
 };
 
 use crate::{
     configuration::ConfigurationService,
     control::DaemonPolicy,
+    dhcp_session::Dhcp4SessionIdentity,
     event::EventBus,
     observation::{ObservationClient, ObservationService},
     operation::{PendingObservationQueries, PendingOperations, PendingQueries},
@@ -57,6 +60,25 @@ fn live_ethernet(
         ..BaseInterface::default()
     };
     Interface::Ethernet(EthernetInterface { base })
+}
+
+fn live_wireguard(name: &str, ifindex: u32) -> Interface {
+    let base = BaseInterface {
+        name: name.to_owned(),
+        kernel_iface_name: name.to_owned(),
+        state: InterfaceState::Up,
+        link_state: Some(InterfaceLinkState::Up),
+        mtu: Some(1420),
+        mac_address: Some("02:00:00:00:00:02".to_owned()),
+        permanent_mac_address: Some("02:00:00:00:00:02".to_owned()),
+        ifindex,
+        carrier: true,
+        ..BaseInterface::default()
+    };
+    Interface::Wireguard(WireguardInterface {
+        base,
+        wireguard: None,
+    })
 }
 
 fn live_wifi(name: &str, ifindex: u32) -> Interface {
@@ -1999,4 +2021,222 @@ async fn radio_apply_reports_missing_subsystem_without_touching_existing_switche
 
     fs::remove_dir_all(state_root).expect("remove state root");
     fs::remove_dir_all(radio_root).expect("remove radio root");
+}
+
+fn dhcp_session_candidate(
+    profile: &str,
+    link: Interface,
+    metric: Option<u32>,
+    previous: Option<DhcpLease4>,
+) -> super::Dhcp4SessionCandidate {
+    let link_id = link.link_id();
+    super::Dhcp4SessionCandidate {
+        profile: profile.to_owned(),
+        link,
+        config: Dhcp4Config {
+            route_metric: metric,
+            ..Dhcp4Config::default()
+        },
+        identity: Dhcp4SessionIdentity {
+            profile: profile.to_owned(),
+            link: link_id,
+            network_key: format!("wired:mac:{profile}"),
+            profile_generation: 1,
+        },
+        previous,
+    }
+}
+
+fn dhcp_lease_with_metrics(
+    profile: &str,
+    link: LinkId,
+    metrics: &[u32],
+) -> DhcpLease4 {
+    DhcpLease4 {
+        profile: profile.to_owned(),
+        link,
+        network_key: format!("wired:mac:{profile}"),
+        profile_generation: 1,
+        address: IpPrefix::new(
+            "192.0.2.10".parse().expect("lease address"),
+            24,
+        )
+        .expect("prefix"),
+        server: "192.0.2.1".parse().expect("server"),
+        routes: metrics
+            .iter()
+            .map(|metric| Dhcp4Route {
+                destination: None,
+                gateway: Some("192.0.2.1".parse().expect("gateway")),
+                metric: *metric,
+            })
+            .collect(),
+        dns_servers: Vec::new(),
+        search_domains: Vec::new(),
+        mtu: None,
+        original_mtu: None,
+        route_metric: metrics[0],
+        lease_duration_seconds: 3600,
+        renewed_at_unix_ms: 1_000,
+        renew_at_unix_ms: 1_800_000,
+        rebind_at_unix_ms: 3_000_000,
+        expires_at_unix_ms: 3_600_000,
+    }
+}
+
+fn observed_default(
+    link_name: &str,
+    metric: u32,
+) -> super::ObservedRouteMetric {
+    super::ObservedRouteMetric {
+        link_name: Some(link_name.to_owned()),
+        metric,
+    }
+}
+
+#[test]
+fn dhcp_route_metrics_allocate_type_defaults_and_bump_collisions() {
+    let candidates = vec![
+        dhcp_session_candidate(
+            "eth0",
+            live_ethernet("eth0", 7, true, true),
+            None,
+            None,
+        ),
+        dhcp_session_candidate(
+            "eth1",
+            live_ethernet("eth1", 8, true, true),
+            None,
+            None,
+        ),
+        dhcp_session_candidate("wlan0", live_wifi("wlan0", 9), None, None),
+    ];
+    let metrics = super::allocate_dhcp4_route_metrics(&candidates, &[])
+        .expect("allocate metrics");
+    assert_eq!(metrics, [100, 101, 600]);
+}
+
+#[test]
+fn dhcp_route_metrics_skip_explicit_and_observed_metrics() {
+    let candidates = vec![
+        dhcp_session_candidate(
+            "eth0",
+            live_ethernet("eth0", 7, true, true),
+            None,
+            None,
+        ),
+        dhcp_session_candidate(
+            "eth1",
+            live_ethernet("eth1", 8, true, true),
+            Some(100),
+            None,
+        ),
+        dhcp_session_candidate(
+            "eth2",
+            live_ethernet("eth2", 9, true, true),
+            None,
+            None,
+        ),
+    ];
+    let observed = vec![observed_default("eth2", 101)];
+    let metrics = super::allocate_dhcp4_route_metrics(&candidates, &observed)
+        .expect("allocate metrics");
+    assert_eq!(metrics, [102, 100, 103]);
+}
+
+#[test]
+fn dhcp_route_metrics_preserve_existing_lease_metrics_and_reserve_all_routes() {
+    let eth0 = live_ethernet("eth0", 7, true, true);
+    let previous = dhcp_lease_with_metrics("eth0", eth0.link_id(), &[100, 101]);
+    let candidates = vec![
+        dhcp_session_candidate("eth0", eth0, None, Some(previous)),
+        dhcp_session_candidate(
+            "eth1",
+            live_ethernet("eth1", 8, true, true),
+            None,
+            None,
+        ),
+    ];
+    let observed =
+        vec![observed_default("eth0", 100), observed_default("eth0", 101)];
+    let metrics = super::allocate_dhcp4_route_metrics(&candidates, &observed)
+        .expect("allocate metrics");
+    assert_eq!(metrics, [100, 102]);
+}
+
+#[test]
+fn observed_default_metrics_ignore_non_defaults_and_other_tables() {
+    use zyri::{RouteEntry, Routes};
+
+    let mut state = NetworkState::from_interfaces(vec![live_ethernet(
+        "eth0", 7, true, true,
+    )]);
+    state.routes = Routes {
+        config: None,
+        running: Some(vec![
+            RouteEntry {
+                state: None,
+                destination: Some("0.0.0.0/0".to_owned()),
+                next_hop_interface: Some("eth0".to_owned()),
+                next_hop_address: Some("192.0.2.1".to_owned()),
+                metric: Some(100),
+                table_id: Some(254),
+                route_type: None,
+                source: None,
+            },
+            RouteEntry {
+                state: None,
+                destination: Some("::/0".to_owned()),
+                next_hop_interface: Some("eth0".to_owned()),
+                next_hop_address: Some("fe80::1".to_owned()),
+                metric: Some(1024),
+                table_id: Some(254),
+                route_type: None,
+                source: None,
+            },
+            RouteEntry {
+                state: None,
+                destination: Some("10.0.0.0/8".to_owned()),
+                next_hop_interface: Some("eth0".to_owned()),
+                next_hop_address: Some("192.0.2.2".to_owned()),
+                metric: Some(200),
+                table_id: Some(254),
+                route_type: None,
+                source: None,
+            },
+            RouteEntry {
+                state: None,
+                destination: Some("0.0.0.0/0".to_owned()),
+                next_hop_interface: Some("eth0".to_owned()),
+                next_hop_address: Some("192.0.2.3".to_owned()),
+                metric: Some(300),
+                table_id: Some(100),
+                route_type: None,
+                source: None,
+            },
+        ]),
+    };
+    let observed = super::observed_ipv4_default_metrics(&state);
+    assert_eq!(observed.len(), 1);
+    assert_eq!(observed[0].metric, 100);
+    assert_eq!(observed[0].link_name.as_deref(), Some("eth0"));
+}
+
+#[test]
+fn dhcp_route_metrics_prefer_vpn_over_ethernet_over_wifi() {
+    let candidates = vec![
+        dhcp_session_candidate(
+            "eth0",
+            live_ethernet("eth0", 7, true, true),
+            None,
+            None,
+        ),
+        dhcp_session_candidate("wlan0", live_wifi("wlan0", 8), None, None),
+        dhcp_session_candidate("wg0", live_wireguard("wg0", 9), None, None),
+    ];
+    let metrics = super::allocate_dhcp4_route_metrics(&candidates, &[])
+        .expect("allocate metrics");
+    assert_eq!(metrics, [100, 600, 50]);
+    assert!(metrics[2] < metrics[0]);
+    assert!(metrics[0] < metrics[1]);
 }

@@ -151,7 +151,13 @@ pub(crate) fn dhcp4_profile_generation(profile: &Interface) -> u64 {
             feed(&mut hash, b"hostname");
             feed(&mut hash, value.as_bytes());
         }
-        feed(&mut hash, &config.route_metric.to_be_bytes());
+        match config.route_metric {
+            Some(metric) => {
+                feed(&mut hash, b"route-metric");
+                feed(&mut hash, &metric.to_be_bytes());
+            }
+            None => feed(&mut hash, b"auto-route-metric"),
+        }
     }
     hash
 }

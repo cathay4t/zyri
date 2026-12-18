@@ -46,6 +46,7 @@ fn dhcp_lease(network_key: &str) -> zyri::DhcpLease4 {
         routes: vec![Dhcp4Route {
             destination: None,
             gateway: Some(Ipv4Addr::new(192, 0, 2, 1)),
+            metric: 100,
         }],
         dns_servers: Vec::new(),
         search_domains: Vec::new(),

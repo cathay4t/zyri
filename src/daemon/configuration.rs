@@ -4866,6 +4866,7 @@ impl ConfigurationService {
                 .dhcp
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut candidates = Vec::new();
             for profile in desired.profiles() {
                 let Some(config) = profile.dhcp4() else {
                     continue;
@@ -4878,7 +4879,6 @@ impl ConfigurationService {
                 else {
                     continue;
                 };
-                let selection = runtime.select(identity.clone());
                 let previous = runtime
                     .sessions
                     .get(profile.profile_id())
@@ -4886,20 +4886,37 @@ impl ConfigurationService {
                     .or_else(|| {
                         runtime.persisted.get(profile.profile_id()).cloned()
                     })
+                    // Keep a stale lease for the same network as the
+                    // previous hint so the next lease transition can clean
+                    // up its old address and routes after a profile change.
                     .filter(|lease| {
                         lease.profile == identity.profile
                             && lease.network_key == identity.network_key
-                            && lease.profile_generation
-                                == identity.profile_generation
                     });
-                specs.push(crate::switch::Dhcp4SessionSpec {
+                candidates.push(Dhcp4SessionCandidate {
                     profile: profile.profile_id().to_owned(),
                     link: link.interface.clone(),
-                    config: config.clone(),
-                    network_key: identity.network_key,
-                    profile_generation: identity.profile_generation,
+                    config,
+                    identity,
+                    previous,
+                });
+            }
+            let observed_defaults = observed_ipv4_default_metrics(snapshot);
+            let route_metrics =
+                allocate_dhcp4_route_metrics(&candidates, &observed_defaults)?;
+            for (candidate, route_metric) in
+                candidates.into_iter().zip(route_metrics)
+            {
+                let selection = runtime.select(candidate.identity.clone());
+                specs.push(crate::switch::Dhcp4SessionSpec {
+                    profile: candidate.profile,
+                    link: candidate.link,
+                    config: candidate.config,
+                    route_metric,
+                    network_key: candidate.identity.network_key,
+                    profile_generation: candidate.identity.profile_generation,
                     generation: selection.generation,
-                    previous_lease: previous,
+                    previous_lease: candidate.previous,
                 });
             }
         }
@@ -5624,11 +5641,25 @@ impl ConfigurationService {
                 Retryability::Never,
             )
         })?;
+        let route_metric = if let Some(previous) = request.previous.as_ref() {
+            previous.route_metric
+        } else {
+            let observed_defaults = observed_ipv4_default_metrics(observed);
+            next_available_route_metric(
+                config.route_metric.unwrap_or_else(|| {
+                    profile.iface_type().default_route_metric()
+                }),
+                &std::collections::BTreeSet::new(),
+                &observed_defaults,
+                profile.profile_id(),
+            )?
+        };
         zyri_netconf::Dhcp4Client::new().exchange(
             zyri_netconf::Dhcp4ExchangeRequest {
                 profile: profile.profile_id(),
                 link: &request.link,
                 config,
+                route_metric,
                 network_key: &request.identity.network_key,
                 profile_generation: request.identity.profile_generation,
                 previous: request.previous.as_ref(),
@@ -5795,6 +5826,145 @@ impl ConfigurationService {
         runtime.persisted = leases;
         Ok(())
     }
+}
+
+#[derive(Debug, Clone)]
+struct Dhcp4SessionCandidate {
+    profile: String,
+    link: Interface,
+    config: zyri::Dhcp4Config,
+    identity: Dhcp4SessionIdentity,
+    previous: Option<DhcpLease4>,
+}
+
+#[derive(Debug, Clone)]
+struct ObservedRouteMetric {
+    link_name: Option<String>,
+    metric: u32,
+}
+
+fn ipv4_default_route_metric(route: &zyri::RouteEntry) -> Option<u32> {
+    if route.table_id.unwrap_or(MAIN_ROUTE_TABLE) != MAIN_ROUTE_TABLE {
+        return None;
+    }
+    let destination = route.destination.as_deref()?;
+    let (address, prefix_len) = destination.split_once('/')?;
+    let address = address.parse::<std::net::Ipv4Addr>().ok()?;
+    let prefix_len = prefix_len.parse::<u8>().ok()?;
+    if address.is_unspecified() && prefix_len == 0 {
+        route.metric.and_then(|metric| u32::try_from(metric).ok())
+    } else {
+        None
+    }
+}
+
+fn observed_ipv4_default_metrics(
+    snapshot: &NetworkState,
+) -> Vec<ObservedRouteMetric> {
+    snapshot
+        .routes
+        .running
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|route| {
+            ipv4_default_route_metric(route).map(|metric| ObservedRouteMetric {
+                link_name: route.next_hop_interface.clone(),
+                metric,
+            })
+        })
+        .collect()
+}
+
+fn next_available_route_metric(
+    mut metric: u32,
+    reserved: &BTreeSet<u32>,
+    observed: &[ObservedRouteMetric],
+    profile: &str,
+) -> Result<u32, Error> {
+    loop {
+        if !reserved.contains(&metric)
+            && !observed.iter().any(|used| used.metric == metric)
+        {
+            return Ok(metric);
+        }
+        metric = metric.checked_add(1).ok_or_else(|| {
+            Error::new(
+                ErrorCode::InvalidRequest,
+                format!(
+                    "no available DHCPv4 route metric for profile {profile:?}"
+                ),
+                Retryability::Never,
+            )
+        })?;
+    }
+}
+
+fn allocate_dhcp4_route_metrics(
+    candidates: &[Dhcp4SessionCandidate],
+    observed: &[ObservedRouteMetric],
+) -> Result<Vec<u32>, Error> {
+    let mut reserved = BTreeSet::new();
+    let mut allocations = vec![None; candidates.len()];
+
+    // Keep an existing automatic lease's metrics when they are still
+    // available so reconciliation does not renumber a running interface.
+    for (index, candidate) in candidates.iter().enumerate() {
+        if candidate.config.route_metric.is_some() {
+            continue;
+        }
+        let Some(previous) = candidate.previous.as_ref() else {
+            continue;
+        };
+        let mut lease_metrics = BTreeSet::new();
+        lease_metrics.insert(previous.route_metric);
+        lease_metrics.extend(previous.routes.iter().map(|route| route.metric));
+        let link_name = candidate.link.name();
+        let conflicts = lease_metrics.iter().any(|metric| {
+            reserved.contains(metric)
+                || observed.iter().any(|used| {
+                    used.metric == *metric
+                        && used.link_name.as_deref() != Some(link_name)
+                })
+        });
+        if !conflicts {
+            allocations[index] = Some(previous.route_metric);
+            reserved.extend(lease_metrics);
+        }
+    }
+
+    // Explicit metrics are used exactly and reserve their value for new
+    // automatic allocations.
+    for (index, candidate) in candidates.iter().enumerate() {
+        if let Some(metric) = candidate.config.route_metric {
+            allocations[index] = Some(metric);
+            reserved.insert(metric);
+        }
+    }
+
+    // Allocate the lowest available metric at or above the type-based
+    // default for every remaining automatic interface.
+    for (index, candidate) in candidates.iter().enumerate() {
+        if allocations[index].is_some() {
+            continue;
+        }
+        let base = candidate.config.route_metric.unwrap_or_else(|| {
+            candidate.link.iface_type().default_route_metric()
+        });
+        let metric = next_available_route_metric(
+            base,
+            &reserved,
+            observed,
+            &candidate.profile,
+        )?;
+        allocations[index] = Some(metric);
+        reserved.insert(metric);
+    }
+
+    Ok(allocations
+        .into_iter()
+        .map(|metric| metric.expect("all metrics allocated"))
+        .collect())
 }
 
 fn boot_rules_generation(profiles: &BTreeSet<String>) -> u64 {

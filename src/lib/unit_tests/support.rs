@@ -180,7 +180,8 @@ fn ipv4_config(
         addresses: (!addresses.is_empty()).then_some(addresses),
         auto_route_metric: dhcp4
             .as_ref()
-            .map(|config| i64::from(config.route_metric)),
+            .and_then(|config| config.route_metric)
+            .map(i64::from),
         dhcp_client_id: dhcp4
             .as_ref()
             .and_then(|config| config.client_identifier.clone()),

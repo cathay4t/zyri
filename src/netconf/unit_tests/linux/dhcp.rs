@@ -55,6 +55,7 @@ fn mozim_lease_maps_address_routes_dns_mtu_and_timers() {
         profile: "lan",
         link: &link,
         config: &config,
+        route_metric: 100,
         network_key: "wired:mac:020000000007",
         profile_generation: 9,
         previous: None,
@@ -73,6 +74,7 @@ fn mozim_lease_maps_address_routes_dns_mtu_and_timers() {
         [Dhcp4Route {
             destination: None,
             gateway: Some(Ipv4Addr::new(192, 0, 2, 1)),
+            metric: 100,
         }]
     );
     assert_eq!(lease.dns_servers.len(), 2);
@@ -99,6 +101,7 @@ fn classless_routes_replace_gateway_option() {
         profile: "lan",
         link: &link,
         config: &config,
+        route_metric: 100,
         network_key: "wired:mac:020000000007",
         profile_generation: 9,
         previous: None,
@@ -130,6 +133,7 @@ fn classless_routes_replace_gateway_option() {
             Dhcp4Route {
                 destination: None,
                 gateway: Some(Ipv4Addr::new(192, 0, 2, 1)),
+                metric: 100,
             },
             Dhcp4Route {
                 destination: Some(
@@ -140,6 +144,7 @@ fn classless_routes_replace_gateway_option() {
                     .expect("prefix"),
                 ),
                 gateway: Some(Ipv4Addr::new(192, 0, 2, 254)),
+                metric: 100,
             },
             Dhcp4Route {
                 destination: Some(
@@ -150,8 +155,90 @@ fn classless_routes_replace_gateway_option() {
                     .expect("prefix"),
                 ),
                 gateway: None,
+                metric: 100,
             },
         ]
+    );
+}
+
+#[test]
+fn multiple_default_gateways_get_successive_route_metrics() {
+    let link = link();
+    let config = Dhcp4Config::default();
+    let request = Dhcp4ExchangeRequest {
+        profile: "lan",
+        link: &link,
+        config: &config,
+        route_metric: 321,
+        network_key: "wired:mac:020000000007",
+        profile_generation: 9,
+        previous: None,
+    };
+    let mut lease = mozim_lease();
+    lease.gateways = Some(vec![
+        Ipv4Addr::new(192, 0, 2, 1),
+        Ipv4Addr::new(192, 0, 2, 2),
+        Ipv4Addr::UNSPECIFIED,
+    ]);
+    let lease = lease_from_mozim(&request, &lease, 1_000).expect("gateways");
+    assert_eq!(lease.route_metric, 321);
+    assert_eq!(
+        lease.routes,
+        [
+            Dhcp4Route {
+                destination: None,
+                gateway: Some(Ipv4Addr::new(192, 0, 2, 1)),
+                metric: 321,
+            },
+            Dhcp4Route {
+                destination: None,
+                gateway: Some(Ipv4Addr::new(192, 0, 2, 2)),
+                metric: 322,
+            },
+        ]
+    );
+}
+
+#[test]
+fn multiple_classless_default_routes_get_successive_route_metrics() {
+    let link = link();
+    let config = Dhcp4Config::default();
+    let request = Dhcp4ExchangeRequest {
+        profile: "lan",
+        link: &link,
+        config: &config,
+        route_metric: 400,
+        network_key: "wired:mac:020000000007",
+        profile_generation: 9,
+        previous: None,
+    };
+    let mut lease = mozim_lease();
+    lease.classless_routes = Some(vec![
+        DhcpV4ClasslessRoute {
+            destination: Ipv4Addr::UNSPECIFIED,
+            prefix_length: 0,
+            router: Ipv4Addr::new(192, 0, 2, 1),
+        },
+        DhcpV4ClasslessRoute {
+            destination: Ipv4Addr::new(198, 51, 100, 0),
+            prefix_length: 24,
+            router: Ipv4Addr::new(192, 0, 2, 254),
+        },
+        DhcpV4ClasslessRoute {
+            destination: Ipv4Addr::UNSPECIFIED,
+            prefix_length: 0,
+            router: Ipv4Addr::new(192, 0, 2, 2),
+        },
+    ]);
+    let lease =
+        lease_from_mozim(&request, &lease, 1_000).expect("classless routes");
+    assert_eq!(
+        lease
+            .routes
+            .iter()
+            .map(|route| route.metric)
+            .collect::<Vec<_>>(),
+        [400, 400, 401]
     );
 }
 
@@ -163,6 +250,7 @@ fn domain_name_is_used_when_domain_search_is_absent() {
         profile: "lan",
         link: &link,
         config: &config,
+        route_metric: 100,
         network_key: "wired:mac:020000000007",
         profile_generation: 9,
         previous: None,
@@ -222,6 +310,7 @@ fn saved_lease() -> DhcpLease4 {
         routes: vec![Dhcp4Route {
             destination: None,
             gateway: Some(Ipv4Addr::new(192, 0, 2, 1)),
+            metric: 100,
         }],
         dns_servers: vec![Ipv4Addr::new(192, 0, 2, 53)],
         search_domains: vec!["example.test".to_owned()],

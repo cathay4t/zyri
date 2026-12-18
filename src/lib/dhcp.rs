@@ -11,9 +11,6 @@ use crate::{
     Error, ErrorCode, IpPrefix, LinkId, MAIN_ROUTE_TABLE, Retryability,
 };
 
-/// Default metric for routes learned through DHCPv4.
-pub(crate) const DHCP4_DEFAULT_ROUTE_METRIC: u32 = 100;
-
 const MAX_DHCP_ROUTES: usize = 256;
 const MAX_DHCP_DNS_SERVERS: usize = 16;
 const MAX_DHCP_SEARCH_DOMAINS: usize = 32;
@@ -22,7 +19,7 @@ const MINIMUM_MTU: u32 = 68;
 const MAXIMUM_MTU: u32 = 65_536;
 
 /// DHCPv4 client policy attached to one interface profile.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Dhcp4Config {
     /// Optional client identifier sent in DHCP option 61.
@@ -31,19 +28,11 @@ pub struct Dhcp4Config {
     /// Optional host name sent in DHCP option 12.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hostname: Option<String>,
-    /// Metric used for the DHCP-learned default and classless routes.
-    #[serde(default = "default_route_metric")]
-    pub route_metric: u32,
-}
-
-impl Default for Dhcp4Config {
-    fn default() -> Self {
-        Self {
-            client_identifier: None,
-            hostname: None,
-            route_metric: DHCP4_DEFAULT_ROUTE_METRIC,
-        }
-    }
+    /// Base metric for the DHCP-learned default and classless routes.
+    ///
+    /// `None` selects the automatic metric for the interface type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_metric: Option<u32>,
 }
 
 impl Dhcp4Config {
@@ -71,10 +60,6 @@ impl Dhcp4Config {
     }
 }
 
-const fn default_route_metric() -> u32 {
-    DHCP4_DEFAULT_ROUTE_METRIC
-}
-
 /// One IPv4 route supplied by DHCP option 121 or a default router.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -85,6 +70,8 @@ pub struct Dhcp4Route {
     /// Optional next hop. `None` denotes an on-link route.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway: Option<Ipv4Addr>,
+    /// Effective routing-table metric for this route.
+    pub metric: u32,
 }
 
 impl Dhcp4Route {
@@ -139,7 +126,7 @@ pub struct DhcpLease4 {
     /// MTU restored when this DHCP-managed MTU is withdrawn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_mtu: Option<u32>,
-    /// Routing-table metric used for routes learned with this lease.
+    /// Base routing-table metric used for routes learned with this lease.
     pub route_metric: u32,
     /// Lease duration supplied by the server.
     pub lease_duration_seconds: u32,
@@ -193,9 +180,12 @@ impl DhcpLease4 {
             return Err(invalid("DHCPv4 lease contains too many routes"));
         }
         let mut routes = HashSet::new();
+        let mut route_keys = HashSet::new();
         for route in &self.routes {
             route.validate()?;
-            if !routes.insert(*route) {
+            if !routes.insert(*route)
+                || !route_keys.insert((route.destination, route.metric))
+            {
                 return Err(invalid("DHCPv4 lease contains a duplicate route"));
             }
         }

@@ -80,8 +80,9 @@ interfaces:
 ```
 
 Router advertisements provide the IPv6 default route and can provide SLAAC
-addresses. DHCPv6 can provide additional addresses and DNS information, but it
-does not install an IPv6 default route.
+addresses. Router discovery, SLAAC, and router-advertised route management are
+performed by the kernel. DHCPv6 can provide additional addresses and DNS
+information, but it does not install an IPv6 default route.
 
 ## Properties
 
@@ -137,5 +138,14 @@ numeric priority ordering.
 
 ### `auto-route-metric`: Automatic route metric
 
-IPv4-only. The metric assigned to routes installed from the DHCPv4 lease. Use
-it to control which DHCP interface becomes the preferred default path.
+IPv4-only. The base metric assigned to routes installed from the DHCPv4 lease.
+Use it to control which DHCP interface becomes the preferred default path.
+
+When omitted or set to `-1`, Zyri chooses a base metric from the interface type,
+matching NetworkManager's ordering: WireGuard/VPN `50`, Ethernet/veth `100`,
+MACsec `125`, bond `300`, VLAN `400`, bridge `425`, VRF `470`, VXLAN `500`,
+dummy `550`, and Wi-Fi `600`. If that base metric is already occupied, Zyri
+selects the next available metric. Multiple default routes learned in the same
+lease receive successive metrics above the base.
+
+Valid explicit values are `0` to `4294967295`; `0` is a valid IPv4 metric.

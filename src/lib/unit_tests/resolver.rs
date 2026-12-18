@@ -25,6 +25,7 @@ fn dhcp4() -> DhcpLease4 {
         routes: vec![Dhcp4Route {
             destination: None,
             gateway: Some(Ipv4Addr::new(192, 0, 2, 1)),
+            metric: 100,
         }],
         dns_servers: vec![Ipv4Addr::new(192, 0, 2, 53)],
         search_domains: vec!["example.test".to_owned()],

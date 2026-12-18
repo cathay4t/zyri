@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
+    collections::BTreeMap,
     future::Future,
     net::{IpAddr, Ipv4Addr},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -24,6 +25,8 @@ pub struct Dhcp4ExchangeRequest<'a> {
     pub profile: &'a str,
     pub link: &'a Interface,
     pub config: &'a Dhcp4Config,
+    /// Resolved base metric for routes learned from this lease.
+    pub route_metric: u32,
     pub network_key: &'a str,
     pub profile_generation: u64,
     pub previous: Option<&'a DhcpLease4>,
@@ -35,6 +38,8 @@ pub struct Dhcp4SessionConfig {
     pub profile: String,
     pub link: Interface,
     pub config: Dhcp4Config,
+    /// Resolved base metric for routes learned from this session's leases.
+    pub route_metric: u32,
     pub network_key: String,
     pub profile_generation: u64,
     pub previous: Option<DhcpLease4>,
@@ -101,6 +106,7 @@ impl Dhcp4Session {
             profile: &self.config.profile,
             link: &self.config.link,
             config: &self.config.config,
+            route_metric: self.config.route_metric,
             network_key: &self.config.network_key,
             profile_generation: self.config.profile_generation,
             previous: self.config.previous.as_ref(),
@@ -253,7 +259,7 @@ fn lease_from_mozim(
     }
     let renew = lease.t1_sec.clamp(1, duration);
     let rebind = lease.t2_sec.clamp(renew, duration);
-    let routes = match lease.classless_routes.as_ref() {
+    let mut routes = match lease.classless_routes.as_ref() {
         Some(routes) => routes
             .iter()
             .map(route_from_mozim)
@@ -261,17 +267,35 @@ fn lease_from_mozim(
         None => lease
             .gateways
             .as_ref()
-            .and_then(|gateways| gateways.first())
-            .copied()
-            .filter(|gateway| !gateway.is_unspecified())
-            .map(|gateway| {
-                vec![Dhcp4Route {
-                    destination: None,
-                    gateway: Some(gateway),
-                }]
+            .map(|gateways| {
+                gateways
+                    .iter()
+                    .copied()
+                    .filter(|gateway| !gateway.is_unspecified())
+                    .map(|gateway| Dhcp4Route {
+                        destination: None,
+                        gateway: Some(gateway),
+                        metric: 0,
+                    })
+                    .collect::<Vec<_>>()
             })
             .unwrap_or_default(),
     };
+    let mut route_offsets: BTreeMap<Option<(IpAddr, u8)>, u32> =
+        BTreeMap::new();
+    for route in &mut routes {
+        let key = route
+            .destination
+            .map(|prefix| (prefix.address, prefix.prefix_len));
+        let offset = route_offsets.entry(key).or_insert(0);
+        route.metric =
+            request.route_metric.checked_add(*offset).ok_or_else(|| {
+                invalid_request("DHCPv4 route metric exceeds 32-bit range")
+            })?;
+        *offset = offset.checked_add(1).ok_or_else(|| {
+            invalid_request("DHCPv4 route metric offset overflow")
+        })?;
+    }
     let search_domains = lease.domain_search.clone().unwrap_or_else(|| {
         lease.domain_name.iter().cloned().collect::<Vec<_>>()
     });
@@ -300,7 +324,7 @@ fn lease_from_mozim(
         search_domains,
         mtu,
         original_mtu,
-        route_metric: request.config.route_metric,
+        route_metric: request.route_metric,
         lease_duration_seconds: duration,
         renewed_at_unix_ms: now_unix_ms,
         renew_at_unix_ms: now_unix_ms
@@ -382,6 +406,7 @@ fn route_from_mozim(route: &DhcpV4ClasslessRoute) -> Result<Dhcp4Route, Error> {
     Ok(Dhcp4Route {
         destination,
         gateway: (!route.router.is_unspecified()).then_some(route.router),
+        metric: 0,
     })
 }
 

@@ -330,6 +330,7 @@ fn live_dhcpv4_and_dhcpv6_run_together(netns: NetworkNamespace) {
                     profile: "lan",
                     link: &ipv4_link,
                     config: &config,
+                    route_metric: 100,
                     network_key: "wired:mac:020000000901",
                     profile_generation: 1,
                     previous: None,

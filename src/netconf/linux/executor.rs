@@ -164,15 +164,16 @@ async fn execute_with_handle(
         }
         NetworkOperation::AddRoute(route) => {
             let message = route_message(route, route_protocol(route.protocol))?;
-            // Dynamic routes refresh their remaining lifetime on every RA or
-            // lease renewal. Use replace semantics so a still-present kernel
-            // route is updated instead of failing with EEXIST. Static routes
-            // keep add semantics so the planner's conflict checks remain
-            // authoritative, while an existing identical route is idempotent.
-            let request = if route.protocol == ManagedRouteProtocol::Static {
-                handle.route().add(message)
-            } else {
+            // RA routes refresh their remaining lifetime on every
+            // advertisement. Use replace semantics so a still-present kernel
+            // route is updated instead of failing with EEXIST. Static and
+            // DHCP routes keep add semantics so the planner's conflict checks
+            // remain authoritative, while an existing identical route is
+            // idempotent.
+            let request = if route.protocol == ManagedRouteProtocol::Ra {
                 handle.route().replace(message)
+            } else {
+                handle.route().add(message)
             };
             request
                 .execute()

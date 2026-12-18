@@ -3,7 +3,7 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 use super::{Dhcp4Config, Dhcp4Route, DhcpLease4};
-use crate::{IpPrefix, LinkId};
+use crate::{ErrorCode, InterfaceIpv4, InterfaceType, IpPrefix, LinkId};
 
 fn lease() -> DhcpLease4 {
     DhcpLease4 {
@@ -17,6 +17,7 @@ fn lease() -> DhcpLease4 {
         routes: vec![Dhcp4Route {
             destination: None,
             gateway: Some(Ipv4Addr::new(192, 0, 2, 1)),
+            metric: 100,
         }],
         dns_servers: vec![Ipv4Addr::new(192, 0, 2, 53)],
         search_domains: vec!["example.test".to_owned()],
@@ -74,7 +75,79 @@ fn onlink_default_route_is_valid_for_dhcp_option_121() {
     Dhcp4Route {
         destination: None,
         gateway: None,
+        metric: 100,
     }
     .validate()
     .expect("on-link default route");
+}
+
+#[test]
+fn interface_type_default_route_metrics_follow_networkmanager_ordering() {
+    assert!(
+        InterfaceType::Wireguard.default_route_metric()
+            < InterfaceType::Ethernet.default_route_metric()
+    );
+    assert!(
+        InterfaceType::Ethernet.default_route_metric()
+            < InterfaceType::WifiPhy.default_route_metric()
+    );
+    assert_eq!(InterfaceType::Wireguard.default_route_metric(), 50);
+    assert_eq!(InterfaceType::Ethernet.default_route_metric(), 100);
+    assert_eq!(InterfaceType::Veth.default_route_metric(), 100);
+    assert_eq!(InterfaceType::WifiPhy.default_route_metric(), 600);
+    assert_eq!(InterfaceType::WifiCfg.default_route_metric(), 600);
+    assert_eq!(InterfaceType::Unknown.default_route_metric(), 10_000);
+}
+
+#[test]
+fn ipv4_auto_route_metric_uses_explicit_value_and_auto_for_unset_or_minus_one()
+{
+    let mut ipv4 = InterfaceIpv4 {
+        enabled: Some(true),
+        dhcp: Some(true),
+        ..InterfaceIpv4::default()
+    };
+    assert_eq!(ipv4.dhcp4().expect("DHCPv4 config").route_metric, None);
+
+    ipv4.auto_route_metric = Some(-1);
+    ipv4.validate().expect("-1 means automatic");
+    assert_eq!(ipv4.dhcp4().expect("DHCPv4 config").route_metric, None);
+
+    ipv4.auto_route_metric = Some(0);
+    ipv4.validate().expect("zero is a valid IPv4 metric");
+    assert_eq!(ipv4.dhcp4().expect("DHCPv4 config").route_metric, Some(0));
+
+    ipv4.auto_route_metric = Some(42);
+    ipv4.validate().expect("explicit metric");
+    assert_eq!(ipv4.dhcp4().expect("DHCPv4 config").route_metric, Some(42));
+}
+
+#[test]
+fn ipv4_auto_route_metric_rejects_invalid_values() {
+    let mut ipv4 = InterfaceIpv4 {
+        enabled: Some(true),
+        dhcp: Some(true),
+        ..InterfaceIpv4::default()
+    };
+    ipv4.auto_route_metric = Some(-2);
+    assert_eq!(
+        ipv4.validate().expect_err("negative metric").code(),
+        ErrorCode::InvalidRequest
+    );
+    ipv4.auto_route_metric = Some(i64::from(u32::MAX) + 1);
+    assert_eq!(
+        ipv4.validate().expect_err("overflow metric").code(),
+        ErrorCode::InvalidRequest
+    );
+}
+
+#[test]
+fn duplicate_destination_and_metric_is_rejected() {
+    let mut invalid = lease();
+    invalid.routes.push(Dhcp4Route {
+        destination: None,
+        gateway: Some(Ipv4Addr::new(192, 0, 2, 2)),
+        metric: 100,
+    });
+    assert!(invalid.validate().is_err());
 }

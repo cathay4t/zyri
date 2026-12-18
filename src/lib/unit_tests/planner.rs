@@ -94,6 +94,17 @@ fn add_test_route(
     table: u32,
     metric: Option<u32>,
 ) {
+    add_test_route_on(state, "eth0", destination, gateway, table, metric);
+}
+
+fn add_test_route_on(
+    state: &mut NetworkState,
+    interface: &str,
+    destination: &str,
+    gateway: &str,
+    table: u32,
+    metric: Option<u32>,
+) {
     state
         .routes
         .running
@@ -101,7 +112,7 @@ fn add_test_route(
         .push(RouteEntry {
             state: None,
             destination: Some(destination.to_owned()),
-            next_hop_interface: Some("eth0".to_owned()),
+            next_hop_interface: Some(interface.to_owned()),
             next_hop_address: Some(gateway.to_owned()),
             metric: metric.map(i64::from),
             table_id: Some(table),
@@ -1000,6 +1011,7 @@ fn dhcp_lease(address: [u8; 4], gateway: [u8; 4]) -> DhcpLease4 {
         routes: vec![Dhcp4Route {
             destination: None,
             gateway: Some(Ipv4Addr::from(gateway)),
+            metric: 100,
         }],
         dns_servers: vec![Ipv4Addr::new(192, 0, 2, 53)],
         search_domains: vec!["example.test".to_owned()],
@@ -1189,6 +1201,82 @@ fn dhcp_replacement_swaps_the_default_route() {
         &operation.operation,
         NetworkOperation::AddRoute(route)
             if route.gateway == Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)))
+    )));
+}
+
+#[test]
+fn dhcp_lease_routes_use_resolved_metrics() {
+    let profile = dhcp_profile();
+    let mut lease = dhcp_lease([192, 0, 2, 10], [192, 0, 2, 1]);
+    lease.routes.push(Dhcp4Route {
+        destination: None,
+        gateway: Some(Ipv4Addr::new(192, 0, 2, 2)),
+        metric: 101,
+    });
+    lease.routes.push(Dhcp4Route {
+        destination: Some(
+            IpPrefix::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 0)), 24)
+                .expect("classless prefix"),
+        ),
+        gateway: Some(Ipv4Addr::new(192, 0, 2, 254)),
+        metric: 100,
+    });
+    let plan = plan_dhcp4_lease(&profile, None, Some(&lease), &snapshot(true))
+        .expect("multi-route DHCP plan");
+    let metrics = plan
+        .resources
+        .iter()
+        .flat_map(|resource| &resource.operations)
+        .filter_map(|operation| match &operation.operation {
+            NetworkOperation::AddRoute(route) => route.metric,
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(metrics, [100, 101, 100]);
+}
+
+#[test]
+fn dhcp_route_conflicts_with_same_metric_on_another_interface() {
+    let profile = dhcp_profile();
+    let lease = dhcp_lease([192, 0, 2, 10], [192, 0, 2, 1]);
+    let mut observed = snapshot(true);
+    observed.interfaces.push(live_interface(
+        8,
+        "eth1",
+        InterfaceKind::Ethernet,
+        true,
+    ));
+    add_test_route_on(
+        &mut observed,
+        "eth1",
+        "0.0.0.0/0",
+        "192.0.2.2",
+        254,
+        Some(lease.route_metric),
+    );
+    let error = plan_dhcp4_lease(&profile, None, Some(&lease), &observed)
+        .expect_err("cross-interface metric conflict");
+    assert_eq!(error.code(), crate::ErrorCode::Conflict);
+}
+
+#[test]
+fn dhcp_metric_change_removes_old_route_and_adds_new_metric() {
+    let profile = dhcp_profile();
+    let old = dhcp_lease([192, 0, 2, 10], [192, 0, 2, 1]);
+    let mut new = old.clone();
+    new.route_metric = 101;
+    new.routes[0].metric = 101;
+    let observed = dhcp_observed(&old, true, true);
+    let plan = plan_dhcp4_lease(&profile, Some(&old), Some(&new), &observed)
+        .expect("metric change plan");
+    let operations = &plan.resources[0].operations;
+    assert!(operations.iter().any(|operation| matches!(
+        &operation.operation,
+        NetworkOperation::RemoveRoute(route) if route.metric == Some(100)
+    )));
+    assert!(operations.iter().any(|operation| matches!(
+        &operation.operation,
+        NetworkOperation::AddRoute(route) if route.metric == Some(101)
     )));
 }
 

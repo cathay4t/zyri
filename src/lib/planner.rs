@@ -1058,14 +1058,11 @@ pub fn plan_dhcp4_lease(
                     .any(|route| old.matches(route))
         });
         let conflict = running_routes(observed).iter().any(|route| {
-            route.next_hop_interface.as_deref()
-                == Some(managed.link_name.as_str())
-                && route_destination_matches(
-                    managed.destination,
-                    route.destination.as_deref(),
-                    managed.family,
-                )
-                && route.table_id == Some(managed.table)
+            route_destination_matches(
+                managed.destination,
+                route.destination.as_deref(),
+                managed.family,
+            ) && route.table_id == Some(managed.table)
                 && route.metric == managed.metric.map(i64::from)
                 && !replacing_previous
         });
@@ -1127,7 +1124,7 @@ fn dhcp4_managed_routes(
                     gateway: route.gateway.map(std::net::IpAddr::V4),
                     preferred_source: None,
                     table: dhcp4_route_table(),
-                    metric: Some(lease.route_metric),
+                    metric: Some(route.metric),
                     link_name: link_name.to_owned(),
                     protocol: ManagedRouteProtocol::Dhcp,
                     lifetime_seconds: None,

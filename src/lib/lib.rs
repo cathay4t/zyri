@@ -21,7 +21,7 @@ mod wait_online;
 mod wifi;
 
 pub(crate) use self::{
-    dhcp::{DHCP4_DEFAULT_ROUTE_METRIC, dhcp4_route_table},
+    dhcp::dhcp4_route_table,
     dns::{DNS_DEFAULT_BIND, DNS_DEFAULT_CACHE_ENTRIES, DNS_DEFAULT_PORT},
     ifaces::wireguard::REDACTED_WIREGUARD_SECRET,
     ipv6::IPV6_RA_DEFAULT_ROUTE_METRIC,

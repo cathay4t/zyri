@@ -5,9 +5,9 @@ use std::net::IpAddr;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    DHCP4_DEFAULT_ROUTE_METRIC, Dhcp4Config, Dhcp6Mode, Error, ErrorCode,
-    IPV6_RA_DEFAULT_ROUTE_METRIC, IpPrefix, Ipv6Config, LinkSelector,
-    Retryability, format_mac_address, parse_mac_address,
+    Dhcp4Config, Dhcp6Mode, Error, ErrorCode, IPV6_RA_DEFAULT_ROUTE_METRIC,
+    IpPrefix, Ipv6Config, LinkSelector, Retryability, format_mac_address,
+    parse_mac_address,
 };
 
 /// Kernel-independent interface kind.
@@ -73,6 +73,30 @@ impl InterfaceType {
     /// Returns whether this interface type represents a physical link.
     pub const fn is_physical(self) -> bool {
         matches!(self, Self::Ethernet | Self::WifiPhy)
+    }
+
+    /// Returns the automatic route metric for this interface type.
+    ///
+    /// The values follow NetworkManager's device-type ordering so more
+    /// preferred transports, such as WireGuard/VPN and Ethernet, sort ahead
+    /// of Wi-Fi.
+    pub const fn default_route_metric(self) -> u32 {
+        match self {
+            Self::Loopback => 30,
+            Self::Wireguard => 50,
+            Self::Ethernet | Self::Veth => 100,
+            Self::Macsec => 125,
+            Self::Bond => 300,
+            Self::Vlan => 400,
+            Self::IpVlan => 420,
+            Self::LinuxBridge => 425,
+            Self::Tun => 450,
+            Self::Vrf => 470,
+            Self::Vxlan => 500,
+            Self::Dummy => 550,
+            Self::WifiPhy | Self::WifiCfg => 600,
+            Self::Unknown => 10_000,
+        }
     }
 }
 
@@ -207,11 +231,10 @@ impl InterfaceIpv4 {
         Some(Dhcp4Config {
             client_identifier: self.dhcp_client_id.clone(),
             hostname: self.dhcp_hostname.clone(),
+            // `None` and `-1` select the automatic per-interface metric.
             route_metric: self
                 .auto_route_metric
-                .and_then(|metric| u32::try_from(metric).ok())
-                .filter(|metric| *metric != 0)
-                .unwrap_or(DHCP4_DEFAULT_ROUTE_METRIC),
+                .and_then(|metric| u32::try_from(metric).ok()),
         })
     }
 
@@ -223,6 +246,15 @@ impl InterfaceIpv4 {
             return Err(invalid(
                 "IPv4 is disabled but still requests DHCP or addresses",
             ));
+        }
+        if let Some(metric) = self.auto_route_metric
+            && !(-1..=i64::from(u32::MAX)).contains(&metric)
+        {
+            return Err(invalid(format!(
+                "Invalid value for ipv4.auto-route-metric: {metric}, should \
+                 be in the range of [-1; {}]",
+                u32::MAX
+            )));
         }
         for address in self.addresses.as_deref().unwrap_or_default() {
             address.validate(false)?;

@@ -268,6 +268,8 @@ pub(crate) struct Dhcp4SessionSpec {
     pub profile: String,
     pub link: zyri::Interface,
     pub config: zyri::Dhcp4Config,
+    /// Resolved base metric for routes learned from this session's leases.
+    pub route_metric: u32,
     pub network_key: String,
     pub profile_generation: u64,
     pub generation: u64,

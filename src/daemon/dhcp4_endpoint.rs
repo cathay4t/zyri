@@ -36,6 +36,7 @@ struct SessionKey {
     link: LinkId,
     network_key: String,
     profile_generation: u64,
+    route_metric: u32,
 }
 
 impl SessionKey {
@@ -44,6 +45,7 @@ impl SessionKey {
             link: spec.link.link_id(),
             network_key: spec.network_key.clone(),
             profile_generation: spec.profile_generation,
+            route_metric: spec.route_metric,
         }
     }
 }
@@ -281,6 +283,7 @@ async fn run_session(
             profile: spec.profile.clone(),
             link: spec.link.clone(),
             config: spec.config.clone(),
+            route_metric: spec.route_metric,
             network_key: spec.network_key.clone(),
             profile_generation: spec.profile_generation,
             previous: previous.clone(),
