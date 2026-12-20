@@ -761,11 +761,13 @@ pub(crate) struct Switch {
     ingress: UnboundedReceiver<Event>,
     egress: [Option<UnboundedSender<Event>>; Endpoint::COUNT],
     counters: Arc<SwitchCounters>,
+    shutting_down: Arc<AtomicBool>,
 }
 
 /// Build the static endpoint table and return the switch plus every port.
 pub(crate) fn switch(
     endpoints: &[Endpoint],
+    shutting_down: Arc<AtomicBool>,
 ) -> (
     Switch,
     [Option<EndpointPort>; Endpoint::COUNT],
@@ -788,6 +790,7 @@ pub(crate) fn switch(
             ingress: ingress_rx,
             egress,
             counters: Arc::clone(&counters),
+            shutting_down,
         },
         ports,
         counters,
@@ -830,6 +833,38 @@ impl Switch {
                 }
                 Err(error) => {
                     let event = error.0;
+                    if self.shutting_down.load(Ordering::Acquire) {
+                        // Endpoints stop in parallel during shutdown. Any
+                        // event routed after its destination stopped is no
+                        // longer actionable and must not abort the daemon.
+                        log::debug!(
+                            target: "zyrid",
+                            "dropping event {} from {} to {} during \
+                             shutdown: destination stopped",
+                            event.event_id,
+                            event.src,
+                            event.dst
+                        );
+                        continue;
+                    }
+                    if event.dst == Endpoint::Commander
+                        && matches!(
+                            event.payload,
+                            EventPayload::EndpointStopped(_)
+                        )
+                    {
+                        // An endpoint may finish shutting down after the
+                        // commander has already stopped waiting. A late stop
+                        // acknowledgement is not a routing fault.
+                        log::debug!(
+                            target: "zyrid",
+                            "dropping late endpoint-stop event {} from {}: \
+                             commander is already stopped",
+                            event.event_id,
+                            event.src
+                        );
+                        continue;
+                    }
                     self.counters.record_fatal();
                     stop.store(true, Ordering::Release);
                     stop_notify.notify_one();
@@ -948,8 +983,10 @@ mod tests {
         UnboundedReceiver<Event>,
         Arc<SwitchCounters>,
     ) {
-        let (switch, mut ports, counters) =
-            switch(&[Endpoint::Commander, Endpoint::Api]);
+        let (switch, mut ports, counters) = switch(
+            &[Endpoint::Commander, Endpoint::Api],
+            Arc::new(AtomicBool::new(false)),
+        );
         let ingress = ports[Endpoint::Api.index()]
             .as_ref()
             .expect("API port")
@@ -1093,8 +1130,10 @@ mod tests {
 
     #[test]
     fn disconnected_destination_recovers_the_event_for_diagnostics() {
-        let (switch, mut ports, counters) =
-            switch(&[Endpoint::Api, Endpoint::Commander]);
+        let (switch, mut ports, counters) = switch(
+            &[Endpoint::Api, Endpoint::Commander],
+            Arc::new(AtomicBool::new(false)),
+        );
         let ingress = ports[Endpoint::Api.index()]
             .as_ref()
             .expect("API port")
@@ -1131,6 +1170,81 @@ mod tests {
             }
         );
         assert_eq!(counters.snapshot().fatal, 1);
+    }
+
+    #[test]
+    fn late_endpoint_stop_to_a_stopped_commander_is_ignored() {
+        let (switch, mut ports, counters) = switch(
+            &[Endpoint::Api, Endpoint::Commander],
+            Arc::new(AtomicBool::new(false)),
+        );
+        let ingress = ports[Endpoint::Api.index()]
+            .as_ref()
+            .expect("API port")
+            .tx
+            .clone();
+        drop(
+            ports[Endpoint::Commander.index()]
+                .take()
+                .expect("commander port"),
+        );
+        ingress
+            .send(Event::new(
+                EventId::new(),
+                TaskId::new(),
+                Endpoint::Api,
+                Endpoint::Commander,
+                None,
+                0,
+                EventClass::Control,
+                EventPayload::EndpointStopped(Endpoint::Wifi),
+            ))
+            .expect("send");
+        drop(ingress);
+        drop(ports);
+        let stop = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        switch.run(stop, notify).expect("late stop acknowledgement");
+        assert_eq!(counters.snapshot().fatal, 0);
+    }
+
+    #[test]
+    fn late_events_during_shutdown_are_ignored() {
+        let shutting_down = Arc::new(AtomicBool::new(true));
+        let (switch, mut ports, counters) = switch(
+            &[Endpoint::Commander, Endpoint::Observe],
+            Arc::clone(&shutting_down),
+        );
+        let ingress = ports[Endpoint::Commander.index()]
+            .as_ref()
+            .expect("commander port")
+            .tx
+            .clone();
+        drop(
+            ports[Endpoint::Observe.index()]
+                .take()
+                .expect("observe port"),
+        );
+        ingress
+            .send(Event::new(
+                EventId::new(),
+                TaskId::new(),
+                Endpoint::Commander,
+                Endpoint::Observe,
+                None,
+                0,
+                EventClass::Notification,
+                EventPayload::Observe(ObserveEvent::Query {
+                    mode: ObserveMode::Full,
+                }),
+            ))
+            .expect("send");
+        drop(ingress);
+        drop(ports);
+        let stop = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        switch.run(stop, notify).expect("shutdown event");
+        assert_eq!(counters.snapshot().fatal, 0);
     }
 
     #[test]

@@ -782,7 +782,9 @@ pub(crate) struct EventBus {
 
 impl EventBus {
     pub(crate) fn new() -> Self {
-        let (switch, mut ports, counters) = switch::switch(&Endpoint::ALL);
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let (switch, mut ports, counters) =
+            switch::switch(&Endpoint::ALL, Arc::clone(&shutting_down));
         let mut senders = std::array::from_fn(|_| None);
         let mut receivers = std::array::from_fn(|_| None);
         for endpoint in Endpoint::ALL {
@@ -797,7 +799,7 @@ impl EventBus {
             senders,
             receivers,
             counters,
-            shutting_down: Arc::new(AtomicBool::new(false)),
+            shutting_down,
         }
     }
 
