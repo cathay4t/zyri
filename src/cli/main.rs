@@ -14,10 +14,10 @@ use std::{
 };
 
 use zyri::{
-    Error, ErrorCode, ErrorContext, Interface, Interfaces, NetworkState,
-    NetworkStateSection, NipartWaitOnline, RadioConfig, RadioPower,
-    RadioSubsystem, Retryability, RouteEntry, RouteRuleEntry, RouteRules,
-    merge_network_states,
+    Error, ErrorCode, ErrorContext, Interface, InterfaceIpAddr, Interfaces,
+    NetworkState, NetworkStateSection, NipartWaitOnline, RadioConfig,
+    RadioPower, RadioSubsystem, Retryability, RouteEntry, RouteRuleEntry,
+    RouteRules, merge_network_states,
 };
 use zyri_ipc::{
     ApplyOptions, Client, Command, DEFAULT_REQUEST_DEADLINE_MS,
@@ -993,13 +993,47 @@ fn select_edit_state(
         Ok(state) => Ok(state),
         Err(_) => {
             let running_state = load_running_state()?;
-            filter_edit_state(&running_state, name, "running").map_err(|_| {
-                invalid_argument(format!(
-                    "No interface or profile '{name}' found in saved or \
-                     running state"
-                ))
-            })
+            let mut state = filter_edit_state(&running_state, name, "running")
+                .map_err(|_| {
+                    invalid_argument(format!(
+                        "No interface or profile '{name}' found in saved or \
+                         running state"
+                    ))
+                })?;
+            sanitize_running_edit_state(&mut state);
+            Ok(state)
         }
+    }
+}
+
+fn sanitize_running_edit_state(state: &mut NetworkState) {
+    for interface in state.interfaces.iter_mut() {
+        let base = interface.base_mut();
+        if let Some(ipv4) = base.ipv4.as_mut() {
+            sanitize_edit_addresses(&mut ipv4.addresses);
+            if ipv4.addresses.is_none() && ipv4.dhcp != Some(true) {
+                ipv4.enabled = Some(false);
+            }
+        }
+        if let Some(ipv6) = base.ipv6.as_mut() {
+            sanitize_edit_addresses(&mut ipv6.addresses);
+            if ipv6.addresses.is_none()
+                && ipv6.dhcp != Some(true)
+                && ipv6.autoconf != Some(true)
+            {
+                ipv6.enabled = Some(false);
+            }
+        }
+    }
+}
+
+fn sanitize_edit_addresses(addresses: &mut Option<Vec<InterfaceIpAddr>>) {
+    let Some(items) = addresses else {
+        return;
+    };
+    items.retain(InterfaceIpAddr::is_static);
+    if items.is_empty() {
+        *addresses = None;
     }
 }
 

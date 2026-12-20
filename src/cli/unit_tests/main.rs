@@ -414,6 +414,53 @@ interfaces:
 }
 
 #[test]
+fn edit_running_fallback_keeps_only_static_addresses() {
+    let saved = NetworkState::from_yaml(b"version: 1\ninterfaces: []\n")
+        .expect("parse saved state");
+    let running = NetworkState::from_yaml(
+        br#"version: 1
+interfaces:
+- name: eth1
+  type: dummy
+  state: up
+  ipv4:
+    enabled: true
+    dhcp: false
+    address:
+    - ip: 198.51.100.10
+      prefix-length: 24
+  ipv6:
+    enabled: true
+    address:
+    - ip: fe80::1
+      prefix-length: 64
+    - ip: 2001:db8::abcd
+      prefix-length: 64
+      valid-life-time: 600sec
+"#,
+    )
+    .expect("parse running state");
+
+    let selected = select_edit_state(&saved, "eth1", || Ok(running))
+        .expect("running state selected");
+    let eth1 = selected.interfaces.get("eth1").expect("selected interface");
+    assert_eq!(
+        eth1.addresses()
+            .into_iter()
+            .map(|address| address.to_string())
+            .collect::<Vec<_>>(),
+        ["198.51.100.10/24"]
+    );
+    assert_eq!(
+        eth1.base().ipv6.as_ref().and_then(|ipv6| ipv6.enabled),
+        Some(false)
+    );
+    let yaml = selected.to_yaml().expect("serialize edit state");
+    assert!(!yaml.contains("fe80::1"), "{yaml}");
+    assert!(!yaml.contains("2001:db8::abcd"), "{yaml}");
+}
+
+#[test]
 fn edit_filter_matches_profile_name_and_rejects_missing_names() {
     let state = NetworkState::from_yaml(
         br#"version: 1

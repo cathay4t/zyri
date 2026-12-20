@@ -398,11 +398,13 @@ impl InterfaceIpAddr {
     }
 
     /// Returns whether this address is persistent Zyri-managed state rather
-    /// than a dynamic lifetime-derived observation.
-    pub(crate) fn is_static(&self) -> bool {
-        self.valid_life_time
-            .as_deref()
-            .is_none_or(|value| value.is_empty() || value == "forever")
+    /// than a dynamic or kernel-generated observation.
+    pub fn is_static(&self) -> bool {
+        !matches!(self.ip, IpAddr::V6(ip) if ip.is_unicast_link_local())
+            && self
+                .valid_life_time
+                .as_deref()
+                .is_none_or(|value| value.is_empty() || value == "forever")
     }
 }
 

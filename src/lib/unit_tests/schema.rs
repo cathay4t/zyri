@@ -168,6 +168,40 @@ interfaces:
 }
 
 #[test]
+fn static_addresses_exclude_kernel_ipv6_link_local() {
+    let state = NetworkState::from_yaml(
+        br#"version: 1
+interfaces:
+- name: eth0
+  type: ethernet
+  state: up
+  ipv4:
+    enabled: true
+    dhcp: false
+    address:
+    - ip: 192.0.2.10
+      prefix-length: 24
+  ipv6:
+    enabled: true
+    address:
+    - ip: fe80::1
+      prefix-length: 64
+    - ip: 2001:db8::10
+      prefix-length: 64
+"#,
+    )
+    .expect("parse observed state");
+    let eth0 = state.interfaces.get("eth0").expect("eth0");
+    assert_eq!(
+        eth0.addresses()
+            .into_iter()
+            .map(|address| address.to_string())
+            .collect::<Vec<_>>(),
+        ["192.0.2.10/24", "2001:db8::10/64"]
+    );
+}
+
+#[test]
 fn dns_fragments_merge_field_by_field() {
     let base: NetworkState = NetworkState::from_yaml(
         br#"version: 1
