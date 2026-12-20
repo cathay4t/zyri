@@ -2257,10 +2257,43 @@ impl ConfigurationService {
             return Ok(());
         };
         let radio_enabled = self.wifi_radio_allowed(&desired)?;
+        if radio_enabled {
+            self.ensure_wifi_phys_admin_up(&desired, snapshot);
+        }
         self.wifi
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .reconcile(&desired, snapshot, recovery_audit, radio_enabled)
+    }
+
+    fn ensure_wifi_phys_admin_up(
+        &self,
+        desired: &NetworkState,
+        observed: &NetworkState,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for profile in desired.profiles().filter(|profile| {
+            profile.iface_type() == InterfaceType::WifiPhy && profile.up()
+        }) {
+            let Ok(link) = resolve_profile(profile, observed) else {
+                continue;
+            };
+            if link.interface.up() {
+                continue;
+            }
+            let operation = NetworkOperation::SetAdminState {
+                link: link.id,
+                up: true,
+            };
+            if let Err(error) = self.executor.execute(&operation, deadline) {
+                log::warn!(
+                    target: "zyrid",
+                    "failed to bring Wi-Fi PHY {:?} up before reconciliation: \
+                     {error}",
+                    profile.profile_id()
+                );
+            }
+        }
     }
 
     /// Installs the shuli state-change sink used to wake the reconciler.
