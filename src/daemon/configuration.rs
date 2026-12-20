@@ -1401,7 +1401,7 @@ impl ConfigurationService {
         desired: &NetworkState,
         options: ApplyOptions,
     ) -> Result<(), Error> {
-        self.apply_with_interface_order(context, desired, options, false)
+        self.apply_with_interface_order(context, desired, options, false, true)
     }
 
     /// Applies an internal partial state without changing the runtime
@@ -1415,8 +1415,15 @@ impl ConfigurationService {
         context: &dyn OperationContext,
         desired: &NetworkState,
         options: ApplyOptions,
+        commit_state: bool,
     ) -> Result<(), Error> {
-        self.apply_with_interface_order(context, desired, options, true)
+        self.apply_with_interface_order(
+            context,
+            desired,
+            options,
+            true,
+            commit_state,
+        )
     }
 
     fn apply_with_interface_order(
@@ -1425,6 +1432,7 @@ impl ConfigurationService {
         desired: &NetworkState,
         options: ApplyOptions,
         preserve_interface_order: bool,
+        commit_state: bool,
     ) -> Result<(), Error> {
         let _apply_gate = self
             .apply_gate
@@ -1820,6 +1828,22 @@ impl ConfigurationService {
                 &self.leases,
                 &hooks,
                 || {
+                    if commit_state {
+                        self.commit_apply(
+                            base_revision,
+                            committed_desired,
+                            journal_transaction.then_some(transaction_id),
+                            !options.memory_only,
+                            Some(&observed),
+                        )
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+        } else {
+            execute_plan(&plan, &adapter, &self.leases, &hooks, || {
+                if commit_state {
                     self.commit_apply(
                         base_revision,
                         committed_desired,
@@ -1827,17 +1851,9 @@ impl ConfigurationService {
                         !options.memory_only,
                         Some(&observed),
                     )
-                },
-            )
-        } else {
-            execute_plan(&plan, &adapter, &self.leases, &hooks, || {
-                self.commit_apply(
-                    base_revision,
-                    committed_desired,
-                    journal_transaction.then_some(transaction_id),
-                    !options.memory_only,
-                    Some(&observed),
-                )
+                } else {
+                    Ok(())
+                }
             })
         }
         .map(|_| ())
@@ -1881,7 +1897,7 @@ impl ConfigurationService {
                 ],
             ),
         }
-        if result.is_ok() {
+        if result.is_ok() && commit_state {
             if let Some(guard) = radio_guard.as_mut() {
                 guard.disarm();
             }
@@ -2977,6 +2993,7 @@ impl ConfigurationService {
                                 memory_only: true,
                                 ..ApplyOptions::default()
                             },
+                            false,
                         )
                     {
                         cleanup_wifi_purge_failure(
@@ -3033,6 +3050,7 @@ impl ConfigurationService {
                             memory_only: true,
                             ..ApplyOptions::default()
                         },
+                        true,
                     )
                 } else {
                     Ok(())
