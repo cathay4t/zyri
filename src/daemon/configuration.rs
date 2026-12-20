@@ -2836,7 +2836,10 @@ impl ConfigurationService {
         state.description.clone_from(&source.description);
         let mut selected_profiles = BTreeSet::new();
         let mut current = Vec::new();
-        for cfg in source.interfaces.wifi_profiles() {
+        for cfg in source.interfaces.iter().filter(|interface| {
+            matches!(interface, Interface::WifiCfg(_) | Interface::WifiPhy(_))
+                && interface.wifi().is_some()
+        }) {
             if !cfg.up() {
                 continue;
             }
@@ -2851,11 +2854,18 @@ impl ConfigurationService {
             {
                 continue;
             }
-            let Some(base) = wifi.base_iface.as_deref() else {
-                continue;
-            };
-            let Some(phy) = source.profile(base) else {
-                continue;
+            let phy = if cfg.iface_type() == InterfaceType::WifiPhy {
+                // A `wifi-phy` with its own Wi-Fi login information also owns
+                // its layer-3 configuration.
+                cfg.clone()
+            } else {
+                let Some(base) = wifi.base_iface.as_deref() else {
+                    continue;
+                };
+                let Some(phy) = source.profile(base) else {
+                    continue;
+                };
+                phy.clone()
             };
             let routes = source
                 .routes
