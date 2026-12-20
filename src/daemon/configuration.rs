@@ -104,8 +104,10 @@ struct WifiLinkRuntime {
     needs_purge: bool,
     needs_l3_reapply: bool,
     purge_deadline: Option<Instant>,
+    purge_timer_scheduled: bool,
     purge_in_flight: bool,
     l3_retry_deadline: Option<Instant>,
+    l3_retry_timer_scheduled: bool,
 }
 
 /// Restores rfkill soft states when an apply transaction fails after changing
@@ -2798,6 +2800,7 @@ impl ConfigurationService {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             update_wifi_link_runtime(&managed, &mut runtime, now)
         };
+        self.schedule_wifi_runtime_wakes(to_switch, revision);
         let purge_links = decision.purge_links;
         let disconnected_purge_links = decision.disconnected_links;
         let l3_blocked_links = decision.l3_blocked_links;
@@ -3072,6 +3075,7 @@ impl ConfigurationService {
                                     state.last_ssid = None;
                                 }
                             } else {
+                                state.purge_timer_scheduled = false;
                                 state.purge_deadline = Some(
                                     Instant::now()
                                         + WIFI_DISCONNECT_PURGE_GRACE,
@@ -3104,6 +3108,7 @@ impl ConfigurationService {
                         {
                             state.needs_l3_reapply = false;
                             state.l3_retry_deadline = None;
+                            state.l3_retry_timer_scheduled = false;
                         }
                     } else {
                         if attempts.get(&link).is_some_and(|attempt| {
@@ -3121,6 +3126,7 @@ impl ConfigurationService {
                                 retry_after_delay.then(|| {
                                     Instant::now() + WIFI_DISCONNECT_PURGE_GRACE
                                 });
+                            state.l3_retry_timer_scheduled = false;
                         }
                     }
                 }
@@ -3154,6 +3160,89 @@ impl ConfigurationService {
             }
         }
         started.map(|_| ())
+    }
+
+    fn schedule_wifi_runtime_wakes(
+        self: &Arc<Self>,
+        to_switch: &EventSender,
+        revision: u64,
+    ) {
+        let now = Instant::now();
+        let mut timers = Vec::new();
+        {
+            let mut runtime = self
+                .wifi_links
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (link, state) in runtime.iter_mut() {
+                if let Some(deadline) = state.purge_deadline
+                    && !state.purge_timer_scheduled
+                {
+                    state.purge_timer_scheduled = true;
+                    timers.push((
+                        *link,
+                        true,
+                        deadline,
+                        deadline.saturating_duration_since(now),
+                    ));
+                }
+                if let Some(deadline) = state.l3_retry_deadline
+                    && !state.l3_retry_timer_scheduled
+                {
+                    state.l3_retry_timer_scheduled = true;
+                    timers.push((
+                        *link,
+                        false,
+                        deadline,
+                        deadline.saturating_duration_since(now),
+                    ));
+                }
+            }
+        }
+        for (link, purge, deadline, delay) in timers {
+            let service = Arc::clone(self);
+            let to_switch = to_switch.clone();
+            let name = format!("zyri-wifi-wake-{link}");
+            if let Err(error) =
+                thread::Builder::new().name(name).spawn(move || {
+                    thread::sleep(delay.max(Duration::from_millis(1)));
+                    {
+                        let mut runtime = service
+                            .wifi_links
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if let Some(state) = runtime.get_mut(&link) {
+                            if purge && state.purge_deadline == Some(deadline) {
+                                state.purge_timer_scheduled = false;
+                            } else if !purge
+                                && state.l3_retry_deadline == Some(deadline)
+                            {
+                                state.l3_retry_timer_scheduled = false;
+                            }
+                        }
+                    }
+                    to_switch.notify_observation(revision);
+                })
+            {
+                log::warn!(
+                    target: "zyrid",
+                    "failed to schedule Wi-Fi runtime wake for link {link}: \
+                     {error}"
+                );
+                if let Some(state) = self
+                    .wifi_links
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get_mut(&link)
+                {
+                    if purge {
+                        state.purge_timer_scheduled = false;
+                    } else {
+                        state.l3_retry_timer_scheduled = false;
+                    }
+                }
+            }
+        }
     }
 
     fn reconcile_wifi_desired(
@@ -6560,6 +6649,7 @@ fn cleanup_wifi_purge_failure(
     for link in links {
         if let Some(state) = runtime.get_mut(link) {
             state.purge_in_flight = false;
+            state.purge_timer_scheduled = false;
             state.purge_deadline =
                 Some(Instant::now() + WIFI_DISCONNECT_PURGE_GRACE);
         }
@@ -6604,9 +6694,10 @@ fn update_wifi_link_runtime(
             }
             if !state.needs_purge {
                 state.purge_deadline = None;
+                state.purge_timer_scheduled = false;
             }
             state.last_ssid = Some(ssid.to_owned());
-        } else if phy.wifi_state == Some(WifiState::Disconnected)
+        } else if matches!(phy.wifi_state, None | Some(WifiState::Disconnected))
             && (state.last_ssid.is_some() || phy.has_l3)
             && !state.needs_purge
             && state.purge_deadline.is_none()
@@ -6617,6 +6708,7 @@ fn update_wifi_link_runtime(
         if state.purge_deadline.is_some_and(|deadline| now >= deadline) {
             state.needs_purge = true;
             state.purge_deadline = None;
+            state.purge_timer_scheduled = false;
         }
         if state.needs_purge
             && !state.purge_in_flight

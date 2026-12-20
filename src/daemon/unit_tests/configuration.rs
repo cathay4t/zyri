@@ -1083,6 +1083,14 @@ fn wifi_connecting_with_stale_l3_does_not_schedule_a_purge() {
         runtime[&LinkId::new(7)].purge_deadline,
         Some(now + WIFI_DISCONNECT_PURGE_GRACE)
     );
+
+    let phy = managed_wifi_in_state(7, None, true, None);
+    let decision = update_wifi_link_runtime(&[phy], &mut runtime, now);
+    assert!(decision.purge_links.is_empty());
+    assert_eq!(
+        runtime[&LinkId::new(7)].purge_deadline,
+        Some(now + WIFI_DISCONNECT_PURGE_GRACE)
+    );
 }
 
 #[test]
@@ -1276,8 +1284,10 @@ fn wifi_purge_retry_backoff_is_not_cleared_by_reconnect() {
             needs_purge: true,
             needs_l3_reapply: true,
             purge_deadline: Some(now + WIFI_DISCONNECT_PURGE_GRACE),
+            purge_timer_scheduled: false,
             purge_in_flight: false,
             l3_retry_deadline: None,
+            l3_retry_timer_scheduled: false,
         },
     );
 
