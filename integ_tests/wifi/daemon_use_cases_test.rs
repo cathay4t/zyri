@@ -3122,6 +3122,7 @@ interfaces:
     ipv6:
       enabled: true
       dhcp: true
+      autoconf: true
 "#
     )
 }
