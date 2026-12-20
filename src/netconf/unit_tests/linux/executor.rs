@@ -129,6 +129,33 @@ fn route_delete_message_does_not_filter_on_an_assumed_protocol() {
 }
 
 #[test]
+fn temporary_route_message_carries_remaining_lifetime() {
+    let route = zyri::ManagedRoute {
+        link: link(),
+        link_name: "eth0".to_owned(),
+        family: IpFamily::Ipv6,
+        destination: Some(
+            zyri::IpPrefix::new("2001:db8::".parse().expect("address"), 64)
+                .expect("prefix"),
+        ),
+        gateway: None,
+        preferred_source: None,
+        table: 254,
+        metric: Some(256),
+        protocol: ManagedRouteProtocol::Ra,
+        lifetime_seconds: Some(1800),
+    };
+    let message = route_message(&route, super::route_protocol(route.protocol))
+        .expect("temporary route message");
+    assert!(message.attributes.iter().any(|attribute| {
+        matches!(
+            attribute,
+            rtnetlink::packet_route::route::RouteAttribute::Expires(1800)
+        )
+    }));
+}
+
+#[test]
 fn eexist_is_treated_as_an_idempotent_route_add() {
     let error = Error::new(
         ErrorCode::AlreadyExists,

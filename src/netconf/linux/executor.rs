@@ -12,11 +12,8 @@ use rtnetlink::{
     RouteMessageBuilder, new_connection,
     packet_route::{
         AddressFamily,
-        address::{AddressAttribute, AddressMessage, CacheInfo},
-        route::{
-            RouteAttribute, RouteCacheInfo, RouteProtocol, RouteScope,
-            RouteType,
-        },
+        address::{AddressAttribute, AddressCacheInfo, AddressMessage},
+        route::{RouteProtocol, RouteScope, RouteType},
         rule::{RuleAction, RuleAttribute, RuleMessage},
     },
 };
@@ -138,7 +135,7 @@ async fn execute_with_handle(
             if address.preferred_lifetime_seconds.is_some()
                 || address.valid_lifetime_seconds.is_some()
             {
-                let mut info = CacheInfo::default();
+                let mut info = AddressCacheInfo::default();
                 info.ifa_preferred =
                     address.preferred_lifetime_seconds.unwrap_or(u32::MAX);
                 info.ifa_valid =
@@ -481,7 +478,7 @@ async fn link_index_by_name(
     handle: &rtnetlink::Handle,
     name: &str,
 ) -> Result<u32, Error> {
-    let mut stream = handle.link().get().match_name(name.to_owned()).execute();
+    let mut stream = handle.link().dump().match_name(name.to_owned()).execute();
     match stream.try_next().await {
         Ok(Some(message)) => Ok(message.header.index),
         Ok(None) => Err(Error::new(
@@ -520,8 +517,8 @@ async fn set_wireguard(
         )
     })?;
     let name = link_name(handle, link.ifindex).await?;
-    let (connection, mut wireguard, _) = nl_wireguard::new_connection()
-        .map_err(|error| {
+    let (connection, wireguard, _) =
+        nl_wireguard::new_connection().map_err(|error| {
             Error::from_io(
                 "open WireGuard generic netlink socket",
                 &io_error(error),
@@ -620,7 +617,7 @@ async fn link_name(
     handle: &rtnetlink::Handle,
     ifindex: u32,
 ) -> Result<String, Error> {
-    let mut stream = handle.link().get().match_ifindex(ifindex).execute();
+    let mut stream = handle.link().dump().match_ifindex(ifindex).execute();
     match stream.try_next().await {
         Ok(Some(message)) => message
             .attributes
@@ -712,6 +709,9 @@ fn route_message(
             if let Some(metric) = route.metric {
                 builder = builder.priority(metric);
             }
+            if let Some(lifetime) = route.lifetime_seconds {
+                builder = builder.expires(lifetime);
+            }
             builder.build()
         }
         (IpFamily::Ipv6, destination, gateway) => {
@@ -745,17 +745,12 @@ fn route_message(
             if let Some(metric) = route.metric {
                 builder = builder.priority(metric);
             }
+            if let Some(lifetime) = route.lifetime_seconds {
+                builder = builder.expires(lifetime);
+            }
             builder.build()
         }
     };
-    let mut message = message;
-    if let Some(lifetime) = route.lifetime_seconds {
-        let mut info = RouteCacheInfo::parse(&[0_u8; 32]).map_err(|error| {
-            invalid(format!("build route lifetime: {error}"))
-        })?;
-        info.expires = lifetime;
-        message.attributes.push(RouteAttribute::CacheInfo(info));
-    }
     Ok(message)
 }
 
@@ -789,12 +784,12 @@ fn rule_message(rule: &ManagedRule) -> RuleMessage {
     if let Some(name) = &rule.iifname {
         message
             .attributes
-            .push(RuleAttribute::Iifname(name.clone()));
+            .push(RuleAttribute::IifName(name.clone()));
     }
     if let Some(name) = &rule.oifname {
         message
             .attributes
-            .push(RuleAttribute::Oifname(name.clone()));
+            .push(RuleAttribute::OifName(name.clone()));
     }
     if let Some(mark) = rule.fwmark {
         message.attributes.push(RuleAttribute::FwMark(mark));
@@ -808,7 +803,7 @@ fn rule_message(rule: &ManagedRule) -> RuleMessage {
 fn netlink_error(error: rtnetlink::Error) -> Error {
     let (code, retryability, classification) = match &error {
         rtnetlink::Error::NetlinkError(message) => {
-            let errno = message.raw_code().abs();
+            let errno = message.code.saturating_abs();
             match errno {
                 1 => {
                     (ErrorCode::PermissionDenied, Retryability::Never, "eperm")

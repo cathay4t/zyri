@@ -168,9 +168,8 @@ fn virtual_l3_and_wireguard_are_created_and_configured(
                 .build()
                 .expect("runtime");
             runtime.block_on(async {
-                let (connection, mut handle, _) =
-                    nl_wireguard::new_connection()
-                        .expect("WireGuard connection");
+                let (connection, handle, _) = nl_wireguard::new_connection()
+                    .expect("WireGuard connection");
                 tokio::spawn(connection);
                 let config =
                     handle.get_by_name("m07wg").await.expect("WireGuard query");

@@ -136,7 +136,7 @@ interfaces:
             .build()
             .expect("runtime");
         runtime.block_on(async {
-            let (connection, mut handle, _) =
+            let (connection, handle, _) =
                 nl_wireguard::new_connection().expect("WireGuard connection");
             tokio::spawn(connection);
             let config =
@@ -280,7 +280,7 @@ fn documented_host_to_host_tunnel_applies(
             .build()
             .expect("runtime");
         runtime.block_on(async {
-            let (connection, mut handle, _) =
+            let (connection, handle, _) =
                 nl_wireguard::new_connection().expect("WireGuard connection");
             tokio::spawn(connection);
             let config =
@@ -391,9 +391,8 @@ interfaces:
                 .build()
                 .expect("runtime");
             runtime.block_on(async {
-                let (connection, mut handle, _) =
-                    nl_wireguard::new_connection()
-                        .expect("WireGuard connection");
+                let (connection, handle, _) = nl_wireguard::new_connection()
+                    .expect("WireGuard connection");
                 tokio::spawn(connection);
                 let config =
                     handle.get_by_name("wg0").await.expect("WireGuard query");
@@ -575,7 +574,7 @@ fn assert_wireguard_runtime() {
         .build()
         .expect("runtime");
     runtime.block_on(async {
-        let (connection, mut handle, _) =
+        let (connection, handle, _) =
             nl_wireguard::new_connection().expect("WireGuard connection");
         tokio::spawn(connection);
         let config = handle.get_by_name("wg0").await.expect("WireGuard query");
@@ -622,8 +621,7 @@ fn wireguard_runtime_ready() -> bool {
         .build()
         .expect("runtime");
     runtime.block_on(async {
-        let Ok((connection, mut handle, _)) = nl_wireguard::new_connection()
-        else {
+        let Ok((connection, handle, _)) = nl_wireguard::new_connection() else {
             return false;
         };
         tokio::spawn(connection);
@@ -691,7 +689,7 @@ interfaces:
             .build()
             .expect("runtime");
         runtime.block_on(async {
-            let (connection, mut handle, _) =
+            let (connection, handle, _) =
                 nl_wireguard::new_connection().expect("WireGuard connection");
             tokio::spawn(connection);
             let config =
@@ -791,7 +789,7 @@ interfaces:
             .build()
             .expect("runtime");
         runtime.block_on(async {
-            let (connection, mut handle, _) =
+            let (connection, handle, _) =
                 nl_wireguard::new_connection().expect("WireGuard connection");
             tokio::spawn(connection);
             let config =

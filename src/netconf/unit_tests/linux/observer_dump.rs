@@ -21,7 +21,7 @@ fn inet6_iface_flags_expose_ra_managed_and_otherconf() {
     let mut message = LinkMessage::default();
     message.attributes.push(LinkAttribute::AfSpecUnspec(vec![
         AfSpecUnspec::Inet6(vec![AfSpecInet6::Flags(
-            Inet6IfaceFlags::RaManaged | Inet6IfaceFlags::Otherconf,
+            Inet6IfaceFlags::RaManaged | Inet6IfaceFlags::OtherConf,
         )]),
     ]));
 

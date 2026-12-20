@@ -7,9 +7,10 @@ use std::{
 
 use futures_util::StreamExt;
 use rtnetlink::{
-    MulticastGroup, NetlinkMessageStream, new_multicast_connection,
-    packet_core::NetlinkPayload, packet_route::RouteNetlinkMessage,
-    proto::Connection,
+    MulticastGroup, new_multicast_connection,
+    packet_core::NetlinkPayload,
+    packet_route::RouteNetlinkMessage,
+    proto::{Connection, NetlinkUnsolicitedStream},
 };
 use zyri::{
     Error, ErrorCause, ErrorCode, ObservationFacet, ObservationSource,
@@ -31,7 +32,7 @@ const MONITOR_GROUPS: &[MulticastGroup] = &[
 
 pub(crate) struct MonitorSession {
     connection: Connection<RouteNetlinkMessage>,
-    messages: NetlinkMessageStream,
+    messages: NetlinkUnsolicitedStream<RouteNetlinkMessage>,
 }
 
 pub(crate) async fn connect_until(
@@ -132,10 +133,22 @@ pub(crate) async fn supervise(
                     }
                 }
                 message = messages.next() => {
-                    let Some((message, _address)) = message else {
-                        break;
-                    };
-                    process_message(&shared, message.payload);
+                    match message {
+                        Some(Ok((message, _address))) => {
+                            process_message(&shared, message.payload);
+                        }
+                        Some(Err(error)) => {
+                            shared.fail(Error::new(
+                                ErrorCode::DependencyUnavailable,
+                                format!(
+                                    "rtnetlink monitor stream failed: {error}"
+                                ),
+                                Retryability::AfterDelay,
+                            ));
+                            break;
+                        }
+                        None => break,
+                    }
                 }
                 result = &mut driver => {
                     if let Err(error) = result {

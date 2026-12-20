@@ -46,7 +46,7 @@ const TIMERFD_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 /// Spawn the resume watcher on the Wi-Fi owner's runtime.
 pub(crate) fn spawn(client: WifiClient) {
-    let _ = tokio::spawn(watch(client));
+    drop(tokio::spawn(watch(client)));
 }
 
 #[derive(Debug, Clone, Copy)]

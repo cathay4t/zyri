@@ -109,9 +109,8 @@ fn classify_error(
     error: &rtnetlink::Error,
 ) -> Result<RoutePath, Error> {
     if let rtnetlink::Error::NetlinkError(message) = error
-        && let Some(code) = message.code
-        && (code.get() == -libc::ENETUNREACH
-            || code.get() == -libc::EHOSTUNREACH)
+        && (message.code == -libc::ENETUNREACH
+            || message.code == -libc::EHOSTUNREACH)
     {
         return Ok(RoutePath::Unreachable {
             family,
@@ -228,4 +227,42 @@ fn timeout_error(address: IpAddr) -> Error {
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::new(ErrorCode::InvalidRequest, message, Retryability::Never)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    use rtnetlink::packet_core::ErrorMessage;
+    use zyri::IpFamily;
+
+    use super::classify_error;
+    use crate::dns::route::RoutePath;
+
+    #[test]
+    fn kernel_unreachable_error_is_a_route_result() {
+        for (address, family, code) in [
+            (
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+                IpFamily::Ipv4,
+                libc::ENETUNREACH,
+            ),
+            (
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+                IpFamily::Ipv6,
+                libc::EHOSTUNREACH,
+            ),
+        ] {
+            let error = rtnetlink::Error::NetlinkError(ErrorMessage::new(
+                -code,
+                Vec::new(),
+                Vec::new(),
+            ));
+            assert!(matches!(
+                classify_error(address, family, &error),
+                Ok(RoutePath::Unreachable { family: actual, .. })
+                    if actual == family
+            ));
+        }
+    }
 }

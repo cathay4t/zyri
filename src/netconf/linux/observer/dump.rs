@@ -156,7 +156,7 @@ async fn read_links(
     udev_available: bool,
     warnings: &mut Vec<String>,
 ) -> Result<(Vec<KernelLink>, HashMap<u32, String>), Error> {
-    let mut stream = handle.link().get().execute();
+    let mut stream = handle.link().dump().execute();
     let mut links = Vec::new();
     let mut link_names = HashMap::new();
     while let Some(message) = stream
@@ -602,7 +602,7 @@ async fn read_wireguard_configs(
     {
         return;
     }
-    let (connection, mut handle, _) = match nl_wireguard::new_connection() {
+    let (connection, handle, _) = match nl_wireguard::new_connection() {
         Ok(value) => value,
         Err(error) => {
             push_warning(
@@ -712,7 +712,7 @@ async fn read_addresses(
     links: &HashMap<u32, String>,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<KernelAddress>, Error> {
-    let mut stream = handle.address().get().execute();
+    let mut stream = handle.address().dump().execute();
     let mut addresses = Vec::new();
     while let Some(message) = stream
         .try_next()
@@ -887,7 +887,7 @@ async fn read_rules(
 ) -> Result<Vec<KernelRule>, Error> {
     let mut rules = Vec::new();
     for family in [RtAddressFamily::Inet, RtAddressFamily::Inet6] {
-        let mut stream = handle.rule().get().match_family(family).execute();
+        let mut stream = handle.rule().dump().match_family(family).execute();
         while let Some(message) = stream
             .try_next()
             .await
@@ -915,7 +915,7 @@ async fn read_rules(
                 match attribute {
                     RuleAttribute::Table(value) => table = *value,
                     RuleAttribute::Priority(value) => priority = Some(*value),
-                    RuleAttribute::Iifname(value) => {
+                    RuleAttribute::IifName(value) => {
                         iifname = Some(value.clone())
                     }
                     RuleAttribute::FwMark(value) => fwmark = Some(*value),
@@ -1020,7 +1020,7 @@ fn link_address(message: &LinkMessage) -> Option<String> {
 
 fn link_permanent_mac(message: &LinkMessage) -> Option<String> {
     message.attributes.iter().find_map(|attribute| {
-        if let LinkAttribute::PermAddress(address) = attribute {
+        if let LinkAttribute::PermHwaddr(address) = attribute {
             format_mac(address)
         } else {
             None
@@ -1119,7 +1119,7 @@ fn link_inet6_ra_flags(message: &LinkMessage) -> (bool, bool) {
                     continue;
                 };
                 managed |= flags.contains(Inet6IfaceFlags::RaManaged);
-                otherconf |= flags.contains(Inet6IfaceFlags::Otherconf);
+                otherconf |= flags.contains(Inet6IfaceFlags::OtherConf);
             }
         }
     }
