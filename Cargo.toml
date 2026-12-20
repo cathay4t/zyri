@@ -48,3 +48,6 @@ zyri = { version = "0.1.0", path = "src/lib" }
 zyri-derive = { version = "0.1.0", path = "src/derive" }
 zyri-ipc = { version = "0.1.0", path = "src/ipc" }
 zyri-netconf = { version = "0.1.0", path = "src/netconf" }
+
+[patch.crates-io.netlink-packet-nl80211]
+git = "https://github.com/rust-netlink/netlink-packet-nl80211.git"
