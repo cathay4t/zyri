@@ -24,34 +24,24 @@ futures-channel = "0.3"
 futures-util = "0.3"
 libc = "0.2"
 log = "0.4"
-mozim = { version = "0.3.4", path = "../mozim", default-features = false }
-mudz = { version = "0.1.0", path = "../mudz/src/lib", default-features = false }
+mozim = { version = "0.3.4", default-features = false }
+mudz = { version = "0.1.0", default-features = false }
 nix = { version = "0.32", features = ["net", "poll", "socket", "time", "uio", "user"] }
 quote = "1.0"
 rmsd_yaml = "0.3"
-rtnetlink = { version = "1.0.0-rc1" }
+rtnetlink = { version = "1.0.0-rc2" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 socket2 = { version = "0.6", features = ["all"] }
 syn = { version = "3.0", default-features = false, features = ["derive"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 uuid = { version = "1.29", features = ["v6"] }
-shuli-wifi = { version = "0.4.0", path = "../shuli/src/wifi", default-features = false }
-shuli-wired = { version = "0.4.0", path = "../shuli/src/wired" }
-nl-udev = { version = "0.1.0", path = "../netlink/nl-udev" }
-nl-wireguard = { version = "0.3.0", path = "../netlink/nl-wireguard", default-features = false, features = ["tokio_socket"] }
+shuli-wifi = { version = "0.5.0", default-features = false }
+shuli-wired = { version = "0.5.0" }
+nl-udev = { version = "0.1.0" }
+nl-wireguard = { version = "0.3.0", default-features = false, features = ["tokio_socket"] }
 
 zyri = { version = "0.1.0", path = "src/lib" }
 zyri-derive = { version = "0.1.0", path = "src/derive" }
 zyri-ipc = { version = "0.1.0", path = "src/ipc" }
 zyri-netconf = { version = "0.1.0", path = "src/netconf" }
-
-[patch."https://github.com/rust-netlink/netlink-packet-wireguard"]
-netlink-packet-wireguard = { path = "../netlink/netlink-packet-wireguard" }
-
-[patch.crates-io.wl-nl80211]
-git = "https://github.com/rust-netlink/wl-nl80211.git"
-
-# Upstream AP/regulatory/event attributes, not released yet.
-[patch.crates-io.netlink-packet-nl80211]
-git = "https://github.com/rust-netlink/netlink-packet-nl80211.git"

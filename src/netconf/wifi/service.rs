@@ -20,6 +20,7 @@ use zyri::{
 
 use crate::wifi::{
     config::shuli_config,
+    resume,
     state::{WifiInterfaceConfig, WifiLinkFacts, apply_wifi_overlay},
 };
 
@@ -282,6 +283,7 @@ fn run_worker(
                 return;
             }
         };
+        resume::spawn(client.clone());
         if let Some(event_sink) = event_sink {
             let mut subscription = client.subscribe();
             for state in subscription.initial() {

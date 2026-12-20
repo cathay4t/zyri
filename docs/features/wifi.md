@@ -382,6 +382,9 @@ including detailed authentication types:
   rejected rather than joined insecurely.
 - A saved profile reconnects after a daemon restart when its PHY and AP are
   available.
+- After system resume, the Wi-Fi owner uses a clock-change timerfd filtered by
+  `CLOCK_BOOTTIME` and `CLOCK_MONOTONIC` to notify shuli. This rechecks stale
+  associations and pending retry delays without periodic polling.
 - After a Wi-Fi disconnect, the `wifi-phy` IP is kept for a short grace period
   so a brief reconnect can reuse it. If the link stays disconnected or
   reconnects to a different SSID, the old IP state is purged and the matching
