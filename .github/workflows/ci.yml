@@ -21,7 +21,6 @@ jobs:
           git -C ../netlink/nl-udev checkout 601e591
           git clone https://github.com/cathay4t/mudz.git ../mudz
           git -C ../mudz checkout c01cc46
-      - run: sudo apt-get update && sudo apt-get install -y libudev-dev
       - uses: dtolnay/rust-toolchain@1.96.0
         with:
           components: clippy,rustfmt

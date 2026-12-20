@@ -194,16 +194,12 @@ async fn read_links(
             permanent_mac = hardware_address.clone();
         }
         let sysfs_device = sysfs.as_ref().map(|link| link.path.as_path());
-        let udev_probe = udev::probe(sysfs_device, &name, udev_available);
-        if let Some(message) = udev_probe.warning {
-            push_warning(warnings, message);
-        }
         let kind = link_kind(sysfs_device, &message);
         let wifi_phy = is_wifi_phy(sysfs_device);
         let (ra_managed, ra_otherconf) = link_inet6_ra_flags(&message);
         let udev_ready = (wifi_phy
             || matches!(kind.as_deref(), Some("ethernet")))
-        .then_some(udev_probe.ready);
+        .then_some(udev::is_net_device_initialized(index, udev_available));
         links.push(KernelLink {
             ifindex: index,
             name: name.clone(),
