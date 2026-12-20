@@ -337,14 +337,15 @@ fn live_static_ipv4_connects_and_unrelated_apply_keeps_link(
         || {
             let hwsim = Hwsim::start(2);
             let client = hwsim.client().name.clone();
-            let ap = ApHandle::start(ApConfig {
+            let ap_config = || ApConfig {
                 control_socket: None,
                 radios: vec![ap_radio(
                     hwsim.ap(0),
                     1,
                     vec![wpa2_bss(SSID, PSK)],
                 )],
-            });
+            };
+            let ap = ApHandle::start(ap_config());
             wait_for_scan_ready(&client, SSID);
 
             let directory = test_directory.path();
@@ -386,6 +387,12 @@ fn live_static_ipv4_connects_and_unrelated_apply_keeps_link(
                 .expect_err("Wi-Fi scan must fail while off");
             assert_eq!(error.code(), ErrorCode::Conflict);
             session.wifi_radio(true);
+            // rfkill blocks the AP radio on the same simulated host. Restart
+            // the test AP so this exercises client reconnection rather than
+            // an AP interface left down by the radio toggle.
+            drop(ap);
+            let ap = ApHandle::start(ap_config());
+            wait_for_scan_ready(&client, SSID);
             wait_for_wifi(&session, SSID);
             wait_for_address(&client, STATIC_ADDRESS);
 
@@ -1251,14 +1258,15 @@ fn live_ignoring_connected_phy_disconnects_it(
         let ignored = hwsim.interfaces[1].name.clone();
         let ignored_mac =
             hwsim.interfaces[1].permanent_mac.to_ascii_uppercase();
-        let ap = ApHandle::start(ApConfig {
+        let ap_config = || ApConfig {
             control_socket: None,
             radios: vec![ap_radio(
                 hwsim.ap(1),
                 1,
                 vec![wpa2_bss(IGNORE_CONNECTED_SSID, PSK)],
             )],
-        });
+        };
+        let ap = ApHandle::start(ap_config());
         wait_for_scan_ready(&kept, IGNORE_CONNECTED_SSID);
         wait_for_scan_ready(&ignored, IGNORE_CONNECTED_SSID);
 
@@ -1299,6 +1307,11 @@ fn live_ignoring_connected_phy_disconnects_it(
             connected_ssid(&kept).is_none()
         });
         session.wifi_radio(true);
+        // rfkill also stops the test AP radio. Restart it before checking
+        // that only the managed PHY reconnects.
+        drop(ap);
+        let ap = ApHandle::start(ap_config());
+        wait_for_scan_ready(&kept, IGNORE_CONNECTED_SSID);
         wait_for("the managed PHY to reconnect", common::WAIT, || {
             connected_ssid(&kept).as_deref() == Some(IGNORE_CONNECTED_SSID)
         });
