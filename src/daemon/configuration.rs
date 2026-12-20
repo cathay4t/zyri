@@ -4356,7 +4356,7 @@ impl ConfigurationService {
                     "carrier activation for link {link} failed: {error}"
                 );
             }
-            to_switch.notify_observation(revision);
+            to_switch.notify_observation(service.show().0);
         });
         Ok(())
     }
@@ -4374,6 +4374,18 @@ impl ConfigurationService {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         context.stage("prepare")?;
         context.check_active("prepare")?;
+        // An in-flight Wi-Fi layer-3 apply can commit a newer revision while
+        // this activation waits for the apply gate. Planning stale work would
+        // mutate state and then roll back at the final commit check.
+        let current_revision = self.show().0;
+        if current_revision != revision {
+            log::debug!(
+                target: "zyrid",
+                "carrier activation for link {link} skipped: configuration \
+                 revision changed from {revision} to {current_revision}"
+            );
+            return Ok(());
+        }
         let observed = self
             .fresh(context.deadline())
             .map_err(|error| with_operation(error, context.id()))?;

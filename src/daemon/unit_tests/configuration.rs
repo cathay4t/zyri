@@ -186,6 +186,37 @@ async fn carrier_activation_commit_does_not_rewrite_saved_configuration() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_carrier_activation_is_ignored_before_planning() {
+    let observation =
+        Arc::new(ObservationService::start().await.expect("observer"));
+    let (persistence, path) = persistence();
+    let service = configuration(observation, persistence);
+    let desired = NetworkState::empty();
+    service
+        .commit_apply(0, &desired, None, true, None)
+        .expect("initial configuration commit");
+    let current_revision = service.show().0;
+
+    let mut stale_desired = desired;
+    stale_desired.version = 99;
+    let context = crate::operation::OperationHandle::detached(
+        2,
+        Instant::now() + Duration::from_secs(2),
+    );
+    service
+        .activate_carrier(
+            &context,
+            &stale_desired,
+            current_revision - 1,
+            LinkId::new(7),
+        )
+        .expect("stale carrier activation must be skipped");
+    assert_eq!(service.show().0, current_revision);
+
+    fs::remove_dir_all(path).expect("remove state directory");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reconciler_materializes_wifi_cfg_l3_after_association() {
     use zyri::{NetworkOperation, plan_profile_restore};
 
