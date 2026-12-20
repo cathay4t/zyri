@@ -1903,6 +1903,34 @@ async fn radio_apply_persists_and_subsystem_control_preserves_others() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn startup_without_a_saved_radio_policy_enables_all_radios() {
+    let observation =
+        Arc::new(ObservationService::start().await.expect("observer"));
+    let (persistence, state_root) = persistence();
+    let radio_root = radio_tree("startup-on");
+    add_radio_switch(&radio_root, 0, "wlan", "phy0", true, false);
+    add_radio_switch(&radio_root, 1, "bluetooth", "hci0", true, false);
+    let service = configuration_with_radio(
+        observation,
+        persistence,
+        Some(crate::persistence::LoadedConfiguration::new(
+            1,
+            NetworkState::empty(),
+        )),
+        radio_root.clone(),
+    );
+
+    service
+        .apply_saved_radio_policy()
+        .expect("default radio policy");
+    assert!(!read_switch_soft(&radio_root, 0));
+    assert!(!read_switch_soft(&radio_root, 1));
+
+    fs::remove_dir_all(state_root).expect("remove state root");
+    fs::remove_dir_all(radio_root).expect("remove radio root");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn up_wifi_fails_when_radio_is_off_without_applying_profile() {
     use zyri::{RadioConfig, RadioPower};
 

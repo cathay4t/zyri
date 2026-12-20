@@ -2359,12 +2359,18 @@ impl ConfigurationService {
     /// Applies saved radio policy during daemon startup.
     pub(crate) fn apply_saved_radio_policy(&self) -> Result<(), Error> {
         let (_, desired) = self.show();
-        let Some(radio) = desired.and_then(|state| state.radio) else {
-            return Ok(());
+        let Some(radio) = desired
+            .and_then(|state| state.radio)
+            .filter(|radio| !radio.is_empty())
+        else {
+            if self.radio.inventory()?.switches.is_empty() {
+                return Ok(());
+            }
+            return self
+                .radio
+                .apply(&RadioConfig::with_all(RadioPower::On))
+                .map(|_| ());
         };
-        if radio.is_empty() {
-            return Ok(());
-        }
         self.radio.apply(&radio).map(|_| ())
     }
 
