@@ -80,7 +80,10 @@ pub enum WifiAuthType {
 )]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct WifiConfig {
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::deserializer::number_as_string"
+    )]
     pub ssid: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<WifiState>,
@@ -92,7 +95,11 @@ pub struct WifiConfig {
     pub auth_type: Option<WifiAuthType>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bssid: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_number_as_string"
+    )]
     pub password: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,

@@ -182,9 +182,17 @@ impl InterfaceAutoConnect {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct InterfaceIpv4 {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_bool_or_string"
+    )]
     pub enabled: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_bool_or_string"
+    )]
     pub dhcp: Option<bool>,
     #[serde(
         default,
@@ -192,13 +200,29 @@ pub struct InterfaceIpv4 {
         skip_serializing_if = "Option::is_none"
     )]
     pub addresses: Option<Vec<InterfaceIpAddr>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_bool_or_string"
+    )]
     pub auto_gateway: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_bool_or_string"
+    )]
     pub auto_dns: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_u32_or_string"
+    )]
     pub auto_dns_priority: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_i64_or_string"
+    )]
     pub auto_route_metric: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dhcp_client_id: Option<String>,
@@ -270,11 +294,23 @@ impl InterfaceIpv4 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct InterfaceIpv6 {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_bool_or_string"
+    )]
     pub enabled: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_bool_or_string"
+    )]
     pub dhcp: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_bool_or_string"
+    )]
     pub autoconf: Option<bool>,
     #[serde(
         default,
@@ -282,9 +318,17 @@ pub struct InterfaceIpv6 {
         skip_serializing_if = "Option::is_none"
     )]
     pub addresses: Option<Vec<InterfaceIpAddr>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_i64_or_string"
+    )]
     pub auto_route_metric: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_bool_or_string"
+    )]
     pub dhcp_request_prefix_delegation: Option<bool>,
 }
 
@@ -365,6 +409,7 @@ impl InterfaceIpv6 {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct InterfaceIpAddr {
     pub ip: IpAddr,
+    #[serde(deserialize_with = "crate::deserializer::u8_or_string")]
     pub prefix_length: u8,
     #[serde(
         default,
@@ -428,7 +473,11 @@ pub struct BaseInterface {
     pub auto_connect: Option<InterfaceAutoConnect>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_state: Option<InterfaceLinkState>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_u64_or_string"
+    )]
     pub mtu: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mac_address: Option<String>,

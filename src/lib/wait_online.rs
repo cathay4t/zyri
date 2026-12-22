@@ -23,7 +23,10 @@ pub struct NipartWaitOnline {
     /// Maximum time in seconds to wait for all conditions to be met.
     ///
     /// Zero performs one readiness check and otherwise fails immediately.
-    #[serde(default = "default_timeout_sec")]
+    #[serde(
+        default = "default_timeout_sec",
+        deserialize_with = "crate::deserializer::u32_or_string"
+    )]
     pub timeout_sec: u32,
     /// Conditions that must all be met before the network is online.
     ///

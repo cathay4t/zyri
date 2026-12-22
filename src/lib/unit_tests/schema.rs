@@ -329,3 +329,268 @@ interfaces:
     assert!(peer.tx_bytes.is_none());
     assert!(peer.protocol_version.is_none());
 }
+
+#[test]
+fn stringified_yaml_scalars_follow_nipart_deserializers() {
+    let yaml = r#"
+version: 1
+wait-online:
+  timeout-sec: "45"
+routes:
+  config:
+  - destination: 0.0.0.0/0
+    next-hop-interface: eth0
+    metric: "-1"
+    table-id: "100"
+route-rules:
+  config:
+  - family: ipv4
+    priority: "100"
+    table-id: "0x64"
+    fwmark: "0x10"
+    fwmask: "0xff"
+    suppress-prefix-length: "24"
+interfaces:
+- name: eth0
+  type: ethernet
+  state: up
+  mtu: "1500"
+  ipv4:
+    enabled: "yes"
+    dhcp: "off"
+    auto-gateway: "true"
+    auto-dns: "false"
+    auto-dns-priority: "10"
+    auto-route-metric: "-1"
+    address:
+    - ip: 192.0.2.10
+      prefix-length: "24"
+  ipv6:
+    enabled: "on"
+    dhcp: "no"
+    autoconf: "y"
+    auto-route-metric: "1024"
+    dhcp-request-prefix-delegation: "1"
+- name: bond0
+  type: bond
+  state: up
+  bond:
+    mode: active-backup
+    options:
+      miimon: "100"
+      updelay: "200"
+      downdelay: "300"
+      min-links: "2"
+      use-carrier: "0"
+- name: br0
+  type: linux-bridge
+  state: up
+  bridge:
+    options:
+      vlan-filtering: "yes"
+      vlan-default-pvid: "1"
+      multicast-snooping: "true"
+      stp:
+        enabled: "true"
+        forward-delay: "15"
+        hello-time: "2"
+        max-age: "20"
+        priority: "32768"
+    ports:
+    - name: eth1
+      vlan:
+        tag: "100"
+        mode: trunk
+- name: vlan10
+  type: vlan
+  state: up
+  vlan:
+    id: "10"
+    base-iface: br0
+- name: vrf0
+  type: vrf
+  state: up
+  vrf:
+    table-id: "500"
+- name: vxlan0
+  type: vxlan
+  state: up
+  vxlan:
+    id: "42"
+    dstport: "4789"
+    learning: "off"
+- name: wg0
+  type: wireguard
+  state: up
+  wireguard:
+    listen-port: "51820"
+    fwmark: "0x10"
+    peers:
+    - public-key: peerkey
+      persistent-keepalive: "25"
+      rx-bytes: "1024"
+      tx-bytes: "0x800"
+      protocol-version: "1"
+      allowed-ips:
+      - ip: 10.0.0.0
+        prefix-length: "24"
+- name: mac0
+  type: macsec
+  state: up
+  macsec:
+    cak: 00112233445566778899aabbccddeeff
+    ckn: 00112233445566778899aabbccddeeff
+    key-server-priority: "10"
+    can-be-key-server: "yes"
+    replay-window: "0x20"
+    encrypt: "false"
+- name: Home
+  type: wifi-cfg
+  state: up
+  wifi:
+    ssid: 12345
+    password: 12345678
+"#;
+    let state: NetworkState =
+        NetworkState::from_yaml(yaml.as_bytes()).expect("parse state");
+    assert_eq!(
+        state.wait_online.as_ref().expect("wait-online").timeout_sec,
+        45
+    );
+    let route = &state.routes.config.as_ref().expect("routes")[0];
+    assert_eq!(route.metric, Some(-1));
+    assert_eq!(route.table_id, Some(100));
+    let rule = &state
+        .route_rules
+        .as_ref()
+        .expect("route-rules")
+        .config
+        .as_ref()
+        .expect("rule config")[0];
+    assert_eq!(rule.priority, Some(100));
+    assert_eq!(rule.table_id, Some(0x64));
+    assert_eq!(rule.fwmark, Some(0x10));
+    assert_eq!(rule.fwmask, Some(0xff));
+    assert_eq!(rule.suppress_prefix_length, Some(24));
+
+    let eth0 = state.interfaces.get("eth0").expect("eth0");
+    assert_eq!(eth0.base().mtu, Some(1500));
+    let ipv4 = eth0.base().ipv4.as_ref().expect("ipv4");
+    assert_eq!(ipv4.enabled, Some(true));
+    assert_eq!(ipv4.dhcp, Some(false));
+    assert_eq!(ipv4.auto_gateway, Some(true));
+    assert_eq!(ipv4.auto_dns, Some(false));
+    assert_eq!(ipv4.auto_dns_priority, Some(10));
+    assert_eq!(ipv4.auto_route_metric, Some(-1));
+    assert_eq!(
+        ipv4.addresses.as_ref().expect("addresses")[0].prefix_length,
+        24
+    );
+    let ipv6 = eth0.base().ipv6.as_ref().expect("ipv6");
+    assert_eq!(ipv6.enabled, Some(true));
+    assert_eq!(ipv6.dhcp, Some(false));
+    assert_eq!(ipv6.autoconf, Some(true));
+    assert_eq!(ipv6.auto_route_metric, Some(1024));
+    assert_eq!(ipv6.dhcp_request_prefix_delegation, Some(true));
+
+    let crate::Interface::Bond(bond) =
+        state.interfaces.get("bond0").expect("bond0")
+    else {
+        panic!("bond0 is not a bond");
+    };
+    let options = bond
+        .bond
+        .as_ref()
+        .expect("bond")
+        .options
+        .as_ref()
+        .expect("options");
+    assert_eq!(options.miimon, Some(100));
+    assert_eq!(options.updelay, Some(200));
+    assert_eq!(options.downdelay, Some(300));
+    assert_eq!(options.min_links, Some(2));
+    assert_eq!(options.use_carrier, Some(false));
+
+    let crate::Interface::LinuxBridge(bridge) =
+        state.interfaces.get("br0").expect("br0")
+    else {
+        panic!("br0 is not a bridge");
+    };
+    let bridge = bridge.bridge.as_ref().expect("bridge");
+    let options = bridge.options.as_ref().expect("bridge options");
+    assert_eq!(options.vlan_filtering, Some(true));
+    assert_eq!(options.vlan_default_pvid, Some(1));
+    assert_eq!(options.multicast_snooping, Some(true));
+    let stp = options.stp.as_ref().expect("stp");
+    assert_eq!(stp.enabled, Some(true));
+    assert_eq!(stp.forward_delay, Some(15));
+    assert_eq!(stp.hello_time, Some(2));
+    assert_eq!(stp.max_age, Some(20));
+    assert_eq!(stp.priority, Some(32768));
+    let port_vlan = bridge.ports.as_ref().expect("ports")[0]
+        .vlan
+        .as_ref()
+        .expect("port vlan");
+    assert_eq!(port_vlan.tag, Some(100));
+
+    let crate::Interface::Vlan(vlan) =
+        state.interfaces.get("vlan10").expect("vlan10")
+    else {
+        panic!("vlan10 is not a VLAN");
+    };
+    assert_eq!(vlan.vlan.as_ref().expect("vlan").id, 10);
+
+    let crate::Interface::Vrf(vrf) =
+        state.interfaces.get("vrf0").expect("vrf0")
+    else {
+        panic!("vrf0 is not a VRF");
+    };
+    assert_eq!(vrf.vrf.as_ref().expect("vrf").table_id, 500);
+
+    let crate::Interface::Vxlan(vxlan) =
+        state.interfaces.get("vxlan0").expect("vxlan0")
+    else {
+        panic!("vxlan0 is not a VXLAN");
+    };
+    let vxlan = vxlan.vxlan.as_ref().expect("vxlan");
+    assert_eq!(vxlan.id, 42);
+    assert_eq!(vxlan.dstport, Some(4789));
+    assert_eq!(vxlan.learning, Some(false));
+
+    let crate::Interface::Wireguard(wireguard) =
+        state.interfaces.get("wg0").expect("wg0")
+    else {
+        panic!("wg0 is not WireGuard");
+    };
+    let wireguard = wireguard.wireguard.as_ref().expect("wireguard");
+    assert_eq!(wireguard.listen_port, Some(51820));
+    assert_eq!(wireguard.fwmark, Some(0x10));
+    let peer = &wireguard.peers.as_ref().expect("peers")[0];
+    assert_eq!(peer.persistent_keepalive, Some(25));
+    assert_eq!(peer.rx_bytes, Some(1024));
+    assert_eq!(peer.tx_bytes, Some(0x800));
+    assert_eq!(peer.protocol_version, Some(1));
+    assert_eq!(
+        peer.allowed_ips.as_ref().expect("allowed IPS")[0].prefix_length,
+        24
+    );
+
+    let crate::Interface::Macsec(macsec) =
+        state.interfaces.get("mac0").expect("mac0")
+    else {
+        panic!("mac0 is not MACsec");
+    };
+    let macsec = macsec.macsec.as_ref().expect("macsec");
+    assert_eq!(macsec.key_server_priority, Some(10));
+    assert!(macsec.can_be_key_server);
+    assert_eq!(macsec.replay_window, 0x20);
+    assert!(!macsec.encrypt);
+
+    let wifi = state
+        .interfaces
+        .wifi_cfg("Home")
+        .and_then(|interface| interface.wifi())
+        .expect("Wi-Fi config");
+    assert_eq!(wifi.ssid, "12345");
+    assert_eq!(wifi.password.as_deref(), Some("12345678"));
+}

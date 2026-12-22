@@ -2348,9 +2348,17 @@ pub struct RouteEntry {
     pub next_hop_interface: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_hop_address: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_i64_or_string"
+    )]
     pub metric: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_u32_or_string"
+    )]
     pub table_id: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_type: Option<RouteType>,
@@ -2383,19 +2391,39 @@ pub struct RouteRuleEntry {
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_i64_or_string"
+    )]
     pub priority: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_u32_or_string"
+    )]
     pub table_id: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_u32_or_string"
+    )]
     pub fwmark: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_u32_or_string"
+    )]
     pub fwmask: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<RouteRuleAction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub iif: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_u8_or_string"
+    )]
     pub suppress_prefix_length: Option<u8>,
 }
 

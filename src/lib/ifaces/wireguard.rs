@@ -50,9 +50,17 @@ pub struct WireguardConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub private_key: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_u16_or_string"
+    )]
     pub listen_port: Option<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_u32_or_string"
+    )]
     pub fwmark: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peers: Option<Vec<WireguardPeerConfig>>,
@@ -81,15 +89,31 @@ pub struct WireguardPeerConfig {
     pub endpoint: Option<SocketAddr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_ips: Option<Vec<WireguardIpAddress>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_u16_or_string"
+    )]
     pub persistent_keepalive: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_handshake: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_u64_or_string"
+    )]
     pub rx_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_u64_or_string"
+    )]
     pub tx_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_u32_or_string"
+    )]
     pub protocol_version: Option<u32>,
 }
 
@@ -98,6 +122,7 @@ pub struct WireguardPeerConfig {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct WireguardIpAddress {
     pub ip: IpAddr,
+    #[serde(deserialize_with = "crate::deserializer::u8_or_string")]
     pub prefix_length: u8,
 }
 

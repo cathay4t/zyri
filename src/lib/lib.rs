@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 //! Shared network state, errors, and pure planning for Zyri.
 
+#[allow(dead_code)]
+pub(crate) mod deserializer;
 mod dhcp;
 mod dns;
 mod error;

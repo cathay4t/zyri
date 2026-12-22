@@ -18,5 +18,6 @@ pub struct VrfInterface {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct VrfConfig {
+    #[serde(deserialize_with = "crate::deserializer::u32_or_string")]
     pub table_id: u32,
 }

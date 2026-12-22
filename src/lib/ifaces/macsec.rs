@@ -24,13 +24,20 @@ const fn default_encrypt() -> bool {
 pub struct MacsecConfig {
     pub cak: String,
     pub ckn: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_u8_or_string"
+    )]
     pub key_server_priority: Option<u8>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::deserializer::bool_or_string")]
     pub can_be_key_server: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::deserializer::u32_or_string")]
     pub replay_window: u32,
-    #[serde(default = "default_encrypt")]
+    #[serde(
+        default = "default_encrypt",
+        deserialize_with = "crate::deserializer::bool_or_string"
+    )]
     pub encrypt: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macsec_iface: Option<String>,
