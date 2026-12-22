@@ -21,6 +21,16 @@ fn options(arguments: &[&str]) -> super::Options {
 }
 
 #[test]
+fn status_command_is_removed() {
+    let error = parse_args([OsString::from("status")].into_iter())
+        .expect_err("status must not be accepted");
+    assert!(
+        error.to_string().contains("unrecognized subcommand"),
+        "{error}"
+    );
+}
+
+#[test]
 fn wait_online_reads_saved_configuration_before_polling() {
     let parsed = options(&["wait-online"]);
     assert_eq!(

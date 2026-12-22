@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure cold start, status latency, idle resources, and clean shutdown."""
+"""Measure cold start, query latency, idle resources, and clean shutdown."""
 
 import json
 import os
@@ -12,7 +12,7 @@ import time
 
 ROOT = Path(__file__).resolve().parent.parent
 CARGO = os.environ.get("CARGO", "cargo")
-PING_SAMPLES = 20
+SHOW_ALL_SAMPLES = 20
 
 
 def run(*args):
@@ -94,10 +94,16 @@ def main():
             cold_start_ms = (time.monotonic() - started) * 1000
 
             latencies = []
-            for _ in range(PING_SAMPLES):
+            for _ in range(SHOW_ALL_SAMPLES):
                 sample_started = time.monotonic()
                 subprocess.check_output(
-                    [str(cli_binary), "--socket", str(socket), "status"],
+                    [
+                        str(cli_binary),
+                        "--socket",
+                        str(socket),
+                        "show",
+                        "--all",
+                    ],
                     cwd=ROOT,
                     text=True,
                     stderr=subprocess.DEVNULL,
@@ -134,7 +140,7 @@ def main():
             shutdown_ms = (time.monotonic() - stopped) * 1000
             result = {
                 "cold_start_ms": round(cold_start_ms, 2),
-                "status_ms": {
+                "show_all_ms": {
                     "min": round(min(latencies), 2),
                     "mean": round(statistics.mean(latencies), 2),
                     "p95": round(

@@ -164,7 +164,7 @@ Each group selects a nameserver list for a set of domains.
 
 #### `name`
 
-The group name. It is used in status and diagnostics.
+The group name. It is used in running state and diagnostics.
 
 #### `domains`
 
@@ -196,5 +196,6 @@ matching domains. Explicit nameservers can still be listed.
 - DoH hostnames need either a matching `/etc/hosts` entry or a `cache.doh`
   bootstrap list.
 - Resolver-file ownership requires write access to `/etc` and root privileges.
-- Ordinary status output redacts secret material. Only an authorized root
-  client can request secrets with `zyri status --secrets`.
+- Ordinary running-state and saved-config output redacts secret material.
+  Only an authorized root client can request saved secrets with
+  `zyri show --show-secrets`.

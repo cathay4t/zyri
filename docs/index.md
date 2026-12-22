@@ -32,7 +32,7 @@ daemon-only implementation: it has no daemonless apply mode.
   boot or after a crash.
 - Typed results: every failure is returned as a stable error code with a
   retry hint and context.
-- Root-only mutation: read-only status is available to non-root clients;
+- Root-only mutation: read-only inspection is available to non-root clients;
   changing host state requires root privileges.
 
 Zyri is intended to be the only network and resolver manager on a host. Do not
@@ -83,7 +83,6 @@ Inspect the result:
 ```bash
 zyri ping
 zyri wait-online
-zyri status
 zyri show
 zyri show --all
 zyri show -s
@@ -99,7 +98,6 @@ state. `zyri show -s` returns the durable saved configuration. See the
 # Daemon and capability discovery
 zyri ping
 zyri wait-online
-zyri status
 zyri capabilities
 
 # State inspection

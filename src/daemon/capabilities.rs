@@ -96,7 +96,6 @@ pub fn command_capabilities(
 ) -> Vec<String> {
     let mut commands = vec![
         "ping".to_owned(),
-        "status".to_owned(),
         "capabilities".to_owned(),
         "show_config".to_owned(),
         "show_running".to_owned(),

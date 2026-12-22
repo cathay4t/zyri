@@ -349,9 +349,6 @@ fn parse_args(
                 include_secrets: false,
             }
         }
-        "status" => Command::Status {
-            include_secrets: matches.get_flag("secrets"),
-        },
         "capabilities" => Command::Capabilities,
         "apply" => {
             let mut files = matches
@@ -593,16 +590,6 @@ fn cli() -> clap::Command {
                 .about("Wait for the network to reach online state"),
         )
         .subcommand(
-            clap::Command::new("status")
-                .about("Show daemon status")
-                .arg(
-                    clap::Arg::new("secrets")
-                        .long("secrets")
-                        .action(clap::ArgAction::SetTrue)
-                        .help("Include authorized secret material"),
-                ),
-        )
-        .subcommand(
             clap::Command::new("capabilities")
                 .about("Show compiled and API capabilities"),
         )
@@ -800,18 +787,17 @@ fn render_edit(
     task_deadline_ms: u64,
 ) -> Result<(), Error> {
     let saved_state = desired_state(payload)?;
-    let status = client.execute(
-        Command::Status {
-            include_secrets: false,
-        },
-        deadline_ms,
-    )?;
-    let ReplyPayload::Status { status } = status else {
+    let capabilities = client.execute(Command::Capabilities, deadline_ms)?;
+    let ReplyPayload::Capabilities { capabilities } = capabilities else {
         return Err(invalid_argument(
-            "daemon returned an unexpected status reply",
+            "daemon returned an unexpected capabilities reply",
         ));
     };
-    if !status.access.privileged {
+    if !capabilities
+        .commands
+        .iter()
+        .any(|command| command == "apply")
+    {
         return Err(invalid_argument("zyri edit requires root permission"));
     }
 

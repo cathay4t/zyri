@@ -3,7 +3,7 @@
 ## Contents
 
 - [Service lifecycle](#service-lifecycle)
-- [Status and capabilities](#status-and-capabilities)
+- [Health and capabilities](#health-and-capabilities)
 - [Configuration and operations](#configuration-and-operations)
 - [Access control](#access-control)
 - [Persistence and recovery](#persistence-and-recovery)
@@ -11,7 +11,7 @@
 - [Diagnostics](#diagnostics)
 
 Zyri runs as one daemon, `zyrid`, and one command-line client, `zyri`. This
-page covers service lifecycle, status inspection, configuration operations,
+page covers service lifecycle, health inspection, configuration operations,
 access control, and recovery.
 
 ## Service lifecycle
@@ -42,27 +42,22 @@ systemctl status zyri-wait-online.service
 The unit requires `zyri.service` and waits for the saved `wait-online`
 conditions. See [Wait Online](features/wait-online.md) for the YAML settings.
 
-## Status and capabilities
+## Health and capabilities
 
 ```bash
 zyri ping
-zyri status
 zyri capabilities
+zyri show --all
 ```
 
-`zyri ping` checks only the control connection. `zyri status` reports daemon
-version, network state version, uptime, configuration revision, event-switch
-health, persistence state, DHCP and IPv6 sessions, Wi-Fi state, resolver
-state, DNS cache state, and observation health.
-
-`zyri status` performs a fresh kernel observation. `zyri capabilities` reports
+`zyri ping` checks only the control connection. `zyri capabilities` reports
 the compiled feature groups, interface types, and commands available to the
-connected user.
+connected user. `zyri show --all` performs a fresh kernel observation and
+returns the complete running network state.
 
-Status and saved-config output are redacted by default. Only an authorized
-root client can reveal saved profile secrets with `zyri show --show-secrets`.
-`zyri status --secrets` reveals only an in-memory control-plane secret
-sentinel; it does not reveal profile passwords or keys.
+Running-state and saved-config output are redacted by default. Only an
+authorized root client can reveal saved profile secrets with
+`zyri show --show-secrets`.
 
 ## Configuration and operations
 
@@ -87,10 +82,10 @@ interface's current running state and saves the edited result.
 are shown in full; removed resources use `state: absent`. No-op operations
 print `Nothing changed`.
 
-There is no retained scheduler queue or status command. The request itself is
-the task, and its terminal reply is the result. `--timeout` bounds the
-operation. A client disconnect does not cancel an operation that has already
-started.
+There is no retained scheduler queue or operation-status command. The request
+itself is the task, and its terminal reply is the result. `--timeout` bounds
+the operation. A client disconnect does not cancel an operation that has
+already started.
 
 ## Access control
 
@@ -98,7 +93,6 @@ Read-only commands are available to non-root clients:
 
 ```bash
 zyri ping
-zyri status
 zyri show
 zyri show --all
 zyri show -s
@@ -129,7 +123,7 @@ is no last-known-good fallback and no internal configuration snapshot under
 `/var/lib/zyri`. If `applied.yml` is missing or invalid, the daemon logs the
 error, loads no desired configuration, and performs no restore action. In
 degraded mode the control plane remains available so an operator can inspect
-status and apply a replacement configuration. In fail-closed mode startup is
+state and apply a replacement configuration. In fail-closed mode startup is
 refused.
 
 ## Radio control
@@ -171,15 +165,15 @@ absent is deferred and created when that dependency appears. A virtual
 interface with no dependency, such as WireGuard, is not recreated merely
 because it was deleted outside Zyri after boot.
 
-`zyri status` reports boot activation state for each saved profile, including
-interfaces that are waiting for udev, carrier, or a device to appear.
+Daemon diagnostics report boot activation state for each saved profile,
+including interfaces that are waiting for udev, carrier, or a device to
+appear.
 
 ## Diagnostics
 
 Useful checks:
 
 ```bash
-zyri status
 zyri show --all
 zyri show -s
 ip link show

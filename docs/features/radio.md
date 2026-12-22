@@ -89,8 +89,7 @@ a policy across daemon restarts.
 - If no separate rfkill switch exists for an explicitly requested subsystem,
   the request fails with an unsupported-capability error. `all` operates only
   on the switches that are actually present.
-- `zyri status` reports available subsystems, per-switch soft/hard state, and
-  whether Wi-Fi and Bluetooth have separate rfkill controls.
+- `zyri show radio` reports the effective power state of present subsystems.
 - `zyri up <SSID>` fails before changing any profile when the Wi-Fi radio is
   off or hard-blocked. Wi-Fi auto-connect and active scans are gated by the same
   radio state.

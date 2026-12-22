@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a bounded daemon soak test with status and optional apply churn."""
+"""Run a bounded daemon soak test with show queries and optional apply churn."""
 
 import argparse
 import json
@@ -65,7 +65,13 @@ def main():
                 if daemon.poll() is not None:
                     raise SystemExit("zyrid exited during soak")
                 subprocess.run(
-                    [str(cli_binary), "--socket", str(socket), "status"],
+                    [
+                        str(cli_binary),
+                        "--socket",
+                        str(socket),
+                        "show",
+                        "--all",
+                    ],
                     cwd=ROOT,
                     check=True,
                     stdout=subprocess.DEVNULL,

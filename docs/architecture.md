@@ -74,7 +74,7 @@ resolver-file changes are rolled back to the last committed state. A pending
 transaction journal in the runtime directory allows recovery after a crash.
 The applied configuration is loaded only from `/etc/zyri/applied.yml` and its
 secret sidecar. A missing or corrupt applied configuration is reported in
-`zyri status` and is never replaced from a fallback copy.
+daemon logs and is never replaced from a fallback copy.
 
 ## Daemon lifecycle
 
@@ -89,8 +89,8 @@ The service becomes ready after the control socket, event switch, core
 endpoints and the API Ping/Pong self-check are available. Readiness does not
 wait for saved configuration to be applied, for a physical NIC, or for the
 network to be online. Boot activation starts asynchronously after `READY=1`.
-Boot activation status reports interfaces that are waiting for udev, carrier,
-or a device to appear.
+Daemon diagnostics report boot activation state for interfaces that are
+waiting for udev, carrier, or a device to appear.
 
 ## No plugins
 

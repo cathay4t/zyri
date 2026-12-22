@@ -16,7 +16,7 @@ single daemon, `zyrid`, and one command-line client, `zyri`.
 - `zyri wait-online` and the packaged `zyri-wait-online.service` for
   `network-online.target`.
 - Durable YAML configuration, transaction journals, and crash recovery.
-- Non-root redacted status queries and root-only mutation.
+- Non-root redacted state queries and root-only mutation.
 
 ## Operational Notes
 

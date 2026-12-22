@@ -20,13 +20,12 @@ fn interface_and_command_capabilities_follow_capability_groups() {
     assert!(interface_capabilities(&features(&[])).is_empty());
     assert_eq!(
         command_capabilities(&features(&[]), false),
-        vec![
-            "ping",
-            "status",
-            "capabilities",
-            "show_config",
-            "show_running",
-        ]
+        vec!["ping", "capabilities", "show_config", "show_running",]
+    );
+    assert!(
+        !command_capabilities(&features(&["core-network"]), true)
+            .contains(&"status".to_owned()),
+        "the removed status command must not be advertised"
     );
 
     let core = interface_capabilities(&features(&["core-network"]));

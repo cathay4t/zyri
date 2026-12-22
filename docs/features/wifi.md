@@ -118,14 +118,12 @@ surface.
 zyri show wlan0
 zyri show --all
 zyri show -s
-zyri status
 ```
 
 `zyri show wlan0` reports the current association and IP state for one PHY.
 `zyri radio` and `zyri show` report the top-level radio state. `zyri show
 --all` returns the full running state. `zyri show -s` reports saved Wi-Fi
-profiles. `zyri status` reports association state, scan state, rfkill state,
-and retry information.
+profiles.
 
 ## Common YAML configurations
 
@@ -294,9 +292,9 @@ When omitted, any AP advertising the SSID may be selected.
 ### `password`: Pre-shared key
 
 The password or pre-shared key for WPA2-PSK or WPA3-PSK authentication. The
-value is redacted as `<_hidden_>` in ordinary status and query output. Use
-`sudo zyri show --show-secrets` when the saved value must be reviewed
-explicitly.
+value is redacted as `<_hidden_>` in ordinary running-state and saved-config
+output. Use `sudo zyri show --show-secrets` when the saved value must be
+reviewed explicitly.
 
 Omit the field for an open network. Do not use an empty string as a substitute
 for an open network.

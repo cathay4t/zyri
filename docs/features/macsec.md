@@ -100,7 +100,8 @@ Use the same security expectations on both ends of the link.
 The pre-shared CAK used by MACsec Key Agreement. The value must be a
 32-character hexadecimal string.
 
-The CAK is secret. It is redacted in ordinary status and query output.
+The CAK is secret. It is redacted in ordinary running-state and saved-config
+output.
 
 ### `mka-ckn`: Connectivity association key name
 
@@ -145,7 +146,7 @@ does not advertise a supported offload mode.
 - A mismatched CAK or CKN prevents the secure association from becoming
   connected. Zyri must not report the link as healthy in that case.
 - MKA key rotation updates the secure association without exposing keys in
-  ordinary status output.
+  ordinary running-state output.
 - Only an authorized root client can reveal saved MACsec keys with
   `zyri show --show-secrets`.
 - Removing the MACsec profile removes the protected link while leaving the
