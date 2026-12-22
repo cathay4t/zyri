@@ -21,10 +21,12 @@ use zyri::{
 use crate::wifi::{
     config::shuli_config,
     resume,
+    signal::{SignalQuerier, SignalQuery},
     state::{WifiInterfaceConfig, WifiLinkFacts, apply_wifi_overlay},
 };
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+const LIVE_SIGNAL_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// One authoritative shuli association state change.
 #[derive(Debug, Clone)]
@@ -60,7 +62,7 @@ impl WifiStateChange {
 /// Non-blocking notification hook for shuli state changes.
 pub type WifiEventSink = Arc<dyn Fn(WifiStateChange) + Send + Sync + 'static>;
 
-/// A one-shot Wi-Fi status result returned by an on-demand shuli query.
+/// A one-shot Wi-Fi status result returned by an on-demand query.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WifiSnapshot {
     pub links: BTreeMap<String, WifiLinkFacts>,
@@ -77,13 +79,17 @@ enum WifiCommand {
     Configure(Vec<WifiInterfaceConfig>),
     Retry(String),
     Reselect(String),
+    LiveSignals {
+        requests: Vec<SignalQuery>,
+        reply: mpsc::SyncSender<BTreeMap<String, i32>>,
+    },
     Stop,
 }
 
 /// Owner of the live shuli client and interface handles.
 ///
 /// No network state is stored here. Status queries read shuli's authoritative
-/// snapshots on demand.
+/// snapshots and the kernel's live station signal on demand.
 pub struct WifiService {
     shared: Arc<RwLock<ManagedWifi>>,
     commands: tokio_mpsc::UnboundedSender<WifiCommand>,
@@ -174,9 +180,10 @@ impl WifiService {
         self.send(WifiCommand::Reselect(interface.to_owned()), "wifi_reselect")
     }
 
-    /// Returns current status, including a one-shot rfkill query.
+    /// Returns current status, including a one-shot rfkill query and live
+    /// station signal.
     pub fn status(&self) -> WifiSnapshot {
-        self.query(true)
+        self.query(true, true)
     }
 
     /// Returns one interface's current facts without querying rfkill.
@@ -197,7 +204,7 @@ impl WifiService {
 
     /// Applies an on-demand association overlay to an observed snapshot.
     pub fn overlay(&self, snapshot: &mut NetworkState) {
-        let facts = self.query(false);
+        let facts = self.query(false, true);
         apply_wifi_overlay(snapshot, &facts.links);
     }
 
@@ -220,7 +227,7 @@ impl WifiService {
         })
     }
 
-    fn query(&self, include_rfkill: bool) -> WifiSnapshot {
+    fn query(&self, include_rfkill: bool, live_signal: bool) -> WifiSnapshot {
         let (configs, interfaces, errors) = {
             let shared = self
                 .shared
@@ -232,7 +239,7 @@ impl WifiService {
                 shared.errors.clone(),
             )
         };
-        let links = configs
+        let mut links = configs
             .iter()
             .map(|(interface, config)| {
                 let handle = interfaces.get(interface);
@@ -242,8 +249,56 @@ impl WifiService {
                     build_facts(config, handle, error, include_rfkill),
                 )
             })
-            .collect();
+            .collect::<BTreeMap<_, _>>();
+        if live_signal {
+            let requests = interfaces
+                .iter()
+                .filter_map(|(interface, handle)| {
+                    links
+                        .get(interface)
+                        .and_then(|facts| facts.observed.as_ref())?;
+                    let link = handle.current_link()?;
+                    (link.bssid != [0; 6]).then(|| SignalQuery {
+                        interface: interface.clone(),
+                        if_index: handle.if_index(),
+                        bssid: link.bssid,
+                    })
+                })
+                .collect::<Vec<_>>();
+            for (interface, signal_dbm) in self.live_signals(requests) {
+                if let Some(observed) = links
+                    .get_mut(&interface)
+                    .and_then(|facts| facts.observed.as_mut())
+                {
+                    observed.signal_dbm = Some(signal_dbm);
+                }
+            }
+        }
         WifiSnapshot { links }
+    }
+
+    fn live_signals(
+        &self,
+        requests: Vec<SignalQuery>,
+    ) -> BTreeMap<String, i32> {
+        if requests.is_empty() {
+            return BTreeMap::new();
+        }
+        let (reply, response) = mpsc::sync_channel(1);
+        if self
+            .commands
+            .send(WifiCommand::LiveSignals { requests, reply })
+            .is_err()
+        {
+            return BTreeMap::new();
+        }
+        match response.recv_timeout(LIVE_SIGNAL_TIMEOUT) {
+            Ok(signals) => signals,
+            Err(_) => {
+                log::debug!("timed out waiting for live Wi-Fi signal query");
+                BTreeMap::new()
+            }
+        }
     }
 }
 
@@ -320,6 +375,7 @@ fn run_worker(
         )
         .await;
         let _ = ready.send(Ok(()));
+        let mut signal_querier = SignalQuerier::default();
 
         while let Some(command) = receiver.recv().await {
             match command {
@@ -367,6 +423,10 @@ fn run_worker(
                         &interface,
                     )
                     .await;
+                }
+                WifiCommand::LiveSignals { requests, reply } => {
+                    let signals = signal_querier.query(&requests).await;
+                    let _ = reply.send(signals);
                 }
                 WifiCommand::Stop => break,
             }

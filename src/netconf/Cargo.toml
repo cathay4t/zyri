@@ -28,6 +28,7 @@ shuli-wifi.workspace = true
 shuli-wired.workspace = true
 socket2.workspace = true
 tokio.workspace = true
+wl-nl80211.workspace = true
 zyri.workspace = true
 zyri-ipc.workspace = true
 

@@ -27,7 +27,7 @@ impl WifiInterfaceConfig {
     }
 }
 
-/// Wi-Fi facts returned by an on-demand shuli query.
+/// Wi-Fi facts returned by an on-demand status query.
 ///
 /// This is not cached by Zyri. It exists only for the duration of one status,
 /// overlay, or recovery decision.

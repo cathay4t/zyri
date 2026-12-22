@@ -130,6 +130,22 @@ impl WifiTestEnv {
         }
     }
 
+    fn set_ap_txpower(&self, mbm: i32) {
+        let status = Command::new("iw")
+            .args([
+                "phy",
+                &self.ap_phy,
+                "set",
+                "txpower",
+                "fixed",
+                &mbm.to_string(),
+            ])
+            .status()
+            .expect("run iw set txpower");
+        assert!(status.success(), "failed to set AP txpower to {mbm} mBm");
+        thread::sleep(Duration::from_millis(500));
+    }
+
     fn client_config(&self, network: WifiProfile) -> WifiInterfaceConfig {
         WifiInterfaceConfig {
             profile: PROFILE.to_owned(),
@@ -309,6 +325,52 @@ fn live_open_wpa2_wpa3_hidden_wrong_password_and_reconnect(root: Root) {
             );
         },
     );
+}
+
+#[rstest]
+#[ignore = "requires root, mac80211_hwsim, and shuli-ap"]
+fn live_status_reports_live_signal(root: Root) {
+    root.run("live_status_reports_live_signal", || {
+        let mut env = WifiTestEnv::start();
+        let net = network(
+            "Zyri-Signal",
+            WifiSecurity::Wpa2Psk,
+            Some("correct horse battery"),
+            false,
+        );
+        env.start_ap(&net, true);
+        env.set_ap_txpower(0);
+        let service = WifiService::start(vec![env.client_config(net)])
+            .expect("start Wi-Fi");
+        let first = wait_for_association(&service, "Zyri-Signal");
+        let first_signal = first
+            .observed
+            .and_then(|observed| observed.signal_dbm)
+            .expect("initial live signal");
+        assert!(
+            first_signal > -60,
+            "expected strong hwsim signal at 0 mBm, got {first_signal} dBm"
+        );
+
+        env.set_ap_txpower(20000);
+        let deadline = Instant::now() + CLIENT_WAIT;
+        loop {
+            let status = service.status();
+            let signal = status.links.values().find_map(|link| {
+                link.observed
+                    .as_ref()
+                    .and_then(|observed| observed.signal_dbm)
+            });
+            if signal.is_some_and(|signal| signal >= first_signal + 10) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for live signal update: {status:?}"
+            );
+            thread::sleep(Duration::from_millis(200));
+        }
+    });
 }
 
 fn network(

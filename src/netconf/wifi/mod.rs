@@ -7,4 +7,5 @@ pub(crate) mod config;
 pub(crate) mod resume;
 pub(crate) mod scan;
 pub(crate) mod service;
+pub(crate) mod signal;
 pub(crate) mod state;
