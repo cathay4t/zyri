@@ -150,6 +150,18 @@ fn client_commands_and_non_root_redaction_work(test_directory: TestDirectory) {
             .expect("capabilities"),
         ReplyPayload::Capabilities { .. }
     ));
+
+    let running = client
+        .execute(Command::ShowRunning, 1_000)
+        .expect("running state");
+    let ReplyPayload::RunningState { link_metadata, .. } = running else {
+        panic!("unexpected running state payload");
+    };
+    assert!(!link_metadata.is_empty());
+    assert!(
+        link_metadata.iter().all(|link| link.ifindex != 0),
+        "running-state metadata must include kernel ifindexes"
+    );
 }
 
 #[rstest]

@@ -45,11 +45,13 @@ conditions. See [Wait Online](features/wait-online.md) for the YAML settings.
 ## Health and capabilities
 
 ```bash
+zyri
 zyri ping
 zyri capabilities
 zyri show --all
 ```
 
+`zyri` without a subcommand prints a brief summary of configured interfaces.
 `zyri ping` checks only the control connection. `zyri capabilities` reports
 the compiled feature groups, interface types, and commands available to the
 connected user. `zyri show --all` performs a fresh kernel observation and
@@ -92,6 +94,7 @@ already started.
 Read-only commands are available to non-root clients:
 
 ```bash
+zyri
 zyri ping
 zyri show
 zyri show --all

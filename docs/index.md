@@ -81,6 +81,7 @@ sudo systemctl enable zyri-wait-online.service
 Inspect the result:
 
 ```bash
+zyri
 zyri ping
 zyri wait-online
 zyri show
@@ -88,7 +89,8 @@ zyri show --all
 zyri show -s
 ```
 
-`zyri show` is the brief overview. `zyri show --all` returns the full running
+`zyri` without a subcommand prints a brief summary of configured interfaces.
+`zyri show` is the YAML overview. `zyri show --all` returns the full running
 state. `zyri show -s` returns the durable saved configuration. See the
 [Quick User Guide](quick-guide.md) for targeted show commands.
 
@@ -101,6 +103,7 @@ zyri wait-online
 zyri capabilities
 
 # State inspection
+zyri
 zyri show
 zyri show --all
 zyri show eth1

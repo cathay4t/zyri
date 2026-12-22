@@ -5,13 +5,14 @@ use std::{ffi::OsString, os::unix::fs::PermissionsExt};
 use zyri::{
     HIDE_SECRET_STR, NetworkState, RadioConfig, RadioPower, RadioSubsystem,
 };
-use zyri_ipc::{Command, MAX_REQUEST_DEADLINE_MS};
+use zyri_ipc::{Command, InterfaceMetadata, MAX_REQUEST_DEADLINE_MS};
 
 use super::{
-    DEFAULT_TASK_DEADLINE_MS, OutputMode, ShowQuery, ShowSection,
-    ShowSelection, brief_state, create_edit_file, filter_edit_state,
-    parse_args, parse_duration_value, select_edit_state,
-    wait_online_request_deadline, wait_online_timeout,
+    CliIfaceBrief, DEFAULT_TASK_DEADLINE_MS, OutputMode, ShowQuery,
+    ShowSection, ShowSelection, brief_state, configured_interfaces,
+    create_edit_file, filter_edit_state, is_configured_iface, parse_args,
+    parse_duration_value, select_edit_state, wait_online_request_deadline,
+    wait_online_timeout,
 };
 
 fn options(arguments: &[&str]) -> super::Options {
@@ -28,6 +29,170 @@ fn status_command_is_removed() {
         error.to_string().contains("unrecognized subcommand"),
         "{error}"
     );
+}
+
+#[test]
+fn no_arguments_select_brief_configured_interfaces() {
+    let options = options(&[]);
+    assert_eq!(
+        options.command,
+        Command::ShowConfig {
+            include_secrets: false,
+        }
+    );
+    assert_eq!(options.output_mode, OutputMode::Brief);
+}
+
+#[test]
+fn brief_lists_only_non_absent_configured_running_interfaces() {
+    let saved = NetworkState::from_yaml(
+        br#"version: 1
+interfaces:
+- name: eth0
+  type: ethernet
+  state: up
+- name: gone0
+  type: dummy
+  state: absent
+"#,
+    )
+    .expect("parse saved state");
+    let configured = configured_interfaces(&saved);
+    assert_eq!(
+        configured
+            .iter()
+            .map(|interface| interface.name())
+            .collect::<Vec<_>>(),
+        ["eth0"]
+    );
+
+    let running = NetworkState::from_yaml(
+        br#"version: 1
+interfaces:
+- name: eth1
+  type: ethernet
+  state: up
+  mtu: 9000
+- name: eth0
+  type: ethernet
+  state: up
+  mtu: 1500
+  mac-address: 00:11:22:33:44:55
+  ipv4:
+    enabled: true
+    address:
+    - ip: 192.0.2.10
+      prefix-length: 24
+routes:
+  running:
+  - destination: 0.0.0.0/0
+    next-hop-interface: eth0
+    next-hop-address: 192.0.2.1
+    table-id: 254
+"#,
+    )
+    .expect("parse running state");
+    let metadata = vec![
+        InterfaceMetadata {
+            name: "eth0".to_owned(),
+            ifindex: 2,
+            controller: None,
+            alt_names: Vec::new(),
+        },
+        InterfaceMetadata {
+            name: "eth1".to_owned(),
+            ifindex: 8,
+            controller: None,
+            alt_names: Vec::new(),
+        },
+    ];
+
+    let briefs = CliIfaceBrief::from_net_state(
+        &running,
+        Some(configured.as_slice()),
+        &metadata,
+    );
+    assert_eq!(briefs.len(), 1);
+    assert_eq!(briefs[0].name, "eth0");
+    assert_eq!(briefs[0].index, 2);
+    assert_eq!(briefs[0].iface_type, "ethernet");
+
+    let output = CliIfaceBrief::list_show(&briefs);
+    assert!(output.contains(" 2: eth0: state up mtu 1500"), "{output}");
+    assert!(output.contains("    link ethernet"), "{output}");
+    assert!(output.contains("    mac 00:11:22:33:44:55"), "{output}");
+    assert!(
+        output.contains("    ipv4 192.0.2.10/24 valid_lft forever"),
+        "{output}"
+    );
+    assert!(output.contains("    gw4 192.0.2.1"), "{output}");
+}
+
+#[test]
+fn brief_matches_saved_profiles_by_mac_and_wifi_base_interface() {
+    let saved_mac = NetworkState::from_yaml(
+        br#"version: 1
+interfaces:
+- name: lan
+  type: ethernet
+  state: up
+  identifier: mac-address
+  mac-address: 00:11:22:33:44:55
+"#,
+    )
+    .expect("parse MAC-identified saved state");
+    let running_mac = NetworkState::from_yaml(
+        br#"version: 1
+interfaces:
+- name: eth0
+  type: ethernet
+  state: up
+  mac-address: 00:11:22:33:44:55
+"#,
+    )
+    .expect("parse running state");
+    assert!(is_configured_iface(
+        &[saved_mac.interfaces.iter().next().expect("saved interface")],
+        running_mac
+            .interfaces
+            .iter()
+            .next()
+            .expect("running interface"),
+    ));
+
+    let saved_wifi = NetworkState::from_yaml(
+        br#"version: 1
+interfaces:
+- name: Home
+  type: wifi-cfg
+  state: up
+  wifi:
+    ssid: Home
+    base-iface: wlan0
+"#,
+    )
+    .expect("parse saved Wi-Fi state");
+    let running_wifi = NetworkState::from_yaml(
+        br#"version: 1
+interfaces:
+- name: wlan0
+  type: wifi-phy
+  state: up
+"#,
+    )
+    .expect("parse running Wi-Fi state");
+    assert!(is_configured_iface(
+        &[saved_wifi
+            .interfaces
+            .iter()
+            .next()
+            .expect("saved Wi-Fi interface")],
+        running_wifi
+            .interfaces
+            .iter()
+            .next()
+            .expect("running Wi-Fi interface"),
+    ));
 }
 
 #[test]

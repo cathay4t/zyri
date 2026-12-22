@@ -641,7 +641,7 @@ interfaces:
                 .execute(Command::ShowRunning, 30_000)
                 .expect("show running state")
             {
-                ReplyPayload::RunningState { state_yaml } => state_yaml,
+                ReplyPayload::RunningState { state_yaml, .. } => state_yaml,
                 reply => panic!("show running returned {reply:?}"),
             };
             assert!(

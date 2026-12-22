@@ -37,7 +37,7 @@ pub use frame::{
 };
 pub use handshake::{ClientHello, ServerHello};
 pub use logging::{trace_reply, trace_request};
-pub use reply::{Reply, ReplyPayload, ReplyResult};
+pub use reply::{InterfaceMetadata, Reply, ReplyPayload, ReplyResult};
 pub use request::{ApplyOptions, Command, Request, RequestId};
 pub use secret::SecretValue;
 pub use server_frame::{LogLevel, LogRecord, ServerFrame};

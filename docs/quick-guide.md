@@ -2,6 +2,7 @@
 
 ## Contents
 
+- [Show configured interface summary](#show-configured-interface-summary)
 - [Show brief running state](#show-brief-running-state)
 - [Show full running state](#show-full-running-state)
 - [Show one interface or section](#show-one-interface-or-section)
@@ -11,6 +12,18 @@
   - [Verification and rollback](#verification-and-rollback)
 
 This guide covers the most common ways to inspect and apply network state.
+
+## Show configured interface summary
+
+```bash
+zyri
+```
+
+Without a subcommand, `zyri` prints a human-readable summary of the
+non-absent interfaces in the saved configuration. It matches the default
+action of `npt` without arguments. The summary uses running-state details for
+configured interfaces, including link state, MTU, addresses, and default
+gateways. If no interfaces are configured, it prints nothing.
 
 ## Show brief running state
 

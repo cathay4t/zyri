@@ -73,7 +73,7 @@ fn redact_payload(payload: &mut ReplyPayload) {
             configuration_yaml: Some(configuration_yaml),
             ..
         } => *configuration_yaml = redact_yaml(configuration_yaml),
-        ReplyPayload::RunningState { state_yaml } => {
+        ReplyPayload::RunningState { state_yaml, .. } => {
             *state_yaml = redact_yaml(state_yaml);
         }
         _ => {}

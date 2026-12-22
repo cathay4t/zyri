@@ -346,9 +346,22 @@ pub(crate) fn process_request(
                         cache: None,
                     }
                 });
+            let link_metadata = state
+                .interfaces
+                .iter()
+                .map(|interface| zyri_ipc::InterfaceMetadata {
+                    name: interface.name().to_owned(),
+                    ifindex: interface.base().ifindex,
+                    controller: interface.base().controller.clone(),
+                    alt_names: interface.base().alternative_names.clone(),
+                })
+                .collect();
             state
                 .to_yaml()
-                .map(|state_yaml| ReplyPayload::RunningState { state_yaml })
+                .map(|state_yaml| ReplyPayload::RunningState {
+                    state_yaml,
+                    link_metadata,
+                })
         }
         Command::WifiScan {
             interface,

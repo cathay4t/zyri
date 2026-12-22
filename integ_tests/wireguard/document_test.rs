@@ -198,7 +198,7 @@ fn documented_host_to_host_tunnel_applies(
             .execute(Command::ShowRunning, 30_000)
             .expect("show running state")
         {
-            ReplyPayload::RunningState { state_yaml } => state_yaml,
+            ReplyPayload::RunningState { state_yaml, .. } => state_yaml,
             reply => panic!("unexpected running state reply: {reply:?}"),
         };
         let state = NetworkState::from_yaml(running.as_bytes())

@@ -3,7 +3,9 @@
 #![forbid(unsafe_code)]
 
 use std::{
+    collections::HashMap,
     ffi::OsString,
+    fmt::Write as _,
     fs,
     io::{self, IsTerminal, Write},
     os::unix::fs::OpenOptionsExt,
@@ -14,14 +16,15 @@ use std::{
 };
 
 use zyri::{
-    Error, ErrorCode, ErrorContext, Interface, InterfaceIpAddr, Interfaces,
-    NetworkState, NetworkStateSection, NipartWaitOnline, RadioConfig,
-    RadioPower, RadioSubsystem, Retryability, RouteEntry, RouteRuleEntry,
-    RouteRules, merge_network_states,
+    BaseInterface, BondMode, Error, ErrorCode, ErrorContext, Interface,
+    InterfaceIdentifier, InterfaceIpAddr, InterfaceLinkState, InterfaceState,
+    InterfaceType, Interfaces, IpVlanMode, NetworkState, NetworkStateSection,
+    NipartWaitOnline, RadioConfig, RadioPower, RadioSubsystem, Retryability,
+    RouteEntry, RouteRuleEntry, RouteRules, WifiConfig, merge_network_states,
 };
 use zyri_ipc::{
     ApplyOptions, Client, Command, DEFAULT_REQUEST_DEADLINE_MS,
-    MAX_FRAME_BYTES, MAX_REQUEST_DEADLINE_MS, ReplyPayload,
+    InterfaceMetadata, MAX_FRAME_BYTES, MAX_REQUEST_DEADLINE_MS, ReplyPayload,
 };
 
 const DEFAULT_TASK_DEADLINE_MS: u64 = 30_000;
@@ -30,6 +33,8 @@ const DEFAULT_TASK_DEADLINE_MS: u64 = 30_000;
 const DEFAULT_IFACE_ACTION_DEADLINE_MS: u64 = 120_000;
 const DEFAULT_WIFI_CONNECT_DEADLINE_MS: u64 = 120_000;
 const WAIT_ONLINE_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const BRIEF_INDENT: &str = "    ";
+const MAIN_ROUTE_TABLE: u32 = 254;
 
 static EDIT_TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -96,6 +101,7 @@ fn run() -> Result<(), Error> {
             println!("{json}");
             Ok(())
         }
+        OutputMode::Brief => render_brief(&mut client, payload, deadline_ms),
         OutputMode::Show(query) => {
             render_show(&query, &mut client, payload, deadline_ms)
         }
@@ -218,7 +224,7 @@ fn wait_online(
             wait_online_request_deadline(remaining, request_deadline_ms)
         };
         let reply = client.execute(Command::ShowRunning, request_deadline)?;
-        let ReplyPayload::RunningState { state_yaml } = reply else {
+        let ReplyPayload::RunningState { state_yaml, .. } = reply else {
             return Err(invalid_argument(
                 "daemon returned an unexpected running state reply",
             ));
@@ -273,6 +279,7 @@ struct Options {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum OutputMode {
     Json,
+    Brief,
     Show(ShowQuery),
     Apply { memory_only: bool },
     Up { name: String },
@@ -339,8 +346,16 @@ fn parse_args(
         .unwrap_or(DEFAULT_REQUEST_DEADLINE_MS);
     let mut output_mode = OutputMode::Json;
 
-    let (name, matches) =
-        matches.subcommand().expect("clap requires a subcommand");
+    let Some((name, matches)) = matches.subcommand() else {
+        return Ok(Some(Options {
+            socket,
+            deadline_ms,
+            command: Command::ShowConfig {
+                include_secrets: false,
+            },
+            output_mode: OutputMode::Brief,
+        }));
+    };
     let command = match name {
         "ping" => Command::Ping,
         "wait-online" => {
@@ -565,8 +580,10 @@ fn cli() -> clap::Command {
     clap::Command::new("zyri")
         .about("Zyri network management CLI")
         .version(cli_version())
-        .subcommand_required(true)
-        .arg_required_else_help(true)
+        .after_help(
+            "Without a subcommand, show brief information for configured \
+             interfaces",
+        )
         .arg(
             clap::Arg::new("socket")
                 .long("socket")
@@ -927,6 +944,455 @@ fn query_state(
         desired_state(payload)
     } else {
         running_state(payload)
+    }
+}
+
+fn render_brief(
+    client: &mut Client,
+    payload: ReplyPayload,
+    deadline_ms: u64,
+) -> Result<(), Error> {
+    let saved = desired_state(payload)?;
+    let configured = configured_interfaces(&saved);
+    if configured.is_empty() {
+        return Ok(());
+    }
+    let running_payload = client.execute(Command::ShowRunning, deadline_ms)?;
+    let (running, link_metadata) =
+        running_state_with_metadata(running_payload)?;
+    let briefs = CliIfaceBrief::from_net_state(
+        &running,
+        Some(configured.as_slice()),
+        &link_metadata,
+    );
+    if !briefs.is_empty() {
+        println!("{}", CliIfaceBrief::list_show(&briefs));
+    }
+    Ok(())
+}
+
+fn configured_interfaces(state: &NetworkState) -> Vec<&Interface> {
+    state
+        .interfaces
+        .iter()
+        .filter(|interface| interface.base().state != InterfaceState::Absent)
+        .collect()
+}
+
+#[derive(Default)]
+struct CliIfaceBrief {
+    index: u32,
+    name: String,
+    iface_type: String,
+    controller: Option<String>,
+    link_info: String,
+    state: String,
+    mac: String,
+    permanent_mac: String,
+    mtu: u64,
+    ipv4: Vec<String>,
+    ipv6: Vec<String>,
+    gw4: Vec<String>,
+    gw6: Vec<String>,
+    alt_names: Vec<String>,
+}
+
+impl CliIfaceBrief {
+    fn list_show(briefs: &[CliIfaceBrief]) -> String {
+        let mut lines = Vec::new();
+        for brief in briefs {
+            lines.push(format!(
+                "{: >2}: {}: state {} mtu {}",
+                brief.index, brief.name, brief.state, brief.mtu,
+            ));
+
+            let mut link_line =
+                format!("{BRIEF_INDENT}link {}", brief.iface_type);
+            if !brief.link_info.is_empty() {
+                write!(link_line, " {}", brief.link_info).ok();
+            }
+            if let Some(controller) = brief.controller.as_deref() {
+                write!(link_line, " controller {controller}").ok();
+            }
+            lines.push(link_line);
+
+            if !brief.alt_names.is_empty() {
+                lines.push(format!(
+                    "{BRIEF_INDENT}altname {}",
+                    brief.alt_names.join(",")
+                ));
+            }
+
+            if !brief.mac.is_empty() {
+                let mut mac_line = format!("{BRIEF_INDENT}mac {}", brief.mac);
+                if !brief.permanent_mac.is_empty() {
+                    write!(mac_line, " permanent_mac {}", brief.permanent_mac)
+                        .ok();
+                }
+                lines.push(mac_line);
+            }
+
+            for address in &brief.ipv4 {
+                lines.push(format!("{BRIEF_INDENT}ipv4 {address}"));
+            }
+            for gateway in &brief.gw4 {
+                lines.push(format!("{BRIEF_INDENT}gw4 {gateway}"));
+            }
+            for address in &brief.ipv6 {
+                lines.push(format!("{BRIEF_INDENT}ipv6 {address}"));
+            }
+            for gateway in &brief.gw6 {
+                lines.push(format!("{BRIEF_INDENT}gw6 {gateway}"));
+            }
+        }
+        lines.join("\n")
+    }
+
+    fn from_net_state(
+        state: &NetworkState,
+        saved_interfaces: Option<&[&Interface]>,
+        link_metadata: &[InterfaceMetadata],
+    ) -> Vec<Self> {
+        let mut briefs = Vec::new();
+        let mut gateways4: HashMap<String, Vec<String>> = HashMap::new();
+        let mut gateways6: HashMap<String, Vec<String>> = HashMap::new();
+        let metadata = link_metadata
+            .iter()
+            .map(|metadata| (metadata.name.as_str(), metadata))
+            .collect::<HashMap<_, _>>();
+
+        for route in state.routes.running.iter().flatten() {
+            if route.table_id != Some(MAIN_ROUTE_TABLE)
+                || !is_default_route(route)
+            {
+                continue;
+            }
+            let Some(gateway) = route.next_hop_address.as_deref() else {
+                continue;
+            };
+            if gateway == "0.0.0.0" || gateway == "::" {
+                continue;
+            }
+            let Some(interface) = route.next_hop_interface.as_deref() else {
+                continue;
+            };
+            let gateways = if gateway.contains(':') {
+                &mut gateways6
+            } else {
+                &mut gateways4
+            };
+            gateways
+                .entry(interface.to_owned())
+                .or_default()
+                .push(gateway.to_owned());
+        }
+
+        for interface in state.interfaces.iter() {
+            if matches!(interface, Interface::WifiCfg(_)) {
+                continue;
+            }
+            if saved_interfaces
+                .is_some_and(|saved| !is_configured_iface(saved, interface))
+            {
+                continue;
+            }
+            let base = interface.base();
+            let link = metadata.get(interface.name()).copied();
+            briefs.push(CliIfaceBrief {
+                index: link.map_or(base.ifindex, |link| link.ifindex),
+                name: interface.name().to_owned(),
+                iface_type: iface_type_str(interface.iface_type()).to_owned(),
+                controller: link
+                    .and_then(|link| link.controller.clone())
+                    .or_else(|| base.controller.clone()),
+                link_info: link_info(interface),
+                state: iface_state_str(base),
+                mac: base.mac_address.clone().unwrap_or_default(),
+                permanent_mac: base
+                    .permanent_mac_address
+                    .clone()
+                    .unwrap_or_default(),
+                mtu: base.mtu.unwrap_or_default(),
+                ipv4: base.ipv4.as_ref().map_or_else(Vec::new, |ipv4| {
+                    address_strings(ipv4.addresses.as_deref())
+                }),
+                ipv6: base.ipv6.as_ref().map_or_else(Vec::new, |ipv6| {
+                    address_strings(ipv6.addresses.as_deref())
+                }),
+                gw4: gateways4
+                    .get(interface.name())
+                    .cloned()
+                    .unwrap_or_default(),
+                gw6: gateways6
+                    .get(interface.name())
+                    .cloned()
+                    .unwrap_or_default(),
+                alt_names: link
+                    .map(|link| link.alt_names.clone())
+                    .unwrap_or_else(|| base.alternative_names.clone()),
+            });
+        }
+        briefs.sort_by_key(|brief| brief.index);
+        briefs
+    }
+}
+
+fn address_strings(addresses: Option<&[InterfaceIpAddr]>) -> Vec<String> {
+    addresses
+        .unwrap_or_default()
+        .iter()
+        .map(|address| {
+            format!(
+                "{}/{} valid_lft {} preferred_lft {}",
+                address.ip,
+                address.prefix_length,
+                address.valid_life_time.as_deref().unwrap_or("forever"),
+                address.preferred_life_time.as_deref().unwrap_or("forever"),
+            )
+        })
+        .collect()
+}
+
+fn is_configured_iface(
+    saved_interfaces: &[&Interface],
+    iface: &Interface,
+) -> bool {
+    saved_interfaces.iter().any(|saved| match saved {
+        Interface::WifiCfg(wifi_cfg) => {
+            if let Some(base_iface) = wifi_cfg
+                .wifi
+                .as_ref()
+                .and_then(|wifi| wifi.base_iface.as_deref())
+            {
+                base_iface == iface.name()
+            } else if let Some(ssid) = wifi_cfg
+                .wifi
+                .as_ref()
+                .map(|wifi| wifi.ssid.as_str())
+                .filter(|ssid| !ssid.is_empty())
+            {
+                matches!(
+                    iface,
+                    Interface::WifiPhy(phy)
+                        if phy.wifi.as_ref().is_some_and(
+                            |wifi| wifi.ssid == ssid
+                        )
+                )
+            } else {
+                false
+            }
+        }
+        _ => match saved.base().identifier {
+            Some(InterfaceIdentifier::MacAddress) => {
+                let Some(saved_mac) = saved.base().mac_address.as_deref()
+                else {
+                    return false;
+                };
+                base_iface_matches_mac(
+                    iface.base(),
+                    &saved_mac.to_ascii_uppercase(),
+                )
+            }
+            _ => {
+                let saved_name = if saved.base().kernel_iface_name.is_empty() {
+                    saved.name()
+                } else {
+                    saved.base().kernel_iface_name.as_str()
+                };
+                saved_name == iface.name()
+                    || saved_name == iface.base().kernel_iface_name
+            }
+        },
+    })
+}
+
+fn base_iface_matches_mac(base: &BaseInterface, saved_mac: &str) -> bool {
+    base.mac_address
+        .as_deref()
+        .is_some_and(|mac| mac.to_ascii_uppercase() == saved_mac)
+        || base
+            .permanent_mac_address
+            .as_deref()
+            .is_some_and(|mac| mac.to_ascii_uppercase() == saved_mac)
+}
+
+fn link_info(interface: &Interface) -> String {
+    match interface {
+        Interface::Bond(bond) => {
+            let Some(config) = bond.bond.as_ref() else {
+                return String::new();
+            };
+            let ports = config
+                .ports
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(|port| port.name.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("mode {} ports {ports}", bond_mode_str(config.mode))
+        }
+        Interface::LinuxBridge(bridge) => bridge
+            .bridge
+            .as_ref()
+            .and_then(|bridge| bridge.ports.as_deref())
+            .map(|ports| {
+                format!(
+                    "ports {}",
+                    ports
+                        .iter()
+                        .map(|port| port.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            })
+            .unwrap_or_default(),
+        Interface::Vrf(vrf) => vrf
+            .vrf
+            .as_ref()
+            .map(|vrf| format!("table {}", vrf.table_id))
+            .unwrap_or_default(),
+        Interface::Veth(veth) => veth
+            .veth
+            .as_ref()
+            .map(|veth| format!("peer {}", veth.peer))
+            .unwrap_or_default(),
+        Interface::Vlan(vlan) => vlan
+            .vlan
+            .as_ref()
+            .map(|vlan| {
+                format!(
+                    "parent {} id {}",
+                    vlan.base_iface.as_deref().unwrap_or_default(),
+                    vlan.id
+                )
+            })
+            .unwrap_or_default(),
+        Interface::IpVlan(ipvlan) => ipvlan
+            .ipvlan
+            .as_ref()
+            .map(|ipvlan| {
+                format!(
+                    "parent {} mode {}",
+                    ipvlan.base_iface.as_deref().unwrap_or_default(),
+                    ipvlan_mode_str(ipvlan.mode)
+                )
+            })
+            .unwrap_or_default(),
+        Interface::Vxlan(vxlan) => vxlan
+            .vxlan
+            .as_ref()
+            .map(|vxlan| {
+                format!(
+                    "parent {} id {} remote {} dst_port {} local {}",
+                    vxlan.base_iface.as_deref().unwrap_or_default(),
+                    vxlan.id,
+                    vxlan
+                        .remote
+                        .map(|remote| remote.to_string())
+                        .unwrap_or_default(),
+                    vxlan.dstport.unwrap_or_default(),
+                    vxlan
+                        .local
+                        .map(|local| local.to_string())
+                        .unwrap_or_default(),
+                )
+            })
+            .unwrap_or_default(),
+        Interface::WifiPhy(phy) => {
+            let Some(wifi) = phy.wifi.as_ref() else {
+                return String::new();
+            };
+            let mut info = String::new();
+            if !wifi.ssid.is_empty() {
+                write!(info, "ssid {}", wifi.ssid).ok();
+            }
+            if let Some(generation) = wifi.generation {
+                write!(info, " gen {generation}").ok();
+            }
+            if let Some(frequency) = wifi.frequency_mhz {
+                write!(info, " freq {frequency}").ok();
+            }
+            if let Some(signal) = wifi.signal_dbm {
+                let percent = wifi.signal_percent.unwrap_or_else(|| {
+                    WifiConfig::signal_dbm_to_percent(signal)
+                });
+                write!(info, " signal {signal}dBm({percent}%)").ok();
+            }
+            if let Some(rate) = wifi.rx_bitrate_mb {
+                write!(info, " rx {rate}Mb/s").ok();
+            }
+            info
+        }
+        _ => String::new(),
+    }
+}
+
+fn iface_type_str(iface_type: InterfaceType) -> &'static str {
+    match iface_type {
+        InterfaceType::Loopback => "loopback",
+        InterfaceType::Ethernet => "ethernet",
+        InterfaceType::WifiPhy => "wifi",
+        InterfaceType::WifiCfg => "wifi-cfg",
+        InterfaceType::Dummy => "dummy",
+        InterfaceType::Veth => "veth",
+        InterfaceType::LinuxBridge => "linux-bridge",
+        InterfaceType::Bond => "bond",
+        InterfaceType::Vlan => "vlan",
+        InterfaceType::IpVlan => "ipvlan",
+        InterfaceType::Vrf => "vrf",
+        InterfaceType::Vxlan => "vxlan",
+        InterfaceType::Wireguard => "wireguard",
+        InterfaceType::Macsec => "macsec",
+        InterfaceType::Tun => "tun",
+        InterfaceType::Unknown => "unknown",
+    }
+}
+
+fn iface_state_str(base: &BaseInterface) -> String {
+    match base.link_state {
+        Some(InterfaceLinkState::Up) => "up",
+        Some(InterfaceLinkState::Dormant) => "dormant",
+        Some(InterfaceLinkState::Down) => "down",
+        Some(InterfaceLinkState::LowerLayerDown) => "lower-layer-down",
+        Some(InterfaceLinkState::Testing) => "testing",
+        Some(InterfaceLinkState::Unknown) | None => match base.state {
+            InterfaceState::Up => "up",
+            InterfaceState::Down => "down",
+            InterfaceState::Absent => "absent",
+            InterfaceState::Ignore => "ignore",
+            InterfaceState::UpIgnore => "up-ignore",
+            InterfaceState::DownIgnore => "down-ignore",
+        },
+    }
+    .to_owned()
+}
+
+fn is_default_route(route: &RouteEntry) -> bool {
+    matches!(
+        route.destination.as_deref(),
+        Some("0.0.0.0/0") | Some("::/0")
+    )
+}
+
+fn bond_mode_str(mode: Option<BondMode>) -> &'static str {
+    match mode {
+        Some(BondMode::BalanceRr) => "balance-rr",
+        Some(BondMode::ActiveBackup) => "active-backup",
+        Some(BondMode::BalanceXor) => "balance-xor",
+        Some(BondMode::Broadcast) => "broadcast",
+        Some(BondMode::Lacp) => "802.3ad",
+        Some(BondMode::BalanceTlb) => "balance-tlb",
+        Some(BondMode::BalanceAlb) => "balance-alb",
+        None => "unknown",
+    }
+}
+
+fn ipvlan_mode_str(mode: IpVlanMode) -> &'static str {
+    match mode {
+        IpVlanMode::L2 => "l2",
+        IpVlanMode::L3 => "l3",
+        IpVlanMode::L3s => "l3s",
     }
 }
 
@@ -1292,12 +1758,25 @@ fn render_show(
 }
 
 fn running_state(payload: ReplyPayload) -> Result<NetworkState, Error> {
-    let ReplyPayload::RunningState { state_yaml } = payload else {
+    running_state_with_metadata(payload).map(|(state, _)| state)
+}
+
+fn running_state_with_metadata(
+    payload: ReplyPayload,
+) -> Result<(NetworkState, Vec<InterfaceMetadata>), Error> {
+    let ReplyPayload::RunningState {
+        state_yaml,
+        link_metadata,
+    } = payload
+    else {
         return Err(invalid_argument(
             "daemon returned an unexpected running-state reply",
         ));
     };
-    parse_state_yaml(&state_yaml, "running state")
+    Ok((
+        parse_state_yaml(&state_yaml, "running state")?,
+        link_metadata,
+    ))
 }
 
 fn desired_state(payload: ReplyPayload) -> Result<NetworkState, Error> {

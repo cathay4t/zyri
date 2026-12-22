@@ -76,9 +76,22 @@ pub enum ReplyPayload {
     },
     RunningState {
         state_yaml: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        link_metadata: Vec<InterfaceMetadata>,
     },
     WifiScan {
         results: Vec<WifiScanResult>,
         active_ssids: Vec<String>,
     },
+}
+
+/// Kernel link facts which are not part of the public network-state YAML.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterfaceMetadata {
+    pub name: String,
+    pub ifindex: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alt_names: Vec<String>,
 }
