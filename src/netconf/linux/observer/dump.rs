@@ -16,7 +16,7 @@ use rtnetlink::{
         address::{AddressAttribute, AddressMessage},
         link::{
             AfSpecInet6, AfSpecUnspec, Inet6IfaceFlags, LinkAttribute,
-            LinkFlags, LinkInfo, LinkMessage, Prop, State,
+            LinkExtMask, LinkFlags, LinkInfo, LinkMessage, Prop, State,
         },
         route::{
             RouteAddress, RouteAttribute, RouteMessage, RouteScope, RouteType,
@@ -156,7 +156,11 @@ async fn read_links(
     udev_available: bool,
     warnings: &mut Vec<String>,
 ) -> Result<(Vec<KernelLink>, HashMap<u32, String>), Error> {
-    let mut stream = handle.link().dump().execute();
+    let mut stream = handle
+        .link()
+        .dump()
+        .set_filter_mask(RtAddressFamily::Unspec, LinkExtMask::SkipStats)
+        .execute();
     let mut links = Vec::new();
     let mut link_names = HashMap::new();
     while let Some(message) = stream
