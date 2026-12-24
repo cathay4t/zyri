@@ -930,7 +930,18 @@ impl ConfigurationService {
             configuration.profiles().count(),
             options.memory_only
         );
-        self.apply(context, &configuration, options)
+        let explicit_wifi = configuration
+            .interfaces
+            .iter()
+            .filter(|interface| interface.wifi().is_some())
+            .map(|interface| interface.profile_id().to_owned())
+            .collect::<BTreeSet<_>>();
+        self.apply_with_wifi_activation(
+            context,
+            &configuration,
+            options,
+            &explicit_wifi,
+        )
     }
 
     /// Activates one saved profile on the caller's operation context.
@@ -978,13 +989,15 @@ impl ConfigurationService {
             &desired,
             &crate::enabled_features(),
         )?;
-        self.apply(
+        let explicit_wifi = BTreeSet::from([profile.profile_id().to_owned()]);
+        self.apply_with_wifi_activation(
             context,
             &desired,
             ApplyOptions {
                 memory_only: true,
                 ..ApplyOptions::default()
             },
+            &explicit_wifi,
         )?;
         if let Some((profile, ssid)) = wifi_wait {
             context.stage("connect")?;
@@ -1025,13 +1038,15 @@ impl ConfigurationService {
             &desired,
             &crate::enabled_features(),
         )?;
-        self.apply(
+        let explicit_wifi = BTreeSet::from([profile.profile_id().to_owned()]);
+        self.apply_with_wifi_activation(
             context,
             &desired,
             ApplyOptions {
                 memory_only: true,
                 ..ApplyOptions::default()
             },
+            &explicit_wifi,
         )
     }
 
@@ -1403,7 +1418,28 @@ impl ConfigurationService {
         desired: &NetworkState,
         options: ApplyOptions,
     ) -> Result<(), Error> {
-        self.apply_with_interface_order(context, desired, options, false, true)
+        self.apply_with_interface_order(
+            context, desired, options, false, true, None,
+        )
+    }
+
+    /// Applies an explicit request and updates the in-memory manual Wi-Fi
+    /// activation set before the post-apply reconciliation reaches shuli.
+    fn apply_with_wifi_activation(
+        self: &Arc<Self>,
+        context: &dyn OperationContext,
+        desired: &NetworkState,
+        options: ApplyOptions,
+        explicit_wifi: &BTreeSet<String>,
+    ) -> Result<(), Error> {
+        self.apply_with_interface_order(
+            context,
+            desired,
+            options,
+            false,
+            true,
+            Some(explicit_wifi),
+        )
     }
 
     /// Applies an internal partial state without changing the runtime
@@ -1425,9 +1461,11 @@ impl ConfigurationService {
             options,
             true,
             commit_state,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_with_interface_order(
         self: &Arc<Self>,
         context: &dyn OperationContext,
@@ -1435,6 +1473,7 @@ impl ConfigurationService {
         options: ApplyOptions,
         preserve_interface_order: bool,
         commit_state: bool,
+        explicit_wifi: Option<&BTreeSet<String>>,
     ) -> Result<(), Error> {
         let _apply_gate = self
             .apply_gate
@@ -1902,6 +1941,12 @@ impl ConfigurationService {
         if result.is_ok() && commit_state {
             if let Some(guard) = radio_guard.as_mut() {
                 guard.disarm();
+            }
+            if let Some(explicit_wifi) = explicit_wifi {
+                self.sync_wifi_manual_activations(
+                    explicit_wifi,
+                    committed_desired,
+                );
             }
             let mut wifi_desired = committed_desired.clone();
             wifi_desired.bind_wifi_profiles(Some(&observed));
@@ -2509,6 +2554,40 @@ impl ConfigurationService {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .reconnect_if_not_associated(profile, ssid)
+    }
+
+    /// Updates the in-memory manual Wi-Fi activation set for profiles named
+    /// by an explicit apply, up, or down request.
+    ///
+    /// The effective values come from the committed state so a partial apply
+    /// that omits `auto-connect` still inherits the saved manual policy.
+    fn sync_wifi_manual_activations(
+        &self,
+        profiles: &BTreeSet<String>,
+        effective: &NetworkState,
+    ) {
+        let mut wifi = self
+            .wifi
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for profile_id in profiles {
+            // `NetworkState::profile()` deliberately skips userspace
+            // `wifi-cfg` profiles, so look through the raw interface list.
+            let active = effective
+                .interfaces
+                .iter()
+                .find(|profile| profile.profile_id() == profile_id)
+                .is_some_and(|profile| {
+                    profile.up()
+                        && profile.wifi().is_some()
+                        && profile
+                            .base()
+                            .auto_connect
+                            .as_ref()
+                            .is_some_and(InterfaceAutoConnect::is_manual)
+                });
+            wifi.set_manual_activation(profile_id, active);
+        }
     }
 
     fn begin_explicit_wifi_connect(

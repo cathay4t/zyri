@@ -65,8 +65,111 @@ fn missing_phy_is_reported_without_secret_material() {
 }
 
 #[test]
+fn manual_wifi_cfg_requires_explicit_activation_in_the_worker_policy() {
+    let desired = crate::test_support::state(serde_json::json!({
+        "version": 1,
+        "interfaces": [
+            {
+                "name": "wlan0",
+                "type": "wifi-phy",
+                "state": "up"
+            },
+            {
+                "name": "Manual",
+                "type": "wifi-cfg",
+                "state": "up",
+                "auto-connect": false,
+                "wifi": {
+                    "ssid": "Manual",
+                    "password": "correct horse",
+                    "base-iface": "wlan0"
+                }
+            },
+            {
+                "name": "Automatic",
+                "type": "wifi-cfg",
+                "state": "up",
+                "auto-connect": true,
+                "wifi": {
+                    "ssid": "Automatic",
+                    "password": "correct horse",
+                    "base-iface": "wlan0"
+                }
+            }
+        ]
+    }));
+    let configs = configs_from_network_state(
+        &desired,
+        &NetworkState::empty(),
+        &std::collections::BTreeSet::new(),
+    );
+    let ssids = configs[0]
+        .networks
+        .iter()
+        .map(|network| network.ssid.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ssids,
+        vec!["Automatic"],
+        "auto-connect: false must stay out of the automatic worker policy"
+    );
+}
+
+#[test]
+fn explicitly_activated_manual_wifi_cfg_joins_the_worker_policy() {
+    let desired = crate::test_support::state(serde_json::json!({
+        "version": 1,
+        "interfaces": [
+            {
+                "name": "wlan0",
+                "type": "wifi-phy",
+                "state": "up"
+            },
+            {
+                "name": "Manual",
+                "type": "wifi-cfg",
+                "state": "up",
+                "auto-connect": false,
+                "wifi": {
+                    "ssid": "Manual",
+                    "password": "correct horse",
+                    "base-iface": "wlan0"
+                }
+            },
+            {
+                "name": "Automatic",
+                "type": "wifi-cfg",
+                "state": "up",
+                "auto-connect": true,
+                "wifi": {
+                    "ssid": "Automatic",
+                    "password": "correct horse",
+                    "base-iface": "wlan0"
+                }
+            }
+        ]
+    }));
+    let activated = std::collections::BTreeSet::from(["Manual".to_owned()]);
+    let configs = configs_from_network_state(
+        &desired,
+        &NetworkState::empty(),
+        &activated,
+    );
+    let ssids = configs[0]
+        .networks
+        .iter()
+        .map(|network| network.ssid.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(ssids, vec!["Manual", "Automatic"]);
+}
+
+#[test]
 fn desired_wifi_maps_to_one_worker_config_per_interface() {
-    let configs = configs_from_network_state(&desired(), &snapshot());
+    let configs = configs_from_network_state(
+        &desired(),
+        &snapshot(),
+        &std::collections::BTreeSet::new(),
+    );
     assert_eq!(configs.len(), 1);
     assert_eq!(configs[0].profile, "wlan");
     assert_eq!(configs[0].interface, "wlan0");
@@ -98,7 +201,11 @@ fn explicit_connect_restricts_runtime_policy_to_requested_ssid() {
         vec!["Requested"]
     );
 
-    let mut configs = configs_from_network_state(&desired, &snapshot);
+    let mut configs = configs_from_network_state(
+        &desired,
+        &snapshot,
+        &std::collections::BTreeSet::new(),
+    );
     let mut unrelated = configs[0].clone();
     unrelated.profile = "wlan1".to_owned();
     unrelated.interface = "wlan1".to_owned();
@@ -127,8 +234,11 @@ fn explicit_connect_restricts_runtime_policy_to_requested_ssid() {
         .find(|config| config.profile == "wlan1")
         .expect("unrelated config");
     assert_eq!(unrelated.networks[0].ssid, "Other");
-    let mut runtime_without_target =
-        configs_from_network_state(&desired, &snapshot);
+    let mut runtime_without_target = configs_from_network_state(
+        &desired,
+        &snapshot,
+        &std::collections::BTreeSet::new(),
+    );
     runtime_without_target[0]
         .networks
         .retain(|network| network.ssid != "Requested");
@@ -181,7 +291,11 @@ fn down_profile_or_disabled_wifi_stays_attached_but_disabled() {
         .expect("wifi profile")
         .base_mut()
         .state = InterfaceState::Down;
-    let configs = configs_from_network_state(&desired, &snapshot());
+    let configs = configs_from_network_state(
+        &desired,
+        &snapshot(),
+        &std::collections::BTreeSet::new(),
+    );
     assert!(!configs[0].enabled);
 
     desired
@@ -200,7 +314,11 @@ fn down_profile_or_disabled_wifi_stays_attached_but_disabled() {
             wifi.state = Some(WifiState::Disconnected);
         }
     }
-    let configs = configs_from_network_state(&desired, &snapshot());
+    let configs = configs_from_network_state(
+        &desired,
+        &snapshot(),
+        &std::collections::BTreeSet::new(),
+    );
     assert!(!configs[0].enabled);
 }
 
@@ -240,12 +358,19 @@ fn mac_identified_desired() -> NetworkState {
 fn pending_mac_rename_defers_wifi_configuration() {
     let desired = mac_identified_desired();
     assert!(
-        configs_from_network_state(&desired, &snapshot_with_name("wlp0"))
-            .is_empty()
+        configs_from_network_state(
+            &desired,
+            &snapshot_with_name("wlp0"),
+            &std::collections::BTreeSet::new()
+        )
+        .is_empty()
     );
 
-    let configs =
-        configs_from_network_state(&desired, &snapshot_with_name("wlan0"));
+    let configs = configs_from_network_state(
+        &desired,
+        &snapshot_with_name("wlan0"),
+        &std::collections::BTreeSet::new(),
+    );
     assert_eq!(configs.len(), 1);
     assert_eq!(configs[0].profile, "wlan0");
     assert_eq!(configs[0].interface, "wlan0");
@@ -254,7 +379,11 @@ fn pending_mac_rename_defers_wifi_configuration() {
 
 #[test]
 fn unrelated_profiles_do_not_change_wifi_configs() {
-    let configs = configs_from_network_state(&desired(), &snapshot());
+    let configs = configs_from_network_state(
+        &desired(),
+        &snapshot(),
+        &std::collections::BTreeSet::new(),
+    );
     let mut unrelated = desired();
     unrelated.interfaces.push(
         crate::test_support::ethernet_state("lan", "eth0")
@@ -262,7 +391,14 @@ fn unrelated_profiles_do_not_change_wifi_configs() {
             .into_vec()
             .remove(0),
     );
-    assert_eq!(configs, configs_from_network_state(&unrelated, &snapshot()));
+    assert_eq!(
+        configs,
+        configs_from_network_state(
+            &unrelated,
+            &snapshot(),
+            &std::collections::BTreeSet::new()
+        )
+    );
 }
 
 fn facts(
@@ -375,8 +511,11 @@ fn initial_wifi_policy_uses_profile_order_without_synthetic_boost() {
         ("Fallback", "Fallback"),
         ("Preferred", "Preferred"),
     ]);
-    let mut configs =
-        configs_from_network_state(&state, &NetworkState::empty());
+    let mut configs = configs_from_network_state(
+        &state,
+        &NetworkState::empty(),
+        &std::collections::BTreeSet::new(),
+    );
     let mut preferred =
         BTreeSet::from([("wlan0".to_owned(), "stale".to_owned())]);
 
@@ -405,10 +544,17 @@ fn newly_applied_preference_survives_a_reconcile_without_reorder() {
         ("Old-SSID", "Old-SSID"),
     ]);
     let mut preferred = BTreeSet::new();
-    let mut applied =
-        configs_from_network_state(&new_state, &NetworkState::empty());
+    let mut applied = configs_from_network_state(
+        &new_state,
+        &NetworkState::empty(),
+        &std::collections::BTreeSet::new(),
+    );
     update_preferred_networks(
-        &configs_from_network_state(&old_state, &NetworkState::empty()),
+        &configs_from_network_state(
+            &old_state,
+            &NetworkState::empty(),
+            &std::collections::BTreeSet::new(),
+        ),
         &mut applied,
         &mut preferred,
     );
@@ -416,8 +562,11 @@ fn newly_applied_preference_survives_a_reconcile_without_reorder() {
         BTreeSet::from([("wlan0".to_owned(), "New-SSID".to_owned())]);
     assert_eq!(preferred, expected);
 
-    let mut replayed =
-        configs_from_network_state(&new_state, &NetworkState::empty());
+    let mut replayed = configs_from_network_state(
+        &new_state,
+        &NetworkState::empty(),
+        &std::collections::BTreeSet::new(),
+    );
     update_preferred_networks(&applied, &mut replayed, &mut preferred);
 
     assert_eq!(preferred, expected);
@@ -432,14 +581,20 @@ fn reordering_existing_networks_clears_stale_preference_boost() {
 
     let previous_state =
         multi_network_state(&[("First", "First"), ("Second", "Second")]);
-    let previous =
-        configs_from_network_state(&previous_state, &NetworkState::empty());
+    let previous = configs_from_network_state(
+        &previous_state,
+        &NetworkState::empty(),
+        &std::collections::BTreeSet::new(),
+    );
     let mut preferred =
         BTreeSet::from([("wlan0".to_owned(), "Second".to_owned())]);
     let reordered_state =
         multi_network_state(&[("Second", "Second"), ("First", "First")]);
-    let mut configs =
-        configs_from_network_state(&reordered_state, &NetworkState::empty());
+    let mut configs = configs_from_network_state(
+        &reordered_state,
+        &NetworkState::empty(),
+        &std::collections::BTreeSet::new(),
+    );
 
     update_preferred_networks(&previous, &mut configs, &mut preferred);
 
@@ -466,10 +621,16 @@ fn restoring_saved_network_keeps_explicit_connect_preference() {
         ("Old-SSID", "Old-SSID"),
         ("Requested", "Requested"),
     ]);
-    let saved_configs =
-        configs_from_network_state(&saved, &NetworkState::empty());
-    let mut connect_configs =
-        configs_from_network_state(&connect, &NetworkState::empty());
+    let saved_configs = configs_from_network_state(
+        &saved,
+        &NetworkState::empty(),
+        &std::collections::BTreeSet::new(),
+    );
+    let mut connect_configs = configs_from_network_state(
+        &connect,
+        &NetworkState::empty(),
+        &std::collections::BTreeSet::new(),
+    );
     let mut preferred = BTreeSet::new();
 
     update_preferred_networks(
@@ -482,8 +643,11 @@ fn restoring_saved_network_keeps_explicit_connect_preference() {
         BTreeSet::from([("wlan0".to_owned(), "Requested".to_owned())])
     );
 
-    let mut committed_configs =
-        configs_from_network_state(&committed, &NetworkState::empty());
+    let mut committed_configs = configs_from_network_state(
+        &committed,
+        &NetworkState::empty(),
+        &std::collections::BTreeSet::new(),
+    );
     update_preferred_networks(
         &connect_configs,
         &mut committed_configs,
@@ -522,10 +686,16 @@ fn appended_network_still_overrides_existing_preference() {
         ("Current", "Current"),
         ("New-SSID", "New-SSID"),
     ]);
-    let previous =
-        configs_from_network_state(&previous_state, &NetworkState::empty());
-    let mut configs =
-        configs_from_network_state(&next_state, &NetworkState::empty());
+    let previous = configs_from_network_state(
+        &previous_state,
+        &NetworkState::empty(),
+        &std::collections::BTreeSet::new(),
+    );
+    let mut configs = configs_from_network_state(
+        &next_state,
+        &NetworkState::empty(),
+        &std::collections::BTreeSet::new(),
+    );
     let mut preferred =
         BTreeSet::from([("wlan0".to_owned(), "Current".to_owned())]);
 
@@ -601,10 +771,16 @@ fn newly_applied_wifi_cfg_network_is_preferred_over_saved_networks() {
             }
         }
     ]));
-    let previous =
-        configs_from_network_state(&previous_state, &NetworkState::empty());
-    let mut configs =
-        configs_from_network_state(&next_state, &NetworkState::empty());
+    let previous = configs_from_network_state(
+        &previous_state,
+        &NetworkState::empty(),
+        &std::collections::BTreeSet::new(),
+    );
+    let mut configs = configs_from_network_state(
+        &next_state,
+        &NetworkState::empty(),
+        &std::collections::BTreeSet::new(),
+    );
     let mut preferred = std::collections::BTreeSet::new();
 
     update_preferred_networks(&previous, &mut configs, &mut preferred);

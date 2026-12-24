@@ -18,6 +18,7 @@ pub(crate) struct WifiManager {
     configs: Vec<WifiInterfaceConfig>,
     preferred_networks: BTreeSet<(String, String)>,
     explicit_connect: Option<WifiInterfaceConfig>,
+    manual_activations: BTreeSet<String>,
     event_sink: Option<WifiEventSink>,
 }
 
@@ -34,6 +35,7 @@ impl WifiManager {
             configs: Vec::new(),
             preferred_networks: BTreeSet::new(),
             explicit_connect: None,
+            manual_activations: BTreeSet::new(),
             event_sink: None,
         }
     }
@@ -44,6 +46,22 @@ impl WifiManager {
     /// before the initial Wi-Fi reconciliation.
     pub(crate) fn set_event_sink(&mut self, event_sink: Option<WifiEventSink>) {
         self.event_sink = event_sink;
+    }
+
+    /// Marks one `auto-connect: false` Wi-Fi profile as explicitly active.
+    ///
+    /// The activation is intentionally only in memory: a daemon restart
+    /// clears it, so saved manual profiles stay inactive at boot.
+    pub(crate) fn set_manual_activation(
+        &mut self,
+        profile: &str,
+        active: bool,
+    ) {
+        if active {
+            self.manual_activations.insert(profile.to_owned());
+        } else {
+            self.manual_activations.remove(profile);
+        }
     }
 
     /// Reconciles the desired Wi-Fi interfaces without caching runtime state.
@@ -58,7 +76,11 @@ impl WifiManager {
             self.shutdown();
             return Ok(());
         }
-        let mut configs = configs_from_network_state(desired, snapshot);
+        let mut configs = configs_from_network_state(
+            desired,
+            snapshot,
+            &self.manual_activations,
+        );
         if let Some(target) = self.explicit_connect.as_ref() {
             replace_explicit_connect_config(&mut configs, target.clone());
         }
@@ -247,12 +269,18 @@ impl WifiManager {
             .as_ref()
             .map(WifiService::status)
             .unwrap_or_default();
-        let config = configs_from_network_state(desired, snapshot)
-            .into_iter()
-            .map(|config| (config.interface.clone(), config))
-            .collect::<BTreeMap<_, _>>();
+        let config = configs_from_network_state(
+            desired,
+            snapshot,
+            &self.manual_activations,
+        )
+        .into_iter()
+        .map(|config| (config.interface.clone(), config))
+        .collect::<BTreeMap<_, _>>();
         let mut links = Vec::new();
-        for wifi in &desired.wifi() {
+        for wifi in
+            &desired.wifi_with_manual_activations(&self.manual_activations)
+        {
             let Some(profile) = desired.profile(&wifi.profile) else {
                 continue;
             };
@@ -344,6 +372,7 @@ impl WifiManager {
         self.configs.clear();
         self.preferred_networks.clear();
         self.explicit_connect = None;
+        self.manual_activations.clear();
     }
 }
 
@@ -450,19 +479,20 @@ fn explicit_connect_config(
     profile: &str,
     ssid: &str,
 ) -> Result<WifiInterfaceConfig, Error> {
-    let config = configs_from_network_state(desired, snapshot)
-        .into_iter()
-        .find(|config| config.profile == profile)
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::NotFound,
-                format!(
-                    "Wi-Fi profile {profile:?} is not present in the runtime \
-                     policy"
-                ),
-                Retryability::AfterExternalChange,
-            )
-        })?;
+    let config =
+        configs_from_network_state(desired, snapshot, &BTreeSet::new())
+            .into_iter()
+            .find(|config| config.profile == profile)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NotFound,
+                    format!(
+                        "Wi-Fi profile {profile:?} is not present in the \
+                         runtime policy"
+                    ),
+                    Retryability::AfterExternalChange,
+                )
+            })?;
     let mut target = config;
     target.enabled = true;
     target.networks.retain(|network| network.ssid == ssid);
@@ -632,9 +662,10 @@ fn should_retry(facts: &WifiLinkFacts) -> bool {
 pub(crate) fn configs_from_network_state(
     desired: &NetworkState,
     snapshot: &NetworkState,
+    manual_activations: &BTreeSet<String>,
 ) -> Vec<WifiInterfaceConfig> {
     let mut configs = BTreeMap::new();
-    for wifi in &desired.wifi() {
+    for wifi in &desired.wifi_with_manual_activations(manual_activations) {
         let Some(profile) = desired.profile(&wifi.profile) else {
             continue;
         };

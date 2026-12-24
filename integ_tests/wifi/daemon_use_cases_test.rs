@@ -2125,6 +2125,74 @@ fn live_daemon_restart_reconnects_saved_wifi(
 }
 
 #[rstest]
+fn live_manual_wifi_cfg_stays_disconnected_after_daemon_restart(
+    root: Root,
+    test_directory: TestDirectory,
+) {
+    root.run(
+        "live_manual_wifi_cfg_stays_disconnected_after_daemon_restart",
+        || {
+            let hwsim = Hwsim::start(2);
+            let client = hwsim.client().name.clone();
+            let ap = ApHandle::start(ApConfig {
+                control_socket: None,
+                radios: vec![ap_radio(
+                    hwsim.ap(0),
+                    1,
+                    vec![wpa2_bss(SSID, PSK)],
+                )],
+            });
+            wait_for_scan_ready(&client, SSID);
+
+            let directory = test_directory.path();
+            let socket = directory.join("control.sock");
+            let state_directory = directory.join("state");
+            let resolver = directory.join("resolv.conf");
+            let mut daemon =
+                DaemonHandle::start(&socket, &state_directory, &resolver);
+            wait_for_socket(&socket);
+            let session = Session::new(&socket);
+
+            // The apply that submits an `auto-connect: false` profile must
+            // still activate it once.
+            session.apply(&manual_wifi_cfg_state(&client, SSID, PSK));
+            wait_for_wifi(&session, SSID);
+
+            daemon.stop();
+            wait_for(
+                "Wi-Fi to disconnect on daemon stop",
+                common::WAIT,
+                || connected_ssid(&client).is_none(),
+            );
+
+            let mut restarted =
+                DaemonHandle::start(&socket, &state_directory, &resolver);
+            wait_for_socket(&socket);
+            let session = Session::new(&socket);
+            thread::sleep(Duration::from_secs(3));
+            assert_eq!(
+                connected_ssid(&client),
+                None,
+                "auto-connect: false Wi-Fi profile reconnected at daemon startup"
+            );
+            assert!(
+                session.status().wifi.links.iter().all(|link| {
+                    link.observed.as_ref().is_none_or(|observed| {
+                        observed.ssid != SSID
+                    })
+                }),
+                "auto-connect: false Wi-Fi profile entered the startup policy"
+            );
+
+            session.apply(EMPTY_CONFIGURATION);
+            restarted.stop();
+            drop(ap);
+            drop(hwsim);
+        },
+    );
+}
+
+#[rstest]
 fn live_wifi_cfg_static_ip_is_not_persisted_as_materialized_phy(
     root: Root,
     test_directory: TestDirectory,
@@ -3152,6 +3220,23 @@ fn wait_for_dhcp_bound(session: &Session, profile: &str) {
             })
         },
     );
+}
+
+fn manual_wifi_cfg_state(interface: &str, ssid: &str, password: &str) -> String {
+    format!(
+        r#"---
+version: 1
+interfaces:
+  - name: {ssid}
+    type: wifi-cfg
+    state: up
+    auto-connect: false
+    wifi:
+      ssid: {ssid}
+      password: {password}
+      base-iface: {interface}
+"#
+    )
 }
 
 fn wifi_cfg_state(

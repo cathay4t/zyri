@@ -3,7 +3,7 @@
 //! Public version 1 network-state schema and apply context input.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     net::{IpAddr, SocketAddr},
 };
 
@@ -12,11 +12,11 @@ use zyri_derive::JsonDisplayHideSecrets;
 
 use crate::{
     BaseInterface, DnsCacheDesired, DnsGroupDesired, DnsUpstreamDesired, Error,
-    ErrorCode, Interface, InterfaceIdentifier, InterfaceState, InterfaceType,
-    Interfaces, IpFamily, IpPrefix, LinkId, NipartInterface, NipartWaitOnline,
-    RadioConfig, ResolverDesired, Retryability, StaticRoute, StaticRule,
-    UnknownInterface, WifiConfig, WifiDesired, WifiProfile, WifiSecurity,
-    WifiState, merge_radio_config,
+    ErrorCode, Interface, InterfaceAutoConnect, InterfaceIdentifier,
+    InterfaceState, InterfaceType, Interfaces, IpFamily, IpPrefix, LinkId,
+    NipartInterface, NipartWaitOnline, RadioConfig, ResolverDesired,
+    Retryability, StaticRoute, StaticRule, UnknownInterface, WifiConfig,
+    WifiDesired, WifiProfile, WifiSecurity, WifiState, merge_radio_config,
 };
 
 /// Network-state schema version emitted and accepted by Zyri.
@@ -660,6 +660,33 @@ impl NetworkState {
 
     /// Returns Wi-Fi policy grouped by managed Wi-Fi interface profile.
     pub fn wifi(&self) -> Vec<WifiDesired> {
+        self.wifi_filtered(|_| true)
+    }
+
+    /// Returns Wi-Fi policy for the Wi-Fi worker.
+    ///
+    /// Profiles with `auto-connect: false` are manual and stay out of the
+    /// worker's network list until an explicit apply or activation adds them
+    /// to `manual_activations`. Otherwise shuli would reconnect them at daemon
+    /// startup or as a fallback when no automatic network is visible.
+    pub fn wifi_with_manual_activations(
+        &self,
+        manual_activations: &BTreeSet<String>,
+    ) -> Vec<WifiDesired> {
+        self.wifi_filtered(|interface| {
+            !interface
+                .base()
+                .auto_connect
+                .as_ref()
+                .is_some_and(InterfaceAutoConnect::is_manual)
+                || manual_activations.contains(interface.profile_id())
+        })
+    }
+
+    fn wifi_filtered<F>(&self, include: F) -> Vec<WifiDesired>
+    where
+        F: Fn(&Interface) -> bool,
+    {
         let first_phy = self
             .interfaces
             .iter()
@@ -668,6 +695,9 @@ impl NetworkState {
         let mut grouped = BTreeMap::<String, WifiDesired>::new();
         let mut wifi_profiles =
             self.interfaces.iter().filter_map(|interface| {
+                if !include(interface) {
+                    return None;
+                }
                 if interface.iface_type() == InterfaceType::WifiPhy {
                     interface
                         .wifi()
