@@ -518,6 +518,12 @@ pub struct BaseInterface {
     /// Controller interface name for a running port.
     #[serde(skip)]
     pub controller: Option<String>,
+    /// Internal activation priority assigned to this profile.
+    ///
+    /// Lower values activate first. This mirrors nipart/nmstate internal
+    /// `up_priority` and is ignored by the YAML schema.
+    #[serde(skip)]
+    pub up_priority: Option<u32>,
 }
 
 impl BaseInterface {

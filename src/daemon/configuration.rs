@@ -3497,7 +3497,25 @@ impl ConfigurationService {
             return Ok(());
         };
         let boot_desired = boot_desired_state(&desired);
-        let selection = match select_boot_non_nic_state(&desired, snapshot) {
+        self.reconcile_boot_activation_with_boot_desired(
+            snapshot,
+            revision,
+            &desired,
+            &boot_desired,
+            to_switch,
+        )
+    }
+
+    fn reconcile_boot_activation_with_boot_desired(
+        self: &Arc<Self>,
+        snapshot: &NetworkState,
+        revision: u64,
+        desired: &NetworkState,
+        boot_desired: &NetworkState,
+        to_switch: &EventSender,
+    ) -> Result<(), Error> {
+        let selection = match select_boot_non_nic_state(boot_desired, snapshot)
+        {
             Ok(selection) => Some(selection),
             Err(error) => {
                 self.record_boot_error(BOOT_NON_NIC_RESOURCE.to_owned(), error);
@@ -3518,14 +3536,14 @@ impl ConfigurationService {
         {
             self.record_boot_error(BOOT_NON_NIC_RESOURCE.to_owned(), error);
         }
-        let wifi_allowed = self.wifi_radio_allowed_or_log(&desired);
+        let wifi_allowed = self.wifi_radio_allowed_or_log(desired);
         self.reconcile_boot_activation_for(
             to_switch,
             BootActivationView {
                 snapshot,
                 revision,
-                desired: &desired,
-                boot_desired: &boot_desired,
+                desired,
+                boot_desired,
                 selection: selection.as_ref(),
                 explicitly_applied,
                 wifi_allowed,
@@ -3617,6 +3635,7 @@ impl ConfigurationService {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .explicitly_applied_revision
             == Some(revision);
+        let boot_desired = boot_desired_state(&desired);
         let mut observed = snapshot.clone();
         if !explicitly_applied {
             let deadline = Instant::now()
@@ -3625,7 +3644,7 @@ impl ConfigurationService {
             if let Ok(fresh) = self.fresh(deadline) {
                 observed = fresh;
             }
-            match select_boot_non_nic_state(&desired, &observed) {
+            match select_boot_non_nic_state(&boot_desired, &observed) {
                 Ok(selection) => {
                     self.set_pending_boot_virtuals(&selection);
                     if !selection.state.is_empty() {
@@ -3671,7 +3690,13 @@ impl ConfigurationService {
                 }
             }
         }
-        self.reconcile_boot_activation(&observed, to_switch)
+        self.reconcile_boot_activation_with_boot_desired(
+            &observed,
+            revision,
+            &desired,
+            &boot_desired,
+            to_switch,
+        )
     }
 
     /// Restores only the kernel link attributes of a bare Wi-Fi PHY.
@@ -3766,7 +3791,16 @@ impl ConfigurationService {
         } = view;
         let mut statuses = Vec::with_capacity(desired.profiles().count());
         let mut active_rule_profiles = BTreeSet::new();
-        for profile in desired.profiles() {
+        let mut ordered_profiles =
+            desired.profiles().enumerate().collect::<Vec<_>>();
+        ordered_profiles.sort_by_key(|(index, profile)| {
+            let priority = boot_desired
+                .profile(profile.profile_id())
+                .and_then(|profile| profile.base().up_priority)
+                .unwrap_or(u32::MAX);
+            (priority, *index)
+        });
+        for (_, profile) in ordered_profiles {
             let readiness = classify_profile(profile, snapshot);
             if profile.is_bare_wifi_phy() {
                 if wifi_allowed {

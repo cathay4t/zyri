@@ -285,7 +285,8 @@ pub fn plan_controller_phase(
 pub(crate) fn virtual_link_order(
     state: &NetworkState,
 ) -> Result<Vec<Interface>, Error> {
-    let links = state.virtual_links();
+    let mut links = state.virtual_links();
+    links.sort_by_key(|link| link.base().up_priority.unwrap_or(u32::MAX));
     let by_profile = links
         .iter()
         .map(|link| (link.profile_id(), link))

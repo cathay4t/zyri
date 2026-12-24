@@ -153,6 +153,98 @@ impl NetworkState {
         self.interfaces.profiles()
     }
 
+    /// Assigns the internal activation priority of every profile.
+    ///
+    /// Follows nipart/nmstate dependency ordering: a parent activates before
+    /// its child and a controller before its ports. Standalone WireGuard VPN
+    /// profiles are placed after every non-VPN profile. Lower values activate
+    /// first; non-up profiles receive `None`.
+    pub fn assign_up_priority(&mut self) {
+        let up_ids = self
+            .interfaces
+            .iter()
+            .filter(|interface| interface.up())
+            .map(|interface| interface.profile_id().to_owned())
+            .collect::<BTreeSet<_>>();
+        let mut aliases = BTreeMap::new();
+        for interface in self.interfaces.iter() {
+            let profile = interface.profile_id().to_owned();
+            aliases.insert(interface.name().to_owned(), profile.clone());
+            aliases.insert(profile.clone(), profile.clone());
+            if !interface.base().kernel_iface_name.is_empty() {
+                aliases.insert(
+                    interface.base().kernel_iface_name.clone(),
+                    profile.clone(),
+                );
+            }
+            if let Some(profile_name) = interface.base().profile_name.as_ref() {
+                aliases.insert(profile_name.clone(), profile);
+            }
+        }
+
+        let mut edges = Vec::new();
+        for interface in self.interfaces.iter() {
+            let profile_id = interface.profile_id();
+            if !up_ids.contains(profile_id) {
+                continue;
+            }
+            if let Some(parent) = interface.parent()
+                && let Some(parent_id) = aliases.get(parent)
+                && parent_id != profile_id
+                && up_ids.contains(parent_id)
+            {
+                edges.push((parent_id.clone(), profile_id.to_owned()));
+            }
+            if interface.is_controller() {
+                for port in interface.ports().into_iter().flatten() {
+                    if let Some(port_id) = aliases.get(port)
+                        && port_id != profile_id
+                        && up_ids.contains(port_id)
+                    {
+                        edges.push((profile_id.to_owned(), port_id.clone()));
+                    }
+                }
+            }
+        }
+
+        let mut priorities = up_ids
+            .iter()
+            .map(|profile| (profile.clone(), 0u32))
+            .collect::<BTreeMap<_, _>>();
+        relax_up_priority_edges(&edges, &mut priorities, up_ids.len());
+
+        let vpn_ids = self
+            .interfaces
+            .iter()
+            .filter(|interface| {
+                interface.up() && matches!(interface, Interface::Wireguard(_))
+            })
+            .map(|interface| interface.profile_id().to_owned())
+            .collect::<BTreeSet<_>>();
+        if !vpn_ids.is_empty() {
+            let vpn_base = priorities
+                .iter()
+                .filter(|(profile, _)| !vpn_ids.contains(*profile))
+                .map(|(_, priority)| *priority)
+                .max()
+                .map_or(0, |priority| priority.saturating_add(1));
+            for profile in &vpn_ids {
+                if let Some(priority) = priorities.get_mut(profile) {
+                    *priority = (*priority).max(vpn_base);
+                }
+            }
+            relax_up_priority_edges(&edges, &mut priorities, up_ids.len());
+        }
+
+        for interface in self.interfaces.iter_mut() {
+            interface.base_mut().up_priority = if interface.up() {
+                priorities.get(interface.profile_id()).copied()
+            } else {
+                None
+            };
+        }
+    }
+
     /// Creates a state from an ordered interface list.
     pub fn from_interfaces(interfaces: Vec<Interface>) -> Self {
         Self {
@@ -2476,6 +2568,35 @@ pub enum RouteRuleAction {
     Blackhole,
     Unreachable,
     Prohibit,
+}
+
+fn relax_up_priority_edges(
+    edges: &[(String, String)],
+    priorities: &mut BTreeMap<String, u32>,
+    profile_count: usize,
+) {
+    let limit = u32::try_from(profile_count).unwrap_or(u32::MAX);
+    for _ in 0..=profile_count {
+        let mut changed = false;
+        for (dependency, dependent) in edges {
+            let Some(dependency_priority) = priorities.get(dependency).copied()
+            else {
+                continue;
+            };
+            let Some(dependent_priority) = priorities.get(dependent).copied()
+            else {
+                continue;
+            };
+            let candidate = dependency_priority.saturating_add(1);
+            if candidate > dependent_priority && candidate <= limit {
+                priorities.insert(dependent.clone(), candidate);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
 }
 
 #[cfg(test)]

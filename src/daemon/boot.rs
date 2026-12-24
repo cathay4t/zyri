@@ -54,10 +54,6 @@ pub fn boot_desired_state(desired: &NetworkState) -> NetworkState {
             .filter(|profile| profile.is_bare_wifi_phy())
             .map(|profile| profile.profile_id().to_owned()),
     );
-    if excluded.is_empty() {
-        return desired.clone();
-    }
-
     // An auto-connect controller pulls in all of its declared ports, even
     // when a port profile itself is manual. Keep such port profiles in the
     // boot view for controller attachment. Their own L3 remains excluded
@@ -70,25 +66,30 @@ pub fn boot_desired_state(desired: &NetworkState) -> NetworkState {
         .collect::<BTreeSet<_>>();
 
     let mut boot = desired.clone();
-    boot.interfaces.retain(|interface| {
-        !removed_interfaces.contains(interface.profile_id())
-    });
-    if let Some(routes) = boot.routes.config.as_mut() {
-        routes.retain(|route| {
-            route.next_hop_interface.as_deref().is_none_or(|target| {
-                !alias_is_excluded(target, &aliases, &excluded)
-            })
+    if !removed_interfaces.is_empty() {
+        boot.interfaces.retain(|interface| {
+            !removed_interfaces.contains(interface.profile_id())
         });
     }
-    if let Some(rules) = boot.route_rules.as_mut()
-        && let Some(config) = rules.config.as_mut()
-    {
-        config.retain(|rule| {
-            rule.iif
-                .as_deref()
-                .is_none_or(|iif| !alias_is_excluded(iif, &aliases, &excluded))
-        });
+    if !excluded.is_empty() {
+        if let Some(routes) = boot.routes.config.as_mut() {
+            routes.retain(|route| {
+                route.next_hop_interface.as_deref().is_none_or(|target| {
+                    !alias_is_excluded(target, &aliases, &excluded)
+                })
+            });
+        }
+        if let Some(rules) = boot.route_rules.as_mut()
+            && let Some(config) = rules.config.as_mut()
+        {
+            config.retain(|rule| {
+                rule.iif.as_deref().is_none_or(|iif| {
+                    !alias_is_excluded(iif, &aliases, &excluded)
+                })
+            });
+        }
     }
+    boot.assign_up_priority();
     boot
 }
 
@@ -137,12 +138,11 @@ pub fn physical_admin_up_profiles(desired: &NetworkState) -> Vec<&Interface> {
 /// route rules are included only when their target is one of these selected
 /// virtual profiles. Global route rules remain eligible.
 pub fn select_boot_non_nic_state(
-    desired: &NetworkState,
+    boot: &NetworkState,
     observed: &NetworkState,
 ) -> Result<BootNonNicSelection, Error> {
-    let boot = boot_desired_state(desired);
     boot.validate()?;
-    let aliases = profile_aliases(desired);
+    let aliases = profile_aliases(boot);
     let mut ready_ids = BTreeSet::new();
     let mut selected_ids = BTreeSet::new();
     let mut virtuals = Vec::new();
@@ -210,9 +210,28 @@ pub fn select_boot_non_nic_state(
         pending_virtuals.insert(profile_id.to_owned(), missing);
     }
 
+    let order = boot
+        .profiles()
+        .enumerate()
+        .map(|(index, profile)| (profile.profile_id().to_owned(), index))
+        .collect::<BTreeMap<_, _>>();
+    let priority = |profile_id: &str| {
+        boot.profile(profile_id)
+            .and_then(|profile| profile.base().up_priority)
+            .unwrap_or(u32::MAX)
+    };
+    let profile_order = |profile_id: &str| {
+        (
+            priority(profile_id),
+            order.get(profile_id).copied().unwrap_or(usize::MAX),
+        )
+    };
+    let mut virtual_profiles = selected_ids.iter().cloned().collect::<Vec<_>>();
+    virtual_profiles.sort_by_key(|profile_id| profile_order(profile_id));
+
     let mut included_ids = selected_ids.clone();
     for profile_id in &selected_ids {
-        let Some(interface) = desired.virtual_link(profile_id) else {
+        let Some(interface) = boot.virtual_link(profile_id) else {
             continue;
         };
         for dependency in interface.dependencies() {
@@ -222,12 +241,11 @@ pub fn select_boot_non_nic_state(
         }
     }
 
+    let mut included_ids = included_ids.into_iter().collect::<Vec<_>>();
+    included_ids.sort_by_key(|profile_id| profile_order(profile_id));
     let mut state = NetworkState::empty();
     for profile_id in &included_ids {
-        let profile = boot
-            .profile(profile_id)
-            .or_else(|| desired.profile(profile_id));
-        if let Some(profile) = profile {
+        if let Some(profile) = boot.profile(profile_id) {
             state.interfaces.push(profile.clone());
         }
     }
@@ -267,7 +285,7 @@ pub fn select_boot_non_nic_state(
 
     Ok(BootNonNicSelection {
         state,
-        virtual_profiles: selected_ids.into_iter().collect(),
+        virtual_profiles,
         pending_virtuals,
     })
 }

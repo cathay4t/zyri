@@ -149,11 +149,12 @@ fn non_nic_selection_creates_ready_virtuals_and_defers_missing_parents() {
         InterfaceKind::Ethernet,
         true,
     )]);
+    let boot = boot_desired_state(&desired);
     let selection =
-        select_boot_non_nic_state(&desired, &observed).expect("boot selection");
+        select_boot_non_nic_state(&boot, &observed).expect("boot selection");
     assert_eq!(
         selection.virtual_profiles,
-        vec!["cn".to_owned(), "vlan100".to_owned()]
+        vec!["vlan100".to_owned(), "cn".to_owned()]
     );
     assert!(selection.state.profile("cn").is_some());
     assert!(selection.state.profile("vlan100").is_some());
@@ -206,7 +207,8 @@ fn non_nic_selection_excludes_userspace_wifi_profiles() {
             }
         ]
     }));
-    let selection = select_boot_non_nic_state(&desired, &NetworkState::empty())
+    let boot = boot_desired_state(&desired);
+    let selection = select_boot_non_nic_state(&boot, &NetworkState::empty())
         .expect("boot selection");
     assert!(selection.virtual_profiles.is_empty());
     assert!(selection.state.profiles().next().is_none());
@@ -337,4 +339,63 @@ fn physical_admin_up_eligibility_is_state_up_and_auto_connect_true() {
         .map(|profile| profile.name().to_owned())
         .collect::<Vec<_>>();
     assert_eq!(names, vec!["eth0", "eth1", "wlan0"]);
+}
+
+#[test]
+fn boot_desired_state_assigns_up_priority_with_vpn_last() {
+    let desired = state(serde_json::json!({
+        "version": 1,
+        "interfaces": [
+            {"name": "eth0", "type": "ethernet", "state": "up"},
+            {
+                "name": "br0",
+                "type": "linux-bridge",
+                "state": "up",
+                "bridge": {"ports": [{"name": "port0"}]}
+            },
+            {"name": "port0", "type": "dummy", "state": "up"},
+            {
+                "name": "vlan100",
+                "type": "vlan",
+                "state": "up",
+                "vlan": {"base-iface": "eth0", "id": 100}
+            },
+            {
+                "name": "cn",
+                "type": "wireguard",
+                "state": "up",
+                "auto-connect": true,
+                "wireguard": {"private-key": PRIVATE_KEY}
+            },
+            {
+                "name": "vpnvlan",
+                "type": "vlan",
+                "state": "up",
+                "vlan": {"base-iface": "cn", "id": 10}
+            },
+            {
+                "name": "down0",
+                "type": "dummy",
+                "state": "down"
+            }
+        ]
+    }));
+    let boot = boot_desired_state(&desired);
+    let priority = |name: &str| {
+        boot.profile(name)
+            .expect("boot profile")
+            .base()
+            .up_priority
+            .expect("up priority")
+    };
+    assert!(priority("eth0") < priority("vlan100"));
+    assert!(priority("br0") < priority("port0"));
+    assert!(priority("cn") > priority("eth0"));
+    assert!(priority("cn") > priority("vlan100"));
+    assert!(priority("cn") > priority("port0"));
+    assert!(priority("vpnvlan") > priority("cn"));
+    assert_eq!(
+        boot.profile("down0").expect("down0").base().up_priority,
+        None
+    );
 }

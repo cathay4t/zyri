@@ -234,18 +234,22 @@ Startup is separate from configuration activation:
 Boot activation:
 
 1. load saved configuration and lease recovery hints;
-2. derive the boot view:
+2. derive one boot desired state:
    - remove `auto-connect: false` profiles;
    - remove dependents whose parent was removed;
    - remove routes and route rules explicitly bound to removed profiles;
+   - assign internal `up_priority` values: parent before child, controller
+     before port, and standalone WireGuard VPN profiles after all non-VPN
+     profiles;
 3. register one-shot link-up waits for eligible physical profiles;
 4. admin-up eligible physical links with L2-only rtnetlink requests;
-5. apply the ready virtual profiles.
+5. apply the ready profiles from that derived boot state.
 
 Step 5 starts after step 4 has recorded its ACKs or failures. It does not wait
-for physical carrier. Virtual profiles are ordered by `up_priority` and
-dependency order. Boot virtual work runs as one operation with one commit and
-one compensation boundary.
+for physical carrier. Profile activation follows `up_priority` and dependency
+order. Boot virtual work runs as one operation with one commit and one
+compensation boundary. `up_priority` is internal daemon state and is not part
+of the YAML schema.
 
 A controller with `auto-connect: true` attaches all of its declared ports even
 when a port profile is manual. A manual port does not remove its controller and
