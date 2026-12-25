@@ -21,6 +21,8 @@ pub enum ResourceLeaseKey {
     VirtualLinks,
     /// Global policy-routing rules.
     GlobalRules,
+    /// Global static routes without a next-hop link.
+    GlobalRoutes,
 }
 
 impl std::fmt::Display for ResourceLeaseKey {
@@ -29,6 +31,7 @@ impl std::fmt::Display for ResourceLeaseKey {
             Self::Link(link) => write!(formatter, "link {link}"),
             Self::VirtualLinks => formatter.write_str("virtual links"),
             Self::GlobalRules => formatter.write_str("global rules"),
+            Self::GlobalRoutes => formatter.write_str("global routes"),
         }
     }
 }
@@ -231,6 +234,38 @@ impl ManagedRoute {
         .with_observed_facts(observed)
     }
 
+    fn from_global_config(
+        link: LinkId,
+        link_name: &str,
+        route: &StaticRoute,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            link,
+            link_name: link_name.to_owned(),
+            family: StaticRoute::family(route).map_err(|_| {
+                invalid(format!(
+                    "global route {:?} does not identify one address family",
+                    route.destination
+                ))
+            })?,
+            destination: route.destination,
+            gateway: route.gateway,
+            preferred_source: route.preferred_source,
+            table: route.table,
+            metric: route.metric,
+            weight: route.weight,
+            route_type: route.route_type,
+            cwnd: route.cwnd,
+            initcwnd: route.initcwnd,
+            initrwnd: route.initrwnd,
+            mtu: route.mtu,
+            quickack: route.quickack,
+            advmss: route.advmss,
+            protocol: ManagedRouteProtocol::Static,
+            lifetime_seconds: None,
+        })
+    }
+
     fn with_observed_facts(mut self, observed: &RouteEntry) -> Self {
         if self.destination.is_none() {
             self.destination =
@@ -260,7 +295,7 @@ impl ManagedRoute {
                 self.link_name.as_str(),
                 observed.next_hop_interface.as_deref(),
             ) {
-                ("", None | Some("lo")) => true,
+                ("" | "lo", None | Some("lo")) => true,
                 (expected, Some(actual)) => expected == actual,
                 _ => false,
             }
@@ -809,7 +844,7 @@ impl NetworkOperation {
             | Self::AddAddressWithLifetime(ManagedAddress { id, .. })
             | Self::RemoveAddress(id) => Some(id.link),
             Self::AddRoute(route) | Self::RemoveRoute(route) => {
-                Some(route.link)
+                (route.link.ifindex != 0).then_some(route.link)
             }
             Self::SetController { port, .. }
             | Self::SetWireguard { link: port, .. } => Some(*port),
@@ -1136,6 +1171,7 @@ pub fn plan_apply(
         true,
         &mut groups,
     )?;
+    plan_global_routes(desired, previous, observed, &mut groups)?;
 
     Ok(Plan {
         resources: groups
@@ -2221,6 +2257,120 @@ fn plan_removed_profiles(
             group,
         )?;
         plan_addresses(&[], None, Some(profile), link, observed, group, false);
+    }
+    Ok(())
+}
+
+fn global_static_routes(
+    state: &NetworkState,
+) -> Result<Vec<StaticRoute>, Error> {
+    Ok(state
+        .configured_routes()?
+        .into_iter()
+        .filter(|route| route.route_type.is_some() || route.profile.is_none())
+        .collect())
+}
+
+fn global_route_link(
+    route: &StaticRoute,
+    observed: &NetworkState,
+) -> (LinkId, String) {
+    if route.profile.as_deref() == Some("lo") {
+        if let Some(interface) = observed.interface_by_name("lo") {
+            return (interface.link_id(), interface.name().to_owned());
+        }
+    }
+    (LinkId::new(0), String::new())
+}
+
+fn plan_global_routes(
+    desired: &NetworkState,
+    previous: Option<&NetworkState>,
+    observed: &NetworkState,
+    groups: &mut BTreeMap<ResourceLeaseKey, ResourcePlan>,
+) -> Result<(), Error> {
+    let desired_routes = global_static_routes(desired)?;
+    let previous_routes = previous
+        .map(global_static_routes)
+        .transpose()?
+        .unwrap_or_default();
+    if desired_routes.is_empty() && previous_routes.is_empty() {
+        return Ok(());
+    }
+    let lease = ResourceLeaseKey::GlobalRoutes;
+    let group = groups
+        .entry(lease)
+        .or_insert_with(|| ResourcePlan::new(lease, None));
+    let managed_route = |route: &StaticRoute| {
+        let (link, link_name) = global_route_link(route, observed);
+        ManagedRoute::from_global_config(link, &link_name, route)
+    };
+    for old in &previous_routes {
+        if desired_routes.contains(old) {
+            continue;
+        }
+        let managed = managed_route(old)?;
+        let observed_route = running_routes(observed)
+            .iter()
+            .find(|route| managed.matches(route));
+        if let Some(observed_route) = observed_route {
+            let mut managed = managed;
+            managed = managed.with_observed_facts(observed_route);
+            group.operations.push(PlannedOperation::new(
+                NetworkOperation::RemoveRoute(managed.clone()),
+                NetworkOperation::AddRoute(managed.clone()),
+            ));
+            group.expectations.push(NetworkExpectation::Route {
+                route: managed,
+                present: false,
+            });
+        }
+    }
+    for route in &desired_routes {
+        let managed = managed_route(route)?;
+        if !running_routes(observed)
+            .iter()
+            .any(|item| managed.matches(item))
+        {
+            if running_routes(observed).iter().any(|item| {
+                let is_replaced_previous = previous_routes.iter().any(|old| {
+                    !desired_routes.contains(old)
+                        && managed_route(old).is_ok_and(|old| old.matches(item))
+                });
+                !is_replaced_previous
+                    && route_destination_matches(
+                        managed.destination,
+                        item.destination.as_deref(),
+                        managed.family,
+                    )
+                    && item.table_id == Some(managed.table)
+                    && item.metric == managed.metric.map(i64::from)
+            }) {
+                return Err(Error::new(
+                    ErrorCode::Conflict,
+                    format!(
+                        "global route conflicts with a pre-existing route in \
+                         table {}",
+                        route.table
+                    ),
+                    Retryability::AfterExternalChange,
+                )
+                .with_context(
+                    ErrorContext::default().with_operation("plan_route"),
+                ));
+            }
+            group.operations.push(PlannedOperation::new(
+                NetworkOperation::AddRoute(managed.clone()),
+                NetworkOperation::RemoveRoute(managed.clone()),
+            ));
+        }
+        group.expectations.push(NetworkExpectation::Route {
+            route: managed,
+            present: true,
+        });
+    }
+    if group.operations.is_empty() && group.expectations.is_empty() {
+        groups.remove(&lease);
     }
     Ok(())
 }

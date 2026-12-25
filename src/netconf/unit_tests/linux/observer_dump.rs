@@ -131,3 +131,94 @@ fn sysfs_link_lookup_follows_the_ifindex_across_a_rename() {
 
     fs::remove_dir_all(&root).expect("remove fake sysfs root");
 }
+
+#[test]
+fn route_metrics_and_multipath_are_flattened() {
+    use std::collections::HashMap;
+
+    use rtnetlink::packet_route::route::{
+        RouteAddress, RouteAttribute, RouteMessage, RouteMetric,
+        RouteMetricLock, RouteNextHop, RouteNextHopAttribute,
+        RouteNextHopFlags, RouteProtocol, RouteScope, RouteType,
+    };
+
+    use super::normalize_routes;
+
+    let links =
+        HashMap::from([(2, "dummy0".to_owned()), (3, "dummy1".to_owned())]);
+    let mut warnings = Vec::new();
+
+    let mut message = RouteMessage::default();
+    message.header.address_family =
+        rtnetlink::packet_route::AddressFamily::Inet;
+    message.header.protocol = RouteProtocol::Static;
+    message.header.scope = RouteScope::Universe;
+    message.header.kind = RouteType::Unicast;
+    message.header.destination_prefix_length = 24;
+    message.attributes = vec![
+        RouteAttribute::Destination(RouteAddress::from(Ipv4Addr::new(
+            198, 51, 100, 0,
+        ))),
+        RouteAttribute::Oif(2),
+        RouteAttribute::Priority(100),
+        RouteAttribute::Metrics(vec![
+            RouteMetric::Lock(RouteMetricLock::Cwnd),
+            RouteMetric::Cwnd(20),
+            RouteMetric::InitCwnd(10),
+            RouteMetric::InitRwnd(30),
+            RouteMetric::Mtu(1400),
+            RouteMetric::QuickAck(1),
+            RouteMetric::AdvMss(1360),
+        ]),
+    ];
+    let routes = normalize_routes(&message, &links, &mut warnings);
+    assert_eq!(routes.len(), 1);
+    let route = &routes[0];
+    assert_eq!(route.cwnd, Some(20));
+    assert_eq!(route.initcwnd, Some(10));
+    assert_eq!(route.initrwnd, Some(30));
+    assert_eq!(route.mtu, Some(1400));
+    assert_eq!(route.quickack, Some(true));
+    assert_eq!(route.advmss, Some(1360));
+
+    let mut multipath = RouteMessage::default();
+    multipath.header.address_family =
+        rtnetlink::packet_route::AddressFamily::Inet;
+    multipath.header.protocol = RouteProtocol::Static;
+    multipath.header.scope = RouteScope::Universe;
+    multipath.header.kind = RouteType::Unicast;
+    multipath.header.destination_prefix_length = 24;
+    let next_hop = |ifindex, address, hops| {
+        let mut next_hop = RouteNextHop::default();
+        next_hop.flags = RouteNextHopFlags::default();
+        next_hop.hops = hops;
+        next_hop.interface_index = ifindex;
+        next_hop.attributes =
+            vec![RouteNextHopAttribute::Gateway(RouteAddress::from(address))];
+        next_hop
+    };
+    multipath.attributes = vec![
+        RouteAttribute::Destination(RouteAddress::from(Ipv4Addr::new(
+            198, 51, 100, 0,
+        ))),
+        RouteAttribute::Priority(100),
+        RouteAttribute::MultiPath(vec![
+            next_hop(2, Ipv4Addr::new(192, 0, 2, 1), 1),
+            next_hop(3, Ipv4Addr::new(192, 0, 2, 2), 3),
+        ]),
+    ];
+    let routes = normalize_routes(&multipath, &links, &mut warnings);
+    assert_eq!(routes.len(), 2);
+    assert_eq!(routes[0].output_ifindex, Some(2));
+    assert_eq!(
+        routes[0].gateway,
+        Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)))
+    );
+    assert_eq!(routes[0].weight, Some(2));
+    assert_eq!(routes[1].output_ifindex, Some(3));
+    assert_eq!(
+        routes[1].gateway,
+        Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)))
+    );
+    assert_eq!(routes[1].weight, Some(4));
+}

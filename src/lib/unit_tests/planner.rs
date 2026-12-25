@@ -1611,3 +1611,84 @@ fn boot_restore_reapplies_wireguard_device_configuration() {
         })
     }));
 }
+
+#[test]
+fn non_unicast_route_without_next_hop_is_planned_globally() {
+    let desired: NetworkState = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "routes": {
+            "config": [{
+                "destination": "203.0.113.0/24",
+                "route-type": "blackhole",
+                "table-id": 100,
+                "metric": 77
+            }]
+        }
+    }))
+    .expect("blackhole state");
+    let observed = running_state(Vec::new());
+    let plan = plan_apply(&desired, None, &observed).expect("plan");
+    assert!(plan.resources.iter().any(|resource| {
+        resource.lease == crate::ResourceLeaseKey::GlobalRoutes
+            && resource.operations.iter().any(|operation| {
+                matches!(
+                    &operation.operation,
+                    NetworkOperation::AddRoute(route)
+                        if route.route_type == Some(crate::RouteType::Blackhole)
+                            && route.destination.map(|prefix| prefix.to_string())
+                                == Some("203.0.113.0/24".to_owned())
+                            && route.table == 100
+                            && route.metric == Some(77)
+                )
+            })
+    }));
+
+    let mut observed = observed;
+    observed.routes.running = Some(vec![RouteEntry {
+        state: None,
+        destination: Some("203.0.113.0/24".to_owned()),
+        next_hop_interface: None,
+        next_hop_address: None,
+        metric: Some(77),
+        table_id: Some(100),
+        route_type: Some(crate::RouteType::Blackhole),
+        source: None,
+        ..Default::default()
+    }]);
+    let plan = plan_apply(&desired, None, &observed).expect("replan");
+    assert!(
+        plan.is_empty(),
+        "existing blackhole route must be idempotent"
+    );
+    verify_plan(&plan, &observed).expect("verify");
+}
+
+#[test]
+fn extended_route_properties_flow_into_managed_route() {
+    let mut desired = desired();
+    let routes = desired.routes.config.as_mut().expect("routes");
+    let route = &mut routes[0];
+    route.weight = Some(2);
+    route.cwnd = Some(20);
+    route.initcwnd = Some(10);
+    route.initrwnd = Some(30);
+    route.mtu = Some(1400);
+    route.quickack = Some(true);
+    route.advmss = Some(1360);
+    let plan = plan_apply(&desired, None, &snapshot(true)).expect("plan");
+    assert!(plan.resources.iter().any(|resource| {
+        resource.operations.iter().any(|operation| {
+            matches!(
+                &operation.operation,
+                NetworkOperation::AddRoute(route)
+                    if route.weight == Some(2)
+                        && route.cwnd == Some(20)
+                        && route.initcwnd == Some(10)
+                        && route.initrwnd == Some(30)
+                        && route.mtu == Some(1400)
+                        && route.quickack == Some(true)
+                        && route.advmss == Some(1360)
+            )
+        })
+    }));
+}

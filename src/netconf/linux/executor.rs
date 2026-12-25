@@ -13,14 +13,17 @@ use rtnetlink::{
     packet_route::{
         AddressFamily,
         address::{AddressAttribute, AddressCacheInfo, AddressMessage},
-        route::{RouteProtocol, RouteScope, RouteType},
+        route::{
+            RouteAttribute, RouteMetric, RouteMetricLock, RouteProtocol,
+            RouteScope, RouteType,
+        },
         rule::{RuleAction, RuleAttribute, RuleMessage},
     },
 };
 use zyri::{
     AddressId, Error, ErrorCause, ErrorCode, IpFamily, ManagedRoute,
     ManagedRouteProtocol, ManagedRule, ManagedVirtualLink, NetworkOperation,
-    Retryability, parse_mac_address,
+    Retryability, RouteType as ZyriRouteType, parse_mac_address,
 };
 
 /// Direct rtnetlink executor for host network mutations.
@@ -673,18 +676,54 @@ const fn route_protocol(protocol: ManagedRouteProtocol) -> RouteProtocol {
     }
 }
 
+fn route_kind(route_type: Option<ZyriRouteType>) -> RouteType {
+    match route_type {
+        None => RouteType::Unicast,
+        Some(ZyriRouteType::Blackhole) => RouteType::BlackHole,
+        Some(ZyriRouteType::Unreachable) => RouteType::Unreachable,
+        Some(ZyriRouteType::Prohibit) => RouteType::Prohibit,
+    }
+}
+
+fn route_metrics(route: &ManagedRoute) -> Option<RouteAttribute> {
+    let mut metrics = Vec::new();
+    if let Some(cwnd) = route.cwnd {
+        metrics.push(RouteMetric::Lock(RouteMetricLock::Cwnd));
+        metrics.push(RouteMetric::Cwnd(cwnd));
+    }
+    if let Some(initcwnd) = route.initcwnd {
+        metrics.push(RouteMetric::InitCwnd(initcwnd));
+    }
+    if let Some(initrwnd) = route.initrwnd {
+        metrics.push(RouteMetric::InitRwnd(initrwnd));
+    }
+    if let Some(mtu) = route.mtu {
+        metrics.push(RouteMetric::Mtu(mtu));
+    }
+    if let Some(quickack) = route.quickack {
+        metrics.push(RouteMetric::QuickAck(u32::from(quickack)));
+    }
+    if let Some(advmss) = route.advmss {
+        metrics.push(RouteMetric::AdvMss(advmss));
+    }
+    (!metrics.is_empty()).then_some(RouteAttribute::Metrics(metrics))
+}
+
 fn route_message(
     route: &ManagedRoute,
     protocol: RouteProtocol,
 ) -> Result<rtnetlink::packet_route::route::RouteMessage, Error> {
+    let kind = route_kind(route.route_type);
     let message = match (route.family, route.destination, route.gateway) {
         (IpFamily::Ipv4, destination, gateway) => {
             let mut builder = RouteMessageBuilder::<Ipv4Addr>::new()
-                .output_interface(route.link.ifindex)
                 .table_id(route.table)
                 .protocol(protocol)
                 .scope(RouteScope::Universe)
-                .kind(RouteType::Unicast);
+                .kind(kind);
+            if route.link.ifindex != 0 {
+                builder = builder.output_interface(route.link.ifindex);
+            }
             if let Some(destination) = destination {
                 let IpAddr::V4(address) = destination.address else {
                     return Err(invalid("IPv4 route has an IPv6 destination"));
@@ -712,15 +751,20 @@ fn route_message(
             if let Some(lifetime) = route.lifetime_seconds {
                 builder = builder.expires(lifetime);
             }
+            if let Some(metrics) = route_metrics(route) {
+                builder.get_mut().attributes.push(metrics);
+            }
             builder.build()
         }
         (IpFamily::Ipv6, destination, gateway) => {
             let mut builder = RouteMessageBuilder::<Ipv6Addr>::new()
-                .output_interface(route.link.ifindex)
                 .table_id(route.table)
                 .protocol(protocol)
                 .scope(RouteScope::Universe)
-                .kind(RouteType::Unicast);
+                .kind(kind);
+            if route.link.ifindex != 0 {
+                builder = builder.output_interface(route.link.ifindex);
+            }
             if let Some(destination) = destination {
                 let IpAddr::V6(address) = destination.address else {
                     return Err(invalid("IPv6 route has an IPv4 destination"));
@@ -747,6 +791,9 @@ fn route_message(
             }
             if let Some(lifetime) = route.lifetime_seconds {
                 builder = builder.expires(lifetime);
+            }
+            if let Some(metrics) = route_metrics(route) {
+                builder.get_mut().attributes.push(metrics);
             }
             builder.build()
         }

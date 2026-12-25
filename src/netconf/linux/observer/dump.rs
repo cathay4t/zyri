@@ -19,8 +19,9 @@ use rtnetlink::{
             LinkExtMask, LinkFlags, LinkInfo, LinkMessage, Prop, State,
         },
         route::{
-            RouteAddress, RouteAttribute, RouteMessage, RouteScope, RouteType,
-            RouteVia,
+            RouteAddress, RouteAttribute, RouteMessage, RouteMetric,
+            RouteMetricLock, RouteNextHop, RouteNextHopAttribute, RouteScope,
+            RouteType, RouteVia,
         },
         rule::{RuleAction, RuleAttribute, RuleMessage},
     },
@@ -96,6 +97,13 @@ struct KernelRoute {
     kind: String,
     table: u32,
     priority: Option<u32>,
+    weight: Option<u16>,
+    cwnd: Option<u32>,
+    initcwnd: Option<u32>,
+    initrwnd: Option<u32>,
+    mtu: Option<u32>,
+    quickack: Option<bool>,
+    advmss: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -259,6 +267,11 @@ fn build_network_state(
             .cmp(&right.destination)
             .then_with(|| left.table_id.cmp(&right.table_id))
             .then_with(|| left.metric.cmp(&right.metric))
+            .then_with(|| {
+                left.next_hop_interface.cmp(&right.next_hop_interface)
+            })
+            .then_with(|| left.next_hop_address.cmp(&right.next_hop_address))
+            .then_with(|| left.weight.cmp(&right.weight))
     });
 
     let mut running_rules = rules
@@ -500,8 +513,7 @@ fn route_from_kernel(
     if !matches!(route.scope.as_str(), "universe" | "link")
         || !matches!(
             route.protocol.as_str(),
-            "kernel"
-                | "boot"
+            "boot"
                 | "static"
                 | "ra"
                 | "dhcp"
@@ -509,6 +521,7 @@ fn route_from_kernel(
                 | "keepalived"
                 | "babel"
         )
+        || route.table == 255
     {
         return None;
     }
@@ -550,9 +563,15 @@ fn route_from_kernel(
         }),
         metric: route.priority.map(i64::from),
         table_id: Some(route.table),
+        weight: route.weight,
         route_type,
+        cwnd: route.cwnd,
+        initcwnd: route.initcwnd,
+        initrwnd: route.initrwnd,
+        mtu: route.mtu,
+        quickack: route.quickack,
+        advmss: route.advmss,
         source: route.source.map(|source| source.to_string()),
-        ..Default::default()
     })
 }
 
@@ -801,25 +820,22 @@ async fn read_routes(
             .await
             .map_err(|error| netlink_error("dump rtnetlink routes", error))?
         {
-            let Some(route) = normalize_route(&message, links, warnings) else {
-                continue;
-            };
-            routes.push(route);
+            routes.extend(normalize_routes(&message, links, warnings));
         }
     }
     routes.truncate(MAX_ROUTES);
     Ok(routes)
 }
 
-fn normalize_route(
+fn normalize_routes(
     message: &RouteMessage,
     links: &HashMap<u32, String>,
     warnings: &mut Vec<String>,
-) -> Option<KernelRoute> {
+) -> Vec<KernelRoute> {
     let family = match message.header.address_family {
         RtAddressFamily::Inet => IpFamily::Ipv4,
         RtAddressFamily::Inet6 => IpFamily::Ipv6,
-        _ => return None,
+        _ => return Vec::new(),
     };
     let mut destination = None;
     let mut gateway = None;
@@ -827,6 +843,7 @@ fn normalize_route(
     let mut output_ifindex = None;
     let mut table = u32::from(message.header.table);
     let mut priority = None;
+    let mut multipath: Vec<&RouteNextHop> = Vec::new();
     for attribute in &message.attributes {
         match attribute {
             RouteAttribute::Destination(address) => {
@@ -857,24 +874,56 @@ fn normalize_route(
             }
             RouteAttribute::Table(value) => table = *value,
             RouteAttribute::Priority(value) => priority = Some(*value),
+            RouteAttribute::MultiPath(next_hops) => {
+                multipath.extend(next_hops.iter());
+            }
             _ => {}
         }
     }
     if message.header.destination_prefix_length > 0 && destination.is_none() {
         push_warning(warnings, "route has an unreadable destination prefix");
-        return None;
+        return Vec::new();
     }
-    let route = KernelRoute {
+    let metrics = route_metrics(message);
+    let protocol = message.header.protocol.to_string().to_ascii_lowercase();
+    let scope = route_scope_name(message.header.scope);
+    let kind = route_type_name(message.header.kind);
+    let make_route = |output_ifindex: Option<u32>,
+                      gateway: Option<IpAddr>,
+                      weight: Option<u16>| KernelRoute {
         family,
         destination,
         gateway,
         source,
         output_ifindex,
-        protocol: message.header.protocol.to_string().to_ascii_lowercase(),
-        scope: route_scope_name(message.header.scope),
-        kind: route_type_name(message.header.kind),
+        protocol: protocol.clone(),
+        scope: scope.clone(),
+        kind: kind.clone(),
         table,
         priority,
+        weight,
+        cwnd: metrics.cwnd,
+        initcwnd: metrics.initcwnd,
+        initrwnd: metrics.initrwnd,
+        mtu: metrics.mtu,
+        quickack: metrics.quickack,
+        advmss: metrics.advmss,
+    };
+    let routes = if multipath.is_empty() {
+        vec![make_route(output_ifindex, gateway, None)]
+    } else {
+        multipath
+            .into_iter()
+            .map(|next_hop| {
+                let next_gateway = next_hop_gateway(next_hop);
+                let next_ifindex = links
+                    .contains_key(&next_hop.interface_index)
+                    .then_some(next_hop.interface_index);
+                let weight = (family == IpFamily::Ipv4)
+                    .then(|| u16::from(next_hop.hops) + 1);
+                make_route(next_ifindex, next_gateway, weight)
+            })
+            .collect()
     };
     if message
         .attributes
@@ -883,7 +932,66 @@ fn normalize_route(
     {
         push_warning(warnings, "route contains unsupported attributes");
     }
-    Some(route)
+    routes
+}
+
+fn next_hop_gateway(next_hop: &RouteNextHop) -> Option<IpAddr> {
+    for attribute in &next_hop.attributes {
+        match attribute {
+            RouteNextHopAttribute::Gateway(address) => {
+                return route_address_value(address);
+            }
+            RouteNextHopAttribute::Via(RouteVia::Inet(address)) => {
+                return Some(IpAddr::V4(*address));
+            }
+            RouteNextHopAttribute::Via(RouteVia::Inet6(address)) => {
+                return Some(IpAddr::V6(*address));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+#[derive(Debug, Default)]
+struct KernelRouteMetrics {
+    cwnd_locked: bool,
+    cwnd: Option<u32>,
+    initcwnd: Option<u32>,
+    initrwnd: Option<u32>,
+    mtu: Option<u32>,
+    quickack: Option<bool>,
+    advmss: Option<u32>,
+}
+
+fn route_metrics(message: &RouteMessage) -> KernelRouteMetrics {
+    let mut metrics = KernelRouteMetrics::default();
+    let mut raw_cwnd = None;
+    let mut raw_quickack = None;
+    for attribute in &message.attributes {
+        let RouteAttribute::Metrics(nlas) = attribute else {
+            continue;
+        };
+        for nla in nlas {
+            match nla {
+                RouteMetric::Lock(flags) => {
+                    metrics.cwnd_locked = flags.contains(RouteMetricLock::Cwnd);
+                }
+                RouteMetric::Cwnd(value) => raw_cwnd = Some(*value),
+                RouteMetric::InitCwnd(value) => metrics.initcwnd = Some(*value),
+                RouteMetric::InitRwnd(value) => metrics.initrwnd = Some(*value),
+                RouteMetric::Mtu(value) => metrics.mtu = Some(*value),
+                RouteMetric::QuickAck(value) => raw_quickack = Some(*value),
+                RouteMetric::AdvMss(value) => metrics.advmss = Some(*value),
+                _ => {}
+            }
+        }
+    }
+    if metrics.cwnd_locked {
+        metrics.cwnd = raw_cwnd;
+    }
+    metrics.quickack = raw_quickack.map(|value| value > 0);
+    metrics
 }
 
 async fn read_rules(

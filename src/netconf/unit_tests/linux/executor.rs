@@ -249,3 +249,48 @@ fn canonical_mac_bytes_are_six_octets() {
         [2, 0, 0, 0, 0, 1]
     );
 }
+
+#[test]
+fn route_message_carries_metrics_and_non_unicast_kind() {
+    let route = zyri::ManagedRoute {
+        link: LinkId::new(0),
+        link_name: String::new(),
+        family: IpFamily::Ipv4,
+        destination: Some(
+            zyri::IpPrefix::new("203.0.113.0".parse().expect("address"), 24)
+                .expect("prefix"),
+        ),
+        gateway: None,
+        preferred_source: None,
+        table: 100,
+        metric: Some(77),
+        weight: None,
+        route_type: Some(zyri::RouteType::Blackhole),
+        cwnd: Some(20),
+        initcwnd: Some(10),
+        initrwnd: Some(30),
+        mtu: Some(1400),
+        quickack: Some(true),
+        advmss: Some(1360),
+        protocol: ManagedRouteProtocol::Static,
+        lifetime_seconds: None,
+    };
+    let message = route_message(&route, super::route_protocol(route.protocol))
+        .expect("blackhole route message");
+    assert_eq!(
+        message.header.kind,
+        rtnetlink::packet_route::route::RouteType::BlackHole
+    );
+    assert!(!message.attributes.iter().any(|attribute| {
+        matches!(
+            attribute,
+            rtnetlink::packet_route::route::RouteAttribute::Oif(_)
+        )
+    }));
+    assert!(message.attributes.iter().any(|attribute| {
+        matches!(
+            attribute,
+            rtnetlink::packet_route::route::RouteAttribute::Metrics(_)
+        )
+    }));
+}
