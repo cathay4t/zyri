@@ -67,7 +67,7 @@ fn boot_state_removes_manual_profiles_dependents_routes_and_rules() {
     assert!(boot.profile("eth1").is_some());
     let routes = boot.configured_routes().expect("routes");
     assert_eq!(routes.len(), 1);
-    assert_eq!(routes[0].profile, "eth1");
+    assert_eq!(routes[0].profile.as_deref(), Some("eth1"));
     let rules = boot
         .route_rules
         .as_ref()
@@ -167,11 +167,10 @@ fn non_nic_selection_creates_ready_virtuals_and_defers_missing_parents() {
         .configured_routes()
         .expect("selected routes");
     assert_eq!(routes.len(), 2);
-    assert!(
-        routes.iter().all(|route| {
-            route.profile == "cn" || route.profile == "vlan100"
-        })
-    );
+    assert!(routes.iter().all(|route| {
+        route.profile.as_deref() == Some("cn")
+            || route.profile.as_deref() == Some("vlan100")
+    }));
     let rules = selection
         .state
         .route_rules
@@ -293,7 +292,7 @@ fn auto_connect_controller_pulls_in_manual_port_but_not_its_l3() {
     );
     let routes = boot.configured_routes().expect("routes");
     assert_eq!(routes.len(), 1);
-    assert_eq!(routes[0].profile, "br0");
+    assert_eq!(routes[0].profile.as_deref(), Some("br0"));
 }
 
 #[test]

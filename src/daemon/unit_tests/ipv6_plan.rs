@@ -291,6 +291,14 @@ fn gateway_change_removes_the_old_route_before_adding_the_new_one() {
         preferred_source: None,
         table: 254,
         metric: Some(1024),
+        weight: None,
+        route_type: None,
+        cwnd: None,
+        initcwnd: None,
+        initrwnd: None,
+        mtu: None,
+        quickack: None,
+        advmss: None,
         protocol: ManagedRouteProtocol::Ra,
         lifetime_seconds: Some(1800),
     });
@@ -311,6 +319,7 @@ fn gateway_change_removes_the_old_route_before_adding_the_new_one() {
         table_id: Some(254),
         route_type: None,
         source: None,
+        ..Default::default()
     }]);
     let plan = plan_ipv6_kernel_state(
         &profile,
@@ -352,6 +361,14 @@ fn lifetime_refresh_replaces_the_route_without_removing_it() {
         preferred_source: None,
         table: 254,
         metric: Some(1024),
+        weight: None,
+        route_type: None,
+        cwnd: None,
+        initcwnd: None,
+        initrwnd: None,
+        mtu: None,
+        quickack: None,
+        advmss: None,
         protocol: ManagedRouteProtocol::Ra,
         lifetime_seconds: Some(1800),
     });
@@ -372,6 +389,7 @@ fn lifetime_refresh_replaces_the_route_without_removing_it() {
         table_id: Some(254),
         route_type: None,
         source: None,
+        ..Default::default()
     }]);
     let plan = plan_ipv6_kernel_state(
         &profile,

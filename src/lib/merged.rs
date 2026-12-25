@@ -524,14 +524,51 @@ fn route_filter_matches(filter: &RouteEntry, candidate: &RouteEntry) -> bool {
     {
         return false;
     }
-    if let Some(route_type) = filter.route_type
-        && Some(route_type) != candidate.route_type
+    if let Some(weight) = filter.weight
+        && Some(weight) != candidate.weight
+    {
+        return false;
+    }
+    if let Some(route_type) = filter.route_type {
+        if Some(route_type) != candidate.route_type {
+            return false;
+        }
+    } else if !absent && candidate.route_type.is_some() {
+        return false;
+    }
+    if let Some(cwnd) = filter.cwnd
+        && Some(cwnd) != candidate.cwnd
     {
         return false;
     }
     if let Some(source) = filter.source.as_deref()
         && normalized_address(Some(source))
             != normalized_address(candidate.source.as_deref())
+    {
+        return false;
+    }
+    if let Some(initcwnd) = filter.initcwnd
+        && Some(initcwnd) != candidate.initcwnd
+    {
+        return false;
+    }
+    if let Some(initrwnd) = filter.initrwnd
+        && Some(initrwnd) != candidate.initrwnd
+    {
+        return false;
+    }
+    if let Some(mtu) = filter.mtu
+        && Some(mtu) != candidate.mtu
+    {
+        return false;
+    }
+    if let Some(quickack) = filter.quickack
+        && Some(quickack) != candidate.quickack
+    {
+        return false;
+    }
+    if let Some(advmss) = filter.advmss
+        && Some(advmss) != candidate.advmss
     {
         return false;
     }
@@ -556,11 +593,32 @@ fn inherit_route_fields(route: &mut RouteEntry, saved: &RouteEntry) {
     if route.table_id.is_none() || route.table_id == Some(0) {
         route.table_id = saved.table_id;
     }
+    if route.weight.is_none() {
+        route.weight = saved.weight;
+    }
     if route.route_type.is_none() {
         route.route_type = saved.route_type;
     }
+    if route.cwnd.is_none() {
+        route.cwnd = saved.cwnd;
+    }
     if route.source.is_none() {
         route.source.clone_from(&saved.source);
+    }
+    if route.initcwnd.is_none() {
+        route.initcwnd = saved.initcwnd;
+    }
+    if route.initrwnd.is_none() {
+        route.initrwnd = saved.initrwnd;
+    }
+    if route.mtu.is_none() {
+        route.mtu = saved.mtu;
+    }
+    if route.quickack.is_none() {
+        route.quickack = saved.quickack;
+    }
+    if route.advmss.is_none() {
+        route.advmss = saved.advmss;
     }
 }
 
@@ -571,9 +629,16 @@ fn route_equivalent(left: &RouteEntry, right: &RouteEntry) -> bool {
             == normalized_address(right.next_hop_address.as_deref())
         && normalized_metric(left.metric) == normalized_metric(right.metric)
         && route_table(left) == route_table(right)
+        && left.weight == right.weight
         && left.route_type == right.route_type
+        && left.cwnd == right.cwnd
         && normalized_address(left.source.as_deref())
             == normalized_address(right.source.as_deref())
+        && left.initcwnd == right.initcwnd
+        && left.initrwnd == right.initrwnd
+        && left.mtu == right.mtu
+        && left.quickack == right.quickack
+        && left.advmss == right.advmss
 }
 
 fn route_destination_key(route: &RouteEntry) -> Option<String> {
@@ -853,7 +918,7 @@ fn sort_routes(routes: &mut [RouteEntry]) {
 
 fn route_sort_key(route: &RouteEntry) -> String {
     format!(
-        "{}|{}|{}|{}|{}|{}|{:?}|{:?}",
+        "{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
         route.next_hop_interface.as_deref().unwrap_or_default(),
         route_destination_key(route).unwrap_or_default(),
         normalized_address(route.next_hop_address.as_deref())
@@ -863,8 +928,16 @@ fn route_sort_key(route: &RouteEntry) -> String {
             .unwrap_or_default(),
         route_table(route),
         normalized_address(route.source.as_deref()).unwrap_or_default(),
+        route.weight,
         route.route_type,
+        route.cwnd,
+        route.initcwnd,
+        route.initrwnd,
+        route.mtu,
+        route.quickack,
+        route.advmss,
         route.state,
+        route.destination.is_some(),
     )
 }
 

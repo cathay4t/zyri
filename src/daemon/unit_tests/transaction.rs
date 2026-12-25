@@ -67,12 +67,14 @@ fn desired(indices: &[u32]) -> NetworkState {
     let routes = indices
         .iter()
         .map(|index| StaticRoute {
-            profile: format!("lan{index}"),
+            profile: Some(format!("lan{index}")),
             destination: None,
             gateway: Some(format!("192.0.2.{index}").parse().expect("gateway")),
             preferred_source: None,
             table: 254,
             metric: None,
+
+            ..Default::default()
         })
         .collect();
     configured_state(profiles, routes, Vec::new(), Vec::new())
@@ -292,6 +294,8 @@ fn apply_operation(snapshot: &mut NetworkState, operation: &NetworkOperation) {
                     source: route
                         .preferred_source
                         .map(|source| source.to_string()),
+
+                    ..Default::default()
                 },
             );
         }

@@ -668,6 +668,8 @@ fn cleanup_configuration() -> NetworkState {
             table_id: None,
             route_type: None,
             source: None,
+        
+            ..Default::default()
         }]),
     };
     state.route_rules = Some(RouteRules {
@@ -738,6 +740,8 @@ fn configuration() -> NetworkState {
         table_id: Some(100),
         route_type: None,
         source: None,
+    
+        ..Default::default()
     }]);
     state.route_rules = Some(RouteRules {
         running: None,

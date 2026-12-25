@@ -642,6 +642,8 @@ mod tests {
                     table_id: None,
                     route_type: None,
                     source: None,
+
+                    ..Default::default()
                 }]),
                 running: None,
             },

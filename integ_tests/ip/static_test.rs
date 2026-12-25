@@ -69,9 +69,17 @@ fn static_ipv4_ipv6_links_addresses_routes_and_rules(netns: NetworkNamespace) {
             preferred_source: None,
             table: 100,
             metric: Some(42),
+            weight: None,
+            route_type: None,
+            cwnd: None,
+            initcwnd: None,
+            initrwnd: None,
+            mtu: None,
+            quickack: None,
+            advmss: None,
             protocol: zyri::ManagedRouteProtocol::Static,
             lifetime_seconds: None,
-        };
+};
         let ipv6_route = ManagedRoute {
             link,
             link_name: LINK.to_owned(),
@@ -89,9 +97,17 @@ fn static_ipv4_ipv6_links_addresses_routes_and_rules(netns: NetworkNamespace) {
             preferred_source: None,
             table: 100,
             metric: Some(42),
+            weight: None,
+            route_type: None,
+            cwnd: None,
+            initcwnd: None,
+            initrwnd: None,
+            mtu: None,
+            quickack: None,
+            advmss: None,
             protocol: zyri::ManagedRouteProtocol::Static,
             lifetime_seconds: None,
-        };
+};
         executor
             .execute(
                 &NetworkOperation::AddRoute(ipv4_route.clone()),
@@ -219,9 +235,17 @@ fn route_delete_matches_routes_owned_by_other_kernel_protocols(
                 preferred_source: None,
                 table: 100,
                 metric: None,
+                weight: None,
+                route_type: None,
+                cwnd: None,
+                initcwnd: None,
+                initrwnd: None,
+                mtu: None,
+                quickack: None,
+                advmss: None,
                 protocol: zyri::ManagedRouteProtocol::Static,
                 lifetime_seconds: None,
-            };
+};
             NetworkExecutor::new()
                 .execute(
                     &NetworkOperation::RemoveRoute(route),
@@ -254,9 +278,17 @@ fn adding_an_existing_static_route_is_idempotent(netns: NetworkNamespace) {
             preferred_source: None,
             table: 100,
             metric: Some(42),
+            weight: None,
+            route_type: None,
+            cwnd: None,
+            initcwnd: None,
+            initrwnd: None,
+            mtu: None,
+            quickack: None,
+            advmss: None,
             protocol: zyri::ManagedRouteProtocol::Static,
             lifetime_seconds: None,
-        };
+};
         let executor = NetworkExecutor::new();
         for _ in 0..2 {
             executor

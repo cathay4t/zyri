@@ -668,7 +668,7 @@ fn absent_profiles_and_their_routes_are_not_persisted() {
     assert!(durable.profile("dummy0").is_some());
     let routes = durable.configured_routes().expect("routes");
     assert_eq!(routes.len(), 1);
-    assert_eq!(routes[0].profile, "dummy0");
+    assert_eq!(routes[0].profile.as_deref(), Some("dummy0"));
     durable.validate().expect("valid durable state");
 }
 
@@ -714,7 +714,7 @@ fn route_by_wifi_cfg_name_targets_the_bound_phy() {
     let routes = state.configured_routes().expect("routes");
     assert_eq!(routes.len(), 2);
     for route in routes {
-        assert_eq!(route.profile, "wlan0");
+        assert_eq!(route.profile.as_deref(), Some("wlan0"));
     }
 }
 
@@ -746,4 +746,149 @@ fn loopback_with_omitted_auto_connect_is_valid() {
             .expect("loopback profile")
             .auto_connect()
     );
+}
+
+#[test]
+fn extended_route_properties_parse_and_convert() {
+    let state: NetworkState = serde_json::from_value(json!({
+        "version": 1,
+        "routes": {
+            "config": [{
+                "destination": "198.51.100.0/24",
+                "next-hop-interface": "eth0",
+                "next-hop-address": "192.0.2.1",
+                "metric": 100,
+                "table-id": 100,
+                "weight": 2,
+                "source": "192.0.2.10",
+                "cwnd": 20,
+                "initcwnd": 10,
+                "initrwnd": 30,
+                "mtu": 1400,
+                "quickack": true,
+                "advmss": 1360
+            }]
+        }
+    }))
+    .expect("extended route state");
+    state.validate().expect("valid extended route");
+    let routes = state.configured_routes().expect("routes");
+    assert_eq!(routes.len(), 1);
+    let route = &routes[0];
+    assert_eq!(route.weight, Some(2));
+    assert_eq!(route.cwnd, Some(20));
+    assert_eq!(route.initcwnd, Some(10));
+    assert_eq!(route.initrwnd, Some(30));
+    assert_eq!(route.mtu, Some(1400));
+    assert_eq!(route.quickack, Some(true));
+    assert_eq!(route.advmss, Some(1360));
+}
+
+#[test]
+fn non_unicast_route_converts_without_next_hop_interface() {
+    let state: NetworkState = serde_json::from_value(json!({
+        "version": 1,
+        "routes": {
+            "config": [{
+                "destination": "203.0.113.0/24",
+                "route-type": "blackhole",
+                "table-id": 100
+            }]
+        }
+    }))
+    .expect("non-unicast route state");
+    state.validate().expect("valid blackhole route");
+    let routes = state.configured_routes().expect("routes");
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0].profile, None);
+    assert_eq!(routes[0].route_type, Some(crate::RouteType::Blackhole));
+}
+
+#[test]
+fn invalid_route_properties_are_rejected() {
+    let cases = [
+        serde_json::json!({
+            "version": 1,
+            "routes": {"config": [{
+                "destination": "0.0.0.0/8",
+                "next-hop-interface": "eth0"
+            }]}
+        }),
+        serde_json::json!({
+            "version": 1,
+            "routes": {"config": [{
+                "destination": "198.51.100.0/24",
+                "next-hop-interface": "eth0",
+                "weight": 0
+            }]}
+        }),
+        serde_json::json!({
+            "version": 1,
+            "routes": {"config": [{
+                "destination": "2001:db8::/64",
+                "next-hop-interface": "eth0",
+                "weight": 2
+            }]}
+        }),
+        serde_json::json!({
+            "version": 1,
+            "routes": {"config": [{
+                "destination": "198.51.100.0/24",
+                "next-hop-interface": "eth0",
+                "cwnd": 0
+            }]}
+        }),
+        serde_json::json!({
+            "version": 1,
+            "routes": {"config": [{
+                "destination": "198.51.100.0/24",
+                "next-hop-interface": "eth0",
+                "mtu": 0
+            }]}
+        }),
+        serde_json::json!({
+            "version": 1,
+            "routes": {"config": [{
+                "destination": "198.51.100.0/24",
+                "next-hop-interface": "eth0",
+                "advmss": 0
+            }]}
+        }),
+        serde_json::json!({
+            "version": 1,
+            "routes": {"config": [{
+                "next-hop-interface": "eth0"
+            }]}
+        }),
+        serde_json::json!({
+            "version": 1,
+            "routes": {"config": [{
+                "destination": "198.51.100.0/24"
+            }]}
+        }),
+        serde_json::json!({
+            "version": 1,
+            "routes": {"config": [{
+                "destination": "203.0.113.0/24",
+                "route-type": "blackhole",
+                "next-hop-interface": "eth0"
+            }]}
+        }),
+        serde_json::json!({
+            "version": 1,
+            "routes": {"config": [{
+                "destination": "203.0.113.0/24",
+                "route-type": "blackhole",
+                "next-hop-address": "192.0.2.1"
+            }]}
+        }),
+    ];
+    for value in cases {
+        let state: NetworkState =
+            serde_json::from_value(value).expect("parse invalid route state");
+        assert!(
+            state.validate().is_err(),
+            "invalid route should be rejected: {state:?}"
+        );
+    }
 }

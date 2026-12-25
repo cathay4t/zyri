@@ -552,6 +552,7 @@ fn route_from_kernel(
         table_id: Some(route.table),
         route_type,
         source: route.source.map(|source| source.to_string()),
+        ..Default::default()
     })
 }
 

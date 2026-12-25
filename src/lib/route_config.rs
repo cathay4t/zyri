@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, ErrorCode, IpFamily, IpPrefix, Retryability};
+use crate::{Error, ErrorCode, IpFamily, IpPrefix, Retryability, RouteType};
 
 /// Linux route table used when a configuration omits an explicit table.
 pub const MAIN_ROUTE_TABLE: u32 = 254;
@@ -60,8 +60,9 @@ pub enum InterfaceKind {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StaticRoute {
-    /// Logical output interface profile.
-    pub profile: String,
+    /// Logical output interface profile. Non-unicast routes may omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     /// Destination prefix. `None` denotes the default route.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination: Option<IpPrefix>,
@@ -77,6 +78,51 @@ pub struct StaticRoute {
     /// Optional route metric.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metric: Option<u32>,
+    /// Optional ECMP route weight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight: Option<u16>,
+    /// Optional non-unicast route type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_type: Option<RouteType>,
+    /// Optional congestion window clamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwnd: Option<u32>,
+    /// Optional initial congestion window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initcwnd: Option<u32>,
+    /// Optional initial receive window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initrwnd: Option<u32>,
+    /// Optional route MTU.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtu: Option<u32>,
+    /// Optional quick ACK flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quickack: Option<bool>,
+    /// Optional advertised MSS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advmss: Option<u32>,
+}
+
+impl Default for StaticRoute {
+    fn default() -> Self {
+        Self {
+            profile: None,
+            destination: None,
+            gateway: None,
+            preferred_source: None,
+            table: MAIN_ROUTE_TABLE,
+            metric: None,
+            weight: None,
+            route_type: None,
+            cwnd: None,
+            initcwnd: None,
+            initrwnd: None,
+            mtu: None,
+            quickack: None,
+            advmss: None,
+        }
+    }
 }
 
 impl StaticRoute {
@@ -109,51 +155,109 @@ impl StaticRoute {
     }
 
     pub(crate) fn validate(&self) -> Result<(), Error> {
-        if self.profile.is_empty() || self.profile.len() > MAX_PROFILE_ID_BYTES
+        let profile_label = self.profile.as_deref().unwrap_or("global");
+        if let Some(profile) = self.profile.as_deref()
+            && (profile.is_empty() || profile.len() > MAX_PROFILE_ID_BYTES)
         {
             return Err(invalid("static route profile must not be empty"));
         }
+        if self.route_type.is_some() {
+            if let Some(profile) = self.profile.as_deref()
+                && profile != "lo"
+            {
+                return Err(invalid(format!(
+                    "non-unicast static route cannot use next-hop-interface \
+                     {profile:?}"
+                )));
+            }
+            if self.gateway.is_some() {
+                return Err(invalid(
+                    "non-unicast static route cannot have next-hop-address",
+                ));
+            }
+        } else if self.profile.is_none() {
+            return Err(invalid(
+                "unicast static route is missing next-hop-interface",
+            ));
+        }
         if self.table == 0 {
             return Err(invalid(format!(
-                "static route on profile {:?} has table zero",
-                self.profile
+                "static route on profile {profile_label:?} has table zero"
             )));
         }
-        self.family()?;
+        let family = self.family()?;
         if let Some(destination) = self.destination
             && IpPrefix::new(destination.address, destination.prefix_len)
                 .is_err()
         {
             return Err(invalid(format!(
-                "static route on profile {:?} has invalid destination \
-                 {destination}",
-                self.profile
+                "static route on profile {profile_label:?} has invalid \
+                 destination {destination}"
             )));
         }
         if let Some(destination) = self.destination {
             validate_network_prefix(
                 destination,
-                &format!("route destination on profile {:?}", self.profile),
+                &format!("route destination on profile {profile_label:?}"),
             )?;
-            validate_unicast_ip(
-                destination.address,
-                false,
-                &format!("route on profile {:?}", self.profile),
-            )?;
+            if self.route_type.is_none()
+                && let IpAddr::V4(address) = destination.address
+                && address.octets()[0] == 0
+                && destination.prefix_len >= 8
+            {
+                return Err(invalid(
+                    "0.0.0.0/8 and its subnet cannot be used as the route \
+                     destination for unicast route, please use the default \
+                     gateway 0.0.0.0/0 instead",
+                ));
+            }
+            let default_prefix = destination.prefix_len == 0
+                && destination.address.is_unspecified();
+            if !default_prefix {
+                validate_unicast_ip(
+                    destination.address,
+                    false,
+                    &format!("route on profile {profile_label:?}"),
+                )?;
+            }
         }
         if let Some(gateway) = self.gateway {
             validate_unicast_ip(
                 gateway,
                 false,
-                &format!("route gateway on profile {:?}", self.profile),
+                &format!("route gateway on profile {profile_label:?}"),
             )?;
         }
         if let Some(source) = self.preferred_source {
             validate_unicast_ip(
                 source,
                 false,
-                &format!("route source on profile {:?}", self.profile),
+                &format!("route source on profile {profile_label:?}"),
             )?;
+        }
+        if let Some(weight) = self.weight {
+            if !(1..=256).contains(&weight) {
+                return Err(invalid(format!(
+                    "invalid ECMP route weight {weight}, should be in the \
+                     range of 1 to 256"
+                )));
+            }
+            if family == IpFamily::Ipv6 {
+                return Err(Error::new(
+                    ErrorCode::UnsupportedCapability,
+                    "IPv6 ECMP route with weight is not supported yet",
+                    Retryability::Never,
+                ));
+            }
+        }
+        if self.cwnd == Some(0) {
+            return Err(invalid("route cwnd cannot be 0"));
+        }
+        if self.mtu == Some(0) {
+            return Err(invalid("route mtu cannot be 0"));
+        }
+        if self.advmss == Some(0) {
+            return Err(invalid("route advmss cannot be 0"));
         }
         Ok(())
     }

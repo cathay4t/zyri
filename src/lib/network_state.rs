@@ -271,13 +271,20 @@ impl NetworkState {
                 Ok(RouteEntry {
                     state: None,
                     destination: Some(destination),
-                    next_hop_interface: Some(route.profile),
+                    next_hop_interface: route.profile.clone(),
                     next_hop_address: route
                         .gateway
                         .map(|gateway| gateway.to_string()),
                     metric: route.metric.map(i64::from),
                     table_id: Some(route.table),
-                    route_type: None,
+                    weight: route.weight,
+                    route_type: route.route_type,
+                    cwnd: route.cwnd,
+                    initcwnd: route.initcwnd,
+                    initrwnd: route.initrwnd,
+                    mtu: route.mtu,
+                    quickack: route.quickack,
+                    advmss: route.advmss,
                     source: route
                         .preferred_source
                         .map(|source| source.to_string()),
@@ -871,7 +878,10 @@ impl NetworkState {
         let aliases = self.route_aliases_for_profile(profile, observed_link);
         let profile_id = profile.profile_id();
         let mut routes = self.configured_routes_with_aliases(&aliases)?;
-        routes.retain(|route| route.profile == profile_id);
+        routes.retain(|route| {
+            route.route_type.is_none()
+                && route.profile.as_deref() == Some(profile_id)
+        });
         Ok(routes)
     }
 
@@ -895,30 +905,51 @@ impl NetworkState {
                 )
             })
             .map(|route| {
-                if route.route_type.is_some() {
-                    return Err(Error::new(
-                        ErrorCode::UnsupportedCapability,
-                        "non-unicast routes are not supported by Zyri",
-                        Retryability::Never,
-                    ));
-                }
-                let profile =
-                    route.next_hop_interface.clone().ok_or_else(|| {
-                        invalid("route is missing next-hop-interface")
-                    })?;
-                let profile = aliases.get(&profile).cloned().unwrap_or(profile);
                 let destination = route
                     .destination
                     .as_deref()
-                    .map(parse_prefix)
-                    .transpose()?
-                    .filter(|prefix| !is_default_prefix(*prefix));
-                let gateway = route
-                    .next_hop_address
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| invalid("route is missing destination"))?;
+                let destination = parse_prefix(destination)?;
+                let is_non_unicast = route.route_type.is_some();
+                let destination = if is_non_unicast {
+                    Some(destination)
+                } else {
+                    (!is_default_prefix(destination)).then_some(destination)
+                };
+                let profile = match route
+                    .next_hop_interface
                     .as_deref()
-                    .map(parse_optional_address)
-                    .transpose()?
-                    .flatten();
+                    .filter(|value| !value.is_empty())
+                {
+                    Some(profile) => Some(
+                        aliases
+                            .get(profile)
+                            .cloned()
+                            .unwrap_or_else(|| profile.to_owned()),
+                    ),
+                    None if is_non_unicast => None,
+                    None => {
+                        return Err(invalid(
+                            "route is missing next-hop-interface",
+                        ));
+                    }
+                };
+                let gateway = if is_non_unicast {
+                    if route.next_hop_address.is_some() {
+                        return Err(invalid(
+                            "non-unicast route cannot have next-hop-address",
+                        ));
+                    }
+                    None
+                } else {
+                    route
+                        .next_hop_address
+                        .as_deref()
+                        .map(parse_optional_address)
+                        .transpose()?
+                        .flatten()
+                };
                 let preferred_source = route
                     .source
                     .as_deref()
@@ -946,6 +977,14 @@ impl NetworkState {
                     preferred_source,
                     table,
                     metric,
+                    weight: route.weight,
+                    route_type: route.route_type,
+                    cwnd: route.cwnd,
+                    initcwnd: route.initcwnd,
+                    initrwnd: route.initrwnd,
+                    mtu: route.mtu,
+                    quickack: route.quickack,
+                    advmss: route.advmss,
                 })
             })
             .collect()
@@ -1443,7 +1482,13 @@ impl NetworkState {
             .map(Interface::profile_id)
             .collect::<HashSet<_>>();
         for route in self.configured_routes()? {
-            if profiles.contains(route.profile.as_str()) {
+            if route.route_type.is_some() {
+                continue;
+            }
+            let Some(target) = route.profile.as_deref() else {
+                continue;
+            };
+            if profiles.contains(target) {
                 continue;
             }
             // Routes may target a userspace `wifi-cfg` by name or SSID. The
@@ -1451,13 +1496,12 @@ impl NetworkState {
             if self
                 .interfaces
                 .wifi_profiles()
-                .any(|profile| wifi_cfg_matches_name(profile, &route.profile))
+                .any(|profile| wifi_cfg_matches_name(profile, target))
             {
                 continue;
             }
             return Err(invalid(format!(
-                "static route references unknown profile {:?}",
-                route.profile
+                "static route references unknown profile {target:?}"
             )));
         }
         if let Some(cache) = self.cache()? {
@@ -2430,7 +2474,16 @@ pub enum RouteState {
 
 /// Non-unicast route type.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
 )]
 #[serde(rename_all = "kebab-case")]
 pub enum RouteType {
@@ -2441,7 +2494,15 @@ pub enum RouteType {
 
 /// One desired or running route entry.
 #[derive(
-    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize,
+    Debug,
+    Clone,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
 )]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct RouteEntry {
@@ -2465,10 +2526,52 @@ pub struct RouteEntry {
         deserialize_with = "crate::deserializer::option_u32_or_string"
     )]
     pub table_id: Option<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_u16_or_string"
+    )]
+    pub weight: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_type: Option<RouteType>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_u32_or_string"
+    )]
+    pub cwnd: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_u32_or_string"
+    )]
+    pub initcwnd: Option<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_u32_or_string"
+    )]
+    pub initrwnd: Option<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_u32_or_string"
+    )]
+    pub mtu: Option<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_bool_or_string"
+    )]
+    pub quickack: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_u32_or_string"
+    )]
+    pub advmss: Option<u32>,
 }
 
 /// Route-rule state.

@@ -35,6 +35,7 @@ fn observed_route(
         table_id: Some(100),
         route_type: None,
         source: None,
+        ..Default::default()
     }
 }
 
@@ -57,7 +58,7 @@ fn saved_with_resources() -> NetworkState {
     let (destination, prefix) = DESTINATION.split_once('/').expect("prefix");
     saved
         .set_configured_routes(vec![StaticRoute {
-            profile: "lan".to_owned(),
+            profile: Some("lan".to_owned()),
             destination: Some(
                 IpPrefix::new(
                     destination.parse().expect("destination"),
@@ -69,6 +70,8 @@ fn saved_with_resources() -> NetworkState {
             preferred_source: None,
             table: 100,
             metric: Some(42),
+
+            ..Default::default()
         }])
         .expect("routes");
     saved.set_configured_rules(vec![crate::StaticRule {
@@ -149,6 +152,8 @@ fn route_only_partial_apply_uses_saved_interface_and_is_additive() {
             table_id: Some(100),
             route_type: None,
             source: None,
+
+            ..Default::default()
         }]),
     };
     desired.validate().expect("partial route state is valid");
@@ -233,6 +238,8 @@ fn absent_route_removes_only_matching_saved_route() {
             table_id: Some(100),
             route_type: None,
             source: None,
+
+            ..Default::default()
         }]),
     };
     let mut observed = snapshot();
@@ -275,6 +282,8 @@ fn partial_route_reapply_inherits_saved_metric() {
             table_id: None,
             route_type: None,
             source: None,
+
+            ..Default::default()
         }]),
     };
     let merged = MergedNetworkState::new(desired, snapshot(), Some(saved))
@@ -450,6 +459,8 @@ fn absent_route_can_remove_a_route_on_a_current_only_profile() {
             table_id: Some(100),
             route_type: None,
             source: None,
+
+            ..Default::default()
         }]),
     };
     let mut observed = snapshot();
@@ -485,6 +496,8 @@ fn positive_route_to_absent_profile_is_rejected() {
             table_id: Some(100),
             route_type: None,
             source: None,
+
+            ..Default::default()
         }]),
     };
     let merged = MergedNetworkState::new(desired, snapshot(), Some(saved))
@@ -652,4 +665,45 @@ fn memory_only_wifi_l3_apply_ignores_saved_routes_for_other_ssids() {
         "saved route for another SSID leaked into the projected apply: \
          {destinations:?}"
     );
+}
+
+#[test]
+fn partial_route_reapply_inherits_extended_properties() {
+    let mut saved = saved_with_resources();
+    {
+        let routes = saved.routes.config.as_mut().expect("saved config");
+        let route = &mut routes[0];
+        route.weight = Some(2);
+        route.cwnd = Some(20);
+        route.initcwnd = Some(10);
+        route.initrwnd = Some(30);
+        route.mtu = Some(1400);
+        route.quickack = Some(true);
+        route.advmss = Some(1360);
+    }
+    let mut desired = NetworkState::empty();
+    desired.routes = Routes {
+        running: None,
+        config: Some(vec![RouteEntry {
+            destination: Some(DESTINATION.to_owned()),
+            next_hop_interface: Some("lan".to_owned()),
+            next_hop_address: Some("198.51.100.1".to_owned()),
+            ..Default::default()
+        }]),
+    };
+    let merged = MergedNetworkState::new(desired, snapshot(), Some(saved))
+        .expect("merged");
+    let routes = merged
+        .gen_state_for_save()
+        .configured_routes()
+        .expect("routes");
+    assert_eq!(routes.len(), 1);
+    let route = &routes[0];
+    assert_eq!(route.weight, Some(2));
+    assert_eq!(route.cwnd, Some(20));
+    assert_eq!(route.initcwnd, Some(10));
+    assert_eq!(route.initrwnd, Some(30));
+    assert_eq!(route.mtu, Some(1400));
+    assert_eq!(route.quickack, Some(true));
+    assert_eq!(route.advmss, Some(1360));
 }

@@ -118,6 +118,8 @@ fn add_test_route_on(
             table_id: Some(table),
             route_type: None,
             source: None,
+
+            ..Default::default()
         });
 }
 
@@ -141,12 +143,14 @@ fn desired() -> NetworkState {
             None,
         )],
         vec![StaticRoute {
-            profile: "lan".to_owned(),
+            profile: Some("lan".to_owned()),
             destination: None,
             gateway: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
             preferred_source: None,
             table: 254,
             metric: None,
+
+            ..Default::default()
         }],
         Vec::new(),
         Vec::new(),
@@ -169,12 +173,14 @@ fn two_ethernet_static_route_state() -> (NetworkState, NetworkState) {
     ));
     let mut routes = desired.configured_routes().expect("routes");
     routes.push(StaticRoute {
-        profile: "wan".to_owned(),
+        profile: Some("wan".to_owned()),
         destination: None,
         gateway: Some("198.51.100.1".parse().expect("gateway")),
         preferred_source: None,
         table: 254,
         metric: None,
+
+        ..Default::default()
     });
     desired.set_configured_routes(routes).expect("set routes");
     let mut observed = snapshot(true);
@@ -215,12 +221,14 @@ fn wifi_static_layer3_waits_for_an_authorized_association() {
             None,
         )],
         vec![StaticRoute {
-            profile: "lan".to_owned(),
+            profile: Some("lan".to_owned()),
             destination: None,
             gateway: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
             preferred_source: None,
             table: 254,
             metric: None,
+
+            ..Default::default()
         }],
         Vec::new(),
         vec![WifiDesired {
@@ -942,7 +950,7 @@ fn static_route_without_metric_avoids_explicit_metric_claim() {
     let mut routes = desired.configured_routes().expect("routes");
     routes
         .iter_mut()
-        .find(|route| route.profile == "wan")
+        .find(|route| route.profile.as_deref() == Some("wan"))
         .expect("wan route")
         .metric = Some(100);
     desired.set_configured_routes(routes).expect("set routes");
@@ -1036,7 +1044,7 @@ fn ipv6_static_route_without_metric_uses_interface_type_default() {
     let mut desired = desired();
     let mut routes = desired.configured_routes().expect("routes");
     routes.push(StaticRoute {
-        profile: "lan".to_owned(),
+        profile: Some("lan".to_owned()),
         destination: Some(
             IpPrefix::new(
                 IpAddr::V6("2001:db8:2::".parse().expect("prefix")),
@@ -1048,6 +1056,8 @@ fn ipv6_static_route_without_metric_uses_interface_type_default() {
         preferred_source: None,
         table: 254,
         metric: None,
+
+        ..Default::default()
     });
     desired.set_configured_routes(routes).expect("routes");
     let plan = plan_apply(&desired, None, &snapshot(true)).expect("IPv6 plan");

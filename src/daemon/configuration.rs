@@ -6824,6 +6824,14 @@ fn wifi_phy_address_purge_plan(
                 metric: route
                     .metric
                     .and_then(|metric| u32::try_from(metric).ok()),
+                weight: None,
+                route_type: None,
+                cwnd: None,
+                initcwnd: None,
+                initrwnd: None,
+                mtu: None,
+                quickack: None,
+                advmss: None,
                 protocol: ManagedRouteProtocol::Static,
                 lifetime_seconds: None,
             };

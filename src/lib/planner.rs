@@ -8,7 +8,7 @@ use std::{
 use crate::{
     AddressId, Dhcp4Route, DhcpLease4, Error, ErrorCode, ErrorContext,
     Interface, InterfaceKind, InterfaceType, IpFamily, IpPrefix, LinkId,
-    NetworkState, Retryability, RouteEntry, RouteRuleEntry, Routes,
+    NetworkState, Retryability, RouteEntry, RouteRuleEntry, RouteType, Routes,
     StaticRoute, StaticRule, dhcp4_route_table,
 };
 
@@ -143,6 +143,14 @@ pub struct ManagedRoute {
     pub preferred_source: Option<std::net::IpAddr>,
     pub table: u32,
     pub metric: Option<u32>,
+    pub weight: Option<u16>,
+    pub route_type: Option<RouteType>,
+    pub cwnd: Option<u32>,
+    pub initcwnd: Option<u32>,
+    pub initrwnd: Option<u32>,
+    pub mtu: Option<u32>,
+    pub quickack: Option<bool>,
+    pub advmss: Option<u32>,
     pub protocol: ManagedRouteProtocol,
     /// Remaining route lifetime in seconds when the route is temporary.
     pub lifetime_seconds: Option<u32>,
@@ -180,6 +188,14 @@ impl ManagedRoute {
             preferred_source: route.preferred_source,
             table: route.table,
             metric: route.metric,
+            weight: route.weight,
+            route_type: route.route_type,
+            cwnd: route.cwnd,
+            initcwnd: route.initcwnd,
+            initrwnd: route.initrwnd,
+            mtu: route.mtu,
+            quickack: route.quickack,
+            advmss: route.advmss,
             protocol: ManagedRouteProtocol::Static,
             lifetime_seconds: None,
         })
@@ -201,6 +217,14 @@ impl ManagedRoute {
             preferred_source: route.preferred_source,
             table: route.table,
             metric: route.metric,
+            weight: route.weight,
+            route_type: route.route_type,
+            cwnd: route.cwnd,
+            initcwnd: route.initcwnd,
+            initrwnd: route.initrwnd,
+            mtu: route.mtu,
+            quickack: route.quickack,
+            advmss: route.advmss,
             protocol: ManagedRouteProtocol::Static,
             lifetime_seconds: None,
         }
@@ -231,9 +255,35 @@ impl ManagedRoute {
             .map(IpPrefix::family)
             .or_else(|| route_gateway(observed).map(IpFamily::of))
             .unwrap_or(self.family);
-        family == self.family
-            && observed.next_hop_interface.as_deref()
+        let interface_matches = if self.route_type.is_some() {
+            match (
+                self.link_name.as_str(),
+                observed.next_hop_interface.as_deref(),
+            ) {
+                ("", None | Some("lo")) => true,
+                (expected, Some(actual)) => expected == actual,
+                _ => false,
+            }
+        } else {
+            observed.next_hop_interface.as_deref()
                 == Some(self.link_name.as_str())
+        };
+        let metric_matches = match self.metric {
+            Some(metric) => observed.metric == Some(i64::from(metric)),
+            None if self.route_type.is_some() => match self.family {
+                IpFamily::Ipv4 => {
+                    observed.metric.is_none() || observed.metric == Some(0)
+                }
+                IpFamily::Ipv6 => {
+                    observed.metric.is_none() || observed.metric == Some(1024)
+                }
+            },
+            None => observed.metric.is_none(),
+        };
+        let weight_matches =
+            self.weight.unwrap_or(1) == observed.weight.unwrap_or(1);
+        family == self.family
+            && interface_matches
             && route_destination_matches(
                 self.destination,
                 observed.destination.as_deref(),
@@ -246,8 +296,15 @@ impl ManagedRoute {
                 .and_then(|value| value.parse().ok())
                 == self.preferred_source
             && observed.table_id == Some(self.table)
-            && observed.metric == self.metric.map(i64::from)
-            && observed.route_type.is_none()
+            && metric_matches
+            && weight_matches
+            && observed.route_type == self.route_type
+            && observed.cwnd == self.cwnd
+            && observed.initcwnd == self.initcwnd
+            && observed.initrwnd == self.initrwnd
+            && observed.mtu == self.mtu
+            && observed.quickack == self.quickack
+            && observed.advmss == self.advmss
     }
 }
 
@@ -1517,6 +1574,14 @@ fn dhcp4_managed_routes(
                     preferred_source: None,
                     table: dhcp4_route_table(),
                     metric: Some(route.metric),
+                    weight: None,
+                    route_type: None,
+                    cwnd: None,
+                    initcwnd: None,
+                    initrwnd: None,
+                    mtu: None,
+                    quickack: None,
+                    advmss: None,
                     link_name: link_name.to_owned(),
                     protocol: ManagedRouteProtocol::Dhcp,
                     lifetime_seconds: None,

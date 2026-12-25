@@ -1164,6 +1164,8 @@ fn wifi_purge_state_clears_ip_and_running_routes() {
         table_id: Some(254),
         route_type: None,
         source: None,
+
+        ..Default::default()
     }]);
     let purge = super::wifi_phy_purge_state(
         &managed,
@@ -1238,6 +1240,8 @@ fn wifi_address_purge_plan_removes_observed_unicast_addresses_and_routes() {
         table_id: Some(254),
         route_type: None,
         source: None,
+
+        ..Default::default()
     }]);
 
     let plan = super::wifi_phy_address_purge_plan(
@@ -2418,6 +2422,8 @@ fn observed_default_metrics_ignore_non_defaults_and_other_tables() {
                 table_id: Some(254),
                 route_type: None,
                 source: None,
+
+                ..Default::default()
             },
             RouteEntry {
                 state: None,
@@ -2428,6 +2434,8 @@ fn observed_default_metrics_ignore_non_defaults_and_other_tables() {
                 table_id: Some(254),
                 route_type: None,
                 source: None,
+
+                ..Default::default()
             },
             RouteEntry {
                 state: None,
@@ -2438,6 +2446,8 @@ fn observed_default_metrics_ignore_non_defaults_and_other_tables() {
                 table_id: Some(254),
                 route_type: None,
                 source: None,
+
+                ..Default::default()
             },
             RouteEntry {
                 state: None,
@@ -2448,6 +2458,8 @@ fn observed_default_metrics_ignore_non_defaults_and_other_tables() {
                 table_id: Some(100),
                 route_type: None,
                 source: None,
+
+                ..Default::default()
             },
         ]),
     };
