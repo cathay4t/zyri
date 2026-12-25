@@ -251,9 +251,13 @@ pub fn select_boot_non_nic_state(
     }
     if let Some(routes) = boot.routes.config.as_ref() {
         for route in routes {
-            if route.next_hop_interface.as_deref().is_some_and(|target| {
-                route_target_selected(target, &aliases, &selected_ids)
-            }) {
+            let selected = match route.next_hop_interface.as_deref() {
+                Some(target) => {
+                    route_target_selected(target, &aliases, &selected_ids)
+                }
+                None => route.route_type.is_some(),
+            };
+            if selected {
                 state
                     .routes
                     .config

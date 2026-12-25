@@ -24,9 +24,10 @@ use zyri::{
     PlannedOperation, RadioConfig, RadioPower, RadioSubsystem, ResolverFacts,
     ResolverStatus, ResourceLeaseKey, ResourcePlan, Retryability,
     RouteRuleState, RouteRules, RouteState, WifiAuthType, WifiCfgInterface,
-    WifiConfig, WifiState, classify_profile, plan_apply, plan_boot_rules,
-    plan_carrier_activation, plan_dhcp4_lease, plan_link_renames,
-    plan_link_restore, plan_profile_restore, resolve_profile,
+    WifiConfig, WifiState, classify_profile, plan_apply, plan_boot_routes,
+    plan_boot_rules, plan_carrier_activation, plan_dhcp4_lease,
+    plan_link_renames, plan_link_restore, plan_profile_restore,
+    resolve_profile,
 };
 use zyri_ipc::{
     ApplyOptions, BootActivationState, BootActivationStatus, Dhcp4SessionState,
@@ -4008,6 +4009,53 @@ impl ConfigurationService {
             }
         }
 
+        if !explicitly_applied {
+            match plan_boot_routes(boot_desired, snapshot) {
+                Ok(plan) => {
+                    if plan.resources.is_empty() {
+                        self.clear_boot_retries(
+                            ResourceLeaseKey::GlobalRoutes,
+                            revision,
+                        );
+                        self.boot
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .errors
+                            .remove("routing routes");
+                    }
+                    for resource in plan.resources {
+                        let lease = resource.lease;
+                        if let Err(error) = self.start_boot_resource(
+                            revision,
+                            Plan {
+                                resources: vec![resource],
+                            },
+                            BootResourceMetadata {
+                                lease,
+                                resource_name: "routing routes".to_owned(),
+                                generation: rules_generation,
+                                active_after_success: false,
+                                carrier_ready: false,
+                            },
+                            to_switch,
+                        ) {
+                            self.record_boot_error(
+                                "routing routes".to_owned(),
+                                error,
+                            );
+                        }
+                    }
+                }
+                Err(error) => {
+                    self.clear_boot_retries(
+                        ResourceLeaseKey::GlobalRoutes,
+                        revision,
+                    );
+                    self.record_boot_error("routing routes".to_owned(), error);
+                }
+            }
+        }
+
         let mut boot = self
             .boot
             .lock()
@@ -4053,6 +4101,11 @@ impl ConfigurationService {
             }
             boot.attempted.insert((
                 ResourceLeaseKey::GlobalRules,
+                revision,
+                rules_generation,
+            ));
+            boot.attempted.insert((
+                ResourceLeaseKey::GlobalRoutes,
                 revision,
                 rules_generation,
             ));
@@ -4213,6 +4266,12 @@ impl ConfigurationService {
         if !rules_plan.is_empty() {
             self.execute_boot_plan(hooks, revision, &rules_plan)?;
             compensation.push(rules_plan);
+            observed = self.fresh(hooks.deadline())?;
+        }
+        let routes_plan = plan_boot_routes(&selection.state, &observed)?;
+        if !routes_plan.is_empty() {
+            self.execute_boot_plan(hooks, revision, &routes_plan)?;
+            compensation.push(routes_plan);
             observed = self.fresh(hooks.deadline())?;
         }
         Ok(observed)

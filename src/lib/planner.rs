@@ -1518,6 +1518,24 @@ pub fn plan_boot_rules(
     })
 }
 
+/// Plans global static routes for boot restoration.
+///
+/// This covers non-unicast routes and ECMP multipath groups; single-path
+/// unicast routes are restored with their target profile.
+pub fn plan_boot_routes(
+    desired: &NetworkState,
+    observed: &NetworkState,
+) -> Result<Plan, Error> {
+    desired.validate()?;
+    let route_metrics =
+        StaticRouteMetricPlan::resolve(desired, None, observed)?;
+    let mut groups = BTreeMap::new();
+    plan_global_routes(desired, None, observed, &route_metrics, &mut groups)?;
+    Ok(Plan {
+        resources: groups.into_values().collect(),
+    })
+}
+
 /// Plans the complete kernel footprint of one DHCPv4 lease transition.
 ///
 /// `next` is `None` for expiry, release, shutdown, or profile removal.

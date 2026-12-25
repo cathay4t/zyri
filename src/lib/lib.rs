@@ -101,7 +101,7 @@ pub use self::{
         NetworkExpectation, NetworkOperation, Plan, PlannedOperation,
         ProfileBootObservation, ProfileBootState, ResourceLeaseKey,
         ResourcePlan, VerificationFailure, classify_profile, live_links,
-        operation_is_satisfied, plan_apply, plan_boot_rules,
+        operation_is_satisfied, plan_apply, plan_boot_routes, plan_boot_rules,
         plan_carrier_activation, plan_dhcp4_lease, plan_link_renames,
         plan_link_restore, plan_profile_restore, resolve_profile,
         verification_error, verify_plan_details,
