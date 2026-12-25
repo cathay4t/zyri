@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::PathBuf,
     sync::{
@@ -12,10 +12,10 @@ use std::{
 };
 
 use zyri::{
-    BaseInterface, Dhcp4Config, Dhcp4Route, DhcpLease4, ErrorCode,
+    BaseInterface, Dhcp4Config, Dhcp4Route, DhcpLease4, DhcpLease6, ErrorCode,
     EthernetInterface, Interface, InterfaceKind, InterfaceLinkState,
-    InterfaceState, IpPrefix, LinkId, LinkSelector, NetworkState,
-    ResourceLeaseKey, WifiConfig, WifiPhyInterface, WifiState,
+    InterfaceState, IpPrefix, LinkId, LinkSelector, NetworkOperation,
+    NetworkState, ResourceLeaseKey, WifiConfig, WifiPhyInterface, WifiState,
     WireguardInterface,
 };
 
@@ -1396,6 +1396,172 @@ async fn resolver_facts_include_dhcp_dns_for_projected_wifi_phy() {
     );
 
     fs::remove_dir_all(path).expect("remove state directory");
+}
+
+fn home_wifi_observed() -> NetworkState {
+    let mut observed =
+        NetworkState::from_interfaces(vec![live_wifi("wlan0", 7)]);
+    if let Interface::WifiPhy(phy) =
+        observed.interfaces.get_mut("wlan0").expect("wlan0")
+    {
+        phy.wifi = Some(WifiConfig {
+            ssid: "Home".to_owned(),
+            state: Some(WifiState::Completed),
+            ..WifiConfig::default()
+        });
+    }
+    observed
+}
+
+fn wifi_dhcp_profile() -> Interface {
+    crate::test_support::state(serde_json::json!({
+        "version": 1,
+        "interfaces": [{
+            "name": "wlan0",
+            "type": "wifi-phy",
+            "state": "up",
+            "ipv4": {"enabled": true, "dhcp": true}
+        }]
+    }))
+    .profile("wlan0")
+    .expect("wlan0 profile")
+    .clone()
+}
+
+fn home_dhcp_lease(network_key: String) -> DhcpLease4 {
+    DhcpLease4 {
+        profile: "wlan0".to_owned(),
+        link: LinkId::new(7),
+        network_key,
+        profile_generation: 1,
+        address: IpPrefix::new(
+            "192.0.2.10".parse().expect("lease address"),
+            24,
+        )
+        .expect("prefix"),
+        server: "192.0.2.1".parse().expect("server"),
+        routes: vec![Dhcp4Route {
+            destination: None,
+            gateway: Some("192.0.2.1".parse().expect("gateway")),
+            metric: 600,
+        }],
+        dns_servers: vec!["192.0.2.53".parse().expect("DNS server")],
+        search_domains: Vec::new(),
+        mtu: None,
+        original_mtu: None,
+        route_metric: 600,
+        lease_duration_seconds: 3600,
+        renewed_at_unix_ms: 1_000,
+        renew_at_unix_ms: 1_801_000,
+        rebind_at_unix_ms: 3_151_000,
+        expires_at_unix_ms: 3_601_000,
+    }
+}
+
+#[test]
+fn active_dhcp_leases_only_match_the_current_wifi_network() {
+    use crate::{
+        dhcp::Dhcp4Runtime, dhcp_session::dhcp4_session_identity,
+        ipv6::Ipv6Runtime,
+    };
+
+    let mut observed = home_wifi_observed();
+    let profile = wifi_dhcp_profile();
+    let link = observed
+        .interface_by_id(LinkId::new(7))
+        .expect("wlan0 link");
+    let identity =
+        dhcp4_session_identity(&profile, link).expect("DHCPv4 identity");
+    let mut runtime = Dhcp4Runtime::default();
+    runtime.select(identity.clone());
+    let lease = home_dhcp_lease(identity.network_key.clone());
+    let session = runtime.sessions.get_mut("wlan0").expect("DHCPv4 session");
+    session.lease = Some(lease.clone());
+    session.state = zyri_ipc::Dhcp4SessionState::Bound;
+    let links = BTreeSet::from([LinkId::new(7)]);
+    let active = super::active_dhcp4_leases(&runtime, &observed, &links);
+    assert_eq!(active, vec![(lease, 1)]);
+
+    let mut ipv6 = Ipv6Runtime::default();
+    let ipv6_identity = crate::ipv6_plan::Ipv6SessionIdentity {
+        profile: "wlan0".to_owned(),
+        link: LinkId::new(7),
+        network_key: identity.network_key.clone(),
+        profile_generation: 1,
+    };
+    ipv6.select_dhcp6(ipv6_identity);
+    let lease6 = DhcpLease6 {
+        profile: "wlan0".to_owned(),
+        link: LinkId::new(7),
+        network_key: identity.network_key.clone(),
+        profile_generation: 1,
+        iaid: 1,
+        server_duid: "0001".to_owned(),
+        addresses: Vec::new(),
+        delegated_prefixes: Vec::new(),
+        dns_servers: Vec::new(),
+        search_domains: Vec::new(),
+        renewed_at_unix_ms: 1_000,
+        renew_at_unix_ms: 1_801_000,
+        rebind_at_unix_ms: 3_151_000,
+        expires_at_unix_ms: 3_601_000,
+    };
+    ipv6.dhcp6_sessions
+        .get_mut("wlan0")
+        .expect("DHCPv6 session")
+        .lease = Some(lease6.clone());
+    let active6 = super::active_dhcp6_leases(&ipv6, &observed, &links);
+    assert_eq!(active6, vec![(lease6, 1)]);
+
+    if let Interface::WifiPhy(phy) =
+        observed.interfaces.get_mut("wlan0").expect("wlan0")
+    {
+        phy.wifi.as_mut().expect("Wi-Fi state").ssid = "Office".to_owned();
+    }
+    assert!(
+        super::active_dhcp4_leases(&runtime, &observed, &links).is_empty(),
+        "DHCPv4 lease from the old SSID must not be restored"
+    );
+    assert!(
+        super::active_dhcp6_leases(&ipv6, &observed, &links).is_empty(),
+        "DHCPv6 lease from the old SSID must not be restored"
+    );
+}
+
+#[test]
+fn purged_wifi_dhcp_lease_plan_restores_address_and_default_route() {
+    let observed = home_wifi_observed();
+    let profile = wifi_dhcp_profile();
+    let link = observed
+        .interface_by_id(LinkId::new(7))
+        .expect("wlan0 link");
+    let identity = crate::dhcp_session::dhcp4_session_identity(&profile, link)
+        .expect("DHCPv4 identity");
+    let lease = home_dhcp_lease(identity.network_key);
+    let plan = zyri::plan_dhcp4_lease(&profile, None, Some(&lease), &observed)
+        .expect("restore plan");
+    let operations = plan
+        .resources
+        .iter()
+        .flat_map(|resource| &resource.operations)
+        .map(|planned| &planned.operation)
+        .collect::<Vec<_>>();
+    assert!(operations.iter().any(|operation| matches!(
+        operation,
+        NetworkOperation::AddAddress(id)
+            if id.link == LinkId::new(7)
+                && id.address
+                    == "192.0.2.10"
+                        .parse::<std::net::IpAddr>()
+                        .expect("address")
+    )));
+    assert!(operations.iter().any(|operation| matches!(
+        operation,
+        NetworkOperation::AddRoute(route)
+            if route.link == LinkId::new(7)
+                && route.gateway
+                    == Some("192.0.2.1".parse().expect("gateway"))
+    )));
 }
 
 #[test]

@@ -51,7 +51,7 @@ use crate::{
     ipv6::{Dhcp6LeaseAction, Dhcp6LeaseRequest, Ipv6Runtime},
     ipv6_plan::{
         Ipv6KernelState, Ipv6SessionIdentity, dhcp6_iaid, dhcp6_kernel_state,
-        dhcp6_session_identity, plan_ipv6_kernel_state,
+        dhcp6_session_identity, ipv6_network_key, plan_ipv6_kernel_state,
     },
     leases::ResourceLeaseManager,
     observation::{ObservationClient, ObservationService},
@@ -3076,6 +3076,7 @@ impl ConfigurationService {
                 to_switch.clone(),
             );
             let result = (|| -> Result<(), Error> {
+                let mut purged_links = BTreeSet::new();
                 if let Some(purge_state) = purge_state {
                     if let Err(error) = service
                         .apply_preserving_interface_order(
@@ -3132,9 +3133,17 @@ impl ConfigurationService {
                             return Err(error);
                         }
                     }
+                    purged_links
+                        .extend(purge_links_for_operation.iter().copied());
                 }
 
-                let result = if let Some(l3_state) = l3_state {
+                let mut restore_links = keys
+                    .iter()
+                    .map(|(link, _, _)| *link)
+                    .collect::<BTreeSet<_>>();
+                restore_links.extend(purged_links);
+
+                let l3_result = if let Some(l3_state) = l3_state {
                     service.apply_preserving_interface_order(
                         &context,
                         &l3_state,
@@ -3146,6 +3155,22 @@ impl ConfigurationService {
                     )
                 } else {
                     Ok(())
+                };
+                let restore_result =
+                    service.restore_dhcp_leases(&context, &restore_links);
+                let result = match (l3_result, restore_result) {
+                    (Ok(()), Ok(())) => Ok(()),
+                    (Err(error), Ok(())) => Err(error),
+                    (Ok(()), Err(error)) => Err(error),
+                    (Err(error), Err(restore_error)) => {
+                        log::warn!(
+                            target: "zyrid",
+                            "Wi-Fi layer-3 restoration failed ({error}) and \
+                             DHCP lease restoration also failed: \
+                             {restore_error}"
+                        );
+                        Err(error)
+                    }
                 };
 
                 {
@@ -5245,6 +5270,77 @@ impl ConfigurationService {
         self.run_dhcp4_lease_action(context, &request)
     }
 
+    /// Re-applies active dynamic leases for links whose layer-3 state was
+    /// purged or reconciled after Wi-Fi association.
+    ///
+    /// A DHCP lease can be reported and applied before the Wi-Fi purge for a
+    /// new SSID runs. Re-applying the current session's lease after the purge
+    /// restores its address and routes instead of leaving the associated link
+    /// without its IP stack.
+    fn restore_dhcp_leases(
+        self: &Arc<Self>,
+        context: &dyn OperationContext,
+        links: &BTreeSet<LinkId>,
+    ) -> Result<(), Error> {
+        if links.is_empty() {
+            return Ok(());
+        }
+        let observed = self
+            .fresh(context.deadline())
+            .map_err(|error| with_operation(error, context.id()))?;
+        let dhcp4 = {
+            let runtime = self
+                .dhcp
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            active_dhcp4_leases(&runtime, &observed, links)
+        };
+        for (lease, generation) in dhcp4 {
+            if let Err(error) =
+                self.apply_dhcp4_lease(lease.clone(), None, generation, context)
+            {
+                if error.code() == ErrorCode::Cancelled
+                    && !context.is_cancelled()
+                {
+                    log::debug!(
+                        target: "zyrid",
+                        "skipping stale DHCPv4 lease restoration for link \
+                         {}: {error}",
+                        lease.link
+                    );
+                    continue;
+                }
+                return Err(with_operation(error, context.id()));
+            }
+        }
+        let dhcp6 = {
+            let runtime = self
+                .ipv6
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            active_dhcp6_leases(&runtime, &observed, links)
+        };
+        for (lease, generation) in dhcp6 {
+            if let Err(error) =
+                self.apply_dhcp6_lease(lease.clone(), None, generation, context)
+            {
+                if error.code() == ErrorCode::Cancelled
+                    && !context.is_cancelled()
+                {
+                    log::debug!(
+                        target: "zyrid",
+                        "skipping stale DHCPv6 lease restoration for link \
+                         {}: {error}",
+                        lease.link
+                    );
+                    continue;
+                }
+                return Err(with_operation(error, context.id()));
+            }
+        }
+        Ok(())
+    }
+
     /// Withdraws one expired DHCPv4 lease reported by the endpoint.
     pub(crate) fn withdraw_dhcp4_lease(
         self: &Arc<Self>,
@@ -6107,6 +6203,60 @@ impl ConfigurationService {
         runtime.persisted = leases;
         Ok(())
     }
+}
+
+fn active_dhcp4_leases(
+    runtime: &Dhcp4Runtime,
+    observed: &NetworkState,
+    links: &BTreeSet<LinkId>,
+) -> Vec<(DhcpLease4, u64)> {
+    runtime
+        .sessions
+        .values()
+        .filter_map(|session| {
+            let lease = session.lease.as_ref()?;
+            if !links.contains(&lease.link)
+                || lease.profile != session.identity.profile
+                || lease.network_key != session.identity.network_key
+                || !runtime
+                    .tracker
+                    .accepts(&session.identity, session.generation)
+            {
+                return None;
+            }
+            let link = observed.interface_by_id(lease.link)?;
+            let network_key = dhcp4_network_key(link).ok()?;
+            (network_key == session.identity.network_key)
+                .then(|| (lease.clone(), session.generation))
+        })
+        .collect()
+}
+
+fn active_dhcp6_leases(
+    runtime: &Ipv6Runtime,
+    observed: &NetworkState,
+    links: &BTreeSet<LinkId>,
+) -> Vec<(DhcpLease6, u64)> {
+    runtime
+        .dhcp6_sessions
+        .values()
+        .filter_map(|session| {
+            let lease = session.lease.as_ref()?;
+            if !links.contains(&lease.link)
+                || lease.profile != session.identity.profile
+                || lease.network_key != session.identity.network_key
+                || !runtime
+                    .dhcp6_tracker
+                    .accepts(&session.identity, session.generation)
+            {
+                return None;
+            }
+            let link = observed.interface_by_id(lease.link)?;
+            let network_key = ipv6_network_key(link).ok()?;
+            (network_key == session.identity.network_key)
+                .then(|| (lease.clone(), session.generation))
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone)]
