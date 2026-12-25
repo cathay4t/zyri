@@ -70,6 +70,7 @@ fn ipv4_default_route_message_has_gateway_table_and_metric() {
         advmss: None,
         protocol: ManagedRouteProtocol::Static,
         lifetime_seconds: None,
+        multipath: Vec::new(),
     };
     let message = route_message(&route, super::route_protocol(route.protocol))
         .expect("route message");
@@ -107,6 +108,7 @@ fn dhcp_route_message_uses_the_dhcp_kernel_protocol() {
         advmss: None,
         protocol: ManagedRouteProtocol::Dhcp,
         lifetime_seconds: None,
+        multipath: Vec::new(),
     };
     let message = route_message(&route, super::route_protocol(route.protocol))
         .expect("DHCP route message");
@@ -140,6 +142,8 @@ fn route_delete_message_does_not_filter_on_an_assumed_protocol() {
         advmss: None,
         protocol: ManagedRouteProtocol::Static,
         lifetime_seconds: None,
+
+        multipath: Vec::new(),
     };
     let message = route_message(
         &route,
@@ -176,6 +180,8 @@ fn temporary_route_message_carries_remaining_lifetime() {
         advmss: None,
         protocol: ManagedRouteProtocol::Ra,
         lifetime_seconds: Some(1800),
+
+        multipath: Vec::new(),
     };
     let message = route_message(&route, super::route_protocol(route.protocol))
         .expect("temporary route message");
@@ -274,6 +280,8 @@ fn route_message_carries_metrics_and_non_unicast_kind() {
         advmss: Some(1360),
         protocol: ManagedRouteProtocol::Static,
         lifetime_seconds: None,
+
+        multipath: Vec::new(),
     };
     let message = route_message(&route, super::route_protocol(route.protocol))
         .expect("blackhole route message");
@@ -293,4 +301,62 @@ fn route_message_carries_metrics_and_non_unicast_kind() {
             rtnetlink::packet_route::route::RouteAttribute::Metrics(_)
         )
     }));
+}
+
+#[test]
+fn multipath_route_message_contains_next_hops_and_weights() {
+    let route = zyri::ManagedRoute {
+        link: link(),
+        link_name: "eth0".to_owned(),
+        family: IpFamily::Ipv4,
+        destination: Some(
+            zyri::IpPrefix::new("198.51.100.0".parse().expect("address"), 24)
+                .expect("prefix"),
+        ),
+        gateway: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+        preferred_source: None,
+        table: 100,
+        metric: Some(100),
+        weight: None,
+        route_type: None,
+        cwnd: None,
+        initcwnd: None,
+        initrwnd: None,
+        mtu: None,
+        quickack: None,
+        advmss: None,
+        protocol: ManagedRouteProtocol::Static,
+        lifetime_seconds: None,
+        multipath: vec![
+            zyri::ManagedRouteNexthop {
+                link: link(),
+                link_name: "eth0".to_owned(),
+                gateway: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+                weight: Some(2),
+            },
+            zyri::ManagedRouteNexthop {
+                link: LinkId::new(8),
+                link_name: "eth1".to_owned(),
+                gateway: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))),
+                weight: Some(4),
+            },
+        ],
+    };
+    let message = route_message(&route, super::route_protocol(route.protocol))
+        .expect("multipath route message");
+    let next_hops = message
+        .attributes
+        .iter()
+        .find_map(|attribute| match attribute {
+            rtnetlink::packet_route::route::RouteAttribute::MultiPath(
+                next_hops,
+            ) => Some(next_hops),
+            _ => None,
+        })
+        .expect("multipath attribute");
+    assert_eq!(next_hops.len(), 2);
+    assert_eq!(next_hops[0].hops, 1);
+    assert_eq!(next_hops[0].interface_index, 7);
+    assert_eq!(next_hops[1].hops, 3);
+    assert_eq!(next_hops[1].interface_index, 8);
 }

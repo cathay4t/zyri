@@ -301,6 +301,7 @@ fn gateway_change_removes_the_old_route_before_adding_the_new_one() {
         advmss: None,
         protocol: ManagedRouteProtocol::Ra,
         lifetime_seconds: Some(1800),
+        multipath: Vec::new(),
     });
     let mut next =
         Ipv6KernelState::empty(profile.profile_id().to_owned(), link_id());
@@ -371,6 +372,7 @@ fn lifetime_refresh_replaces_the_route_without_removing_it() {
         advmss: None,
         protocol: ManagedRouteProtocol::Ra,
         lifetime_seconds: Some(1800),
+        multipath: Vec::new(),
     });
     let mut next =
         Ipv6KernelState::empty(profile.profile_id().to_owned(), link_id());

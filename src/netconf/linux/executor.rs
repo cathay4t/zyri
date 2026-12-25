@@ -9,7 +9,7 @@ use futures_util::TryStreamExt;
 use rtnetlink::{
     AddressMessageBuilder, LinkBond, LinkBridge, LinkDummy, LinkIpVlan,
     LinkUnspec, LinkVeth, LinkVlan, LinkVrf, LinkVxlan, LinkWireguard,
-    RouteMessageBuilder, new_connection,
+    RouteMessageBuilder, RouteNextHopBuilder, new_connection,
     packet_route::{
         AddressFamily,
         address::{AddressAttribute, AddressCacheInfo, AddressMessage},
@@ -709,11 +709,58 @@ fn route_metrics(route: &ManagedRoute) -> Option<RouteAttribute> {
     (!metrics.is_empty()).then_some(RouteAttribute::Metrics(metrics))
 }
 
+fn multipath_nexthops(
+    route: &ManagedRoute,
+) -> Result<Vec<rtnetlink::packet_route::route::RouteNextHop>, Error> {
+    let mut next_hops = Vec::with_capacity(route.multipath.len());
+    for hop in &route.multipath {
+        if hop.link.ifindex == 0 {
+            return Err(invalid("multipath route hop has no interface"));
+        }
+        let builder = match route.family {
+            IpFamily::Ipv4 => RouteNextHopBuilder::new_ipv4(),
+            IpFamily::Ipv6 => RouteNextHopBuilder::new_ipv6(),
+        };
+        let mut builder = builder.interface(hop.link.ifindex);
+        if let Some(gateway) = hop.gateway {
+            match (route.family, gateway) {
+                (IpFamily::Ipv4, IpAddr::V4(_))
+                | (IpFamily::Ipv6, IpAddr::V6(_)) => {
+                    builder = builder.via(gateway);
+                }
+                (IpFamily::Ipv4, _) => {
+                    return Err(invalid(
+                        "IPv4 multipath route has an IPv6 gateway",
+                    ));
+                }
+                (IpFamily::Ipv6, _) => {
+                    return Err(invalid(
+                        "IPv6 multipath route has an IPv4 gateway",
+                    ));
+                }
+            }
+        }
+        if route.family == IpFamily::Ipv4
+            && let Some(weight) = hop.weight
+        {
+            if !(1..=256).contains(&weight) {
+                return Err(invalid(format!(
+                    "invalid ECMP route weight {weight}"
+                )));
+            }
+            builder = builder.weight((weight - 1) as u8);
+        }
+        next_hops.push(builder.build());
+    }
+    Ok(next_hops)
+}
+
 fn route_message(
     route: &ManagedRoute,
     protocol: RouteProtocol,
 ) -> Result<rtnetlink::packet_route::route::RouteMessage, Error> {
     let kind = route_kind(route.route_type);
+    let remove = protocol == RouteProtocol::Unspec;
     let message = match (route.family, route.destination, route.gateway) {
         (IpFamily::Ipv4, destination, gateway) => {
             let mut builder = RouteMessageBuilder::<Ipv4Addr>::new()
@@ -721,8 +768,20 @@ fn route_message(
                 .protocol(protocol)
                 .scope(RouteScope::Universe)
                 .kind(kind);
-            if route.link.ifindex != 0 {
-                builder = builder.output_interface(route.link.ifindex);
+            if !route.multipath.is_empty() {
+                if !remove {
+                    builder = builder.multipath(multipath_nexthops(route)?);
+                }
+            } else {
+                if route.link.ifindex != 0 {
+                    builder = builder.output_interface(route.link.ifindex);
+                }
+                if let Some(gateway) = gateway {
+                    let IpAddr::V4(address) = gateway else {
+                        return Err(invalid("IPv4 route has an IPv6 gateway"));
+                    };
+                    builder = builder.gateway(address);
+                }
             }
             if let Some(destination) = destination {
                 let IpAddr::V4(address) = destination.address else {
@@ -730,12 +789,6 @@ fn route_message(
                 };
                 builder =
                     builder.destination_prefix(address, destination.prefix_len);
-            }
-            if let Some(gateway) = gateway {
-                let IpAddr::V4(address) = gateway else {
-                    return Err(invalid("IPv4 route has an IPv6 gateway"));
-                };
-                builder = builder.gateway(address);
             }
             if let Some(source) = route.preferred_source {
                 let IpAddr::V4(address) = source else {
@@ -751,7 +804,7 @@ fn route_message(
             if let Some(lifetime) = route.lifetime_seconds {
                 builder = builder.expires(lifetime);
             }
-            if let Some(metrics) = route_metrics(route) {
+            if !remove && let Some(metrics) = route_metrics(route) {
                 builder.get_mut().attributes.push(metrics);
             }
             builder.build()
@@ -762,8 +815,20 @@ fn route_message(
                 .protocol(protocol)
                 .scope(RouteScope::Universe)
                 .kind(kind);
-            if route.link.ifindex != 0 {
-                builder = builder.output_interface(route.link.ifindex);
+            if !route.multipath.is_empty() {
+                if !remove {
+                    builder = builder.multipath(multipath_nexthops(route)?);
+                }
+            } else {
+                if route.link.ifindex != 0 {
+                    builder = builder.output_interface(route.link.ifindex);
+                }
+                if let Some(gateway) = gateway {
+                    let IpAddr::V6(address) = gateway else {
+                        return Err(invalid("IPv6 route has an IPv4 gateway"));
+                    };
+                    builder = builder.gateway(address);
+                }
             }
             if let Some(destination) = destination {
                 let IpAddr::V6(address) = destination.address else {
@@ -771,12 +836,6 @@ fn route_message(
                 };
                 builder =
                     builder.destination_prefix(address, destination.prefix_len);
-            }
-            if let Some(gateway) = gateway {
-                let IpAddr::V6(address) = gateway else {
-                    return Err(invalid("IPv6 route has an IPv4 gateway"));
-                };
-                builder = builder.gateway(address);
             }
             if let Some(source) = route.preferred_source {
                 let IpAddr::V6(address) = source else {
@@ -792,7 +851,7 @@ fn route_message(
             if let Some(lifetime) = route.lifetime_seconds {
                 builder = builder.expires(lifetime);
             }
-            if let Some(metrics) = route_metrics(route) {
+            if !remove && let Some(metrics) = route_metrics(route) {
                 builder.get_mut().attributes.push(metrics);
             }
             builder.build()

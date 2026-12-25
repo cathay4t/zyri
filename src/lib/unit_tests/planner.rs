@@ -1692,3 +1692,90 @@ fn extended_route_properties_flow_into_managed_route() {
         })
     }));
 }
+
+#[test]
+fn ecmp_routes_share_one_multipath_operation() {
+    let (mut desired, observed) = two_ethernet_static_route_state();
+    {
+        let routes = desired.routes.config.as_mut().expect("routes");
+        routes[0].destination = Some("198.51.100.0/24".to_owned());
+        routes[0].metric = Some(100);
+        routes[0].weight = Some(2);
+        routes[1].destination = Some("198.51.100.0/24".to_owned());
+        routes[1].metric = Some(100);
+        routes[1].weight = Some(4);
+    }
+    let plan = plan_apply(&desired, None, &observed).expect("ECMP plan");
+    let add_routes = plan
+        .resources
+        .iter()
+        .flat_map(|resource| resource.operations.iter())
+        .filter_map(|operation| match &operation.operation {
+            NetworkOperation::AddRoute(route) => Some(route),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(add_routes.len(), 1, "ECMP must be one multipath route");
+    let route = add_routes[0];
+    assert_eq!(route.multipath.len(), 2);
+    assert_eq!(route.multipath[0].link_name, "eth0");
+    assert_eq!(route.multipath[0].weight, Some(2));
+    assert_eq!(route.multipath[1].link_name, "eth1");
+    assert_eq!(route.multipath[1].weight, Some(4));
+}
+
+#[test]
+fn existing_ecmp_route_is_idempotent() {
+    let (mut desired, mut observed) = two_ethernet_static_route_state();
+    {
+        let routes = desired.routes.config.as_mut().expect("routes");
+        for route in routes.iter_mut() {
+            route.destination = Some("198.51.100.0/24".to_owned());
+            route.metric = Some(100);
+        }
+    }
+    observed.routes.running = Some(vec![
+        RouteEntry {
+            state: None,
+            destination: Some("198.51.100.0/24".to_owned()),
+            next_hop_interface: Some("eth0".to_owned()),
+            next_hop_address: Some("192.0.2.1".to_owned()),
+            metric: Some(100),
+            table_id: Some(254),
+            weight: Some(1),
+            route_type: None,
+            source: None,
+            ..Default::default()
+        },
+        RouteEntry {
+            state: None,
+            destination: Some("198.51.100.0/24".to_owned()),
+            next_hop_interface: Some("eth1".to_owned()),
+            next_hop_address: Some("198.51.100.1".to_owned()),
+            metric: Some(100),
+            table_id: Some(254),
+            weight: Some(1),
+            route_type: None,
+            source: None,
+            ..Default::default()
+        },
+    ]);
+    let plan = plan_apply(&desired, None, &observed).expect("replan");
+    assert!(!plan.resources.iter().any(|resource| {
+        resource.operations.iter().any(|operation| {
+            matches!(
+                operation.operation,
+                NetworkOperation::AddRoute(_)
+                    | NetworkOperation::RemoveRoute(_)
+            )
+        })
+    }));
+    assert!(plan.resources.iter().any(|resource| {
+        resource.expectations.iter().any(|expectation| {
+            matches!(
+                expectation,
+                NetworkExpectation::Route { present: true, .. }
+            )
+        })
+    }));
+}

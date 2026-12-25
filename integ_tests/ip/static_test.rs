@@ -79,6 +79,7 @@ fn static_ipv4_ipv6_links_addresses_routes_and_rules(netns: NetworkNamespace) {
             advmss: None,
             protocol: zyri::ManagedRouteProtocol::Static,
             lifetime_seconds: None,
+            multipath: Vec::new(),
 };
         let ipv6_route = ManagedRoute {
             link,
@@ -107,6 +108,7 @@ fn static_ipv4_ipv6_links_addresses_routes_and_rules(netns: NetworkNamespace) {
             advmss: None,
             protocol: zyri::ManagedRouteProtocol::Static,
             lifetime_seconds: None,
+            multipath: Vec::new(),
 };
         executor
             .execute(
@@ -245,6 +247,7 @@ fn route_delete_matches_routes_owned_by_other_kernel_protocols(
                 advmss: None,
                 protocol: zyri::ManagedRouteProtocol::Static,
                 lifetime_seconds: None,
+                multipath: Vec::new(),
 };
             NetworkExecutor::new()
                 .execute(
@@ -288,6 +291,7 @@ fn adding_an_existing_static_route_is_idempotent(netns: NetworkNamespace) {
             advmss: None,
             protocol: zyri::ManagedRouteProtocol::Static,
             lifetime_seconds: None,
+            multipath: Vec::new(),
 };
         let executor = NetworkExecutor::new();
         for _ in 0..2 {

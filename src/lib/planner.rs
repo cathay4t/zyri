@@ -135,6 +135,15 @@ fn route_gateway(route: &RouteEntry) -> Option<std::net::IpAddr> {
         .filter(|address: &std::net::IpAddr| !address.is_unspecified())
 }
 
+/// One next hop of an ECMP multipath route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedRouteNexthop {
+    pub link: LinkId,
+    pub link_name: String,
+    pub gateway: Option<std::net::IpAddr>,
+    pub weight: Option<u16>,
+}
+
 /// A static route resolved to one live link incarnation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagedRoute {
@@ -157,6 +166,8 @@ pub struct ManagedRoute {
     pub protocol: ManagedRouteProtocol,
     /// Remaining route lifetime in seconds when the route is temporary.
     pub lifetime_seconds: Option<u32>,
+    /// ECMP next hops. Empty for a single-path route.
+    pub multipath: Vec<ManagedRouteNexthop>,
 }
 
 /// Kernel ownership protocol for a managed route.
@@ -201,6 +212,7 @@ impl ManagedRoute {
             advmss: route.advmss,
             protocol: ManagedRouteProtocol::Static,
             lifetime_seconds: None,
+            multipath: Vec::new(),
         })
     }
 
@@ -230,6 +242,7 @@ impl ManagedRoute {
             advmss: route.advmss,
             protocol: ManagedRouteProtocol::Static,
             lifetime_seconds: None,
+            multipath: Vec::new(),
         }
         .with_observed_facts(observed)
     }
@@ -263,6 +276,7 @@ impl ManagedRoute {
             advmss: route.advmss,
             protocol: ManagedRouteProtocol::Static,
             lifetime_seconds: None,
+            multipath: Vec::new(),
         })
     }
 
@@ -290,19 +304,6 @@ impl ManagedRoute {
             .map(IpPrefix::family)
             .or_else(|| route_gateway(observed).map(IpFamily::of))
             .unwrap_or(self.family);
-        let interface_matches = if self.route_type.is_some() {
-            match (
-                self.link_name.as_str(),
-                observed.next_hop_interface.as_deref(),
-            ) {
-                ("" | "lo", None | Some("lo")) => true,
-                (expected, Some(actual)) => expected == actual,
-                _ => false,
-            }
-        } else {
-            observed.next_hop_interface.as_deref()
-                == Some(self.link_name.as_str())
-        };
         let metric_matches = match self.metric {
             Some(metric) => observed.metric == Some(i64::from(metric)),
             None if self.route_type.is_some() => match self.family {
@@ -315,16 +316,12 @@ impl ManagedRoute {
             },
             None => observed.metric.is_none(),
         };
-        let weight_matches =
-            self.weight.unwrap_or(1) == observed.weight.unwrap_or(1);
-        family == self.family
-            && interface_matches
+        let common_matches = family == self.family
             && route_destination_matches(
                 self.destination,
                 observed.destination.as_deref(),
                 self.family,
             )
-            && route_gateway(observed) == self.gateway
             && observed
                 .source
                 .as_deref()
@@ -332,15 +329,49 @@ impl ManagedRoute {
                 == self.preferred_source
             && observed.table_id == Some(self.table)
             && metric_matches
-            && weight_matches
             && observed.route_type == self.route_type
             && observed.cwnd == self.cwnd
             && observed.initcwnd == self.initcwnd
             && observed.initrwnd == self.initrwnd
             && observed.mtu == self.mtu
             && observed.quickack == self.quickack
-            && observed.advmss == self.advmss
+            && observed.advmss == self.advmss;
+        if !common_matches {
+            return false;
+        }
+        if !self.multipath.is_empty() {
+            return self.multipath.iter().any(|hop| hop_matches(hop, observed));
+        }
+        interface_matches(self.link_name.as_str(), self.route_type, observed)
+            && route_gateway(observed) == self.gateway
+            && weight_matches(self.weight, observed.weight)
     }
+}
+
+fn interface_matches(
+    expected: &str,
+    route_type: Option<RouteType>,
+    observed: &RouteEntry,
+) -> bool {
+    if route_type.is_some() {
+        match (expected, observed.next_hop_interface.as_deref()) {
+            ("" | "lo", None | Some("lo")) => true,
+            (expected, Some(actual)) => expected == actual,
+            _ => false,
+        }
+    } else {
+        observed.next_hop_interface.as_deref() == Some(expected)
+    }
+}
+
+fn weight_matches(expected: Option<u16>, observed: Option<u16>) -> bool {
+    expected.unwrap_or(1) == observed.unwrap_or(1)
+}
+
+fn hop_matches(hop: &ManagedRouteNexthop, observed: &RouteEntry) -> bool {
+    interface_matches(hop.link_name.as_str(), None, observed)
+        && route_gateway(observed) == hop.gateway
+        && weight_matches(hop.weight, observed.weight)
 }
 
 /// Route-table lookup scope for automatic static-route metric allocation.
@@ -375,10 +406,35 @@ struct StaticRouteCandidate<'a> {
     route: StaticRoute,
 }
 
+#[derive(Debug, Clone)]
+struct ResolvedStaticRoute {
+    route: StaticRoute,
+    link: LinkId,
+    link_name: String,
+    ready: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct EcmpGroupKey {
+    family: IpFamily,
+    destination: Option<(IpAddr, u8)>,
+    table: u32,
+    metric: Option<u32>,
+    preferred_source: Option<IpAddr>,
+    cwnd: Option<u32>,
+    initcwnd: Option<u32>,
+    initrwnd: Option<u32>,
+    mtu: Option<u32>,
+    quickack: Option<bool>,
+    advmss: Option<u32>,
+}
+
 #[derive(Debug, Default)]
 struct StaticRouteMetricPlan {
     desired: HashMap<StaticRoute, u32>,
     previous: HashMap<StaticRoute, u32>,
+    desired_ecmp: HashSet<StaticRoute>,
+    previous_ecmp: HashSet<StaticRoute>,
 }
 
 impl StaticRouteMetricPlan {
@@ -403,11 +459,101 @@ impl StaticRouteMetricPlan {
             &observed_routes,
             previous.map(|_| &previous_metrics),
         )?;
+        let desired_ecmp =
+            ecmp_member_routes(desired, observed, &desired_metrics)?;
+        let previous_ecmp = match previous {
+            Some(previous) => {
+                ecmp_member_routes(previous, observed, &previous_metrics)?
+            }
+            None => HashSet::new(),
+        };
         Ok(Self {
             desired: desired_metrics,
             previous: previous_metrics,
+            desired_ecmp,
+            previous_ecmp,
         })
     }
+}
+
+fn ecmp_group_key(route: &StaticRoute) -> Result<EcmpGroupKey, Error> {
+    Ok(EcmpGroupKey {
+        family: StaticRoute::family(route).map_err(|_| {
+            invalid(
+                "route does not identify one address family for ECMP grouping",
+            )
+        })?,
+        destination: route
+            .destination
+            .map(|prefix| (prefix.address, prefix.prefix_len)),
+        table: route.table,
+        metric: route.metric,
+        preferred_source: route.preferred_source,
+        cwnd: route.cwnd,
+        initcwnd: route.initcwnd,
+        initrwnd: route.initrwnd,
+        mtu: route.mtu,
+        quickack: route.quickack,
+        advmss: route.advmss,
+    })
+}
+
+fn resolved_profile_static_routes(
+    state: &NetworkState,
+    observed: &NetworkState,
+    metrics: &HashMap<StaticRoute, u32>,
+) -> Result<Vec<ResolvedStaticRoute>, Error> {
+    let mut resolved = Vec::new();
+    for profile in state.profiles() {
+        let Ok(link) = resolve_profile(profile, observed) else {
+            continue;
+        };
+        let ready = profile.up()
+            && (!profile.auto_connect() || link.carrier)
+            && link_l3_ready(profile, link);
+        for route in
+            resolved_profile_routes(state, profile, link.interface, metrics)?
+        {
+            resolved.push(ResolvedStaticRoute {
+                route,
+                link: link.id,
+                link_name: link.name.to_owned(),
+                ready,
+            });
+        }
+    }
+    Ok(resolved)
+}
+
+fn ecmp_groups(
+    resolved: &[ResolvedStaticRoute],
+) -> BTreeMap<EcmpGroupKey, Vec<ResolvedStaticRoute>> {
+    let mut groups: BTreeMap<EcmpGroupKey, Vec<ResolvedStaticRoute>> =
+        BTreeMap::new();
+    for item in resolved {
+        if item.route.route_type.is_some() {
+            continue;
+        }
+        let Ok(key) = ecmp_group_key(&item.route) else {
+            continue;
+        };
+        groups.entry(key).or_default().push(item.clone());
+    }
+    groups.retain(|_, members| members.len() > 1);
+    groups
+}
+
+fn ecmp_member_routes(
+    state: &NetworkState,
+    observed: &NetworkState,
+    metrics: &HashMap<StaticRoute, u32>,
+) -> Result<HashSet<StaticRoute>, Error> {
+    let resolved = resolved_profile_static_routes(state, observed, metrics)?;
+    Ok(ecmp_groups(&resolved)
+        .into_values()
+        .flatten()
+        .map(|item| item.route)
+        .collect())
 }
 
 fn static_route_domain(
@@ -1141,6 +1287,7 @@ pub fn plan_apply(
                 old_link,
                 observed,
                 &route_metrics.previous,
+                &route_metrics.previous_ecmp,
                 group,
             )?;
             plan_addresses(
@@ -1171,7 +1318,13 @@ pub fn plan_apply(
         true,
         &mut groups,
     )?;
-    plan_global_routes(desired, previous, observed, &mut groups)?;
+    plan_global_routes(
+        desired,
+        previous,
+        observed,
+        &route_metrics,
+        &mut groups,
+    )?;
 
     Ok(Plan {
         resources: groups
@@ -1621,6 +1774,7 @@ fn dhcp4_managed_routes(
                     link_name: link_name.to_owned(),
                     protocol: ManagedRouteProtocol::Dhcp,
                     lifetime_seconds: None,
+                    multipath: Vec::new(),
                 },
             )
         })
@@ -1809,7 +1963,7 @@ fn plan_profile(
             profile,
             link,
             observed,
-            &route_metrics.desired,
+            route_metrics,
             &previous_routes,
             group,
         )?;
@@ -2071,7 +2225,9 @@ fn plan_previous_routes(
         .unwrap_or_default();
 
     for old in &previous_routes {
-        if current_routes.contains(&old) {
+        if current_routes.contains(&old)
+            || route_metrics.previous_ecmp.contains(old)
+        {
             continue;
         }
         let family = old.family().map_err(|_| {
@@ -2111,7 +2267,7 @@ fn plan_desired_routes(
     profile: &Interface,
     link: LiveLink<'_>,
     observed: &NetworkState,
-    route_metrics: &HashMap<StaticRoute, u32>,
+    route_metrics: &StaticRouteMetricPlan,
     previous_routes: &[StaticRoute],
     group: &mut ResourcePlan,
 ) -> Result<(), Error> {
@@ -2119,9 +2275,12 @@ fn plan_desired_routes(
         desired,
         profile,
         link.interface,
-        route_metrics,
+        &route_metrics.desired,
     )?;
     for route in &current_routes {
+        if route_metrics.desired_ecmp.contains(route) {
+            continue;
+        }
         let managed =
             ManagedRoute::from_config(profile, link.id, link.name, route)?;
         if !running_routes(observed)
@@ -2181,6 +2340,7 @@ fn plan_all_previous_routes(
     link: LiveLink<'_>,
     observed: &NetworkState,
     route_metrics: &HashMap<StaticRoute, u32>,
+    previous_ecmp: &HashSet<StaticRoute>,
     group: &mut ResourcePlan,
 ) -> Result<(), Error> {
     for route in resolved_profile_routes(
@@ -2189,6 +2349,9 @@ fn plan_all_previous_routes(
         link.interface,
         route_metrics,
     )? {
+        if previous_ecmp.contains(&route) {
+            continue;
+        }
         let family = route.family().map_err(|_| {
             invalid(format!(
                 "previous route on profile {:?} has no family",
@@ -2283,39 +2446,125 @@ fn global_route_link(
     (LinkId::new(0), String::new())
 }
 
+#[derive(Debug, Clone)]
+struct GlobalRouteUnit {
+    route: ManagedRoute,
+    expectations: Vec<ManagedRoute>,
+    ready: bool,
+}
+
+impl GlobalRouteUnit {
+    fn non_unicast(route: ManagedRoute) -> Self {
+        let expectations = vec![route.clone()];
+        Self {
+            route,
+            expectations,
+            ready: true,
+        }
+    }
+
+    fn ecmp(members: &[ResolvedStaticRoute]) -> Result<Self, Error> {
+        let mut members = members.to_vec();
+        members.sort_by_key(|item| {
+            (
+                item.link.ifindex,
+                item.link_name.clone(),
+                item.route.gateway,
+                item.route.weight,
+            )
+        });
+        let mut expectations = Vec::with_capacity(members.len());
+        let mut hops = Vec::with_capacity(members.len());
+        for member in &members {
+            let individual = ManagedRoute::from_global_config(
+                member.link,
+                &member.link_name,
+                &member.route,
+            )?;
+            hops.push(ManagedRouteNexthop {
+                link: member.link,
+                link_name: member.link_name.clone(),
+                gateway: member.route.gateway,
+                weight: Some(member.route.weight.unwrap_or(1)),
+            });
+            expectations.push(individual);
+        }
+        let mut route = expectations
+            .first()
+            .cloned()
+            .expect("ECMP group has at least two members");
+        route.weight = None;
+        route.multipath = hops;
+        let ready = members.iter().all(|member| member.ready);
+        Ok(Self {
+            route,
+            expectations,
+            ready,
+        })
+    }
+}
+
+fn global_route_units(
+    state: &NetworkState,
+    observed: &NetworkState,
+    metrics: &HashMap<StaticRoute, u32>,
+) -> Result<Vec<GlobalRouteUnit>, Error> {
+    let mut units = Vec::new();
+    for route in global_static_routes(state)? {
+        let (link, link_name) = global_route_link(&route, observed);
+        let managed =
+            ManagedRoute::from_global_config(link, &link_name, &route)?;
+        units.push(GlobalRouteUnit::non_unicast(managed));
+    }
+    let resolved = resolved_profile_static_routes(state, observed, metrics)?;
+    for members in ecmp_groups(&resolved).into_values() {
+        units.push(GlobalRouteUnit::ecmp(&members)?);
+    }
+    Ok(units)
+}
+
 fn plan_global_routes(
     desired: &NetworkState,
     previous: Option<&NetworkState>,
     observed: &NetworkState,
+    route_metrics: &StaticRouteMetricPlan,
     groups: &mut BTreeMap<ResourceLeaseKey, ResourcePlan>,
 ) -> Result<(), Error> {
-    let desired_routes = global_static_routes(desired)?;
-    let previous_routes = previous
-        .map(global_static_routes)
-        .transpose()?
-        .unwrap_or_default();
-    if desired_routes.is_empty() && previous_routes.is_empty() {
+    let desired_units =
+        global_route_units(desired, observed, &route_metrics.desired)?;
+    let previous_units = match previous {
+        Some(previous) => {
+            global_route_units(previous, observed, &route_metrics.previous)?
+        }
+        None => Vec::new(),
+    };
+    if desired_units.is_empty() && previous_units.is_empty() {
         return Ok(());
     }
     let lease = ResourceLeaseKey::GlobalRoutes;
     let group = groups
         .entry(lease)
         .or_insert_with(|| ResourcePlan::new(lease, None));
-    let managed_route = |route: &StaticRoute| {
-        let (link, link_name) = global_route_link(route, observed);
-        ManagedRoute::from_global_config(link, &link_name, route)
-    };
-    for old in &previous_routes {
-        if desired_routes.contains(old) {
+    for old in &previous_units {
+        if desired_units
+            .iter()
+            .any(|desired| desired.route == old.route)
+        {
             continue;
         }
-        let managed = managed_route(old)?;
-        let observed_route = running_routes(observed)
+        let mut managed = old.route.clone();
+        if managed.multipath.is_empty() {
+            if let Some(observed_route) = running_routes(observed)
+                .iter()
+                .find(|route| managed.matches(route))
+            {
+                managed = managed.with_observed_facts(observed_route);
+            }
+        }
+        let present = running_routes(observed)
             .iter()
-            .find(|route| managed.matches(route));
-        if let Some(observed_route) = observed_route {
-            let mut managed = managed;
-            managed = managed.with_observed_facts(observed_route);
+            .any(|route| managed.matches(route));
+        if present {
             group.operations.push(PlannedOperation::new(
                 NetworkOperation::RemoveRoute(managed.clone()),
                 NetworkOperation::AddRoute(managed.clone()),
@@ -2326,32 +2575,43 @@ fn plan_global_routes(
             });
         }
     }
-    for route in &desired_routes {
-        let managed = managed_route(route)?;
-        if !running_routes(observed)
-            .iter()
-            .any(|item| managed.matches(item))
-        {
-            if running_routes(observed).iter().any(|item| {
-                let is_replaced_previous = previous_routes.iter().any(|old| {
-                    !desired_routes.contains(old)
-                        && managed_route(old).is_ok_and(|old| old.matches(item))
-                });
-                !is_replaced_previous
-                    && route_destination_matches(
-                        managed.destination,
-                        item.destination.as_deref(),
-                        managed.family,
-                    )
-                    && item.table_id == Some(managed.table)
-                    && item.metric == managed.metric.map(i64::from)
-            }) {
+    for unit in desired_units.iter().filter(|unit| unit.ready) {
+        let all_present = unit.expectations.iter().all(|expected| {
+            running_routes(observed)
+                .iter()
+                .any(|item| expected.matches(item))
+        });
+        if !all_present {
+            let previous_replaced = previous_units.iter().any(|old| {
+                !desired_units
+                    .iter()
+                    .any(|desired| desired.route == old.route)
+                    && old.expectations.iter().any(|expected| {
+                        running_routes(observed)
+                            .iter()
+                            .any(|item| expected.matches(item))
+                    })
+            });
+            let conflict = running_routes(observed).iter().any(|item| {
+                route_destination_matches(
+                    unit.route.destination,
+                    item.destination.as_deref(),
+                    unit.route.family,
+                ) && item.table_id == Some(unit.route.table)
+                    && item.metric == unit.route.metric.map(i64::from)
+                    && !unit
+                        .expectations
+                        .iter()
+                        .any(|expected| expected.matches(item))
+                    && !previous_replaced
+            });
+            if conflict {
                 return Err(Error::new(
                     ErrorCode::Conflict,
                     format!(
                         "global route conflicts with a pre-existing route in \
                          table {}",
-                        route.table
+                        unit.route.table
                     ),
                     Retryability::AfterExternalChange,
                 )
@@ -2360,14 +2620,16 @@ fn plan_global_routes(
                 ));
             }
             group.operations.push(PlannedOperation::new(
-                NetworkOperation::AddRoute(managed.clone()),
-                NetworkOperation::RemoveRoute(managed.clone()),
+                NetworkOperation::AddRoute(unit.route.clone()),
+                NetworkOperation::RemoveRoute(unit.route.clone()),
             ));
         }
-        group.expectations.push(NetworkExpectation::Route {
-            route: managed,
-            present: true,
-        });
+        for expected in &unit.expectations {
+            group.expectations.push(NetworkExpectation::Route {
+                route: expected.clone(),
+                present: true,
+            });
+        }
     }
     if group.operations.is_empty() && group.expectations.is_empty() {
         groups.remove(&lease);

@@ -265,6 +265,7 @@ pub fn ra_kernel_state(
                 router.expires_at_unix_ms,
                 now_unix_ms,
             )),
+            multipath: Vec::new(),
         });
     }
     // Multiple routers on the same link may advertise the same prefix. A
@@ -325,6 +326,8 @@ pub fn ra_kernel_state(
                 route.expires_at_unix_ms,
                 now_unix_ms,
             )),
+
+            multipath: Vec::new(),
         });
     }
 
@@ -749,6 +752,8 @@ fn managed_route_from_observed(
         advmss: None,
         protocol: ManagedRouteProtocol::Ra,
         lifetime_seconds: None,
+
+        multipath: Vec::new(),
     }
 }
 

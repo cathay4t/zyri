@@ -6834,6 +6834,8 @@ fn wifi_phy_address_purge_plan(
                 advmss: None,
                 protocol: ManagedRouteProtocol::Static,
                 lifetime_seconds: None,
+
+                multipath: Vec::new(),
             };
             resource.operations.push(PlannedOperation::new(
                 NetworkOperation::RemoveRoute(managed_route.clone()),
