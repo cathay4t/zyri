@@ -8,8 +8,6 @@
 - [DNS Resolver](dns.md): resolver-file ownership, caching, and split DNS.
 - [Radio Control](radio.md): rfkill-backed radio power policy and commands.
 - [Wi-Fi](wifi.md): scan, connect, saved profiles, and Wi-Fi properties.
-- [Conditional Activation](conditional-activation.md): carrier, boot, and
-  Wi-Fi activation conditions.
 - [Wait Online](wait-online.md): boot-time network readiness and
   `network-online.target` integration.
 - [MAC Address Identifier](mac-identifier.md): stable profiles selected by NIC

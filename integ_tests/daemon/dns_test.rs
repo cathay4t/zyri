@@ -188,7 +188,6 @@ fn cache_config(upstream: SocketAddr) -> DnsCacheConfig {
         load_etc_hosts: true,
         auto_dns: true,
         fallback: NipartDnsFallback::default(),
-        doh: None,
         groups: vec![NipartDnsUpstreamGroup {
             name: "default".to_owned(),
             domains: Vec::new(),

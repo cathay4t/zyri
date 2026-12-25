@@ -146,7 +146,6 @@ the daemon was started with a different path.
 - [DNS Resolver](features/dns.md)
 - [Radio Control](features/radio.md)
 - [Wi-Fi](features/wifi.md)
-- [Conditional Activation](features/conditional-activation.md)
 - [MAC Address Identifier](features/mac-identifier.md)
 - [VLAN](features/vlan.md)
 - [VXLAN](features/vxlan.md)

@@ -1777,8 +1777,6 @@ pub struct DnsCacheConfig {
     pub auto_dns: bool,
     #[serde(default)]
     pub fallback: NipartDnsFallback,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub doh: Option<NipartDnsDoh>,
     #[serde(default)]
     pub groups: Vec<NipartDnsUpstreamGroup>,
 }
@@ -1796,7 +1794,6 @@ impl Default for DnsCacheConfig {
             load_etc_hosts: false,
             auto_dns: false,
             fallback: NipartDnsFallback::default(),
-            doh: None,
             groups: Vec::new(),
         }
     }
@@ -1808,13 +1805,6 @@ impl Default for DnsCacheConfig {
 pub struct NipartDnsFallback {
     #[serde(default)]
     pub nameservers: Vec<String>,
-}
-
-/// DNS-over-HTTPS bootstrap configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct NipartDnsDoh {
-    pub url: String,
 }
 
 /// Split-DNS group.
@@ -1861,13 +1851,6 @@ fn desired_resolver(client: &DnsResolverClient) -> ResolverDesired {
 fn desired_dns_cache(cache: &DnsCacheConfig) -> Result<DnsCacheDesired, Error> {
     if !cache.enabled {
         return Err(invalid("DNS cache section must set enabled: true"));
-    }
-    if cache.doh.is_some() {
-        return Err(Error::new(
-            ErrorCode::UnsupportedCapability,
-            "DNS-over-HTTPS is not supported by Zyri",
-            Retryability::Never,
-        ));
     }
     let udp_bind = cache.bind.parse().map_err(|_| {
         invalid(format!("invalid DNS cache bind address {:?}", cache.bind))

@@ -86,7 +86,7 @@ pub use self::{
     },
     network_state::{
         AddressFamily, DnsCacheConfig, DnsResolver, DnsResolverClient,
-        NETWORK_STATE_VERSION, NetworkState, NetworkStateSection, NipartDnsDoh,
+        NETWORK_STATE_VERSION, NetworkState, NetworkStateSection,
         NipartDnsFallback, NipartDnsUpstreamGroup, RouteEntry, RouteRuleAction,
         RouteRuleEntry, RouteRuleState, RouteRules, RouteState, RouteType,
         Routes, merge_network_states,

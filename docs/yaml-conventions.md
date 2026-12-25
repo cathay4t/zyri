@@ -97,8 +97,8 @@ interfaces:
   `down-ignore`.
 - `identifier: mac-address` selects an interface by MAC address, which is
   useful when the kernel name is not stable.
-- `auto-connect` controls boot and link-event activation. It accepts `true`,
-  `false`, `wifi: SSID`, or `wifi-not: SSID`.
+- `auto-connect` controls boot and link-event activation. It accepts `true` or
+  `false`.
 
 Use `state: absent` to remove a managed profile or restore a physical
 interface to an unmanaged state.

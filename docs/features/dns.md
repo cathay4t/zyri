@@ -13,7 +13,6 @@
   - [cache.max-cache-size: Maximum cached responses](#cachemax-cache-size-maximum-cached-responses)
   - [cache.load-etc-hosts: Use local hosts entries](#cacheload-etc-hosts-use-local-hosts-entries)
   - [cache.fallback: Fallback upstream group](#cachefallback-fallback-upstream-group)
-  - [cache.doh: DNS-over-HTTPS bootstrap](#cachedoh-dns-over-https-bootstrap)
   - [cache.groups: Split-DNS groups](#cachegroups-split-dns-groups)
 
     - [name](#name)
@@ -146,17 +145,8 @@ entry.
 - `nameservers`: explicit fallback nameservers.
 - `disable-ipv6`: disable IPv6 transport for this fallback group.
 
-A nameserver entry can be a plain IP address, an `IP:PORT` pair, or a
-DNS-over-HTTPS URL. A plain IP address uses port 53.
-
-### `cache.doh`: DNS-over-HTTPS bootstrap
-
-When a fallback or group nameserver is a DNS-over-HTTPS URL, `cache.doh`
-provides the IP nameservers used to resolve the DoH hostname when it is not
-present in `/etc/hosts`.
-
-- `nameservers`: bootstrap IP addresses.
-- `disable-ipv6`: disable IPv6 transport for bootstrap queries.
+A nameserver entry can be a plain IP address or an `IP:PORT` pair. A plain IP
+address uses port 53.
 
 ### `cache.groups`: Split-DNS groups
 
@@ -193,8 +183,6 @@ matching domains. Explicit nameservers can still be listed.
   retries upstream groups that failed on the previous path after a default
   gateway or route update.
 - A group with no nameservers deliberately blocks matching domains.
-- DoH hostnames need either a matching `/etc/hosts` entry or a `cache.doh`
-  bootstrap list.
 - Resolver-file ownership requires write access to `/etc` and root privileges.
 - Ordinary running-state and saved-config output redacts secret material.
   Only an authorized root client can request saved secrets with

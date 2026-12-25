@@ -237,9 +237,8 @@ Please check [IP configuration](./ip.md) for details.
 
 ### `auto-connect`: Activation policy
 
-Controls whether the profile is activated by boot, carrier, or Wi-Fi events.
-The value can be `true`, `false`, `{wifi: SSID}`, or `{wifi-not: SSID}`. See
-[Conditional Activation](conditional-activation.md) for details.
+Controls whether the profile is activated by boot or carrier events. The value
+can be `true` or `false`.
 
 ### `alt-names` - Alternative names
 

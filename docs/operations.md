@@ -153,7 +153,6 @@ Saved profiles are activated according to `auto-connect`:
 - `true`: physical interfaces follow carrier state, virtual interfaces activate
   at boot or apply time.
 - `false`: the profile is not activated by boot or link events.
-- `{wifi: SSID}` and `{wifi-not: SSID}`: Wi-Fi association controls activation.
 
 At daemon startup, Zyri derives one boot desired state from the saved
 configuration, registers link-up waits for eligible physical profiles,

@@ -157,13 +157,6 @@ pub enum InterfaceLinkState {
 #[serde(untagged)]
 pub enum InterfaceAutoConnect {
     Bool(bool),
-    Wifi {
-        wifi: String,
-    },
-    WifiNot {
-        #[serde(rename = "wifi-not")]
-        wifi_not: String,
-    },
 }
 
 impl InterfaceAutoConnect {

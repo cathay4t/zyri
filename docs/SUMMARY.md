@@ -15,7 +15,6 @@
 - [DNS Resolver](features/dns.md)
 - [Radio Control](features/radio.md)
 - [Wi-Fi](features/wifi.md)
-- [Conditional Activation](features/conditional-activation.md)
 - [Wait Online](features/wait-online.md)
 - [MAC Address Identifier](features/mac-identifier.md)
 - [VLAN](features/vlan.md)
