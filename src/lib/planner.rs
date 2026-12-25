@@ -2465,10 +2465,10 @@ fn global_route_link(
     route: &StaticRoute,
     observed: &NetworkState,
 ) -> (LinkId, String) {
-    if route.profile.as_deref() == Some("lo") {
-        if let Some(interface) = observed.interface_by_name("lo") {
-            return (interface.link_id(), interface.name().to_owned());
-        }
+    if route.profile.as_deref() == Some("lo")
+        && let Some(interface) = observed.interface_by_name("lo")
+    {
+        return (interface.link_id(), interface.name().to_owned());
     }
     (LinkId::new(0), String::new())
 }
@@ -2580,13 +2580,12 @@ fn plan_global_routes(
             continue;
         }
         let mut managed = old.route.clone();
-        if managed.multipath.is_empty() {
-            if let Some(observed_route) = running_routes(observed)
+        if managed.multipath.is_empty()
+            && let Some(observed_route) = running_routes(observed)
                 .iter()
                 .find(|route| managed.matches(route))
-            {
-                managed = managed.with_observed_facts(observed_route);
-            }
+        {
+            managed = managed.with_observed_facts(observed_route);
         }
         let present = running_routes(observed)
             .iter()

@@ -513,7 +513,8 @@ fn route_from_kernel(
     if !matches!(route.scope.as_str(), "universe" | "link")
         || !matches!(
             route.protocol.as_str(),
-            "boot"
+            "kernel"
+                | "boot"
                 | "static"
                 | "ra"
                 | "dhcp"
