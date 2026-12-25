@@ -668,7 +668,7 @@ fn cleanup_configuration() -> NetworkState {
             table_id: None,
             route_type: None,
             source: None,
-        
+
             ..Default::default()
         }]),
     };
@@ -740,7 +740,7 @@ fn configuration() -> NetworkState {
         table_id: Some(100),
         route_type: None,
         source: None,
-    
+
         ..Default::default()
     }]);
     state.route_rules = Some(RouteRules {
@@ -775,4 +775,738 @@ fn wait_for_socket(path: &Path) {
         thread::sleep(Duration::from_millis(20));
     }
     panic!("control socket {} did not appear", path.display());
+}
+
+#[rstest]
+fn extended_route_properties_apply_and_observe(
+    netns: NetworkNamespace,
+    test_directory: TestDirectory,
+) {
+    netns.run("extended_route_properties_apply_and_observe", || {
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let (stop, daemon_thread) = start_daemon(&socket, &state_directory);
+        wait_for_socket(&socket);
+        let mut client = Client::connect(&socket).expect("connect client");
+
+        let desired: NetworkState = NetworkState::from_yaml(
+            br#"
+version: 1
+interfaces:
+- name: rprop0
+  type: dummy
+  state: up
+  ipv4:
+    enabled: true
+    dhcp: false
+    address:
+    - ip: 192.0.2.10
+      prefix-length: 24
+  ipv6:
+    enabled: false
+routes:
+  config:
+  - destination: 198.51.100.0/24
+    next-hop-interface: rprop0
+    next-hop-address: 192.0.2.1
+    table-id: 100
+    metric: 50
+    source: 192.0.2.10
+    cwnd: 20
+    initcwnd: 10
+    initrwnd: 30
+    mtu: 1400
+    quickack: true
+    advmss: 1360
+"#,
+        )
+        .expect("route properties configuration");
+        apply_configuration(&mut client, &desired).expect("apply");
+
+        let observed = observe(&mut client);
+        let route = observed
+            .routes
+            .running
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|route| {
+                route.destination.as_deref() == Some("198.51.100.0/24")
+                    && route.table_id == Some(100)
+            })
+            .expect("running extended route");
+        assert_eq!(route.next_hop_interface.as_deref(), Some("rprop0"));
+        assert_eq!(route.next_hop_address.as_deref(), Some("192.0.2.1"));
+        assert_eq!(route.metric, Some(50));
+        assert_eq!(route.source.as_deref(), Some("192.0.2.10"));
+        assert_eq!(route.cwnd, Some(20));
+        assert_eq!(route.initcwnd, Some(10));
+        assert_eq!(route.initrwnd, Some(30));
+        assert_eq!(route.mtu, Some(1400));
+        assert_eq!(route.quickack, Some(true));
+        assert_eq!(route.advmss, Some(1360));
+
+        let ReplyPayload::DesiredConfiguration {
+            configuration_yaml: Some(saved_yaml),
+            ..
+        } = execute(
+            &mut client,
+            Command::ShowConfig {
+                include_secrets: false,
+            },
+        )
+        else {
+            panic!("unexpected saved configuration reply");
+        };
+        let saved: NetworkState =
+            NetworkState::from_yaml(saved_yaml.as_bytes())
+                .expect("parse saved configuration");
+        let saved_route = &saved.routes.config.expect("saved routes")[0];
+        assert_eq!(saved_route.cwnd, Some(20));
+        assert_eq!(saved_route.initcwnd, Some(10));
+        assert_eq!(saved_route.initrwnd, Some(30));
+        assert_eq!(saved_route.mtu, Some(1400));
+        assert_eq!(saved_route.quickack, Some(true));
+        assert_eq!(saved_route.advmss, Some(1360));
+
+        let remove: NetworkState = NetworkState::from_yaml(
+            br#"
+version: 1
+routes:
+  config:
+  - destination: 198.51.100.0/24
+    table-id: 100
+    state: absent
+"#,
+        )
+        .expect("remove route configuration");
+        apply_configuration(&mut client, &remove).expect("remove route");
+        let observed = observe(&mut client);
+        assert!(
+            !observed
+                .routes
+                .running
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(|route| {
+                    route.destination.as_deref() == Some("198.51.100.0/24")
+                        && route.table_id == Some(100)
+                })
+        );
+
+        stop.store(true, Ordering::Release);
+        daemon_thread.join().expect("daemon lifecycle");
+    });
+}
+
+#[rstest]
+fn non_unicast_routes_apply_and_remove(
+    netns: NetworkNamespace,
+    test_directory: TestDirectory,
+) {
+    netns.run("non_unicast_routes_apply_and_remove", || {
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let (stop, daemon_thread) = start_daemon(&socket, &state_directory);
+        wait_for_socket(&socket);
+        let mut client = Client::connect(&socket).expect("connect client");
+
+        let desired: NetworkState = NetworkState::from_yaml(
+            br#"
+version: 1
+routes:
+  config:
+  - destination: 203.0.113.0/24
+    route-type: blackhole
+    table-id: 100
+    metric: 77
+  - destination: 198.51.100.0/24
+    route-type: unreachable
+    table-id: 100
+  - destination: 192.0.2.128/25
+    route-type: prohibit
+    table-id: 100
+"#,
+        )
+        .expect("non-unicast configuration");
+        apply_configuration(&mut client, &desired).expect("apply");
+
+        let observed = observe(&mut client);
+        let routes = observed.routes.running.as_deref().unwrap_or_default();
+        let find = |destination: &str| {
+            routes
+                .iter()
+                .find(|route| {
+                    route.destination.as_deref() == Some(destination)
+                        && route.table_id == Some(100)
+                })
+                .expect("running non-unicast route")
+        };
+        assert_eq!(
+            find("203.0.113.0/24").route_type,
+            Some(zyri::RouteType::Blackhole)
+        );
+        assert_eq!(find("203.0.113.0/24").metric, Some(77));
+        assert_eq!(
+            find("198.51.100.0/24").route_type,
+            Some(zyri::RouteType::Unreachable)
+        );
+        assert_eq!(
+            find("192.0.2.128/25").route_type,
+            Some(zyri::RouteType::Prohibit)
+        );
+
+        let remove: NetworkState = NetworkState::from_yaml(
+            br#"
+version: 1
+routes:
+  config:
+  - destination: 203.0.113.0/24
+    table-id: 100
+    state: absent
+  - destination: 198.51.100.0/24
+    table-id: 100
+    state: absent
+  - destination: 192.0.2.128/25
+    table-id: 100
+    state: absent
+"#,
+        )
+        .expect("remove non-unicast routes");
+        apply_configuration(&mut client, &remove).expect("remove routes");
+        let observed = observe(&mut client);
+        assert!(
+            !observed
+                .routes
+                .running
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(|route| {
+                    route.table_id == Some(100)
+                        && matches!(
+                            route.destination.as_deref(),
+                            Some(
+                                "203.0.113.0/24"
+                                    | "198.51.100.0/24"
+                                    | "192.0.2.128/25"
+                            )
+                        )
+                })
+        );
+
+        stop.store(true, Ordering::Release);
+        daemon_thread.join().expect("daemon lifecycle");
+    });
+}
+
+#[rstest]
+fn ecmp_routes_apply_with_weights(
+    netns: NetworkNamespace,
+    test_directory: TestDirectory,
+) {
+    netns.run("ecmp_routes_apply_with_weights", || {
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let (stop, daemon_thread) = start_daemon(&socket, &state_directory);
+        wait_for_socket(&socket);
+        let mut client = Client::connect(&socket).expect("connect client");
+
+        let desired: NetworkState = NetworkState::from_yaml(
+            br#"
+version: 1
+interfaces:
+- name: recmp0
+  type: dummy
+  state: up
+  ipv4:
+    enabled: true
+    dhcp: false
+    address:
+    - ip: 192.0.2.10
+      prefix-length: 24
+  ipv6:
+    enabled: false
+- name: recmp1
+  type: dummy
+  state: up
+  ipv4:
+    enabled: true
+    dhcp: false
+    address:
+    - ip: 198.51.100.10
+      prefix-length: 24
+  ipv6:
+    enabled: false
+routes:
+  config:
+  - destination: 203.0.113.0/24
+    next-hop-interface: recmp0
+    next-hop-address: 192.0.2.1
+    table-id: 100
+    metric: 100
+    weight: 2
+  - destination: 203.0.113.0/24
+    next-hop-interface: recmp1
+    next-hop-address: 198.51.100.1
+    table-id: 100
+    metric: 100
+    weight: 4
+"#,
+        )
+        .expect("ECMP configuration");
+        apply_configuration(&mut client, &desired).expect("apply");
+
+        let observed = observe(&mut client);
+        let routes = observed
+            .routes
+            .running
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter(|route| {
+                route.destination.as_deref() == Some("203.0.113.0/24")
+                    && route.table_id == Some(100)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(routes.len(), 2, "ECMP hops should be flattened");
+        assert!(
+            routes.iter().any(|route| {
+                route.next_hop_interface.as_deref() == Some("recmp0")
+                    && route.next_hop_address.as_deref() == Some("192.0.2.1")
+                    && route.weight == Some(2)
+            }),
+            "{routes:?}"
+        );
+        assert!(
+            routes.iter().any(|route| {
+                route.next_hop_interface.as_deref() == Some("recmp1")
+                    && route.next_hop_address.as_deref() == Some("198.51.100.1")
+                    && route.weight == Some(4)
+            }),
+            "{routes:?}"
+        );
+        let output = zyri_integ_tests::support::command_output(
+            "ip",
+            &["route", "show", "table", "100"],
+        );
+        assert!(output.contains("weight 2"), "{output}");
+        assert!(output.contains("weight 4"), "{output}");
+
+        apply_configuration(&mut client, &desired).expect("reapply");
+        let ReplyPayload::DesiredConfiguration { revision, .. } = execute(
+            &mut client,
+            Command::ShowConfig {
+                include_secrets: false,
+            },
+        ) else {
+            panic!("unexpected saved configuration reply");
+        };
+        assert_eq!(revision, 1, "unchanged ECMP apply must be idempotent");
+
+        let remove: NetworkState = NetworkState::from_yaml(
+            br#"
+version: 1
+routes:
+  config:
+  - destination: 203.0.113.0/24
+    table-id: 100
+    state: absent
+"#,
+        )
+        .expect("remove ECMP routes");
+        apply_configuration(&mut client, &remove).expect("remove routes");
+        let observed = observe(&mut client);
+        assert!(
+            !observed
+                .routes
+                .running
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(|route| {
+                    route.destination.as_deref() == Some("203.0.113.0/24")
+                        && route.table_id == Some(100)
+                })
+        );
+
+        stop.store(true, Ordering::Release);
+        daemon_thread.join().expect("daemon lifecycle");
+    });
+}
+
+fn observe(client: &mut Client) -> NetworkState {
+    let ReplyPayload::Status { status } = execute(
+        client,
+        Command::Status {
+            include_secrets: false,
+        },
+    ) else {
+        panic!("unexpected status reply");
+    };
+    status.observed.expect("fresh observation")
+}
+
+#[rstest]
+fn ipv6_route_properties_and_blackhole_apply(
+    netns: NetworkNamespace,
+    test_directory: TestDirectory,
+) {
+    netns.run("ipv6_route_properties_and_blackhole_apply", || {
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let (stop, daemon_thread) = start_daemon(&socket, &state_directory);
+        wait_for_socket(&socket);
+        let mut client = Client::connect(&socket).expect("connect client");
+
+        let desired: NetworkState = NetworkState::from_yaml(
+            br#"
+version: 1
+interfaces:
+- name: r6prop0
+  type: dummy
+  state: up
+  ipv4:
+    enabled: false
+  ipv6:
+    enabled: true
+    dhcp: false
+    autoconf: false
+    address:
+    - ip: 2001:db8::10
+      prefix-length: 64
+routes:
+  config:
+  - destination: 2001:db8:1::/64
+    next-hop-interface: r6prop0
+    next-hop-address: 2001:db8::1
+    table-id: 100
+    metric: 50
+    source: 2001:db8::10
+    cwnd: 20
+    initcwnd: 10
+    initrwnd: 30
+    mtu: 1400
+    quickack: true
+    advmss: 1360
+  - destination: 2001:db8:dead::/48
+    route-type: blackhole
+    table-id: 100
+    metric: 77
+"#,
+        )
+        .expect("IPv6 route configuration");
+        apply_configuration(&mut client, &desired).expect("apply");
+
+        let observed = observe(&mut client);
+        let routes = observed.routes.running.as_deref().unwrap_or_default();
+        let route = routes
+            .iter()
+            .find(|route| {
+                route.destination.as_deref() == Some("2001:db8:1::/64")
+                    && route.table_id == Some(100)
+            })
+            .expect("running IPv6 route");
+        assert_eq!(route.metric, Some(50));
+        assert_eq!(route.source.as_deref(), Some("2001:db8::10"));
+        assert_eq!(route.cwnd, Some(20));
+        assert_eq!(route.initcwnd, Some(10));
+        assert_eq!(route.initrwnd, Some(30));
+        assert_eq!(route.mtu, Some(1400));
+        assert_eq!(route.quickack, Some(true));
+        assert_eq!(route.advmss, Some(1360));
+
+        let blackhole = routes
+            .iter()
+            .find(|route| {
+                route.destination.as_deref() == Some("2001:db8:dead::/48")
+                    && route.table_id == Some(100)
+            })
+            .expect("running IPv6 blackhole route");
+        assert_eq!(blackhole.route_type, Some(zyri::RouteType::Blackhole));
+        assert_eq!(blackhole.metric, Some(77));
+
+        let remove: NetworkState = NetworkState::from_yaml(
+            br#"
+version: 1
+routes:
+  config:
+  - destination: 2001:db8:1::/64
+    table-id: 100
+    state: absent
+  - destination: 2001:db8:dead::/48
+    table-id: 100
+    state: absent
+"#,
+        )
+        .expect("remove IPv6 routes");
+        apply_configuration(&mut client, &remove).expect("remove routes");
+        let observed = observe(&mut client);
+        assert!(
+            !observed
+                .routes
+                .running
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(|route| route.table_id == Some(100) && {
+                    matches!(
+                        route.destination.as_deref(),
+                        Some("2001:db8:1::/64" | "2001:db8:dead::/48")
+                    )
+                })
+        );
+
+        stop.store(true, Ordering::Release);
+        daemon_thread.join().expect("daemon lifecycle");
+    });
+}
+
+#[rstest]
+fn special_route_type_change_and_loopback_target(
+    netns: NetworkNamespace,
+    test_directory: TestDirectory,
+) {
+    netns.run("special_route_type_change_and_loopback_target", || {
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let (stop, daemon_thread) = start_daemon(&socket, &state_directory);
+        wait_for_socket(&socket);
+        let mut client = Client::connect(&socket).expect("connect client");
+
+        let desired: NetworkState = NetworkState::from_yaml(
+            br#"
+version: 1
+routes:
+  config:
+  - destination: 203.0.113.0/24
+    route-type: blackhole
+    table-id: 100
+    metric: 77
+  - destination: 198.18.0.0/24
+    route-type: blackhole
+    next-hop-interface: lo
+    table-id: 100
+"#,
+        )
+        .expect("non-unicast configuration");
+        apply_configuration(&mut client, &desired).expect("apply");
+
+        let observed = observe(&mut client);
+        let routes = observed.routes.running.as_deref().unwrap_or_default();
+        let route = routes
+            .iter()
+            .find(|route| {
+                route.destination.as_deref() == Some("203.0.113.0/24")
+                    && route.table_id == Some(100)
+            })
+            .expect("blackhole route");
+        assert_eq!(route.route_type, Some(zyri::RouteType::Blackhole));
+        let loopback_route = routes
+            .iter()
+            .find(|route| {
+                route.destination.as_deref() == Some("198.18.0.0/24")
+                    && route.table_id == Some(100)
+            })
+            .expect("loopback-targeted blackhole route");
+        assert_eq!(loopback_route.route_type, Some(zyri::RouteType::Blackhole));
+        assert_eq!(loopback_route.next_hop_interface, None);
+
+        let replace: NetworkState = NetworkState::from_yaml(
+            br#"
+version: 1
+routes:
+  config:
+  - destination: 203.0.113.0/24
+    route-type: prohibit
+    table-id: 100
+    metric: 77
+"#,
+        )
+        .expect("replace special route type");
+        apply_configuration(&mut client, &replace).expect("replace type");
+        let observed = observe(&mut client);
+        let routes = observed.routes.running.as_deref().unwrap_or_default();
+        let route = routes
+            .iter()
+            .find(|route| {
+                route.destination.as_deref() == Some("203.0.113.0/24")
+                    && route.table_id == Some(100)
+            })
+            .expect("replaced prohibit route");
+        assert_eq!(route.route_type, Some(zyri::RouteType::Prohibit));
+
+        let remove: NetworkState = NetworkState::from_yaml(
+            br#"
+version: 1
+routes:
+  config:
+  - destination: 203.0.113.0/24
+    table-id: 100
+    state: absent
+  - destination: 198.18.0.0/24
+    table-id: 100
+    state: absent
+"#,
+        )
+        .expect("remove special routes");
+        apply_configuration(&mut client, &remove).expect("remove routes");
+
+        stop.store(true, Ordering::Release);
+        daemon_thread.join().expect("daemon lifecycle");
+    });
+}
+
+#[rstest]
+fn route_quickack_false_is_applied(
+    netns: NetworkNamespace,
+    test_directory: TestDirectory,
+) {
+    netns.run("route_quickack_false_is_applied", || {
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let (stop, daemon_thread) = start_daemon(&socket, &state_directory);
+        wait_for_socket(&socket);
+        let mut client = Client::connect(&socket).expect("connect client");
+
+        let desired: NetworkState = NetworkState::from_yaml(
+            br#"
+version: 1
+interfaces:
+- name: rqa0
+  type: dummy
+  state: up
+  ipv4:
+    enabled: true
+    dhcp: false
+    address:
+    - ip: 192.0.2.10
+      prefix-length: 24
+  ipv6:
+    enabled: false
+routes:
+  config:
+  - destination: 203.0.113.0/24
+    next-hop-interface: rqa0
+    next-hop-address: 192.0.2.1
+    table-id: 100
+    quickack: false
+"#,
+        )
+        .expect("quickack false configuration");
+        apply_configuration(&mut client, &desired).expect("apply");
+        let observed = observe(&mut client);
+        let route = observed
+            .routes
+            .running
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|route| {
+                route.destination.as_deref() == Some("203.0.113.0/24")
+            })
+            .expect("quickack route");
+        assert!(
+            route.quickack.is_none() || route.quickack == Some(false),
+            "unexpected quickack state: {route:?}"
+        );
+
+        stop.store(true, Ordering::Release);
+        daemon_thread.join().expect("daemon lifecycle");
+    });
+}
+
+#[rstest]
+fn non_unicast_route_is_restored_after_daemon_restart(
+    netns: NetworkNamespace,
+    test_directory: TestDirectory,
+) {
+    netns.run("non_unicast_route_is_restored_after_daemon_restart", || {
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let (stop, daemon_thread) = start_daemon(&socket, &state_directory);
+        wait_for_socket(&socket);
+        let mut client = Client::connect(&socket).expect("connect client");
+
+        let desired: NetworkState = NetworkState::from_yaml(
+            br#"
+version: 1
+routes:
+  config:
+  - destination: 203.0.113.0/24
+    route-type: blackhole
+    table-id: 100
+    metric: 77
+"#,
+        )
+        .expect("blackhole configuration");
+        apply_configuration(&mut client, &desired).expect("apply");
+        assert!(
+            observe(&mut client)
+                .routes
+                .running
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(|route| {
+                    route.destination.as_deref() == Some("203.0.113.0/24")
+                        && route.route_type == Some(zyri::RouteType::Blackhole)
+                })
+        );
+
+        drop(client);
+        stop.store(true, Ordering::Release);
+        daemon_thread.join().expect("daemon lifecycle");
+
+        let status = ProcessCommand::new("ip")
+            .args([
+                "route",
+                "del",
+                "blackhole",
+                "203.0.113.0/24",
+                "table",
+                "100",
+            ])
+            .status()
+            .expect("run ip route del");
+        assert!(status.success());
+
+        let (stop, daemon_thread) = start_daemon(&socket, &state_directory);
+        wait_for_socket(&socket);
+        let mut client = Client::connect(&socket).expect("connect client");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let observed = observe(&mut client);
+            let restored = observed
+                .routes
+                .running
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(|route| {
+                    route.destination.as_deref() == Some("203.0.113.0/24")
+                        && route.table_id == Some(100)
+                        && route.route_type == Some(zyri::RouteType::Blackhole)
+                });
+            if restored {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for blackhole route restore"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        stop.store(true, Ordering::Release);
+        daemon_thread.join().expect("daemon lifecycle");
+    });
 }
