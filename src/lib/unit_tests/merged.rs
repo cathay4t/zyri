@@ -707,3 +707,86 @@ fn partial_route_reapply_inherits_extended_properties() {
     assert_eq!(route.quickack, Some(true));
     assert_eq!(route.advmss, Some(1360));
 }
+
+#[test]
+fn absent_empty_next_hop_address_matches_routes_without_gateway() {
+    let mut saved = saved_with_resources();
+    let routes = saved.routes.config.as_mut().expect("saved routes");
+    routes.push(RouteEntry {
+        destination: Some("203.0.113.0/24".to_owned()),
+        next_hop_interface: Some("lan".to_owned()),
+        metric: Some(50),
+        table_id: Some(100),
+        ..Default::default()
+    });
+    let mut desired = NetworkState::empty();
+    desired.routes = Routes {
+        running: None,
+        config: Some(vec![RouteEntry {
+            state: Some(crate::RouteState::Absent),
+            destination: Some("203.0.113.0/24".to_owned()),
+            next_hop_interface: Some("lan".to_owned()),
+            next_hop_address: Some(String::new()),
+            table_id: Some(100),
+            ..Default::default()
+        }]),
+    };
+    let mut observed = snapshot();
+    observed
+        .routes
+        .running
+        .get_or_insert_with(Vec::new)
+        .push(RouteEntry {
+            destination: Some("203.0.113.0/24".to_owned()),
+            next_hop_interface: Some("eth0".to_owned()),
+            next_hop_address: Some("0.0.0.0".to_owned()),
+            metric: Some(50),
+            table_id: Some(100),
+            ..Default::default()
+        });
+    let merged = MergedNetworkState::new(desired, observed, Some(saved))
+        .expect("merged");
+    let routes = merged
+        .gen_state_for_save()
+        .configured_routes()
+        .expect("routes");
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0].profile.as_deref(), Some("lan"));
+    let plan = merged.plan().expect("plan");
+    assert!(plan.resources.iter().any(|resource| {
+        resource.operations.iter().any(|operation| {
+            matches!(operation.operation, NetworkOperation::RemoveRoute(_))
+        })
+    }));
+}
+
+#[test]
+fn route_destination_is_sanitized_and_metric_change_replaces_saved_route() {
+    let saved = saved_with_resources();
+    let mut desired = NetworkState::empty();
+    desired.routes = Routes {
+        running: None,
+        config: Some(vec![RouteEntry {
+            destination: Some("198.51.100.1/24".to_owned()),
+            next_hop_interface: Some("lan".to_owned()),
+            next_hop_address: Some("198.51.100.1".to_owned()),
+            metric: Some(50),
+            table_id: Some(100),
+            ..Default::default()
+        }]),
+    };
+    let merged = MergedNetworkState::new(desired, snapshot(), Some(saved))
+        .expect("merged");
+    let routes = merged
+        .gen_state_for_save()
+        .configured_routes()
+        .expect("routes");
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0].metric, Some(50));
+    assert_eq!(
+        routes[0]
+            .destination
+            .map(|destination| destination.to_string()),
+        Some("198.51.100.0/24".to_owned())
+    );
+}

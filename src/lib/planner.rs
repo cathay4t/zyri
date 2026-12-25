@@ -334,7 +334,7 @@ impl ManagedRoute {
             && observed.initcwnd == self.initcwnd
             && observed.initrwnd == self.initrwnd
             && observed.mtu == self.mtu
-            && observed.quickack == self.quickack
+            && quickack_matches(self.quickack, observed.quickack)
             && observed.advmss == self.advmss;
         if !common_matches {
             return false;
@@ -344,7 +344,8 @@ impl ManagedRoute {
         }
         interface_matches(self.link_name.as_str(), self.route_type, observed)
             && route_gateway(observed) == self.gateway
-            && weight_matches(self.weight, observed.weight)
+            && (observed.weight.is_none()
+                || weight_matches(self.weight, observed.weight))
     }
 }
 
@@ -366,6 +367,14 @@ fn interface_matches(
 
 fn weight_matches(expected: Option<u16>, observed: Option<u16>) -> bool {
     expected.unwrap_or(1) == observed.unwrap_or(1)
+}
+
+fn quickack_matches(expected: Option<bool>, observed: Option<bool>) -> bool {
+    match (expected, observed) {
+        (Some(expected), Some(observed)) => expected == observed,
+        (Some(false), None) | (None, Some(false)) | (None, None) => true,
+        _ => false,
+    }
 }
 
 fn hop_matches(hop: &ManagedRouteNexthop, observed: &RouteEntry) -> bool {

@@ -59,6 +59,9 @@ impl MergedRoutes {
                     continue;
                 }
                 if is_absent_route(desired_route) {
+                    let mut desired_route = desired_route.clone();
+                    sanitize_route_entry(&mut desired_route);
+                    let desired_route = &desired_route;
                     let removed_saved = effective
                         .iter()
                         .filter(|saved| {
@@ -77,13 +80,17 @@ impl MergedRoutes {
                         continue;
                     }
                     for route in &removed_saved {
-                        if let Some(profile) = route.next_hop_interface.as_ref()
+                        if route.route_type.is_none()
+                            && let Some(profile) =
+                                route.next_hop_interface.as_ref()
                         {
                             changed_profiles.insert(profile.clone());
                         }
                     }
                     for route in &removed_running {
-                        if let Some(profile) = route.next_hop_interface.as_ref()
+                        if route.route_type.is_none()
+                            && let Some(profile) =
+                                route.next_hop_interface.as_ref()
                         {
                             changed_profiles.insert(profile.clone());
                         }
@@ -102,6 +109,37 @@ impl MergedRoutes {
                 }
 
                 let mut route = desired_route.clone();
+                sanitize_route_entry(&mut route);
+                let conflicting_special = effective
+                    .iter()
+                    .filter(|saved| special_route_conflict(&route, saved))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if !conflicting_special.is_empty() {
+                    effective.retain(|saved| {
+                        !conflicting_special
+                            .iter()
+                            .any(|conflict| route_equivalent(conflict, saved))
+                    });
+                }
+                let conflicting_current = current_routes
+                    .iter()
+                    .filter(|current| {
+                        special_route_conflict(&route, current)
+                            && !saved_config
+                                .iter()
+                                .any(|saved| route_equivalent(saved, current))
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                for current in conflicting_current {
+                    if !removed_current
+                        .iter()
+                        .any(|route| route_equivalent(route, &current))
+                    {
+                        removed_current.push(current);
+                    }
+                }
                 if let Some(index) = effective
                     .iter()
                     .position(|saved| route_filter_matches(&route, saved))
@@ -122,6 +160,7 @@ impl MergedRoutes {
                     for_apply.push(route.clone());
                 }
                 if !save_only
+                    && route.route_type.is_none()
                     && let Some(profile) = route.next_hop_interface.as_ref()
                 {
                     changed_profiles.insert(profile.clone());
@@ -484,6 +523,26 @@ fn is_ignored_rule(rule: &RouteRuleEntry) -> bool {
     rule.state == Some(RouteRuleState::Ignore)
 }
 
+fn sanitize_route_entry(route: &mut RouteEntry) {
+    if let Some(destination) = route.destination.as_deref()
+        && !destination.is_empty()
+        && let Some(canonical) = canonical_network(destination)
+    {
+        route.destination = Some(canonical);
+    }
+    if let Some(address) = route.next_hop_address.as_deref()
+        && !address.is_empty()
+        && let Ok(parsed) = address.parse::<IpAddr>()
+    {
+        route.next_hop_address = Some(parsed.to_string());
+    }
+    if let Some(address) = route.source.as_deref()
+        && let Ok(parsed) = address.parse::<IpAddr>()
+    {
+        route.source = Some(parsed.to_string());
+    }
+}
+
 fn route_filter_matches(filter: &RouteEntry, candidate: &RouteEntry) -> bool {
     let absent = is_absent_route(filter);
     if let Some(destination) = filter.destination.as_deref()
@@ -499,10 +558,8 @@ fn route_filter_matches(filter: &RouteEntry, candidate: &RouteEntry) -> bool {
     }
     if let Some(address) = filter.next_hop_address.as_deref() {
         if absent && address.is_empty() {
-            if candidate
-                .next_hop_address
-                .as_deref()
-                .is_some_and(|value| !value.is_empty())
+            if normalized_address(candidate.next_hop_address.as_deref())
+                .is_some()
             {
                 return false;
             }
@@ -518,7 +575,8 @@ fn route_filter_matches(filter: &RouteEntry, candidate: &RouteEntry) -> bool {
     {
         return false;
     }
-    if let Some(metric) = filter.metric
+    if absent
+        && let Some(metric) = filter.metric
         && metric >= 0
         && Some(metric) != normalized_metric(candidate.metric)
     {
@@ -620,6 +678,43 @@ fn inherit_route_fields(route: &mut RouteEntry, saved: &RouteEntry) {
     if route.advmss.is_none() {
         route.advmss = saved.advmss;
     }
+}
+
+fn route_effective_metric(route: &RouteEntry) -> u32 {
+    if let Some(metric) = normalized_metric(route.metric)
+        .and_then(|value| u32::try_from(value).ok())
+        && metric > 0
+    {
+        return metric;
+    }
+    if route_is_ipv6(route) { 1024 } else { 0 }
+}
+
+fn route_is_ipv6(route: &RouteEntry) -> bool {
+    route
+        .destination
+        .as_deref()
+        .and_then(canonical_network)
+        .and_then(|value| value.parse::<IpAddr>().ok())
+        .map(|address| address.is_ipv6())
+        .or_else(|| {
+            route
+                .next_hop_address
+                .as_deref()
+                .and_then(|value| value.parse::<IpAddr>().ok())
+                .map(|address| address.is_ipv6())
+        })
+        .unwrap_or(false)
+}
+
+fn special_route_conflict(filter: &RouteEntry, candidate: &RouteEntry) -> bool {
+    filter.route_type.is_some()
+        && candidate.route_type.is_some()
+        && filter.route_type != candidate.route_type
+        && route_destination_key(filter).is_some()
+        && route_destination_key(filter) == route_destination_key(candidate)
+        && route_table(filter) == route_table(candidate)
+        && route_effective_metric(filter) == route_effective_metric(candidate)
 }
 
 fn route_equivalent(left: &RouteEntry, right: &RouteEntry) -> bool {
@@ -872,6 +967,24 @@ fn canonical_network(value: &str) -> Option<String> {
     if prefix > maximum {
         return None;
     }
+    let address = match address {
+        IpAddr::V4(address) => {
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u32::MAX << (32 - u32::from(prefix))
+            };
+            IpAddr::V4(std::net::Ipv4Addr::from(u32::from(address) & mask))
+        }
+        IpAddr::V6(address) => {
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u128::MAX << (128 - u32::from(prefix))
+            };
+            IpAddr::V6(std::net::Ipv6Addr::from(u128::from(address) & mask))
+        }
+    };
     Some(format!("{address}/{prefix}"))
 }
 

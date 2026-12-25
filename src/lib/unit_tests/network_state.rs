@@ -892,3 +892,67 @@ fn invalid_route_properties_are_rejected() {
         );
     }
 }
+
+#[test]
+fn conflicting_special_routes_and_empty_absent_destination_are_rejected() {
+    let conflicting: NetworkState = serde_json::from_value(json!({
+        "version": 1,
+        "routes": {"config": [{
+            "destination": "203.0.113.0/24",
+            "route-type": "blackhole",
+            "metric": 200,
+            "table-id": 99
+        }, {
+            "destination": "203.0.113.0/24",
+            "route-type": "prohibit",
+            "metric": 200,
+            "table-id": 99
+        }]}
+    }))
+    .expect("conflicting special routes");
+    assert!(
+        conflicting
+            .validate()
+            .expect_err("conflicting special routes")
+            .to_string()
+            .contains("203.0.113.0/24")
+    );
+
+    let empty_absent: NetworkState = serde_json::from_value(json!({
+        "version": 1,
+        "routes": {"config": [{
+            "destination": "",
+            "next-hop-interface": "eth0",
+            "state": "absent"
+        }]}
+    }))
+    .expect("empty absent destination");
+    assert!(empty_absent.validate().is_err());
+
+    let absent_zero_network: NetworkState = serde_json::from_value(json!({
+        "version": 1,
+        "routes": {"config": [{
+            "destination": "0.0.0.0/8",
+            "table-id": 99,
+            "state": "absent"
+        }]}
+    }))
+    .expect("absent zero network");
+    absent_zero_network
+        .validate()
+        .expect("absent zero network must be allowed");
+
+    let special_zero_network: NetworkState = serde_json::from_value(json!({
+        "version": 1,
+        "routes": {"config": [{
+            "destination": "0.0.0.0/8",
+            "route-type": "blackhole",
+            "metric": 200,
+            "table-id": 99
+        }]}
+    }))
+    .expect("special zero network");
+    special_zero_network
+        .validate()
+        .expect("non-unicast zero network must be allowed");
+}

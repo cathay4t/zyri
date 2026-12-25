@@ -213,7 +213,9 @@ impl StaticRoute {
             }
             let default_prefix = destination.prefix_len == 0
                 && destination.address.is_unspecified();
-            if !default_prefix {
+            let special_unspecified = self.route_type.is_some()
+                && destination.address.is_unspecified();
+            if !default_prefix && !special_unspecified {
                 validate_unicast_ip(
                     destination.address,
                     false,

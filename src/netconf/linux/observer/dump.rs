@@ -521,7 +521,6 @@ fn route_from_kernel(
                 | "keepalived"
                 | "babel"
         )
-        || route.table == 255
     {
         return None;
     }

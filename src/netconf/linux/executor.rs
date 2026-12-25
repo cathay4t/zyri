@@ -773,7 +773,7 @@ fn route_message(
                     builder = builder.multipath(multipath_nexthops(route)?);
                 }
             } else {
-                if route.link.ifindex != 0 {
+                if route.route_type.is_none() && route.link.ifindex != 0 {
                     builder = builder.output_interface(route.link.ifindex);
                 }
                 if let Some(gateway) = gateway {
@@ -820,7 +820,7 @@ fn route_message(
                     builder = builder.multipath(multipath_nexthops(route)?);
                 }
             } else {
-                if route.link.ifindex != 0 {
+                if route.route_type.is_none() && route.link.ifindex != 0 {
                     builder = builder.output_interface(route.link.ifindex);
                 }
                 if let Some(gateway) = gateway {

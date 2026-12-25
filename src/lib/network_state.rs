@@ -3,7 +3,7 @@
 //! Public version 1 network-state schema and apply context input.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     net::{IpAddr, SocketAddr},
 };
 
@@ -889,10 +889,18 @@ impl NetworkState {
         &self,
         aliases: &BTreeMap<String, String>,
     ) -> Result<Vec<StaticRoute>, Error> {
-        self.routes
-            .config
-            .as_deref()
-            .unwrap_or_default()
+        let config_routes = self.routes.config.as_deref().unwrap_or_default();
+        for route in config_routes {
+            if let Some(destination) = route.destination.as_deref() {
+                if destination.is_empty() {
+                    return Err(invalid(format!(
+                        "route has invalid destination {destination:?}"
+                    )));
+                }
+                parse_prefix(destination)?;
+            }
+        }
+        config_routes
             .iter()
             .filter(|route| {
                 !matches!(
@@ -922,6 +930,7 @@ impl NetworkState {
                     .as_deref()
                     .filter(|value| !value.is_empty())
                 {
+                    Some(profile) if is_non_unicast => Some(profile.to_owned()),
                     Some(profile) => Some(
                         aliases
                             .get(profile)
@@ -1443,12 +1452,39 @@ impl NetworkState {
         }
         crate::virtual_link::validate_virtual_links(self)?;
         let mut route_ids = HashSet::new();
+        let mut special_routes: HashMap<
+            (Option<IpPrefix>, u32, u32),
+            crate::RouteType,
+        > = HashMap::new();
         for route in self.configured_routes()? {
             route.validate()?;
             // A partial apply may add a route to a profile that exists in the
             // saved configuration but is omitted from this document. The
             // merged apply validates affected route targets against the
             // effective interface set.
+            if let Some(route_type) = route.route_type {
+                let metric = route.metric.unwrap_or(match route.family()? {
+                    IpFamily::Ipv4 => 0,
+                    IpFamily::Ipv6 => 1024,
+                });
+                let key = (route.destination, route.table, metric);
+                if let Some(existing) = special_routes.get(&key) {
+                    if *existing != route_type {
+                        return Err(invalid(format!(
+                            "multiple special routes to {} in table {} with \
+                             metric {} are not allowed",
+                            route.destination.map_or_else(
+                                || "unknown".to_owned(),
+                                |dst| dst.to_string()
+                            ),
+                            route.table,
+                            metric
+                        )));
+                    }
+                    continue;
+                }
+                special_routes.insert(key, route_type);
+            }
             if !route_ids.insert(route) {
                 return Err(invalid("duplicate static route"));
             }
@@ -1994,6 +2030,24 @@ fn parse_prefix(value: &str) -> Result<IpPrefix, Error> {
         prefix
             .parse::<u8>()
             .map_err(|_| invalid(format!("invalid IP prefix {value:?}")))?
+    };
+    let address = match address {
+        IpAddr::V4(address) => {
+            let mask = if prefix_len == 0 {
+                0
+            } else {
+                u32::MAX << (32 - u32::from(prefix_len.min(32)))
+            };
+            IpAddr::V4(std::net::Ipv4Addr::from(u32::from(address) & mask))
+        }
+        IpAddr::V6(address) => {
+            let mask = if prefix_len == 0 {
+                0
+            } else {
+                u128::MAX << (128 - u32::from(prefix_len.min(128)))
+            };
+            IpAddr::V6(std::net::Ipv6Addr::from(u128::from(address) & mask))
+        }
     };
     IpPrefix::new(address, prefix_len)
 }
