@@ -981,6 +981,11 @@ pub enum NetworkOperation {
         port: LinkId,
         controller: Option<LinkId>,
     },
+    SetBondPort {
+        port: LinkId,
+        priority: Option<i32>,
+        queue_id: Option<u16>,
+    },
     SetWireguard {
         link: LinkId,
         interface: Interface,
@@ -1002,6 +1007,7 @@ impl NetworkOperation {
                 (route.link.ifindex != 0).then_some(route.link)
             }
             Self::SetController { port, .. }
+            | Self::SetBondPort { port, .. }
             | Self::SetWireguard { link: port, .. } => Some(*port),
             Self::AddRule(_)
             | Self::RemoveRule(_)
@@ -1040,6 +1046,9 @@ impl NetworkOperation {
                 }
                 None => format!("detach controller from port {port}"),
             },
+            Self::SetBondPort { port, .. } => {
+                format!("bond port configuration on {port}")
+            }
             Self::SetWireguard { link, .. } => {
                 format!("WireGuard configuration on {link}")
             }
@@ -1106,6 +1115,11 @@ pub enum NetworkExpectation {
     Controller {
         port: LinkId,
         controller: Option<LinkId>,
+    },
+    BondPort {
+        port: LinkId,
+        priority: Option<i32>,
+        queue_id: Option<u16>,
     },
 }
 
@@ -2897,6 +2911,11 @@ fn expectation_matches(
                 .map(|link| link.name);
             link.interface.base().controller.as_deref() == controller_name
         }
+        NetworkExpectation::BondPort {
+            port,
+            priority,
+            queue_id,
+        } => bond_port_matches(observed, *port, *priority, *queue_id),
         NetworkExpectation::Route { route, present } => {
             running_routes(observed)
                 .iter()
@@ -2967,8 +2986,56 @@ pub fn operation_is_satisfied(
                 .map(|link| link.name);
             item.interface.base().controller.as_deref() == controller_name
         }
+        NetworkOperation::SetBondPort {
+            port,
+            priority,
+            queue_id,
+        } => bond_port_matches(observed, *port, *priority, *queue_id),
         NetworkOperation::SetWireguard { .. } => true,
     }
+}
+
+fn bond_port_matches(
+    observed: &NetworkState,
+    port: LinkId,
+    priority: Option<i32>,
+    queue_id: Option<u16>,
+) -> bool {
+    if priority.is_none() && queue_id.is_none() {
+        return true;
+    }
+    let Some(link) = link_by_id(observed, port) else {
+        return false;
+    };
+    let Some(controller_name) = link.interface.base().controller.as_deref()
+    else {
+        return false;
+    };
+    let Some(controller) = link_by_name(observed, controller_name) else {
+        return false;
+    };
+    let Interface::Bond(bond) = &controller.interface else {
+        return false;
+    };
+    let Some(port_config) = bond
+        .bond
+        .as_ref()
+        .and_then(|config| config.ports.as_ref())
+        .and_then(|ports| ports.iter().find(|item| item.name == link.name))
+    else {
+        return false;
+    };
+    if let Some(priority) = priority
+        && port_config.priority != Some(priority)
+    {
+        return false;
+    }
+    if let Some(queue_id) = queue_id
+        && port_config.queue_id != Some(queue_id)
+    {
+        return false;
+    }
+    true
 }
 
 fn observed_kind_matches(link: LiveLink<'_>, kind: InterfaceKind) -> bool {

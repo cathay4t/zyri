@@ -334,6 +334,7 @@ fn apply_operation(snapshot: &mut NetworkState, operation: &NetworkOperation) {
         | NetworkOperation::CreateVirtualLink(_)
         | NetworkOperation::DeleteVirtualLink(_)
         | NetworkOperation::SetController { .. }
+        | NetworkOperation::SetBondPort { .. }
         | NetworkOperation::SetWireguard { .. } => {}
     }
 }

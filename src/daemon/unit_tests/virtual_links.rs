@@ -2,7 +2,8 @@
 
 use zyri::{
     ApplyDelta, Interface, InterfaceKind, InterfaceLinkState,
-    MergedNetworkState, NetworkOperation, NetworkState, ResourceLeaseKey,
+    MergedNetworkState, NetworkExpectation, NetworkOperation, NetworkState,
+    ResourceLeaseKey,
 };
 
 use super::{
@@ -495,4 +496,148 @@ fn existing_vlan_and_vxlan_allow_unrelated_aux_planning() {
             .expect("plan controllers")
             .is_empty()
     );
+}
+
+#[test]
+fn controller_phase_updates_existing_bond_port_parameters() {
+    let desired = state(serde_json::json!({
+        "version": 1,
+        "interfaces": [
+            {
+                "name": "bond0",
+                "type": "bond",
+                "state": "up",
+                "bond": {
+                    "mode": "active-backup",
+                    "ports": [{
+                        "name": "port0",
+                        "priority": 10,
+                        "queue-id": 1
+                    }]
+                }
+            },
+            {"name": "port0", "type": "dummy", "state": "up"}
+        ]
+    }));
+    let mut port = observed_link("port0", 10, "dummy");
+    port.base_mut().controller = Some("bond0".to_owned());
+    let mut bond = observed_link("bond0", 11, "bond");
+    let Interface::Bond(bond_interface) = &mut bond else {
+        panic!("bond0 is not a bond");
+    };
+    bond_interface.bond = Some(zyri::BondConfig {
+        mode: Some(zyri::BondMode::ActiveBackup),
+        ports: Some(vec![zyri::BondPortConfig {
+            name: "port0".to_owned(),
+            priority: Some(5),
+            queue_id: Some(0),
+        }]),
+        options: None,
+    });
+    let observed = snapshot(vec![port.clone(), bond.clone()]);
+
+    let plan = plan_controller_phase(&desired, &observed)
+        .expect("plan bond port parameters");
+    let operations = plan
+        .resources
+        .iter()
+        .flat_map(|resource| &resource.operations)
+        .collect::<Vec<_>>();
+    assert_eq!(operations.len(), 1);
+    let operation = &operations[0].operation;
+    assert!(matches!(
+        operation,
+        NetworkOperation::SetBondPort {
+            port: updated,
+            priority: Some(10),
+            queue_id: Some(1),
+        } if *updated == port.link_id()
+    ));
+    assert!(!zyri::operation_is_satisfied(operation, &observed));
+    assert!(matches!(
+        operations[0].inverse(),
+        NetworkOperation::SetBondPort {
+            port: restored,
+            priority: Some(5),
+            queue_id: Some(0),
+        } if *restored == port.link_id()
+    ));
+    assert!(plan.resources[0].expectations().iter().any(|expectation| {
+        matches!(
+            expectation,
+            NetworkExpectation::BondPort {
+                priority: Some(10),
+                queue_id: Some(1),
+                ..
+            }
+        )
+    }));
+
+    let mut updated_bond = bond;
+    let Interface::Bond(observed_bond) = &mut updated_bond else {
+        panic!("bond0 is not a bond");
+    };
+    observed_bond.bond.as_mut().expect("bond config").ports =
+        Some(vec![zyri::BondPortConfig {
+            name: "port0".to_owned(),
+            priority: Some(10),
+            queue_id: Some(1),
+        }]);
+    let updated = snapshot(vec![port, updated_bond]);
+    assert!(zyri::operation_is_satisfied(operation, &updated));
+    assert!(
+        plan_controller_phase(&desired, &updated)
+            .expect("plan unchanged bond port parameters")
+            .is_empty()
+    );
+}
+
+#[test]
+fn controller_phase_attaches_new_bond_port_then_sets_parameters() {
+    let desired = state(serde_json::json!({
+        "version": 1,
+        "interfaces": [
+            {
+                "name": "bond0",
+                "type": "bond",
+                "state": "up",
+                "bond": {
+                    "mode": "active-backup",
+                    "ports": [{
+                        "name": "port0",
+                        "priority": 3,
+                        "queue-id": 2
+                    }]
+                }
+            },
+            {"name": "port0", "type": "dummy", "state": "up"}
+        ]
+    }));
+    let port = observed_link("port0", 10, "dummy");
+    let bond = observed_link("bond0", 11, "bond");
+    let observed = snapshot(vec![port.clone(), bond]);
+    let plan = plan_controller_phase(&desired, &observed)
+        .expect("plan bond port attach");
+    let operations = plan
+        .resources
+        .iter()
+        .flat_map(|resource| &resource.operations)
+        .map(|planned| &planned.operation)
+        .collect::<Vec<_>>();
+    assert_eq!(operations.len(), 2);
+    assert!(matches!(
+        operations[0],
+        NetworkOperation::SetController {
+            port: attached,
+            controller: Some(_),
+        } if *attached == port.link_id()
+    ));
+    assert!(matches!(
+        operations[1],
+        NetworkOperation::SetBondPort {
+            port: attached,
+            priority: Some(3),
+            queue_id: Some(2),
+        } if *attached == port.link_id()
+    ));
 }

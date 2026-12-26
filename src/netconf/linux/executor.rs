@@ -7,9 +7,9 @@ use std::{
 
 use futures_util::TryStreamExt;
 use rtnetlink::{
-    AddressMessageBuilder, LinkBond, LinkBridge, LinkDummy, LinkIpVlan,
-    LinkUnspec, LinkVeth, LinkVlan, LinkVrf, LinkVxlan, LinkWireguard,
-    RouteMessageBuilder, RouteNextHopBuilder, new_connection,
+    AddressMessageBuilder, LinkBond, LinkBondPort, LinkBridge, LinkDummy,
+    LinkIpVlan, LinkUnspec, LinkVeth, LinkVlan, LinkVrf, LinkVxlan,
+    LinkWireguard, RouteMessageBuilder, RouteNextHopBuilder, new_connection,
     packet_route::{
         AddressFamily,
         address::{AddressAttribute, AddressCacheInfo, AddressMessage},
@@ -236,6 +236,19 @@ async fn execute_with_handle(
                 .await
                 .map_err(netlink_error)
         }
+        NetworkOperation::SetBondPort {
+            port,
+            priority,
+            queue_id,
+        } => {
+            let message = bond_port_message(*port, *priority, *queue_id);
+            handle
+                .link()
+                .set_port(message)
+                .execute()
+                .await
+                .map_err(netlink_error)
+        }
         NetworkOperation::SetWireguard { link, interface } => {
             set_wireguard(handle, link, interface).await
         }
@@ -417,6 +430,21 @@ async fn virtual_link_message(
         }
     };
     Ok(message)
+}
+
+fn bond_port_message(
+    port: zyri::LinkId,
+    priority: Option<i32>,
+    queue_id: Option<u16>,
+) -> rtnetlink::packet_route::link::LinkMessage {
+    let mut builder = LinkBondPort::new(port.ifindex);
+    if let Some(priority) = priority {
+        builder = builder.prio(priority);
+    }
+    if let Some(queue_id) = queue_id {
+        builder = builder.queue_id(queue_id);
+    }
+    builder.build()
 }
 
 async fn bond_link_message(

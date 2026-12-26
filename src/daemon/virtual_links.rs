@@ -3,10 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use zyri::{
-    ApplyDelta, Error, ErrorCode, Interface, InterfaceKind, LinkSelector,
-    LiveLink, ManagedVirtualLink, NetworkExpectation, NetworkOperation,
-    NetworkState, NipartInterface, Plan, PlannedOperation, ResourceLeaseKey,
-    ResourcePlan, Retryability, live_links, resolve_profile,
+    ApplyDelta, BondPortConfig, Error, ErrorCode, Interface, InterfaceKind,
+    LinkId, LinkSelector, LiveLink, ManagedVirtualLink, NetworkExpectation,
+    NetworkOperation, NetworkState, NipartInterface, Plan, PlannedOperation,
+    ResourceLeaseKey, ResourcePlan, Retryability, live_links, resolve_profile,
 };
 
 /// Plans creation and deletion of virtual links before layer-3 work.
@@ -162,6 +162,21 @@ where
     ))
 }
 
+struct DesiredPort {
+    controller_id: LinkId,
+}
+
+#[derive(Default)]
+struct PortPlan {
+    controller: Option<LinkId>,
+    previous_controller: Option<LinkId>,
+    controller_changed: bool,
+    priority: Option<i32>,
+    previous_priority: Option<i32>,
+    queue_id: Option<u16>,
+    previous_queue_id: Option<u16>,
+}
+
 /// Plans controller attachment and detachment after links exist.
 pub fn plan_controller_phase(
     desired: &NetworkState,
@@ -170,31 +185,47 @@ pub fn plan_controller_phase(
     desired.validate()?;
     let virtual_links = desired.virtual_links();
     let mut controllers = Vec::new();
-    let mut desired_ports = BTreeMap::new();
+    let mut desired_ports: BTreeMap<String, DesiredPort> = BTreeMap::new();
     for link in &virtual_links {
-        if !matches!(
-            link.kind(),
-            Ok(InterfaceKind::Bridge | InterfaceKind::Bond)
-        ) {
-            continue;
-        }
         let controller =
             resolve_observed(desired, link.profile_id(), observed)?;
+        let is_controller = matches!(
+            link.kind(),
+            Ok(InterfaceKind::Bridge | InterfaceKind::Bond)
+        );
+        if !is_controller {
+            continue;
+        }
+        let port_names: Vec<&str> = match link {
+            Interface::Bond(iface) => iface
+                .bond
+                .as_ref()
+                .and_then(|bond| bond.ports.as_deref())
+                .unwrap_or_default()
+                .iter()
+                .map(|port| port.name.as_str())
+                .collect(),
+            _ => link.ports().unwrap_or_default(),
+        };
         controllers.push(controller.id);
-        for port in link.ports().into_iter().flatten() {
-            if let Some(existing) = desired_ports
-                .insert(port.to_owned(), link.profile_id().to_owned())
-            {
+        for port in port_names {
+            let existing_controller = desired_ports
+                .insert(
+                    port.to_owned(),
+                    DesiredPort {
+                        controller_id: controller.id,
+                    },
+                )
+                .map(|existing| existing.controller_id);
+            if existing_controller.is_some() {
                 return Err(invalid(format!(
-                    "port profile {port:?} belongs to both {existing:?} and \
-                     {:?}",
-                    link.profile_id()
+                    "port profile {port:?} belongs to multiple controllers"
                 )));
             }
         }
     }
 
-    let mut planned = BTreeMap::new();
+    let mut planned: BTreeMap<LinkId, PortPlan> = BTreeMap::new();
     for link in live_links(observed) {
         let Some(controller_name) = link.interface.base().controller.as_deref()
         else {
@@ -218,14 +249,18 @@ pub fn plan_controller_phase(
             .map(Interface::profile_id);
         let keep = profile
             .and_then(|profile| desired_ports.get(profile))
-            .is_some_and(|desired_controller| {
-                resolve_observed(desired, desired_controller, observed)
-                    .is_ok_and(|item| item.id == controller)
+            .is_some_and(|desired_port| {
+                desired_port.controller_id == controller
             });
         if !keep {
             planned.insert(
                 link.id,
-                (None, Some(controller), Some(link.name.to_owned())),
+                PortPlan {
+                    controller: None,
+                    previous_controller: Some(controller),
+                    controller_changed: true,
+                    ..PortPlan::default()
+                },
             );
         }
     }
@@ -239,8 +274,24 @@ pub fn plan_controller_phase(
         }
         let controller =
             resolve_observed(desired, link.profile_id(), observed)?;
-        for port in link.ports().into_iter().flatten() {
-            let port_link = resolve_observed(desired, port, observed)?;
+        let port_configs: Vec<(&str, Option<i32>, Option<u16>)> = match link {
+            Interface::Bond(iface) => iface
+                .bond
+                .as_ref()
+                .and_then(|bond| bond.ports.as_deref())
+                .unwrap_or_default()
+                .iter()
+                .map(|port| (port.name.as_str(), port.priority, port.queue_id))
+                .collect(),
+            _ => link
+                .ports()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|name| (name, None, None))
+                .collect(),
+        };
+        for (port_name, priority, queue_id) in port_configs {
+            let port_link = resolve_observed(desired, port_name, observed)?;
             let previous_controller =
                 port_link.interface.base().controller.as_deref().and_then(
                     |name| {
@@ -249,29 +300,86 @@ pub fn plan_controller_phase(
                             .map(|item| item.id)
                     },
                 );
-            if previous_controller == Some(controller.id) {
+            let observed_bond_port =
+                observed_bond_port_config(observed, port_link.interface);
+            let observed_priority =
+                observed_bond_port.and_then(|port| port.priority);
+            let observed_queue_id =
+                observed_bond_port.and_then(|port| port.queue_id);
+            let priority_change =
+                priority.filter(|value| observed_priority != Some(*value));
+            let queue_id_change =
+                queue_id.filter(|value| observed_queue_id != Some(*value));
+            let controller_changed = previous_controller != Some(controller.id);
+            if !controller_changed
+                && priority_change.is_none()
+                && queue_id_change.is_none()
+            {
                 continue;
             }
-            let entry = planned.entry(port_link.id).or_insert((
-                Some(controller.id),
-                previous_controller,
-                Some(port_link.name.to_owned()),
-            ));
-            entry.0 = Some(controller.id);
+            let entry = planned.entry(port_link.id).or_default();
+            if controller_changed {
+                entry.controller = Some(controller.id);
+                entry.controller_changed = true;
+                if entry.previous_controller.is_none() {
+                    entry.previous_controller = previous_controller;
+                }
+            }
+            if let Some(value) = priority_change {
+                entry.priority = Some(value);
+                entry.previous_priority = Some(observed_priority.unwrap_or(0));
+            }
+            if let Some(value) = queue_id_change {
+                entry.queue_id = Some(value);
+                entry.previous_queue_id = Some(observed_queue_id.unwrap_or(0));
+            }
         }
     }
 
     let mut operations = Vec::new();
     let mut expectations = Vec::new();
-    for (port, (controller, previous, _name)) in planned {
-        operations.push(PlannedOperation::new(
-            NetworkOperation::SetController { port, controller },
-            NetworkOperation::SetController {
+    for (port, plan) in planned {
+        if plan.controller_changed {
+            operations.push(PlannedOperation::new(
+                NetworkOperation::SetController {
+                    port,
+                    controller: plan.controller,
+                },
+                NetworkOperation::SetController {
+                    port,
+                    controller: plan.previous_controller,
+                },
+            ));
+            expectations.push(NetworkExpectation::Controller {
                 port,
-                controller: previous,
-            },
-        ));
-        expectations.push(NetworkExpectation::Controller { port, controller });
+                controller: plan.controller,
+            });
+        }
+        if plan.priority.is_some() || plan.queue_id.is_some() {
+            let priority = plan.priority;
+            let queue_id = plan.queue_id;
+            let inverse_priority =
+                priority.map(|_| plan.previous_priority.unwrap_or(0));
+            let inverse_queue_id =
+                queue_id.map(|_| plan.previous_queue_id.unwrap_or(0));
+            operations.push(PlannedOperation::new(
+                NetworkOperation::SetBondPort {
+                    port,
+                    priority,
+                    queue_id,
+                },
+                NetworkOperation::SetBondPort {
+                    port,
+                    priority: inverse_priority,
+                    queue_id: inverse_queue_id,
+                },
+            ));
+            expectations.push(NetworkExpectation::BondPort {
+                port,
+                priority,
+                queue_id,
+            });
+        }
     }
     Ok(plan_from_parts(
         observed,
@@ -279,6 +387,23 @@ pub fn plan_controller_phase(
         expectations,
         "controllers",
     ))
+}
+
+fn observed_bond_port_config<'a>(
+    state: &'a NetworkState,
+    port: &Interface,
+) -> Option<&'a BondPortConfig> {
+    let controller_name = port.base().controller.as_deref()?;
+    let controller = state.interface_by_name(controller_name)?;
+    let Interface::Bond(bond) = controller else {
+        return None;
+    };
+    bond.bond
+        .as_ref()?
+        .ports
+        .as_ref()?
+        .iter()
+        .find(|item| item.name == port.name())
 }
 
 /// Returns virtual links in dependency order: ports before controllers.

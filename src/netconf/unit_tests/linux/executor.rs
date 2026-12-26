@@ -11,8 +11,8 @@ use zyri::{
 };
 
 use super::{
-    ManagedRouteProtocol, NetworkExecutor, address_message, ignore_existing,
-    ignore_missing, route_message, rule_message,
+    ManagedRouteProtocol, NetworkExecutor, address_message, bond_port_message,
+    ignore_existing, ignore_missing, route_message, rule_message,
 };
 
 fn link() -> LinkId {
@@ -359,4 +359,39 @@ fn multipath_route_message_contains_next_hops_and_weights() {
     assert_eq!(next_hops[0].interface_index, 7);
     assert_eq!(next_hops[1].hops, 3);
     assert_eq!(next_hops[1].interface_index, 8);
+}
+
+#[test]
+fn bond_port_message_carries_priority_and_queue_id() {
+    use rtnetlink::packet_route::link::{
+        InfoBondPort, InfoPortData, LinkAttribute, LinkInfo,
+    };
+
+    let message = bond_port_message(LinkId::new(7), Some(-5), Some(3));
+    assert_eq!(message.header.index, 7);
+    let attributes = message
+        .attributes
+        .iter()
+        .find_map(|attribute| match attribute {
+            LinkAttribute::LinkInfo(infos) => {
+                infos.iter().find_map(|info| match info {
+                    LinkInfo::PortData(InfoPortData::BondPort(attributes)) => {
+                        Some(attributes)
+                    }
+                    _ => None,
+                })
+            }
+            _ => None,
+        })
+        .expect("bond port data");
+    assert!(
+        attributes
+            .iter()
+            .any(|attribute| matches!(attribute, InfoBondPort::Prio(-5)))
+    );
+    assert!(
+        attributes
+            .iter()
+            .any(|attribute| matches!(attribute, InfoBondPort::QueueId(3)))
+    );
 }

@@ -212,12 +212,16 @@ fn bond_link(
     )
 }
 
-fn link_details(name: &str) -> serde_json::Value {
+fn link_info(name: &str) -> serde_json::Value {
     let output =
         command_output("ip", &["-d", "-j", "link", "show", "dev", name]);
     let value: serde_json::Value =
         serde_json::from_str(&output).expect("parse ip JSON");
-    value[0]["linkinfo"]["info_data"].clone()
+    value[0]["linkinfo"].clone()
+}
+
+fn link_details(name: &str) -> serde_json::Value {
+    link_info(name)["info_data"].clone()
 }
 
 #[rstest]
@@ -367,5 +371,103 @@ fn bond_options_are_applied_to_kernel(netns: NetworkNamespace) {
         assert_eq!(details["mode"], "balance-alb");
         assert_eq!(details["tlb_dynamic_lb"], 1);
         assert_eq!(details["lp_interval"], 3);
+    });
+}
+
+#[rstest]
+fn bond_port_priority_and_queue_id_are_applied(netns: NetworkNamespace) {
+    netns.run("bond_port_priority_and_queue_id_are_applied", || {
+        let executor = NetworkExecutor::new();
+        let deadline = || Instant::now() + Duration::from_secs(3);
+        let port = link(
+            "m06bpp0",
+            Interface::Dummy(DummyInterface {
+                base: base("m06bpp0"),
+            }),
+        );
+        let bond = bond_link(
+            "m06bpb0",
+            BondMode::ActiveBackup,
+            Some(BondOptions {
+                miimon: Some(100),
+                ..BondOptions::default()
+            }),
+        );
+        for link in [&port, &bond] {
+            executor
+                .execute(
+                    &NetworkOperation::CreateVirtualLink(link.clone()),
+                    deadline(),
+                )
+                .unwrap_or_else(|error| {
+                    panic!("create {}: {error}", link.name)
+                });
+        }
+        let port_id = LinkId::new(ifindex("m06bpp0"));
+        let bond_id = LinkId::new(ifindex("m06bpb0"));
+        executor
+            .execute(
+                &NetworkOperation::SetController {
+                    port: port_id,
+                    controller: Some(bond_id),
+                },
+                deadline(),
+            )
+            .expect("attach bond port");
+        executor
+            .execute(
+                &NetworkOperation::SetBondPort {
+                    port: port_id,
+                    priority: Some(-5),
+                    queue_id: Some(2),
+                },
+                deadline(),
+            )
+            .expect("set bond port parameters");
+        let info = link_info("m06bpp0");
+        let slave = &info["info_slave_data"];
+        assert_eq!(slave["prio"], -5);
+        assert_eq!(slave["queue_id"], 2);
+
+        executor
+            .execute(
+                &NetworkOperation::SetBondPort {
+                    port: port_id,
+                    priority: Some(7),
+                    queue_id: Some(1),
+                },
+                deadline(),
+            )
+            .expect("update bond port parameters");
+        let info = link_info("m06bpp0");
+        let slave = &info["info_slave_data"];
+        assert_eq!(slave["prio"], 7);
+        assert_eq!(slave["queue_id"], 1);
+
+        let primary_bond = bond_link(
+            "m06bpp1",
+            BondMode::ActiveBackup,
+            Some(BondOptions {
+                primary: Some("m06bpp0".to_owned()),
+                ..BondOptions::default()
+            }),
+        );
+        executor
+            .execute(
+                &NetworkOperation::CreateVirtualLink(primary_bond),
+                deadline(),
+            )
+            .expect("create primary bond");
+        executor
+            .execute(
+                &NetworkOperation::SetController {
+                    port: port_id,
+                    controller: Some(LinkId::new(ifindex("m06bpp1"))),
+                },
+                deadline(),
+            )
+            .expect("attach primary port");
+        let details = link_details("m06bpp1");
+        assert_eq!(details["primary"], "m06bpp0");
     });
 }
