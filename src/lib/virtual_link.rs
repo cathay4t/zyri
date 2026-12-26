@@ -581,9 +581,6 @@ fn validate_bond_options(
         let Some(value) = value else {
             continue;
         };
-        if value == 0 {
-            continue;
-        }
         if miimon == 0 {
             return Err(invalid(format!(
                 "bond {name} requires a non-zero miimon"

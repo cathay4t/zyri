@@ -1351,6 +1351,17 @@ fn kernel_bond_info(nlas: &[InfoBond]) -> KernelBond {
             _ => {}
         }
     }
+    if options.miimon.unwrap_or(0) == 0 {
+        if options.updelay == Some(0) {
+            options.updelay = None;
+        }
+        if options.downdelay == Some(0) {
+            options.downdelay = None;
+        }
+        if options.peer_notif_delay == Some(0) {
+            options.peer_notif_delay = None;
+        }
+    }
     KernelBond {
         mode,
         options,

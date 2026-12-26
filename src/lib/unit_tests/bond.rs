@@ -129,11 +129,6 @@ fn bond_options_validate_documented_ranges_and_mode_rules() {
         json!([]),
     );
     assert_bond_valid(
-        "active-backup",
-        json!({"miimon": 0, "updelay": 0, "downdelay": 0, "peer_notif_delay": 0}),
-        json!([]),
-    );
-    assert_bond_valid(
         "balance-tlb",
         json!({
             "tlb_dynamic_lb": false,
@@ -159,6 +154,12 @@ fn bond_options_validate_documented_ranges_and_mode_rules() {
             "updelay without miimon",
             "active-backup",
             json!({"updelay": 100}),
+            json!([]),
+        ),
+        (
+            "updelay with zero miimon",
+            "active-backup",
+            json!({"miimon": 0, "updelay": 0}),
             json!([]),
         ),
         (

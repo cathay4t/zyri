@@ -324,6 +324,10 @@ fn bond_observation_reads_lacp_and_arp_options() {
     message.attributes.push(LinkAttribute::LinkInfo(vec![
         LinkInfo::Data(InfoData::Bond(vec![
             InfoBond::Mode(KernelBondMode::ActiveBackup),
+            InfoBond::MiiMon(0),
+            InfoBond::UpDelay(0),
+            InfoBond::DownDelay(0),
+            InfoBond::PeerNotifDelay(0),
             InfoBond::ArpInterval(100),
             InfoBond::ArpIpTarget(vec![
                 "192.0.2.1".parse().expect("IPv4 target"),
@@ -346,6 +350,10 @@ fn bond_observation_reads_lacp_and_arp_options() {
     assert_eq!(bond.mode, Some(zyri::BondMode::ActiveBackup));
     assert_eq!(bond.primary_ifindex, Some(7));
     let options = &bond.options;
+    assert_eq!(options.miimon, Some(0));
+    assert_eq!(options.updelay, None);
+    assert_eq!(options.downdelay, None);
+    assert_eq!(options.peer_notif_delay, None);
     assert_eq!(options.arp_interval, Some(100));
     assert_eq!(
         options.arp_ip_target.as_deref(),
