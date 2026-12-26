@@ -319,7 +319,7 @@ interfaces:
   vxlan:
     id: 100
     base-iface: m07base
-    dstport: 4789
+    destination-port: 4789
 - name: m07wg
   type: wireguard
   state: up

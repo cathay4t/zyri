@@ -417,7 +417,7 @@ interfaces:
   state: up
   vxlan:
     id: "42"
-    dstport: "4789"
+    destination-port: "4789"
     learning: "off"
 - name: wg0
   type: wireguard
@@ -553,8 +553,8 @@ interfaces:
         panic!("vxlan0 is not a VXLAN");
     };
     let vxlan = vxlan.vxlan.as_ref().expect("vxlan");
-    assert_eq!(vxlan.id, 42);
-    assert_eq!(vxlan.dstport, Some(4789));
+    assert_eq!(vxlan.id, Some(42));
+    assert_eq!(vxlan.destination_port, Some(4789));
     assert_eq!(vxlan.learning, Some(false));
 
     let crate::Interface::Wireguard(wireguard) =

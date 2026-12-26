@@ -95,12 +95,13 @@ fn virtual_l3_and_wireguard_are_created_and_configured(
                 Interface::Vxlan(VxlanInterface {
                     base: base_iface("m07vxlan"),
                     vxlan: Some(VxlanConfig {
-                        id: 100,
+                        id: Some(100),
                         base_iface: Some("base".to_owned()),
                         local: None,
                         remote: None,
-                        dstport: Some(4789),
+                        destination_port: Some(4789),
                         learning: Some(true),
+                        ..VxlanConfig::default()
                     }),
                 }),
             );

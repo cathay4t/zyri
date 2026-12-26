@@ -5,6 +5,7 @@ mod bridge;
 mod deserializer;
 mod schema;
 mod vlan;
+mod vxlan;
 mod wait_online;
 
 pub(crate) mod support;

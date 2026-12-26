@@ -364,11 +364,18 @@ async fn virtual_link_message(
                     Retryability::Never,
                 )
             })?;
+            let id = vxlan.id.ok_or_else(|| {
+                Error::new(
+                    ErrorCode::InvalidRequest,
+                    format!("VXLAN link {:?} has no id", link.name),
+                    Retryability::Never,
+                )
+            })?;
             let parent = parent_index(handle, link).await?;
-            let mut builder = LinkVxlan::new(&link.name, vxlan.id)
+            let mut builder = LinkVxlan::new(&link.name, id)
                 .dev(parent)
-                .port(vxlan.dstport.unwrap_or(4789))
-                .learning(vxlan.learning.unwrap_or(false));
+                .port(vxlan.destination_port.unwrap_or(4789))
+                .learning(vxlan.learning.unwrap_or(true));
             if let Some(local) = vxlan.local {
                 builder = match local {
                     std::net::IpAddr::V4(address) => builder.local(address),

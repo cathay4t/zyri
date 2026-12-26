@@ -227,13 +227,19 @@ pub(crate) fn validate_virtual_link(link: &Interface) -> Result<(), Error> {
                     iface.base.name
                 ))
             })?;
-            if vxlan.id == 0 || vxlan.id > 0x00ff_ffff {
+            let id = vxlan.id.ok_or_else(|| {
+                invalid(format!(
+                    "VXLAN interface {:?} has no id",
+                    iface.base.name
+                ))
+            })?;
+            if id > 0x00ff_ffff {
                 return Err(invalid(format!(
-                    "VXLAN VNI {} is outside the supported 24-bit range",
-                    vxlan.id
+                    "VXLAN VNI {id} is outside the supported 24-bit range \
+                     0..=16777215"
                 )));
             }
-            if vxlan.dstport == Some(0) {
+            if vxlan.destination_port == Some(0) {
                 return Err(invalid(
                     "VXLAN destination port must be greater than zero",
                 ));
@@ -251,6 +257,34 @@ pub(crate) fn validate_virtual_link(link: &Interface) -> Result<(), Error> {
                 return Err(invalid(
                     "VXLAN local and remote addresses use different families",
                 ));
+            }
+            match (vxlan.src_port_min, vxlan.src_port_max) {
+                (Some(min), Some(max)) if min > max => {
+                    return Err(invalid(format!(
+                        "VXLAN source port range {min}..={max} is invalid"
+                    )));
+                }
+                (Some(_), None) | (None, Some(_)) => {
+                    return Err(invalid(
+                        "VXLAN src-port-min and src-port-max must be set \
+                         together",
+                    ));
+                }
+                _ => {}
+            }
+            if let Some(label) = vxlan.label {
+                if label > 0x000f_ffff {
+                    return Err(invalid(format!(
+                        "VXLAN flow label {label} is outside the 20-bit range"
+                    )));
+                }
+                let ipv6 = vxlan.local.is_some_and(|ip| ip.is_ipv6())
+                    || vxlan.remote.is_some_and(|ip| ip.is_ipv6());
+                if !ipv6 {
+                    return Err(invalid(
+                        "VXLAN flow label is only valid for IPv6 VXLAN tunnels",
+                    ));
+                }
             }
         }
         Interface::Wireguard(iface) => {

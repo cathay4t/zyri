@@ -1286,12 +1286,12 @@ fn link_info(interface: &Interface) -> String {
                 format!(
                     "parent {} id {} remote {} dst_port {} local {}",
                     vxlan.base_iface.as_deref().unwrap_or_default(),
-                    vxlan.id,
+                    vxlan.id.unwrap_or_default(),
                     vxlan
                         .remote
                         .map(|remote| remote.to_string())
                         .unwrap_or_default(),
-                    vxlan.dstport.unwrap_or_default(),
+                    vxlan.destination_port.unwrap_or_default(),
                     vxlan
                         .local
                         .map(|local| local.to_string())

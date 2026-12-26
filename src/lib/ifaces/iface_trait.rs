@@ -222,7 +222,7 @@ impl NipartInterface for VxlanInterface {
     }
 
     fn need_delete_before_change(&self, current: &Self) -> bool {
-        self.vxlan != current.vxlan
+        self.config_differs_from(current)
     }
 }
 
