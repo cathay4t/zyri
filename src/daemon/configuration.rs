@@ -911,7 +911,6 @@ impl ConfigurationService {
         configuration: NetworkState,
         options: ApplyOptions,
     ) -> Result<(), Error> {
-        configuration.validate()?;
         if configuration.profiles().count()
             > LARGE_CONFIGURATION_INTERFACE_WARNING
         {

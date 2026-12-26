@@ -790,3 +790,60 @@ fn route_destination_is_sanitized_and_metric_change_replaces_saved_route() {
         Some("198.51.100.0/24".to_owned())
     );
 }
+
+#[test]
+fn partial_bond_fragment_is_validated_after_merging_saved_state() {
+    let saved: NetworkState = NetworkState::from_yaml(
+        br#"version: 1
+interfaces:
+- name: bond0
+  type: bond
+  state: up
+  bond:
+    mode: active-backup
+    options:
+      miimon: 100
+    ports:
+    - name: port0
+      priority: 5
+      queue-id: 1
+- name: port0
+  type: dummy
+  state: up
+"#,
+    )
+    .expect("saved bond");
+    let fragment: NetworkState = NetworkState::from_yaml(
+        br#"version: 1
+interfaces:
+- name: bond0
+  type: bond
+  state: up
+  bond:
+    ports:
+    - name: port0
+      priority: 10
+      queue-id: 2
+"#,
+    )
+    .expect("partial bond fragment");
+    let merged = MergedNetworkState::new(
+        fragment.clone(),
+        NetworkState::empty(),
+        Some(saved),
+    )
+    .expect("partial bond merge");
+    let durable = merged.gen_state_for_save();
+    let Interface::Bond(bond) = durable.profile("bond0").expect("merged bond")
+    else {
+        panic!("bond0 is not a bond");
+    };
+    assert_eq!(
+        bond.bond.as_ref().and_then(|bond| bond.mode),
+        Some(crate::BondMode::ActiveBackup)
+    );
+    assert!(
+        MergedNetworkState::new(fragment, NetworkState::empty(), None).is_err(),
+        "new bond without mode must fail validation"
+    );
+}

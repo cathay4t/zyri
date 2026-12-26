@@ -259,10 +259,6 @@ impl MergedNetworkState {
         current: NetworkState,
         saved: Option<NetworkState>,
     ) -> Result<Self, Error> {
-        desired.validate()?;
-        if let Some(saved) = &saved {
-            saved.validate()?;
-        }
         let ifaces = MergedInterfaces::new(&desired, &current, saved.as_ref())?;
         let routes =
             MergedRoutes::new(&desired.routes, &current, saved.as_ref());
@@ -289,10 +285,9 @@ impl MergedNetworkState {
             dns_resolver,
             radio,
         };
-        merged
-            .gen_state_for_save()
-            .without_absent_profiles()
-            .validate_resource_references()?;
+        let effective = merged.gen_state_for_save().without_absent_profiles();
+        effective.validate()?;
+        effective.validate_resource_references()?;
         Ok(merged)
     }
 

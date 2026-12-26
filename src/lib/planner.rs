@@ -8,8 +8,8 @@ use std::{
 use crate::{
     AddressId, Dhcp4Route, DhcpLease4, Error, ErrorCode, ErrorContext,
     Interface, InterfaceKind, InterfaceType, IpFamily, IpPrefix, LinkId,
-    NetworkState, Retryability, RouteEntry, RouteRuleEntry, RouteType, Routes,
-    StaticRoute, StaticRule, dhcp4_route_table,
+    NetworkState, NipartInterface, Retryability, RouteEntry, RouteRuleEntry,
+    RouteType, Routes, StaticRoute, StaticRule, dhcp4_route_table,
 };
 
 /// Resource identity guarded by an in-memory operation lease.
@@ -1193,7 +1193,6 @@ pub fn plan_link_renames(
     desired: &NetworkState,
     observed: &NetworkState,
 ) -> Result<Plan, Error> {
-    desired.validate()?;
     let mut groups = BTreeMap::new();
     for profile in desired.profiles() {
         if profile.base().state.is_absent() {
@@ -3324,7 +3323,84 @@ pub(crate) fn plan_merged(
         }
     }
 
+    extend_planned_dependencies(
+        &committed,
+        &mut desired,
+        &mut desired_profiles,
+        &mut full_profiles,
+    );
+    if let Some(saved) = merged.saved.as_ref() {
+        extend_planned_previous_dependencies(
+            saved,
+            &mut previous,
+            &mut previous_profiles,
+        );
+    }
+
     plan_apply(&desired, Some(&previous), &merged.current)
+}
+
+fn interface_dependencies(interface: &Interface) -> Vec<&str> {
+    let mut dependencies = interface.dependencies();
+    if let Some(base) =
+        interface.wifi().and_then(|wifi| wifi.base_iface.as_deref())
+    {
+        dependencies.push(base);
+    }
+    dependencies
+}
+
+fn extend_planned_dependencies(
+    committed: &NetworkState,
+    desired: &mut NetworkState,
+    desired_profiles: &mut BTreeSet<String>,
+    full_profiles: &mut BTreeSet<String>,
+) {
+    let mut queue = desired_profiles.iter().cloned().collect::<Vec<_>>();
+    while let Some(profile) = queue.pop() {
+        let Some(interface) = profile_by_route_target(committed, &profile)
+        else {
+            continue;
+        };
+        for dependency in interface_dependencies(interface) {
+            let Some(dependency_interface) =
+                profile_by_route_target(committed, dependency)
+            else {
+                continue;
+            };
+            let profile_id = dependency_interface.profile_id().to_owned();
+            if desired_profiles.insert(profile_id.clone()) {
+                full_profiles.insert(profile_id.clone());
+                desired.interfaces.push(dependency_interface.clone());
+                queue.push(profile_id);
+            }
+        }
+    }
+}
+
+fn extend_planned_previous_dependencies(
+    saved: &NetworkState,
+    previous: &mut NetworkState,
+    previous_profiles: &mut BTreeSet<String>,
+) {
+    let mut queue = previous_profiles.iter().cloned().collect::<Vec<_>>();
+    while let Some(profile) = queue.pop() {
+        let Some(interface) = profile_by_route_target(saved, &profile) else {
+            continue;
+        };
+        for dependency in interface_dependencies(interface) {
+            let Some(dependency_interface) =
+                profile_by_route_target(saved, dependency)
+            else {
+                continue;
+            };
+            let profile_id = dependency_interface.profile_id().to_owned();
+            if previous_profiles.insert(profile_id.clone()) {
+                previous.interfaces.push(dependency_interface.clone());
+                queue.push(profile_id);
+            }
+        }
+    }
 }
 
 fn absent_profile_matches(state: &NetworkState, target: &str) -> bool {
