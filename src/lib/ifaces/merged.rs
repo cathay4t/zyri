@@ -741,11 +741,11 @@ fn diff_interface(
         return Some(for_save.clone());
     }
     let desired = serde_json::to_value(for_save).ok()?;
-    let current = serde_json::to_value(current).ok()?;
+    let current_value = serde_json::to_value(current).ok()?;
     let Value::Object(desired) = desired else {
         return Some(for_save.clone());
     };
-    let Value::Object(current) = current else {
+    let Value::Object(current_value) = current_value else {
         return Some(for_save.clone());
     };
     let mut diff = serde_json::Map::new();
@@ -777,9 +777,18 @@ fn diff_interface(
         // sections are omitted when unchanged; auxiliary planners consume the
         // full desired state for context and `ApplyDelta` for change triggers.
         let always_include = matches!(key.as_str(), "ipv4" | "ipv6");
-        let matches_current = current
-            .get(key)
-            .is_some_and(|current| json_values_match(value, current));
+        let matches_current = if key == "bridge"
+            && let (
+                Interface::LinuxBridge(desired),
+                Interface::LinuxBridge(current),
+            ) = (for_save, current)
+        {
+            linux_bridge_matches_desired(desired, current)
+        } else {
+            current_value
+                .get(key)
+                .is_some_and(|current| json_values_match(value, current))
+        };
         if !matches_current {
             changed = true;
             diff.insert(key.to_string(), value.clone());
@@ -805,6 +814,111 @@ fn diff_interface(
         }
     }
     serde_json::from_value(Value::Object(diff)).ok()
+}
+
+fn linux_bridge_matches_desired(
+    desired: &crate::LinuxBridgeInterface,
+    current: &crate::LinuxBridgeInterface,
+) -> bool {
+    let Some(desired_config) = desired.bridge.as_ref() else {
+        return true;
+    };
+    let current_config = current.bridge.as_ref();
+    if let Some(desired_options) = desired_config.options.as_ref() {
+        let Some(current_options) =
+            current_config.and_then(|config| config.options.as_ref())
+        else {
+            return false;
+        };
+        let (Ok(desired_value), Ok(current_value)) = (
+            serde_json::to_value(desired_options),
+            serde_json::to_value(current_options),
+        ) else {
+            return false;
+        };
+        if !json_subset_matches(&desired_value, &current_value) {
+            return false;
+        }
+    }
+    if let Some(desired_filtering) = desired.vlan_filtering_setting() {
+        let current_filtering = current_config
+            .and_then(|config| config.options.as_ref())
+            .and_then(|options| options.vlan_filtering)
+            .unwrap_or(false);
+        if desired_filtering != current_filtering {
+            return false;
+        }
+    }
+    if let Some(desired_vlan) = desired_config.vlan.as_ref() {
+        let current_vlan =
+            current_config.and_then(|config| config.vlan.as_ref());
+        if !crate::ifaces::linux_bridge::bridge_vlan_config_equal(
+            Some(desired_vlan),
+            current_vlan,
+        ) {
+            return false;
+        }
+    }
+    if let Some(desired_ports) = desired_config.ports.as_ref() {
+        let current_ports = current_config
+            .and_then(|config| config.ports.as_ref())
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if desired_ports.len() != current_ports.len() {
+            return false;
+        }
+        for desired_port in desired_ports {
+            let Some(current_port) = current_ports
+                .iter()
+                .find(|port| port.name == desired_port.name)
+            else {
+                return false;
+            };
+            if let Some(hairpin_mode) = desired_port.stp_hairpin_mode
+                && current_port.stp_hairpin_mode != Some(hairpin_mode)
+            {
+                return false;
+            }
+            if let Some(path_cost) = desired_port.stp_path_cost
+                && current_port.stp_path_cost != Some(path_cost)
+            {
+                return false;
+            }
+            if let Some(priority) = desired_port.stp_priority
+                && current_port.stp_priority != Some(priority)
+            {
+                return false;
+            }
+            if let Some(desired_vlan) = desired_port.vlan.as_ref()
+                && !crate::ifaces::linux_bridge::bridge_vlan_config_equal(
+                    Some(desired_vlan),
+                    current_port.vlan.as_ref(),
+                )
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn json_subset_matches(desired: &Value, current: &Value) -> bool {
+    match (desired, current) {
+        (Value::Object(desired), Value::Object(current)) => {
+            desired.iter().all(|(key, desired)| {
+                current.get(key).is_some_and(|current| {
+                    json_subset_matches(desired, current)
+                })
+            })
+        }
+        (Value::Array(desired), Value::Array(current)) => {
+            desired.len() == current.len()
+                && desired.iter().zip(current).all(|(desired, current)| {
+                    json_subset_matches(desired, current)
+                })
+        }
+        (desired, current) => desired == current,
+    }
 }
 
 fn json_values_match(desired: &Value, current: &Value) -> bool {

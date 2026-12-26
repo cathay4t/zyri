@@ -685,3 +685,45 @@ fn json_subset_matches(
         (desired, current) => desired == current,
     }
 }
+
+pub(crate) fn bridge_vlan_config_equal(
+    left: Option<&LinuxBridgePortVlan>,
+    right: Option<&LinuxBridgePortVlan>,
+) -> bool {
+    canonical_bridge_vlan(left) == canonical_bridge_vlan(right)
+}
+
+fn canonical_bridge_vlan(
+    vlan: Option<&LinuxBridgePortVlan>,
+) -> (LinuxBridgeVlanMode, Option<u16>, bool, BTreeSet<u16>) {
+    let Some(vlan) = vlan else {
+        return (LinuxBridgeVlanMode::Access, None, false, BTreeSet::new());
+    };
+    let mode = vlan.effective_mode();
+    let mut trunk_ids = BTreeSet::new();
+    if let Some(tags) = vlan.trunk_tags.as_ref() {
+        for tag in tags {
+            match tag {
+                LinuxBridgeVlanTrunkTag::Id(id) => {
+                    trunk_ids.insert(*id);
+                }
+                LinuxBridgeVlanTrunkTag::IdRange(range) => {
+                    if range.min > 0
+                        && range.min <= range.max
+                        && range.max <= 4094
+                    {
+                        for id in range.min..=range.max {
+                            trunk_ids.insert(id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (
+        mode,
+        vlan.tag,
+        vlan.enable_native.unwrap_or(false),
+        trunk_ids,
+    )
+}

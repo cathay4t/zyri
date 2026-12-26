@@ -619,3 +619,104 @@ fn bridge_normalization_sorts_ports_and_compresses_vlan_ranges() {
         ]
     );
 }
+
+#[test]
+fn bridge_vlan_clear_and_mode_change_trigger_apply_diff() {
+    let saved: NetworkState = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "interfaces": [{
+            "name": "br0",
+            "type": "linux-bridge",
+            "state": "up",
+            "bridge": {
+                "options": {"vlan-filtering": true},
+                "ports": [{
+                    "name": "port0",
+                    "vlan": {"mode": "access", "tag": 310}
+                }],
+                "vlan": {"mode": "access", "tag": 400}
+            }
+        }, {
+            "name": "port0",
+            "type": "dummy",
+            "state": "up"
+        }]
+    }))
+    .expect("saved bridge");
+    let mut current = saved.clone();
+    let bridge = current.interfaces.get_mut("br0").expect("br0");
+    let Interface::LinuxBridge(bridge) = bridge else {
+        panic!("br0 is not a bridge");
+    };
+    let config = bridge.bridge.as_mut().expect("bridge config");
+    config.ports = Some(vec![crate::LinuxBridgePortConfig {
+        name: "port0".to_owned(),
+        stp_hairpin_mode: Some(false),
+        stp_path_cost: Some(100),
+        stp_priority: Some(32),
+        vlan: Some(crate::LinuxBridgePortVlan {
+            mode: Some(LinuxBridgeVlanMode::Access),
+            tag: Some(310),
+            ..crate::LinuxBridgePortVlan::default()
+        }),
+    }]);
+    config.options = Some(crate::LinuxBridgeOptions {
+        vlan_filtering: Some(true),
+        ..crate::LinuxBridgeOptions::default()
+    });
+
+    let clear: NetworkState = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "interfaces": [{
+            "name": "br0",
+            "type": "linux-bridge",
+            "state": "up",
+            "bridge": {"vlan": {}}
+        }]
+    }))
+    .expect("bridge vlan clear fragment");
+    let merged = crate::MergedNetworkState::new(
+        clear,
+        current.clone(),
+        Some(saved.clone()),
+    )
+    .expect("merged bridge VLAN clear");
+    let apply = merged.gen_state_for_apply();
+    let Interface::LinuxBridge(apply_bridge) =
+        apply.profile("br0").expect("bridge in apply state")
+    else {
+        panic!("br0 is not a bridge in apply state");
+    };
+    assert_eq!(
+        apply_bridge.bridge.as_ref().expect("bridge section").vlan,
+        Some(crate::LinuxBridgePortVlan::default())
+    );
+
+    let mut current_trunk = current;
+    let Interface::LinuxBridge(current_bridge) =
+        current_trunk.interfaces.get_mut("br0").expect("br0")
+    else {
+        panic!("br0 is not a bridge");
+    };
+    current_bridge.bridge.as_mut().expect("bridge config").vlan =
+        Some(crate::LinuxBridgePortVlan {
+            mode: Some(LinuxBridgeVlanMode::Trunk),
+            enable_native: Some(true),
+            tag: Some(400),
+            trunk_tags: Some(vec![LinuxBridgeVlanTrunkTag::Id(100)]),
+        });
+    let access: NetworkState = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "interfaces": [{
+            "name": "br0",
+            "type": "linux-bridge",
+            "state": "up",
+            "bridge": {"vlan": {"mode": "access", "tag": 400}}
+        }]
+    }))
+    .expect("bridge access fragment");
+    let merged =
+        crate::MergedNetworkState::new(access, current_trunk, Some(saved))
+            .expect("merged bridge VLAN mode change");
+    assert!(merged.gen_state_for_apply().profile("br0").is_some());
+}
