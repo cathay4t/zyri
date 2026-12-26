@@ -581,3 +581,60 @@ fn bridge_options_are_applied_to_kernel(netns: NetworkNamespace) {
         assert_eq!(details["priority"], 32768);
     });
 }
+
+#[rstest]
+fn bridge_port_parameters_are_applied(netns: NetworkNamespace) {
+    netns.run("bridge_port_parameters_are_applied", || {
+        let executor = NetworkExecutor::new();
+        let deadline = || Instant::now() + Duration::from_secs(3);
+        let port = link(
+            "m06bpp0",
+            Interface::Dummy(DummyInterface {
+                base: base("m06bpp0"),
+            }),
+        );
+        let bridge = link(
+            "m06bpb0",
+            Interface::LinuxBridge(LinuxBridgeInterface {
+                base: base("m06bpb0"),
+                bridge: Some(LinuxBridgeConfig::default()),
+            }),
+        );
+        for link in [&port, &bridge] {
+            executor
+                .execute(
+                    &NetworkOperation::CreateVirtualLink(link.clone()),
+                    deadline(),
+                )
+                .unwrap_or_else(|error| {
+                    panic!("create {}: {error}", link.name)
+                });
+        }
+        let port_id = LinkId::new(ifindex("m06bpp0"));
+        let bridge_id = LinkId::new(ifindex("m06bpb0"));
+        executor
+            .execute(
+                &NetworkOperation::SetController {
+                    port: port_id,
+                    controller: Some(bridge_id),
+                },
+                deadline(),
+            )
+            .expect("attach bridge port");
+        executor
+            .execute(
+                &NetworkOperation::SetBridgePort {
+                    port: port_id,
+                    hairpin_mode: Some(true),
+                    path_cost: Some(20),
+                    priority: Some(10),
+                },
+                deadline(),
+            )
+            .expect("configure bridge port");
+        let details = link_info("m06bpp0")["info_slave_data"].clone();
+        assert_eq!(details["hairpin"], true);
+        assert_eq!(details["cost"], 20);
+        assert_eq!(details["priority"], 10);
+    });
+}

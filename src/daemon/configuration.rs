@@ -71,7 +71,7 @@ use crate::{
         execute_plan_without_verify,
     },
     virtual_links::{
-        plan_boot_virtual_link_phase, plan_controller_phase,
+        plan_boot_virtual_link_phase, plan_bridge_phase, plan_controller_phase,
         plan_virtual_link_phase, plan_wireguard_phase,
     },
     wifi::WifiManager,
@@ -1694,6 +1694,54 @@ impl ConfigurationService {
                 return Err(with_operation(error, context.id()));
             }
             compensation.push(controller_plan);
+            observed = match self.reobserve_after_link_change(context) {
+                Ok(observed) => observed,
+                Err(error) => {
+                    warn_on_error(
+                        "apply compensation",
+                        self.compensate_plans(context, &compensation),
+                    );
+                    if journal_transaction {
+                        warn_on_error(
+                            "finish apply transaction",
+                            self.persistence.finish_transaction(transaction_id),
+                        );
+                    }
+                    return Err(with_operation(error, context.id()));
+                }
+            };
+        }
+        let bridge_plan = match plan_bridge_phase(desired, &observed) {
+            Ok(plan) => plan,
+            Err(error) => {
+                warn_on_error(
+                    "apply compensation",
+                    self.compensate_plans(context, &compensation),
+                );
+                if journal_transaction {
+                    warn_on_error(
+                        "finish apply transaction",
+                        self.persistence.finish_transaction(transaction_id),
+                    );
+                }
+                return Err(with_operation(error, context.id()));
+            }
+        };
+        if !bridge_plan.is_empty() {
+            if let Err(error) = self.execute_aux_plan(context, &bridge_plan) {
+                warn_on_error(
+                    "apply compensation",
+                    self.compensate_plans(context, &compensation),
+                );
+                if journal_transaction {
+                    warn_on_error(
+                        "finish apply transaction",
+                        self.persistence.finish_transaction(transaction_id),
+                    );
+                }
+                return Err(with_operation(error, context.id()));
+            }
+            compensation.push(bridge_plan);
             observed = match self.reobserve_after_link_change(context) {
                 Ok(observed) => observed,
                 Err(error) => {
@@ -4239,6 +4287,13 @@ impl ConfigurationService {
         if !controller_plan.is_empty() {
             self.execute_boot_plan(hooks, revision, &controller_plan)?;
             compensation.push(controller_plan);
+            observed = self.fresh(hooks.deadline())?;
+        }
+
+        let bridge_plan = plan_bridge_phase(&selection.state, &observed)?;
+        if !bridge_plan.is_empty() {
+            self.execute_boot_plan(hooks, revision, &bridge_plan)?;
+            compensation.push(bridge_plan);
             observed = self.fresh(hooks.deadline())?;
         }
 

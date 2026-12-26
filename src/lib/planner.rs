@@ -986,6 +986,12 @@ pub enum NetworkOperation {
         priority: Option<i32>,
         queue_id: Option<u16>,
     },
+    SetBridgePort {
+        port: LinkId,
+        hairpin_mode: Option<bool>,
+        path_cost: Option<u32>,
+        priority: Option<u16>,
+    },
     SetWireguard {
         link: LinkId,
         interface: Interface,
@@ -1008,6 +1014,7 @@ impl NetworkOperation {
             }
             Self::SetController { port, .. }
             | Self::SetBondPort { port, .. }
+            | Self::SetBridgePort { port, .. }
             | Self::SetWireguard { link: port, .. } => Some(*port),
             Self::AddRule(_)
             | Self::RemoveRule(_)
@@ -1048,6 +1055,9 @@ impl NetworkOperation {
             },
             Self::SetBondPort { port, .. } => {
                 format!("bond port configuration on {port}")
+            }
+            Self::SetBridgePort { port, .. } => {
+                format!("bridge port configuration on {port}")
             }
             Self::SetWireguard { link, .. } => {
                 format!("WireGuard configuration on {link}")
@@ -1120,6 +1130,12 @@ pub enum NetworkExpectation {
         port: LinkId,
         priority: Option<i32>,
         queue_id: Option<u16>,
+    },
+    BridgePort {
+        port: LinkId,
+        hairpin_mode: Option<bool>,
+        path_cost: Option<u32>,
+        priority: Option<u16>,
     },
 }
 
@@ -2915,6 +2931,18 @@ fn expectation_matches(
             priority,
             queue_id,
         } => bond_port_matches(observed, *port, *priority, *queue_id),
+        NetworkExpectation::BridgePort {
+            port,
+            hairpin_mode,
+            path_cost,
+            priority,
+        } => bridge_port_matches(
+            observed,
+            *port,
+            *hairpin_mode,
+            *path_cost,
+            *priority,
+        ),
         NetworkExpectation::Route { route, present } => {
             running_routes(observed)
                 .iter()
@@ -2990,6 +3018,18 @@ pub fn operation_is_satisfied(
             priority,
             queue_id,
         } => bond_port_matches(observed, *port, *priority, *queue_id),
+        NetworkOperation::SetBridgePort {
+            port,
+            hairpin_mode,
+            path_cost,
+            priority,
+        } => bridge_port_matches(
+            observed,
+            *port,
+            *hairpin_mode,
+            *path_cost,
+            *priority,
+        ),
         NetworkOperation::SetWireguard { .. } => true,
     }
 }
@@ -3031,6 +3071,55 @@ fn bond_port_matches(
     }
     if let Some(queue_id) = queue_id
         && port_config.queue_id != Some(queue_id)
+    {
+        return false;
+    }
+    true
+}
+
+fn bridge_port_matches(
+    observed: &NetworkState,
+    port: LinkId,
+    hairpin_mode: Option<bool>,
+    path_cost: Option<u32>,
+    priority: Option<u16>,
+) -> bool {
+    if hairpin_mode.is_none() && path_cost.is_none() && priority.is_none() {
+        return true;
+    }
+    let Some(link) = link_by_id(observed, port) else {
+        return false;
+    };
+    let Some(controller_name) = link.interface.base().controller.as_deref()
+    else {
+        return false;
+    };
+    let Some(controller) = link_by_name(observed, controller_name) else {
+        return false;
+    };
+    let Interface::LinuxBridge(bridge) = &controller.interface else {
+        return false;
+    };
+    let Some(port_config) = bridge
+        .bridge
+        .as_ref()
+        .and_then(|config| config.ports.as_ref())
+        .and_then(|ports| ports.iter().find(|item| item.name == link.name))
+    else {
+        return false;
+    };
+    if let Some(hairpin_mode) = hairpin_mode
+        && port_config.stp_hairpin_mode != Some(hairpin_mode)
+    {
+        return false;
+    }
+    if let Some(path_cost) = path_cost
+        && port_config.stp_path_cost != Some(path_cost)
+    {
+        return false;
+    }
+    if let Some(priority) = priority
+        && port_config.stp_priority != Some(priority)
     {
         return false;
     }

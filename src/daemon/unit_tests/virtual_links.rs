@@ -7,7 +7,7 @@ use zyri::{
 };
 
 use super::{
-    plan_boot_virtual_link_phase, plan_controller_phase,
+    plan_boot_virtual_link_phase, plan_bridge_phase, plan_controller_phase,
     plan_virtual_link_phase, plan_wireguard_phase, virtual_link_order,
 };
 use crate::test_support::{live_interface, running_state};
@@ -539,6 +539,7 @@ fn controller_phase_updates_existing_bond_port_parameters() {
     });
     let observed = snapshot(vec![port.clone(), bond.clone()]);
 
+    let port_id = port.link_id();
     let plan = plan_controller_phase(&desired, &observed)
         .expect("plan bond port parameters");
     let operations = plan
@@ -554,7 +555,7 @@ fn controller_phase_updates_existing_bond_port_parameters() {
             port: updated,
             priority: Some(10),
             queue_id: Some(1),
-        } if *updated == port.link_id()
+        } if *updated == port_id
     ));
     assert!(!zyri::operation_is_satisfied(operation, &observed));
     assert!(matches!(
@@ -563,7 +564,7 @@ fn controller_phase_updates_existing_bond_port_parameters() {
             port: restored,
             priority: Some(5),
             queue_id: Some(0),
-        } if *restored == port.link_id()
+        } if *restored == port_id
     ));
     assert!(plan.resources[0].expectations().iter().any(|expectation| {
         matches!(
@@ -690,4 +691,137 @@ fn link_phase_recreation_keeps_link_kind_expectation_only() {
             NetworkExpectation::LinkKind { name, .. } if name == "bond0"
         )
     }));
+}
+
+#[test]
+fn bridge_phase_updates_existing_port_parameters() {
+    let desired = state(serde_json::json!({
+        "version": 1,
+        "interfaces": [
+            {
+                "name": "br0",
+                "type": "linux-bridge",
+                "state": "up",
+                "bridge": {
+                    "ports": [{
+                        "name": "port0",
+                        "stp-hairpin-mode": true,
+                        "stp-path-cost": 20,
+                        "stp-priority": 10
+                    }]
+                }
+            },
+            {"name": "port0", "type": "dummy", "state": "up"}
+        ]
+    }));
+    let mut port = observed_link("port0", 10, "dummy");
+    port.base_mut().controller = Some("br0".to_owned());
+    let mut bridge = observed_link("br0", 11, "bridge");
+    let Interface::LinuxBridge(bridge_interface) = &mut bridge else {
+        panic!("br0 is not a bridge");
+    };
+    bridge_interface.bridge = Some(zyri::LinuxBridgeConfig {
+        ports: Some(vec![zyri::LinuxBridgePortConfig {
+            name: "port0".to_owned(),
+            stp_hairpin_mode: Some(false),
+            stp_path_cost: Some(100),
+            stp_priority: Some(32),
+            vlan: None,
+        }]),
+        options: None,
+        vlan: None,
+    });
+    let observed = snapshot(vec![port.clone(), bridge.clone()]);
+
+    let port_id = port.link_id();
+    let plan = plan_bridge_phase(&desired, &observed)
+        .expect("plan bridge port parameters");
+    let operations = plan
+        .resources
+        .iter()
+        .flat_map(|resource| &resource.operations)
+        .collect::<Vec<_>>();
+    assert_eq!(operations.len(), 1);
+    let operation = &operations[0].operation;
+    assert!(matches!(
+        operation,
+        NetworkOperation::SetBridgePort {
+            port: updated,
+            hairpin_mode: Some(true),
+            path_cost: Some(20),
+            priority: Some(10),
+        } if *updated == port_id
+    ));
+    assert!(!zyri::operation_is_satisfied(operation, &observed));
+    assert!(matches!(
+        operations[0].inverse(),
+        NetworkOperation::SetBridgePort {
+            port: restored,
+            hairpin_mode: Some(false),
+            path_cost: Some(100),
+            priority: Some(32),
+        } if *restored == port_id
+    ));
+    assert!(plan.resources[0].expectations().iter().any(|expectation| {
+        matches!(
+            expectation,
+            NetworkExpectation::BridgePort {
+                port,
+                hairpin_mode: Some(true),
+                path_cost: Some(20),
+                priority: Some(10),
+            } if *port == port_id
+        )
+    }));
+
+    let mut updated_bridge = bridge;
+    let Interface::LinuxBridge(observed_bridge) = &mut updated_bridge else {
+        panic!("br0 is not a bridge");
+    };
+    observed_bridge
+        .bridge
+        .as_mut()
+        .expect("bridge config")
+        .ports = Some(vec![zyri::LinuxBridgePortConfig {
+        name: "port0".to_owned(),
+        stp_hairpin_mode: Some(true),
+        stp_path_cost: Some(20),
+        stp_priority: Some(10),
+        vlan: None,
+    }]);
+    let updated = snapshot(vec![port, updated_bridge]);
+    assert!(zyri::operation_is_satisfied(operation, &updated));
+    assert!(
+        plan_bridge_phase(&desired, &updated)
+            .expect("plan unchanged bridge port parameters")
+            .is_empty()
+    );
+}
+
+#[test]
+fn bridge_phase_preserves_unspecified_port_parameters() {
+    let desired = minimal_bridge_state();
+    let mut port = observed_link("port0", 10, "dummy");
+    port.base_mut().controller = Some("br0".to_owned());
+    let mut bridge = observed_link("br0", 11, "bridge");
+    let Interface::LinuxBridge(bridge_interface) = &mut bridge else {
+        panic!("br0 is not a bridge");
+    };
+    bridge_interface.bridge = Some(zyri::LinuxBridgeConfig {
+        ports: Some(vec![zyri::LinuxBridgePortConfig {
+            name: "port0".to_owned(),
+            stp_hairpin_mode: Some(true),
+            stp_path_cost: Some(200),
+            stp_priority: Some(20),
+            vlan: None,
+        }]),
+        options: None,
+        vlan: None,
+    });
+    let observed = snapshot(vec![port, bridge]);
+    assert!(
+        plan_bridge_phase(&desired, &observed)
+            .expect("plan bridge without changes")
+            .is_empty()
+    );
 }

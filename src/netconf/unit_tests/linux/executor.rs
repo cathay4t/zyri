@@ -548,3 +548,36 @@ fn bridge_link_message_discards_stp_options_when_disabled() {
             | InfoBridge::Priority(_)
     )));
 }
+
+#[test]
+fn bridge_port_message_carries_hairpin_cost_and_priority() {
+    use rtnetlink::packet_route::link::{
+        InfoBridgePort, InfoPortData, LinkAttribute, LinkInfo,
+    };
+
+    let message = super::bridge_port_message(
+        LinkId::new(7),
+        Some(true),
+        Some(20),
+        Some(10),
+    );
+    assert_eq!(message.header.index, 7);
+    let attributes = message
+        .attributes
+        .iter()
+        .find_map(|attribute| match attribute {
+            LinkAttribute::LinkInfo(infos) => {
+                infos.iter().find_map(|info| match info {
+                    LinkInfo::PortData(InfoPortData::BridgePort(
+                        attributes,
+                    )) => Some(attributes),
+                    _ => None,
+                })
+            }
+            _ => None,
+        })
+        .expect("bridge port data");
+    assert!(attributes.contains(&InfoBridgePort::HairpinMode(true)));
+    assert!(attributes.contains(&InfoBridgePort::Cost(20)));
+    assert!(attributes.contains(&InfoBridgePort::Priority(10)));
+}

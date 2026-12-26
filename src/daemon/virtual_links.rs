@@ -398,6 +398,105 @@ pub fn plan_controller_phase(
     ))
 }
 
+/// Plans Linux bridge port STP parameters after ports are attached.
+pub fn plan_bridge_phase(
+    desired: &NetworkState,
+    observed: &NetworkState,
+) -> Result<Plan, Error> {
+    desired.validate()?;
+    let mut operations = Vec::new();
+    let mut expectations = Vec::new();
+    for link in desired.virtual_links() {
+        let Interface::LinuxBridge(iface) = &link else {
+            continue;
+        };
+        let Some(bridge_config) = iface.bridge.as_ref() else {
+            continue;
+        };
+        let Some(desired_ports) = bridge_config.ports.as_ref() else {
+            continue;
+        };
+        if desired_ports.is_empty() {
+            continue;
+        }
+        let observed_bridge =
+            resolve_observed(desired, link.profile_id(), observed)?;
+        let Interface::LinuxBridge(observed_iface) = observed_bridge.interface
+        else {
+            continue;
+        };
+        let observed_config = observed_iface.bridge.as_ref();
+        for port_config in desired_ports {
+            let port_link =
+                resolve_observed(desired, &port_config.name, observed)?;
+            let observed_port_config = observed_config
+                .and_then(|config| config.ports.as_ref())
+                .and_then(|ports| {
+                    ports.iter().find(|port| {
+                        port.name == port_link.name
+                            || port.name == port_config.name
+                    })
+                });
+            let hairpin_change =
+                port_config.stp_hairpin_mode.and_then(|desired_value| {
+                    let observed_value = observed_port_config
+                        .and_then(|port| port.stp_hairpin_mode)
+                        .unwrap_or(false);
+                    (desired_value != observed_value)
+                        .then_some((desired_value, observed_value))
+                });
+            let path_cost_change =
+                port_config.stp_path_cost.and_then(|desired_value| {
+                    let observed_value = observed_port_config
+                        .and_then(|port| port.stp_path_cost)
+                        .unwrap_or(100);
+                    (desired_value != observed_value)
+                        .then_some((desired_value, observed_value))
+                });
+            let priority_change =
+                port_config.stp_priority.and_then(|desired_value| {
+                    let observed_value = observed_port_config
+                        .and_then(|port| port.stp_priority)
+                        .unwrap_or(32);
+                    (desired_value != observed_value)
+                        .then_some((desired_value, observed_value))
+                });
+            if hairpin_change.is_none()
+                && path_cost_change.is_none()
+                && priority_change.is_none()
+            {
+                continue;
+            }
+            operations.push(PlannedOperation::new(
+                NetworkOperation::SetBridgePort {
+                    port: port_link.id,
+                    hairpin_mode: hairpin_change.map(|(value, _)| value),
+                    path_cost: path_cost_change.map(|(value, _)| value),
+                    priority: priority_change.map(|(value, _)| value),
+                },
+                NetworkOperation::SetBridgePort {
+                    port: port_link.id,
+                    hairpin_mode: hairpin_change.map(|(_, old)| old),
+                    path_cost: path_cost_change.map(|(_, old)| old),
+                    priority: priority_change.map(|(_, old)| old),
+                },
+            ));
+            expectations.push(NetworkExpectation::BridgePort {
+                port: port_link.id,
+                hairpin_mode: hairpin_change.map(|(value, _)| value),
+                path_cost: path_cost_change.map(|(value, _)| value),
+                priority: priority_change.map(|(value, _)| value),
+            });
+        }
+    }
+    Ok(plan_from_parts(
+        observed,
+        operations,
+        expectations,
+        "bridges",
+    ))
+}
+
 fn observed_bond_port_config<'a>(
     state: &'a NetworkState,
     port: &Interface,

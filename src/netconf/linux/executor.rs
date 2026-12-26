@@ -7,8 +7,8 @@ use std::{
 
 use futures_util::TryStreamExt;
 use rtnetlink::{
-    AddressMessageBuilder, LinkBond, LinkBondPort, LinkBridge, LinkDummy,
-    LinkIpVlan, LinkUnspec, LinkVeth, LinkVlan, LinkVrf, LinkVxlan,
+    AddressMessageBuilder, LinkBond, LinkBondPort, LinkBridge, LinkBridgePort,
+    LinkDummy, LinkIpVlan, LinkUnspec, LinkVeth, LinkVlan, LinkVrf, LinkVxlan,
     LinkWireguard, RouteMessageBuilder, RouteNextHopBuilder, new_connection,
     packet_route::{
         AddressFamily,
@@ -242,6 +242,25 @@ async fn execute_with_handle(
             queue_id,
         } => {
             let message = bond_port_message(*port, *priority, *queue_id);
+            handle
+                .link()
+                .set_port(message)
+                .execute()
+                .await
+                .map_err(netlink_error)
+        }
+        NetworkOperation::SetBridgePort {
+            port,
+            hairpin_mode,
+            path_cost,
+            priority,
+        } => {
+            let message = bridge_port_message(
+                *port,
+                *hairpin_mode,
+                *path_cost,
+                *priority,
+            );
             handle
                 .link()
                 .set_port(message)
@@ -555,6 +574,25 @@ fn bridge_mac_address(value: &str) -> Result<[u8; 6], Error> {
         })?;
     }
     Ok(octets)
+}
+
+fn bridge_port_message(
+    port: zyri::LinkId,
+    hairpin_mode: Option<bool>,
+    path_cost: Option<u32>,
+    priority: Option<u16>,
+) -> rtnetlink::packet_route::link::LinkMessage {
+    let mut builder = LinkBridgePort::new(port.ifindex);
+    if let Some(hairpin_mode) = hairpin_mode {
+        builder = builder.hairpin(hairpin_mode);
+    }
+    if let Some(path_cost) = path_cost {
+        builder = builder.cost(path_cost);
+    }
+    if let Some(priority) = priority {
+        builder = builder.priority(priority);
+    }
+    builder.build()
 }
 
 fn bond_port_message(
