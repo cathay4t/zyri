@@ -92,8 +92,17 @@ where
                 NetworkOperation::DeleteVirtualLink(managed.clone()),
                 NetworkOperation::CreateVirtualLink(managed),
             ));
-            expectations
-                .push(NetworkExpectation::LinkAbsent { name: name.clone() });
+            let recreated =
+                desired_links.get(link.profile_id()).is_some_and(|desired| {
+                    desired.base().state != zyri::InterfaceState::Absent
+                        && profile_name(desired).ok().flatten().as_deref()
+                            == Some(name.as_str())
+                });
+            if !recreated {
+                expectations.push(NetworkExpectation::LinkAbsent {
+                    name: name.clone(),
+                });
+            }
             removed_names.insert(name.clone());
         }
     }

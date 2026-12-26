@@ -110,6 +110,7 @@ fn bond_options_validate_documented_ranges_and_mode_rules() {
             "ad_actor_sys_prio": 1,
             "ad_actor_system": "02:00:00:00:00:01",
             "ad_user_port_key": 1023,
+            "fail_over_mac": "none",
             "all_slaves_active": "dropped",
             "min_links": 1,
             "lp_interval": 1,
@@ -125,6 +126,11 @@ fn bond_options_validate_documented_ranges_and_mode_rules() {
     assert_bond_valid(
         "balance-rr",
         json!({"packets_per_slave": 65535, "min_links": 0}),
+        json!([]),
+    );
+    assert_bond_valid(
+        "active-backup",
+        json!({"miimon": 0, "updelay": 0, "downdelay": 0, "peer_notif_delay": 0}),
         json!([]),
     );
     assert_bond_valid(
@@ -153,12 +159,6 @@ fn bond_options_validate_documented_ranges_and_mode_rules() {
             "updelay without miimon",
             "active-backup",
             json!({"updelay": 100}),
-            json!([]),
-        ),
-        (
-            "updelay with zero miimon",
-            "active-backup",
-            json!({"miimon": 0, "updelay": 0}),
             json!([]),
         ),
         (
@@ -509,4 +509,58 @@ fn bond_fail_over_mac_active_ignores_desired_mac_address() {
         panic!("bond0 is not a bond");
     };
     assert_eq!(saved.base.mac_address.as_deref(), Some("02:00:00:00:00:AA"));
+}
+
+#[test]
+fn partial_bond_port_update_merges_saved_mode_and_profile_context() {
+    let saved: NetworkState = serde_json::from_value(json!({
+        "version": 1,
+        "interfaces": [
+            {
+                "name": "bond0",
+                "type": "bond",
+                "state": "up",
+                "bond": {
+                    "mode": "active-backup",
+                    "options": {"miimon": 100},
+                    "ports": [{"name": "port0", "priority": 5, "queue-id": 1}]
+                }
+            },
+            {"name": "port0", "type": "dummy", "state": "up"}
+        ]
+    }))
+    .expect("saved bond state");
+    let fragment: NetworkState = serde_json::from_value(json!({
+        "version": 1,
+        "interfaces": [{
+            "name": "bond0",
+            "type": "bond",
+            "state": "up",
+            "bond": {
+                "ports": [{"name": "port0", "priority": 20, "queue-id": 3}]
+            }
+        }]
+    }))
+    .expect("partial bond fragment");
+    let merged = crate::MergedNetworkState::new(
+        fragment,
+        NetworkState::empty(),
+        Some(saved),
+    )
+    .expect("merge partial bond update");
+    let durable = merged.gen_state_for_save();
+    let crate::Interface::Bond(bond) =
+        durable.profile("bond0").expect("merged bond")
+    else {
+        panic!("bond0 is not a bond");
+    };
+    let config = bond.bond.as_ref().expect("bond config");
+    assert_eq!(config.mode, Some(crate::BondMode::ActiveBackup));
+    assert_eq!(
+        config.options.as_ref().expect("bond options").miimon,
+        Some(100)
+    );
+    let ports = config.ports.as_ref().expect("bond ports");
+    assert_eq!(ports[0].priority, Some(20));
+    assert_eq!(ports[0].queue_id, Some(3));
 }

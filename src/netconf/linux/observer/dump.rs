@@ -15,7 +15,15 @@ use rtnetlink::{
         AddressFamily as RtAddressFamily,
         address::{AddressAttribute, AddressMessage},
         link::{
-            AfSpecInet6, AfSpecUnspec, Inet6IfaceFlags, LinkAttribute,
+            AfSpecInet6, AfSpecUnspec, BondAdSelect as KernelBondAdSelect,
+            BondAllPortActive as KernelBondAllPortActive,
+            BondArpAllTargets as KernelBondArpAllTargets,
+            BondArpValidate as KernelBondArpValidate,
+            BondFailOverMac as KernelBondFailOverMac,
+            BondLacpRate as KernelBondLacpRate, BondMode as KernelBondMode,
+            BondPrimaryReselect as KernelBondPrimaryReselect,
+            BondXmitHashPolicy as KernelBondXmitHashPolicy, Inet6IfaceFlags,
+            InfoBond, InfoBondPort, InfoData, InfoPortData, LinkAttribute,
             LinkExtMask, LinkFlags, LinkInfo, LinkMessage, Prop, State,
         },
         route::{
@@ -27,15 +35,18 @@ use rtnetlink::{
     },
 };
 use zyri::{
-    AddressFamily, BaseInterface, BondPortConfig, Error, ErrorCause, ErrorCode,
-    EthernetInterface, Interface, InterfaceIpAddr, InterfaceIpv4,
-    InterfaceIpv6, InterfaceLinkState, InterfaceState, InterfaceType,
-    Interfaces, IpFamily, IpPrefix, IpVlanInterface, LinuxBridgeConfig,
-    LinuxBridgeInterface, LinuxBridgePortConfig, LoopbackInterface,
-    NetworkState, RouteEntry, RouteRuleEntry, RouteRules, Routes,
-    UnknownInterface, VethInterface, VlanInterface, VrfInterface,
-    VxlanInterface, WifiPhyInterface, WireguardConfig, WireguardInterface,
-    WireguardIpAddress, WireguardPeerConfig,
+    AddressFamily, BaseInterface, BondAdSelect, BondAllPortActive,
+    BondArpAllTargets, BondArpValidate, BondConfig, BondFailOverMac,
+    BondLacpRate, BondMode, BondOptions, BondPortConfig, BondPrimaryReselect,
+    BondXmitHashPolicy, Error, ErrorCause, ErrorCode, EthernetInterface,
+    Interface, InterfaceIpAddr, InterfaceIpv4, InterfaceIpv6,
+    InterfaceLinkState, InterfaceState, InterfaceType, Interfaces, IpFamily,
+    IpPrefix, IpVlanInterface, LinuxBridgeConfig, LinuxBridgeInterface,
+    LinuxBridgePortConfig, LoopbackInterface, NetworkState, RouteEntry,
+    RouteRuleEntry, RouteRules, Routes, UnknownInterface, VethInterface,
+    VlanInterface, VrfInterface, VxlanInterface, WifiPhyInterface,
+    WireguardConfig, WireguardInterface, WireguardIpAddress,
+    WireguardPeerConfig,
 };
 
 use super::{Shared, lifecycle::ObservationPhase, udev};
@@ -73,6 +84,21 @@ struct KernelLink {
     udev_ready: Option<bool>,
     wifi_phy: bool,
     wireguard: Option<WireguardConfig>,
+    bond: Option<KernelBond>,
+    bond_port: Option<KernelBondPort>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct KernelBond {
+    mode: Option<BondMode>,
+    options: BondOptions,
+    primary_ifindex: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct KernelBondPort {
+    priority: Option<i32>,
+    queue_id: Option<u16>,
 }
 
 #[derive(Debug)]
@@ -208,6 +234,7 @@ async fn read_links(
         let sysfs_device = sysfs.as_ref().map(|link| link.path.as_path());
         let kind = link_kind(sysfs_device, &message);
         let wifi_phy = is_wifi_phy(sysfs_device);
+        let (bond, bond_port) = link_bond_attributes(&message);
         let (ra_managed, ra_otherconf) = link_inet6_ra_flags(&message);
         let udev_ready = (wifi_phy
             || matches!(kind.as_deref(), Some("ethernet")))
@@ -230,6 +257,8 @@ async fn read_links(
             udev_ready,
             wifi_phy,
             wireguard: None,
+            bond,
+            bond_port,
         });
         link_names.insert(index, name);
         if message
@@ -390,23 +419,54 @@ fn interface_from_link(
                 }),
             })
         }
-        InterfaceType::Bond => Interface::Bond(zyri::BondInterface {
-            base,
-            bond: Some(zyri::BondConfig {
-                mode: None,
-                ports: Some(
-                    ports()
-                        .into_iter()
-                        .map(|name| BondPortConfig {
-                            name,
-                            priority: None,
-                            queue_id: None,
+        InterfaceType::Bond => {
+            let kernel_bond = link.bond.as_ref();
+            let mut options = kernel_bond.map(|bond| bond.options.clone());
+            if let Some(primary_ifindex) =
+                kernel_bond.and_then(|bond| bond.primary_ifindex)
+                && let Some(primary) =
+                    links.iter().find(|item| item.ifindex == primary_ifindex)
+                && let Some(options) = options.as_mut()
+            {
+                options.primary = Some(primary.name.clone());
+            }
+            let mode = kernel_bond.and_then(|bond| bond.mode);
+            let supports_priority = matches!(
+                mode,
+                Some(
+                    BondMode::ActiveBackup
+                        | BondMode::BalanceTlb
+                        | BondMode::BalanceAlb
+                )
+            );
+            let mut bond_ports = links
+                .iter()
+                .filter(|item| item.controller_index == Some(link.ifindex))
+                .map(|item| BondPortConfig {
+                    name: item.name.clone(),
+                    priority: supports_priority
+                        .then(|| {
+                            item.bond_port
+                                .as_ref()
+                                .and_then(|port| port.priority)
                         })
-                        .collect(),
-                ),
-                options: None,
-            }),
-        }),
+                        .flatten(),
+                    queue_id: item
+                        .bond_port
+                        .as_ref()
+                        .and_then(|port| port.queue_id),
+                })
+                .collect::<Vec<_>>();
+            bond_ports.sort_by(|left, right| left.name.cmp(&right.name));
+            Interface::Bond(zyri::BondInterface {
+                base,
+                bond: Some(BondConfig {
+                    mode,
+                    ports: Some(bond_ports),
+                    options,
+                }),
+            })
+        }
         InterfaceType::Vlan => {
             Interface::Vlan(VlanInterface { base, vlan: None })
         }
@@ -1099,6 +1159,327 @@ fn rule_address(message: &RuleMessage, source: bool) -> Option<IpAddr> {
 
 fn rule_prefix(address: Option<IpAddr>, prefix_len: u8) -> Option<IpPrefix> {
     address.and_then(|address| IpPrefix::new(address, prefix_len).ok())
+}
+
+fn link_bond_attributes(
+    message: &LinkMessage,
+) -> (Option<KernelBond>, Option<KernelBondPort>) {
+    let mut bond_nlas = None;
+    let mut port_nlas = None;
+    for attribute in &message.attributes {
+        let LinkAttribute::LinkInfo(infos) = attribute else {
+            continue;
+        };
+        for info in infos {
+            match info {
+                LinkInfo::Data(InfoData::Bond(nlas)) => bond_nlas = Some(nlas),
+                LinkInfo::PortData(InfoPortData::BondPort(nlas)) => {
+                    port_nlas = Some(nlas)
+                }
+                _ => {}
+            }
+        }
+    }
+    let bond = bond_nlas.map(|nlas| kernel_bond_info(nlas));
+    let port = port_nlas.map(|nlas| kernel_bond_port_info(nlas));
+    (bond, port)
+}
+
+fn kernel_bond_info(nlas: &[InfoBond]) -> KernelBond {
+    let mode = nlas.iter().find_map(|nla| match nla {
+        InfoBond::Mode(value) => kernel_bond_mode(*value),
+        _ => None,
+    });
+    let mut options = BondOptions::default();
+    let mut primary_ifindex = None;
+    for nla in nlas {
+        match nla {
+            InfoBond::Mode(_)
+            | InfoBond::ActivePort(_)
+            | InfoBond::AdInfo(_)
+            | InfoBond::Other(_) => {}
+            InfoBond::MiiMon(value) => options.miimon = Some(*value),
+            InfoBond::UpDelay(value) => options.updelay = Some(*value),
+            InfoBond::DownDelay(value) => options.downdelay = Some(*value),
+            InfoBond::UseCarrier(value) => options.use_carrier = Some(*value),
+            InfoBond::ArpInterval(value) => options.arp_interval = Some(*value),
+            InfoBond::ArpIpTarget(targets) if !targets.is_empty() => {
+                options.arp_ip_target = Some(
+                    targets
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(","),
+                );
+            }
+            InfoBond::ArpIpTarget(_) => {}
+            InfoBond::ArpValidate(value) => {
+                if !matches!(
+                    mode,
+                    Some(
+                        BondMode::Lacp
+                            | BondMode::BalanceTlb
+                            | BondMode::BalanceAlb
+                    )
+                ) && let Some(value) = kernel_bond_arp_validate(*value)
+                {
+                    options.arp_validate = Some(value);
+                }
+            }
+            InfoBond::ArpAllTargets(value) => {
+                if let Some(value) = kernel_bond_arp_all_targets(*value) {
+                    options.arp_all_targets = Some(value);
+                }
+            }
+            InfoBond::Primary(value) => {
+                if matches!(
+                    mode,
+                    Some(
+                        BondMode::ActiveBackup
+                            | BondMode::BalanceTlb
+                            | BondMode::BalanceAlb
+                    )
+                ) {
+                    primary_ifindex = Some(*value);
+                }
+            }
+            InfoBond::PrimaryReselect(value) => {
+                if let Some(value) = kernel_bond_primary_reselect(*value) {
+                    options.primary_reselect = Some(value);
+                }
+            }
+            InfoBond::FailOverMac(value) => {
+                if mode == Some(BondMode::ActiveBackup)
+                    && let Some(value) = kernel_bond_fail_over_mac(*value)
+                {
+                    options.fail_over_mac = Some(value);
+                }
+            }
+            InfoBond::XmitHashPolicy(value) => {
+                if matches!(
+                    mode,
+                    Some(
+                        BondMode::BalanceXor
+                            | BondMode::Lacp
+                            | BondMode::BalanceTlb
+                    )
+                ) && let Some(value) = kernel_bond_xmit_hash_policy(*value)
+                {
+                    options.xmit_hash_policy = Some(value);
+                }
+            }
+            InfoBond::ResendIgmp(value) => options.resend_igmp = Some(*value),
+            InfoBond::NumPeerNotif(value) => {
+                options.num_grat_arp = Some(*value);
+                options.num_unsol_na = Some(*value);
+            }
+            InfoBond::AllPortsActive(value) => {
+                if let Some(value) = kernel_bond_all_ports_active(*value) {
+                    options.all_ports_active = Some(value);
+                }
+            }
+            InfoBond::MinLinks(value) => options.min_links = Some(*value),
+            InfoBond::LpInterval(value) => options.lp_interval = Some(*value),
+            InfoBond::PacketsPerPort(value) => {
+                if mode == Some(BondMode::BalanceRr) {
+                    options.packets_per_port = Some(*value);
+                }
+            }
+            InfoBond::AdLacpRate(value) => {
+                if mode == Some(BondMode::Lacp)
+                    && let Some(value) = kernel_bond_lacp_rate(*value)
+                {
+                    options.lacp_rate = Some(value);
+                }
+            }
+            InfoBond::AdSelect(value) => {
+                if mode == Some(BondMode::Lacp)
+                    && let Some(value) = kernel_bond_ad_select(*value)
+                {
+                    options.ad_select = Some(value);
+                }
+            }
+            InfoBond::AdActorSysPrio(value) => {
+                if mode == Some(BondMode::Lacp) {
+                    options.ad_actor_sys_prio = Some(*value);
+                }
+            }
+            InfoBond::AdUserPortKey(value) => {
+                if mode == Some(BondMode::Lacp) {
+                    options.ad_user_port_key = Some(*value);
+                }
+            }
+            InfoBond::AdActorSystem(bytes) => {
+                if mode == Some(BondMode::Lacp)
+                    && let Some(value) = format_mac(bytes)
+                {
+                    options.ad_actor_system = Some(value.to_ascii_uppercase());
+                }
+            }
+            InfoBond::TlbDynamicLb(value) => {
+                if matches!(
+                    mode,
+                    Some(BondMode::BalanceTlb | BondMode::BalanceAlb)
+                ) {
+                    options.tlb_dynamic_lb = Some(*value);
+                }
+            }
+            InfoBond::PeerNotifDelay(value) => {
+                options.peer_notif_delay = Some(*value)
+            }
+            InfoBond::AdLacpActive(value) => {
+                if mode == Some(BondMode::Lacp) {
+                    options.lacp_active = Some(*value);
+                }
+            }
+            InfoBond::MissedMax(value) => {
+                if !matches!(
+                    mode,
+                    Some(
+                        BondMode::Lacp
+                            | BondMode::BalanceTlb
+                            | BondMode::BalanceAlb
+                    )
+                ) {
+                    options.arp_missed_max = Some(*value);
+                }
+            }
+            InfoBond::NsIp6Target(targets) if !targets.is_empty() => {
+                options.ns_ip6_target = Some(targets.clone());
+            }
+            InfoBond::NsIp6Target(_) => {}
+            _ => {}
+        }
+    }
+    KernelBond {
+        mode,
+        options,
+        primary_ifindex,
+    }
+}
+
+fn kernel_bond_port_info(nlas: &[InfoBondPort]) -> KernelBondPort {
+    let mut port = KernelBondPort::default();
+    for nla in nlas {
+        match nla {
+            InfoBondPort::Prio(value) => port.priority = Some(*value),
+            InfoBondPort::QueueId(value) => port.queue_id = Some(*value),
+            _ => {}
+        }
+    }
+    port
+}
+
+fn kernel_bond_mode(value: KernelBondMode) -> Option<BondMode> {
+    match value {
+        KernelBondMode::BalanceRr => Some(BondMode::BalanceRr),
+        KernelBondMode::ActiveBackup => Some(BondMode::ActiveBackup),
+        KernelBondMode::BalanceXor => Some(BondMode::BalanceXor),
+        KernelBondMode::Broadcast => Some(BondMode::Broadcast),
+        KernelBondMode::Ieee8023Ad => Some(BondMode::Lacp),
+        KernelBondMode::BalanceTlb => Some(BondMode::BalanceTlb),
+        KernelBondMode::BalanceAlb => Some(BondMode::BalanceAlb),
+        _ => None,
+    }
+}
+
+fn kernel_bond_ad_select(value: KernelBondAdSelect) -> Option<BondAdSelect> {
+    match value {
+        KernelBondAdSelect::Stable => Some(BondAdSelect::Stable),
+        KernelBondAdSelect::Bandwidth => Some(BondAdSelect::Bandwidth),
+        KernelBondAdSelect::Count => Some(BondAdSelect::Count),
+        KernelBondAdSelect::ActorPortPrio => Some(BondAdSelect::ActorPortPrio),
+        _ => None,
+    }
+}
+
+fn kernel_bond_all_ports_active(
+    value: KernelBondAllPortActive,
+) -> Option<BondAllPortActive> {
+    match value {
+        KernelBondAllPortActive::Dropped => Some(BondAllPortActive::Dropped),
+        KernelBondAllPortActive::Delivered => {
+            Some(BondAllPortActive::Delivered)
+        }
+        _ => None,
+    }
+}
+
+fn kernel_bond_arp_all_targets(
+    value: KernelBondArpAllTargets,
+) -> Option<BondArpAllTargets> {
+    match value {
+        KernelBondArpAllTargets::Any => Some(BondArpAllTargets::Any),
+        KernelBondArpAllTargets::All => Some(BondArpAllTargets::All),
+        _ => None,
+    }
+}
+
+fn kernel_bond_arp_validate(
+    value: KernelBondArpValidate,
+) -> Option<BondArpValidate> {
+    match value {
+        KernelBondArpValidate::None => Some(BondArpValidate::None),
+        KernelBondArpValidate::Active => Some(BondArpValidate::Active),
+        KernelBondArpValidate::Backup => Some(BondArpValidate::Backup),
+        KernelBondArpValidate::All => Some(BondArpValidate::All),
+        KernelBondArpValidate::Filter => Some(BondArpValidate::Filter),
+        KernelBondArpValidate::FilterActive => {
+            Some(BondArpValidate::FilterActive)
+        }
+        KernelBondArpValidate::FilterBackup => {
+            Some(BondArpValidate::FilterBackup)
+        }
+        _ => None,
+    }
+}
+
+fn kernel_bond_fail_over_mac(
+    value: KernelBondFailOverMac,
+) -> Option<BondFailOverMac> {
+    match value {
+        KernelBondFailOverMac::None => Some(BondFailOverMac::None),
+        KernelBondFailOverMac::Active => Some(BondFailOverMac::Active),
+        KernelBondFailOverMac::Follow => Some(BondFailOverMac::Follow),
+        _ => None,
+    }
+}
+
+fn kernel_bond_lacp_rate(value: KernelBondLacpRate) -> Option<BondLacpRate> {
+    match value {
+        KernelBondLacpRate::Slow => Some(BondLacpRate::Slow),
+        KernelBondLacpRate::Fast => Some(BondLacpRate::Fast),
+        _ => None,
+    }
+}
+
+fn kernel_bond_primary_reselect(
+    value: KernelBondPrimaryReselect,
+) -> Option<BondPrimaryReselect> {
+    match value {
+        KernelBondPrimaryReselect::Always => Some(BondPrimaryReselect::Always),
+        KernelBondPrimaryReselect::Better => Some(BondPrimaryReselect::Better),
+        KernelBondPrimaryReselect::Failure => {
+            Some(BondPrimaryReselect::Failure)
+        }
+        _ => None,
+    }
+}
+
+fn kernel_bond_xmit_hash_policy(
+    value: KernelBondXmitHashPolicy,
+) -> Option<BondXmitHashPolicy> {
+    match value {
+        KernelBondXmitHashPolicy::Layer2 => Some(BondXmitHashPolicy::Layer2),
+        KernelBondXmitHashPolicy::Layer34 => Some(BondXmitHashPolicy::Layer34),
+        KernelBondXmitHashPolicy::Layer23 => Some(BondXmitHashPolicy::Layer23),
+        KernelBondXmitHashPolicy::Encap23 => Some(BondXmitHashPolicy::Encap23),
+        KernelBondXmitHashPolicy::Encap34 => Some(BondXmitHashPolicy::Encap34),
+        KernelBondXmitHashPolicy::VlanSrcMac => {
+            Some(BondXmitHashPolicy::VlanSrcMac)
+        }
+        _ => None,
+    }
 }
 
 fn link_name(message: &LinkMessage) -> Option<String> {

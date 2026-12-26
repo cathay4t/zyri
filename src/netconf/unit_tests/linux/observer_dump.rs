@@ -7,7 +7,15 @@ use std::{
 };
 
 use rtnetlink::packet_route::link::{
-    AfSpecInet6, AfSpecUnspec, Inet6IfaceFlags, LinkAttribute, LinkMessage,
+    AfSpecInet6, AfSpecUnspec, BondAdSelect as KernelBondAdSelect,
+    BondAllPortActive as KernelBondAllPortActive,
+    BondArpAllTargets as KernelBondArpAllTargets,
+    BondArpValidate as KernelBondArpValidate,
+    BondFailOverMac as KernelBondFailOverMac,
+    BondLacpRate as KernelBondLacpRate, BondMode as KernelBondMode,
+    BondPrimaryReselect as KernelBondPrimaryReselect,
+    BondXmitHashPolicy as KernelBondXmitHashPolicy, Inet6IfaceFlags, InfoBond,
+    InfoBondPort, InfoData, InfoPortData, LinkAttribute, LinkInfo, LinkMessage,
 };
 use zyri::HIDE_SECRET_STR;
 
@@ -221,4 +229,139 @@ fn route_metrics_and_multipath_are_flattened() {
         Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)))
     );
     assert_eq!(routes[1].weight, Some(4));
+}
+
+#[test]
+fn bond_observation_reads_lacp_and_arp_options() {
+    use super::link_bond_attributes;
+
+    let mut message = LinkMessage::default();
+    message
+        .attributes
+        .push(LinkAttribute::LinkInfo(vec![LinkInfo::Data(
+            InfoData::Bond(vec![
+                InfoBond::Mode(KernelBondMode::Ieee8023Ad),
+                InfoBond::MiiMon(100),
+                InfoBond::UpDelay(200),
+                InfoBond::DownDelay(300),
+                InfoBond::PeerNotifDelay(100),
+                InfoBond::UseCarrier(true),
+                InfoBond::ArpInterval(0),
+                InfoBond::ArpValidate(KernelBondArpValidate::Active),
+                InfoBond::ArpAllTargets(KernelBondArpAllTargets::All),
+                InfoBond::PrimaryReselect(KernelBondPrimaryReselect::Better),
+                InfoBond::FailOverMac(KernelBondFailOverMac::Active),
+                InfoBond::XmitHashPolicy(KernelBondXmitHashPolicy::Layer34),
+                InfoBond::ResendIgmp(4),
+                InfoBond::NumPeerNotif(2),
+                InfoBond::AllPortsActive(KernelBondAllPortActive::Delivered),
+                InfoBond::MinLinks(1),
+                InfoBond::LpInterval(2),
+                InfoBond::PacketsPerPort(3),
+                InfoBond::AdLacpActive(true),
+                InfoBond::AdLacpRate(KernelBondLacpRate::Fast),
+                InfoBond::AdSelect(KernelBondAdSelect::ActorPortPrio),
+                InfoBond::AdActorSysPrio(100),
+                InfoBond::AdUserPortKey(5),
+                InfoBond::AdActorSystem([2, 0, 0, 0, 0, 1]),
+                InfoBond::TlbDynamicLb(false),
+                InfoBond::MissedMax(2),
+                InfoBond::NsIp6Target(vec![
+                    "fd00::1".parse().expect("IPv6 target"),
+                ]),
+            ]),
+        )]));
+    let (bond, port) = link_bond_attributes(&message);
+    assert!(port.is_none());
+    let bond = bond.expect("bond observation");
+    assert_eq!(bond.mode, Some(zyri::BondMode::Lacp));
+    assert_eq!(bond.primary_ifindex, None);
+    let options = &bond.options;
+    assert_eq!(options.miimon, Some(100));
+    assert_eq!(options.updelay, Some(200));
+    assert_eq!(options.downdelay, Some(300));
+    assert_eq!(options.peer_notif_delay, Some(100));
+    assert_eq!(options.use_carrier, Some(true));
+    assert_eq!(options.arp_interval, Some(0));
+    assert_eq!(options.arp_validate, None);
+    assert_eq!(options.arp_all_targets, Some(zyri::BondArpAllTargets::All));
+    assert_eq!(
+        options.primary_reselect,
+        Some(zyri::BondPrimaryReselect::Better)
+    );
+    assert_eq!(options.fail_over_mac, None);
+    assert_eq!(
+        options.xmit_hash_policy,
+        Some(zyri::BondXmitHashPolicy::Layer34)
+    );
+    assert_eq!(options.resend_igmp, Some(4));
+    assert_eq!(options.num_grat_arp, Some(2));
+    assert_eq!(options.num_unsol_na, Some(2));
+    assert_eq!(
+        options.all_ports_active,
+        Some(zyri::BondAllPortActive::Delivered)
+    );
+    assert_eq!(options.min_links, Some(1));
+    assert_eq!(options.lp_interval, Some(2));
+    assert_eq!(options.packets_per_port, None);
+    assert_eq!(options.lacp_active, Some(true));
+    assert_eq!(options.lacp_rate, Some(zyri::BondLacpRate::Fast));
+    assert_eq!(options.ad_select, Some(zyri::BondAdSelect::ActorPortPrio));
+    assert_eq!(options.ad_actor_sys_prio, Some(100));
+    assert_eq!(options.ad_user_port_key, Some(5));
+    assert_eq!(
+        options.ad_actor_system.as_deref(),
+        Some("02:00:00:00:00:01")
+    );
+    assert_eq!(options.tlb_dynamic_lb, None);
+    assert_eq!(options.arp_missed_max, None);
+    assert_eq!(
+        options.ns_ip6_target.as_deref(),
+        Some(["fd00::1".parse().expect("IPv6 target")].as_slice())
+    );
+
+    let mut message = LinkMessage::default();
+    message.attributes.push(LinkAttribute::LinkInfo(vec![
+        LinkInfo::Data(InfoData::Bond(vec![
+            InfoBond::Mode(KernelBondMode::ActiveBackup),
+            InfoBond::ArpInterval(100),
+            InfoBond::ArpIpTarget(vec![
+                "192.0.2.1".parse().expect("IPv4 target"),
+                "192.0.2.2".parse().expect("IPv4 target"),
+            ]),
+            InfoBond::ArpValidate(KernelBondArpValidate::FilterActive),
+            InfoBond::ArpAllTargets(KernelBondArpAllTargets::All),
+            InfoBond::MissedMax(5),
+            InfoBond::FailOverMac(KernelBondFailOverMac::Follow),
+            InfoBond::Primary(7),
+            InfoBond::PrimaryReselect(KernelBondPrimaryReselect::Failure),
+        ])),
+        LinkInfo::PortData(InfoPortData::BondPort(vec![
+            InfoBondPort::Prio(-5),
+            InfoBondPort::QueueId(3),
+        ])),
+    ]));
+    let (bond, port) = link_bond_attributes(&message);
+    let bond = bond.expect("active-backup observation");
+    assert_eq!(bond.mode, Some(zyri::BondMode::ActiveBackup));
+    assert_eq!(bond.primary_ifindex, Some(7));
+    let options = &bond.options;
+    assert_eq!(options.arp_interval, Some(100));
+    assert_eq!(
+        options.arp_ip_target.as_deref(),
+        Some("192.0.2.1,192.0.2.2")
+    );
+    assert_eq!(
+        options.arp_validate,
+        Some(zyri::BondArpValidate::FilterActive)
+    );
+    assert_eq!(options.arp_missed_max, Some(5));
+    assert_eq!(options.fail_over_mac, Some(zyri::BondFailOverMac::Follow));
+    assert_eq!(
+        options.primary_reselect,
+        Some(zyri::BondPrimaryReselect::Failure)
+    );
+    let port = port.expect("bond port observation");
+    assert_eq!(port.priority, Some(-5));
+    assert_eq!(port.queue_id, Some(3));
 }

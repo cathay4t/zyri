@@ -502,10 +502,14 @@ async fn bond_link_message(
     if let Some(value) = options.miimon {
         builder = builder.miimon(value);
     }
-    if let Some(value) = options.updelay {
+    if let Some(value) = options.updelay
+        && value > 0
+    {
         builder = builder.updelay(value);
     }
-    if let Some(value) = options.downdelay {
+    if let Some(value) = options.downdelay
+        && value > 0
+    {
         builder = builder.downdelay(value);
     }
     if let Some(value) = options.arp_interval
@@ -623,7 +627,9 @@ async fn bond_link_message(
     if let Some(value) = options.tlb_dynamic_lb {
         builder = builder.tlb_dynamic_lb(value);
     }
-    if let Some(value) = options.peer_notif_delay {
+    if let Some(value) = options.peer_notif_delay
+        && value > 0
+    {
         builder = builder.peer_notif_delay(value);
     }
     if let Some(value) = options.xmit_hash_policy {

@@ -641,3 +641,50 @@ fn controller_phase_attaches_new_bond_port_then_sets_parameters() {
         } if *attached == port.link_id()
     ));
 }
+
+#[test]
+fn link_phase_recreation_keeps_link_kind_expectation_only() {
+    let previous = state(serde_json::json!({
+        "version": 1,
+        "interfaces": [{
+            "name": "bond0",
+            "type": "bond",
+            "state": "up",
+            "bond": {
+                "mode": "active-backup",
+                "options": {"miimon": 100}
+            }
+        }]
+    }));
+    let desired = state(serde_json::json!({
+        "version": 1,
+        "interfaces": [{
+            "name": "bond0",
+            "type": "bond",
+            "state": "up",
+            "bond": {
+                "mode": "active-backup",
+                "options": {"miimon": 200}
+            }
+        }]
+    }));
+    let observed = snapshot(vec![observed_link("bond0", 11, "bond")]);
+    let plan = plan_virtual_link_phase(&desired, Some(&previous), &observed)
+        .expect("plan recreated bond");
+    let resource = &plan.resources[0];
+    assert_eq!(resource.operations.len(), 2);
+    assert!(matches!(
+        resource.operations[0].operation,
+        NetworkOperation::DeleteVirtualLink(ref link) if link.name == "bond0"
+    ));
+    assert!(matches!(
+        resource.operations[1].operation,
+        NetworkOperation::CreateVirtualLink(ref link) if link.name == "bond0"
+    ));
+    assert!(resource.expectations().iter().all(|expectation| {
+        matches!(
+            expectation,
+            NetworkExpectation::LinkKind { name, .. } if name == "bond0"
+        )
+    }));
+}

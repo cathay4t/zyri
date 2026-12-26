@@ -556,7 +556,10 @@ fn validate_bond_options(
         ));
     }
 
-    if mode != crate::BondMode::ActiveBackup && options.fail_over_mac.is_some()
+    if mode != crate::BondMode::ActiveBackup
+        && options
+            .fail_over_mac
+            .is_some_and(|value| value != crate::BondFailOverMac::None)
     {
         return Err(invalid(
             "bond fail_over_mac is only valid in active-backup mode",
@@ -578,6 +581,9 @@ fn validate_bond_options(
         let Some(value) = value else {
             continue;
         };
+        if value == 0 {
+            continue;
+        }
         if miimon == 0 {
             return Err(invalid(format!(
                 "bond {name} requires a non-zero miimon"

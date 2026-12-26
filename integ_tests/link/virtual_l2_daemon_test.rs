@@ -9,11 +9,12 @@ use std::{
 };
 
 use rstest::rstest;
-use zyri::NetworkState;
+use zyri::{Interface, NetworkState};
 use zyri_integ_tests::support::{
-    NetworkNamespace, TestDirectory, apply_configuration, netns, test_directory,
+    NetworkNamespace, TestDirectory, apply_configuration, apply_yaml, ifindex,
+    netns, test_directory,
 };
-use zyri_ipc::{Client, RestorePolicy};
+use zyri_ipc::{Client, Command, ReplyPayload, RestorePolicy};
 use zyrid::{Daemon, DaemonConfig};
 
 #[rstest]
@@ -53,6 +54,275 @@ fn virtual_l2_apply_and_remove(
         stop.store(true, Ordering::Release);
         thread.join().expect("join daemon");
     });
+}
+
+#[rstest]
+fn bond_apply_observes_options_and_updates_ports(
+    netns: NetworkNamespace,
+    test_directory: TestDirectory,
+) {
+    netns.run("bond_apply_observes_options_and_updates_ports", || {
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let (stop, thread) = start_daemon(&socket, &state_directory);
+        wait_for_socket(&socket);
+        let mut client = Client::connect(&socket).expect("connect");
+
+        let desired = bond_configuration();
+        apply_configuration(&mut client, &desired).expect("apply bond");
+        assert!(ip_show("m06bond"));
+        assert!(ip_show("m06bp0"));
+        assert!(ip_show("m06bp1"));
+        let original_ifindex = ifindex("m06bond");
+        let state = running_state(&mut client);
+        let Interface::Bond(bond) =
+            state.interface_by_name("m06bond").expect("observed bond")
+        else {
+            panic!("m06bond is not observed as a bond");
+        };
+        let config = bond.bond.as_ref().expect("bond config");
+        assert_eq!(config.mode, Some(zyri::BondMode::ActiveBackup));
+        let options = config.options.as_ref().expect("bond options");
+        assert_eq!(options.miimon, Some(100));
+        assert_eq!(options.updelay, Some(100));
+        assert_eq!(options.downdelay, Some(100));
+        assert_eq!(options.peer_notif_delay, Some(100));
+        assert_eq!(options.use_carrier, Some(true));
+        assert_eq!(options.arp_interval, Some(0));
+        assert_eq!(options.arp_all_targets, Some(zyri::BondArpAllTargets::Any));
+        assert_eq!(options.arp_validate, Some(zyri::BondArpValidate::None));
+        assert_eq!(options.arp_missed_max, Some(3));
+        assert_eq!(options.fail_over_mac, Some(zyri::BondFailOverMac::None));
+        assert_eq!(options.primary.as_deref(), Some("m06bp0"));
+        assert_eq!(
+            options.primary_reselect,
+            Some(zyri::BondPrimaryReselect::Failure)
+        );
+        assert_eq!(
+            options.all_ports_active,
+            Some(zyri::BondAllPortActive::Delivered)
+        );
+        assert_eq!(options.min_links, Some(1));
+        assert_eq!(options.lp_interval, Some(2));
+        assert_eq!(options.resend_igmp, Some(4));
+        assert_eq!(options.num_grat_arp, Some(2));
+        assert_eq!(options.num_unsol_na, Some(2));
+        let ports = config.ports.as_ref().expect("bond ports");
+        assert_eq!(ports.len(), 2);
+        assert_eq!(ports[0].name, "m06bp0");
+        assert_eq!(ports[0].priority, Some(5));
+        assert_eq!(ports[0].queue_id, Some(1));
+        assert_eq!(ports[1].name, "m06bp1");
+        assert_eq!(ports[1].priority, Some(10));
+        assert_eq!(ports[1].queue_id, Some(2));
+        let details = ip_json("m06bond")["linkinfo"]["info_data"].clone();
+        assert_eq!(details["primary"], "m06bp0");
+        assert_eq!(details["min_links"], 1);
+        assert_eq!(details["all_slaves_active"], 1);
+
+        apply_configuration(&mut client, &desired).expect("reapply bond");
+        assert_eq!(revision(&mut client), 1);
+
+        apply_yaml(
+            &mut client,
+            r#"version: 1
+interfaces:
+- name: m06bond
+  type: bond
+  state: up
+  bond:
+    ports:
+    - name: m06bp0
+      priority: 20
+      queue-id: 3
+    - name: m06bp1
+      priority: 10
+      queue-id: 4
+"#,
+        )
+        .expect("update bond ports");
+        assert_eq!(ifindex("m06bond"), original_ifindex);
+        let state = running_state(&mut client);
+        let Interface::Bond(bond) =
+            state.interface_by_name("m06bond").expect("observed bond")
+        else {
+            panic!("m06bond is not observed as a bond");
+        };
+        let ports = bond
+            .bond
+            .as_ref()
+            .expect("bond config")
+            .ports
+            .as_ref()
+            .expect("bond ports");
+        assert_eq!(ports[0].priority, Some(20));
+        assert_eq!(ports[0].queue_id, Some(3));
+        assert_eq!(ports[1].priority, Some(10));
+        assert_eq!(ports[1].queue_id, Some(4));
+        let slave = ip_json("m06bp0")["linkinfo"]["info_slave_data"].clone();
+        assert_eq!(slave["prio"], 20);
+        assert_eq!(slave["queue_id"], 3);
+        apply_yaml(
+            &mut client,
+            r#"version: 1
+interfaces:
+- name: m06bond
+  type: bond
+  state: up
+  bond:
+    ports:
+    - name: m06bp0
+      priority: 20
+      queue-id: 3
+    - name: m06bp1
+      priority: 10
+      queue-id: 4
+"#,
+        )
+        .expect("reapply bond ports");
+        assert_eq!(revision(&mut client), 2);
+
+        apply_yaml(
+            &mut client,
+            r#"version: 1
+interfaces:
+- name: m06bond
+  type: bond
+  state: up
+  bond:
+    mode: balance-rr
+    options:
+      packets_per_slave: 4
+"#,
+        )
+        .expect("change bond mode");
+        let state = running_state(&mut client);
+        let Interface::Bond(bond) =
+            state.interface_by_name("m06bond").expect("observed bond")
+        else {
+            panic!("m06bond is not observed as a bond");
+        };
+        let config = bond.bond.as_ref().expect("bond config");
+        assert_eq!(config.mode, Some(zyri::BondMode::BalanceRr));
+        let options = config.options.as_ref().expect("bond options");
+        assert_eq!(options.packets_per_port, Some(4));
+        let ports = config.ports.as_ref().expect("bond ports");
+        assert_eq!(ports.len(), 2);
+        assert_eq!(ports[0].name, "m06bp0");
+        assert_eq!(ports[0].priority, None);
+        let details = ip_json("m06bond")["linkinfo"]["info_data"].clone();
+        assert_eq!(details["mode"], "balance-rr");
+        assert_eq!(details["packets_per_slave"], 4);
+        assert_eq!(revision(&mut client), 3);
+
+        apply_yaml(
+            &mut client,
+            r#"version: 1
+interfaces:
+- name: m06bond
+  type: bond
+  state: absent
+- name: m06bp0
+  type: dummy
+  state: absent
+- name: m06bp1
+  type: dummy
+  state: absent
+"#,
+        )
+        .expect("remove bond");
+        assert!(!ip_show("m06bond"));
+        assert!(!ip_show("m06bp0"));
+        assert!(!ip_show("m06bp1"));
+
+        stop.store(true, Ordering::Release);
+        thread.join().expect("join daemon");
+    });
+}
+
+fn bond_configuration() -> NetworkState {
+    let yaml = r#"
+version: 1
+interfaces:
+- name: m06bond
+  type: bond
+  state: up
+  bond:
+    mode: active-backup
+    options:
+      miimon: 100
+      updelay: 100
+      downdelay: 100
+      peer_notif_delay: 100
+      use_carrier: true
+      arp_interval: 0
+      arp_all_targets: any
+      arp_validate: none
+      arp_missed_max: 3
+      fail_over_mac: none
+      primary: m06bp0
+      primary_reselect: failure
+      all_slaves_active: delivered
+      min_links: 1
+      lp_interval: 2
+      resend_igmp: 4
+      num_grat_arp: 2
+      num_unsol_na: 2
+    ports:
+    - name: m06bp0
+      priority: 5
+      queue-id: 1
+    - name: m06bp1
+      priority: 10
+      queue-id: 2
+- name: m06bp0
+  type: dummy
+  state: up
+- name: m06bp1
+  type: dummy
+  state: up
+"#;
+    NetworkState::from_yaml(yaml.as_bytes()).expect("parse bond configuration")
+}
+
+fn running_state(client: &mut Client) -> NetworkState {
+    match client
+        .execute(Command::ShowRunning, 30_000)
+        .expect("show running")
+    {
+        ReplyPayload::RunningState { state_yaml, .. } => {
+            NetworkState::from_yaml(state_yaml.as_bytes())
+                .expect("parse running state")
+        }
+        _ => panic!("unexpected show running reply"),
+    }
+}
+
+fn revision(client: &mut Client) -> u64 {
+    match client
+        .execute(
+            Command::ShowConfig {
+                include_secrets: false,
+            },
+            30_000,
+        )
+        .expect("show config")
+    {
+        ReplyPayload::DesiredConfiguration { revision, .. } => revision,
+        _ => panic!("unexpected show config reply"),
+    }
+}
+
+fn ip_json(name: &str) -> serde_json::Value {
+    let output = ProcessCommand::new("ip")
+        .args(["-d", "-j", "link", "show", "dev", name])
+        .output()
+        .expect("ip show JSON");
+    assert!(output.status.success(), "ip show JSON failed for {name}");
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("parse ip JSON");
+    value[0].clone()
 }
 
 fn configuration() -> NetworkState {
