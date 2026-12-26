@@ -261,7 +261,6 @@ fn bridge_apply_observes_options_and_updates_ports_vlans(
             assert!(ip_show("m06br0"));
             assert!(ip_show("m06br0p0"));
             assert!(ip_show("m06br0p1"));
-            let original_ifindex = ifindex("m06br0");
 
             let state = running_state(&mut client);
             let Interface::LinuxBridge(bridge) =
@@ -284,10 +283,7 @@ fn bridge_apply_observes_options_and_updates_ports_vlans(
             assert_eq!(options.multicast_querier, Some(true));
             assert_eq!(options.multicast_querier_interval, Some(26500));
             assert_eq!(options.multicast_query_interval, Some(12800));
-            assert_eq!(
-                options.multicast_query_response_interval,
-                Some(2000)
-            );
+            assert_eq!(options.multicast_query_response_interval, Some(2000));
             assert_eq!(options.multicast_query_use_ifaddr, Some(true));
             assert_eq!(
                 options.multicast_router,
@@ -295,13 +291,13 @@ fn bridge_apply_observes_options_and_updates_ports_vlans(
             );
             assert_eq!(options.multicast_snooping, Some(true));
             assert_eq!(options.multicast_startup_query_count, Some(4));
-            assert_eq!(
-                options.multicast_startup_query_interval,
-                Some(4000)
-            );
+            assert_eq!(options.multicast_startup_query_interval, Some(4000));
             assert_eq!(options.vlan_filtering, Some(true));
             assert_eq!(options.vlan_default_pvid, Some(2));
-            assert_eq!(options.vlan_protocol, Some(zyri::VlanProtocol::Ieee8021Ad));
+            assert_eq!(
+                options.vlan_protocol,
+                Some(zyri::VlanProtocol::Ieee8021Ad)
+            );
             let stp = options.stp.as_ref().expect("stp options");
             assert_eq!(stp.enabled, Some(true));
             assert_eq!(stp.forward_delay, Some(20));
@@ -325,10 +321,7 @@ fn bridge_apply_observes_options_and_updates_ports_vlans(
                     [
                         zyri::LinuxBridgeVlanTrunkTag::Id(100),
                         zyri::LinuxBridgeVlanTrunkTag::IdRange(
-                            zyri::LinuxBridgeVlanRange {
-                                min: 200,
-                                max: 290,
-                            }
+                            zyri::LinuxBridgeVlanRange { min: 200, max: 290 }
                         ),
                     ]
                     .as_slice()
@@ -336,10 +329,16 @@ fn bridge_apply_observes_options_and_updates_ports_vlans(
             );
             assert_eq!(ports[1].name, "m06br0p1");
             let access_vlan = ports[1].vlan.as_ref().expect("access vlan");
-            assert_eq!(access_vlan.mode, Some(zyri::LinuxBridgeVlanMode::Access));
+            assert_eq!(
+                access_vlan.mode,
+                Some(zyri::LinuxBridgeVlanMode::Access)
+            );
             assert_eq!(access_vlan.tag, Some(305));
             let bridge_vlan = config.vlan.as_ref().expect("bridge vlan");
-            assert_eq!(bridge_vlan.mode, Some(zyri::LinuxBridgeVlanMode::Access));
+            assert_eq!(
+                bridge_vlan.mode,
+                Some(zyri::LinuxBridgeVlanMode::Access)
+            );
             assert_eq!(bridge_vlan.tag, Some(400));
 
             let details = ip_json("m06br0")["linkinfo"]["info_data"].clone();
@@ -359,6 +358,51 @@ interfaces:
   type: linux-bridge
   state: up
   bridge:
+    options:
+      hash-max: 512
+"#,
+            )
+            .expect("update bridge options");
+            let state = running_state(&mut client);
+            let Interface::LinuxBridge(bridge) =
+                state.interface_by_name("m06br0").expect("observed bridge")
+            else {
+                panic!("m06br0 is not observed as a bridge");
+            };
+            let config = bridge.bridge.as_ref().expect("bridge config");
+            assert_eq!(
+                config.options.as_ref().and_then(|options| options.hash_max),
+                Some(512)
+            );
+            assert_eq!(
+                config.vlan.as_ref().and_then(|vlan| vlan.tag),
+                Some(400)
+            );
+            let ports = config.ports.as_ref().expect("bridge ports");
+            assert_eq!(ports[0].stp_hairpin_mode, Some(true));
+            assert_eq!(ports[0].stp_path_cost, Some(200));
+            assert_eq!(ports[0].stp_priority, Some(10));
+            assert_eq!(
+                ports[0].vlan.as_ref().and_then(|vlan| vlan.tag),
+                Some(300)
+            );
+            assert_eq!(
+                ports[1].vlan.as_ref().and_then(|vlan| vlan.tag),
+                Some(305)
+            );
+            let details = ip_json("m06br0")["linkinfo"]["info_data"].clone();
+            assert_eq!(details["mcast_hash_max"], 512);
+            assert_eq!(revision(&mut client), 2);
+            let updated_ifindex = ifindex("m06br0");
+
+            apply_yaml(
+                &mut client,
+                r#"version: 1
+interfaces:
+- name: m06br0
+  type: linux-bridge
+  state: up
+  bridge:
     ports:
     - name: m06br0p0
       vlan:
@@ -368,7 +412,7 @@ interfaces:
 "#,
             )
             .expect("update bridge port VLANs");
-            assert_eq!(ifindex("m06br0"), original_ifindex);
+            assert_eq!(ifindex("m06br0"), updated_ifindex);
             let state = running_state(&mut client);
             let Interface::LinuxBridge(bridge) =
                 state.interface_by_name("m06br0").expect("observed bridge")
@@ -384,7 +428,7 @@ interfaces:
                 .expect("bridge ports");
             assert_eq!(ports[0].vlan.as_ref().and_then(|v| v.tag), Some(310));
             assert_eq!(ports[1].vlan.as_ref().and_then(|v| v.tag), Some(305));
-            assert_eq!(revision(&mut client), 2);
+            assert_eq!(revision(&mut client), 3);
 
             apply_yaml(
                 &mut client,
@@ -398,7 +442,7 @@ interfaces:
 "#,
             )
             .expect("clear bridge self VLAN");
-            assert_eq!(ifindex("m06br0"), original_ifindex);
+            assert_eq!(ifindex("m06br0"), updated_ifindex);
             let state = running_state(&mut client);
             let Interface::LinuxBridge(bridge) =
                 state.interface_by_name("m06br0").expect("observed bridge")
@@ -422,7 +466,7 @@ interfaces:
                 .expect("bridge ports");
             assert_eq!(ports[0].vlan.as_ref().and_then(|v| v.tag), Some(310));
             assert_eq!(ports[1].vlan.as_ref().and_then(|v| v.tag), Some(305));
-            assert_eq!(revision(&mut client), 3);
+            assert_eq!(revision(&mut client), 4);
 
             apply_yaml(
                 &mut client,
@@ -556,7 +600,8 @@ interfaces:
   type: dummy
   state: up
 "#;
-    NetworkState::from_yaml(yaml.as_bytes()).expect("parse bridge configuration")
+    NetworkState::from_yaml(yaml.as_bytes())
+        .expect("parse bridge configuration")
 }
 
 fn bond_configuration() -> NetworkState {

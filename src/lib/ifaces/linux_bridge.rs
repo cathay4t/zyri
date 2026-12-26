@@ -97,14 +97,10 @@ impl LinuxBridgeInterface {
                 return true;
             }
         }
-        if let Some(desired_filtering) = self.vlan_filtering_setting() {
-            let current_filtering = current_bridge
-                .and_then(|bridge| bridge.options.as_ref())
-                .and_then(|options| options.vlan_filtering)
-                .unwrap_or(false);
-            if desired_filtering != current_filtering {
-                return true;
-            }
+        if let Some(desired_filtering) = self.vlan_filtering_setting()
+            && desired_filtering != current.vlan_filtering_enabled()
+        {
+            return true;
         }
         false
     }

@@ -568,10 +568,7 @@ fn bridge_options_are_applied_to_kernel(netns: NetworkNamespace) {
             }),
         );
         executor
-            .execute(
-                &NetworkOperation::CreateVirtualLink(disabled),
-                deadline(),
-            )
+            .execute(&NetworkOperation::CreateVirtualLink(disabled), deadline())
             .expect("create bridge with STP disabled");
         let details = link_details("m06brd");
         assert_eq!(details["stp_state"], 0);
@@ -653,9 +650,7 @@ fn bridge_vlan_map(name: &str) -> std::collections::BTreeMap<u16, Vec<String>> {
     };
     let mut map = std::collections::BTreeMap::new();
     for entry in entries {
-        let vid = entry["vlan"]
-            .as_u64()
-            .expect("VLAN id") as u16;
+        let vid = entry["vlan"].as_u64().expect("VLAN id") as u16;
         let flags = entry["flags"]
             .as_array()
             .into_iter()
@@ -736,10 +731,7 @@ fn bridge_vlan_filtering_is_applied(netns: NetworkNamespace) {
             trunk_tags: Some(vec![
                 zyri::LinuxBridgeVlanTrunkTag::Id(100),
                 zyri::LinuxBridgeVlanTrunkTag::IdRange(
-                    zyri::LinuxBridgeVlanRange {
-                        min: 200,
-                        max: 290,
-                    },
+                    zyri::LinuxBridgeVlanRange { min: 200, max: 290 },
                 ),
             ]),
         };

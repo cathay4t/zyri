@@ -2,7 +2,8 @@
 
 use crate::{
     Interface, LinuxBridgeMulticastRouterType, LinuxBridgeVlanMode,
-    LinuxBridgeVlanRange, LinuxBridgeVlanTrunkTag, NetworkState, VlanProtocol,
+    LinuxBridgeVlanRange, LinuxBridgeVlanTrunkTag, NetworkState,
+    NipartInterface, VlanProtocol,
 };
 
 #[test]
@@ -719,4 +720,41 @@ fn bridge_vlan_clear_and_mode_change_trigger_apply_diff() {
         crate::MergedNetworkState::new(access, current_trunk, Some(saved))
             .expect("merged bridge VLAN mode change");
     assert!(merged.gen_state_for_apply().profile("br0").is_some());
+}
+
+#[test]
+fn bridge_inferred_vlan_filtering_controls_recreate_decision() {
+    let state = bridge_state(
+        serde_json::json!({
+            "ports": [{
+                "name": "eth1",
+                "vlan": {"mode": "access", "tag": 305}
+            }]
+        }),
+        &["eth1"],
+    );
+    let Interface::LinuxBridge(bridge) =
+        state.interfaces.get("br0").expect("bridge")
+    else {
+        panic!("br0 is not a bridge");
+    };
+    assert!(bridge.vlan_filtering_enabled());
+    assert!(!bridge.need_delete_before_change(bridge));
+
+    let cleared = bridge_state(
+        serde_json::json!({
+            "ports": [{
+                "name": "eth1",
+                "vlan": {}
+            }]
+        }),
+        &["eth1"],
+    );
+    let Interface::LinuxBridge(cleared_bridge) =
+        cleared.interfaces.get("br0").expect("bridge")
+    else {
+        panic!("br0 is not a bridge");
+    };
+    assert!(!cleared_bridge.vlan_filtering_enabled());
+    assert!(cleared_bridge.need_delete_before_change(bridge));
 }
