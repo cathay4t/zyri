@@ -266,8 +266,7 @@ async fn virtual_link_message(
     link: &ManagedVirtualLink,
 ) -> Result<rtnetlink::packet_route::link::LinkMessage, Error> {
     use rtnetlink::packet_route::link::{
-        BondMode as KernelBondMode, BridgeStpState,
-        IpVlanMode as KernelIpVlanMode,
+        BridgeStpState, IpVlanMode as KernelIpVlanMode,
     };
     use zyri::Interface;
 
@@ -326,51 +325,8 @@ async fn virtual_link_message(
             }
             builder.build()
         }
-        Interface::Bond(iface) => {
-            let bond = iface.bond.as_ref().ok_or_else(|| {
-                Error::new(
-                    ErrorCode::InvalidRequest,
-                    format!("bond link {:?} has no bond section", link.name),
-                    Retryability::Never,
-                )
-            })?;
-            let mode = bond.mode.ok_or_else(|| {
-                Error::new(
-                    ErrorCode::InvalidRequest,
-                    format!("bond link {:?} has no mode", link.name),
-                    Retryability::Never,
-                )
-            })?;
-            let mode = match mode {
-                zyri::BondMode::BalanceRr => KernelBondMode::BalanceRr,
-                zyri::BondMode::ActiveBackup => KernelBondMode::ActiveBackup,
-                zyri::BondMode::BalanceXor => KernelBondMode::BalanceXor,
-                zyri::BondMode::Broadcast => KernelBondMode::Broadcast,
-                zyri::BondMode::Lacp => KernelBondMode::Ieee8023Ad,
-                zyri::BondMode::BalanceTlb => KernelBondMode::BalanceTlb,
-                zyri::BondMode::BalanceAlb => KernelBondMode::BalanceAlb,
-            };
-            let options = bond.options.as_ref();
-            let mut builder = LinkBond::new(&link.name).mode(mode);
-            if options
-                .and_then(|options| options.use_carrier)
-                .unwrap_or(false)
-            {
-                builder = builder.use_carrier(true);
-            }
-            if let Some(value) = options.and_then(|options| options.miimon) {
-                builder = builder.miimon(value);
-            }
-            if let Some(value) = options.and_then(|options| options.updelay) {
-                builder = builder.updelay(value);
-            }
-            if let Some(value) = options.and_then(|options| options.downdelay) {
-                builder = builder.downdelay(value);
-            }
-            if let Some(value) = options.and_then(|options| options.min_links) {
-                builder = builder.min_links(value);
-            }
-            builder.build()
+        Interface::Bond(_) => {
+            bond_link_message(handle, link, &link.name).await?
         }
         Interface::Vlan(iface) => {
             let vlan = iface.vlan.as_ref().ok_or_else(|| {
@@ -461,6 +417,266 @@ async fn virtual_link_message(
         }
     };
     Ok(message)
+}
+
+async fn bond_link_message(
+    handle: &rtnetlink::Handle,
+    link: &ManagedVirtualLink,
+    name: &str,
+) -> Result<rtnetlink::packet_route::link::LinkMessage, Error> {
+    use rtnetlink::packet_route::link::{
+        BondAdSelect as KernelBondAdSelect,
+        BondAllPortActive as KernelBondAllPortActive,
+        BondArpAllTargets as KernelBondArpAllTargets,
+        BondArpValidate as KernelBondArpValidate,
+        BondFailOverMac as KernelBondFailOverMac,
+        BondLacpRate as KernelBondLacpRate, BondMode as KernelBondMode,
+        BondPrimaryReselect as KernelBondPrimaryReselect,
+        BondXmitHashPolicy as KernelBondXmitHashPolicy,
+    };
+    let zyri::Interface::Bond(iface) = &link.interface else {
+        return Err(Error::new(
+            ErrorCode::InvalidRequest,
+            format!("link {name:?} is not a bond"),
+            Retryability::Never,
+        ));
+    };
+    let bond = iface.bond.as_ref().ok_or_else(|| {
+        Error::new(
+            ErrorCode::InvalidRequest,
+            format!("bond link {name:?} has no bond section"),
+            Retryability::Never,
+        )
+    })?;
+    let mode = bond.mode.ok_or_else(|| {
+        Error::new(
+            ErrorCode::InvalidRequest,
+            format!("bond link {name:?} has no mode"),
+            Retryability::Never,
+        )
+    })?;
+    let mode = match mode {
+        zyri::BondMode::BalanceRr => KernelBondMode::BalanceRr,
+        zyri::BondMode::ActiveBackup => KernelBondMode::ActiveBackup,
+        zyri::BondMode::BalanceXor => KernelBondMode::BalanceXor,
+        zyri::BondMode::Broadcast => KernelBondMode::Broadcast,
+        zyri::BondMode::Lacp => KernelBondMode::Ieee8023Ad,
+        zyri::BondMode::BalanceTlb => KernelBondMode::BalanceTlb,
+        zyri::BondMode::BalanceAlb => KernelBondMode::BalanceAlb,
+    };
+    let mut builder = LinkBond::new(name).mode(mode);
+    let Some(options) = bond.options.as_ref() else {
+        return Ok(builder.build());
+    };
+    if options.use_carrier == Some(true) {
+        builder = builder.use_carrier(true);
+    }
+    if let Some(value) = options.miimon {
+        builder = builder.miimon(value);
+    }
+    if let Some(value) = options.updelay {
+        builder = builder.updelay(value);
+    }
+    if let Some(value) = options.downdelay {
+        builder = builder.downdelay(value);
+    }
+    if let Some(value) = options.arp_interval
+        && value > 0
+    {
+        builder = builder.arp_interval(value);
+    }
+    if let Some(targets) = options.arp_ip_target.as_deref() {
+        let targets = bond_arp_targets(targets)?;
+        if !targets.is_empty() {
+            builder = builder.arp_ip_target(targets);
+        }
+    }
+    if let Some(value) = options.arp_validate {
+        builder = builder.arp_validate(match value {
+            zyri::BondArpValidate::None => KernelBondArpValidate::None,
+            zyri::BondArpValidate::Active => KernelBondArpValidate::Active,
+            zyri::BondArpValidate::Backup => KernelBondArpValidate::Backup,
+            zyri::BondArpValidate::All => KernelBondArpValidate::All,
+            zyri::BondArpValidate::Filter => KernelBondArpValidate::Filter,
+            zyri::BondArpValidate::FilterActive => {
+                KernelBondArpValidate::FilterActive
+            }
+            zyri::BondArpValidate::FilterBackup => {
+                KernelBondArpValidate::FilterBackup
+            }
+        });
+    }
+    if let Some(value) = options.arp_all_targets {
+        builder = builder.arp_all_targets(match value {
+            zyri::BondArpAllTargets::Any => KernelBondArpAllTargets::Any,
+            zyri::BondArpAllTargets::All => KernelBondArpAllTargets::All,
+        });
+    }
+    if let Some(value) = options.arp_missed_max {
+        builder = builder.missed_max(value);
+    }
+    if let Some(value) = options.fail_over_mac {
+        builder = builder.fail_over_mac(match value {
+            zyri::BondFailOverMac::None => KernelBondFailOverMac::None,
+            zyri::BondFailOverMac::Active => KernelBondFailOverMac::Active,
+            zyri::BondFailOverMac::Follow => KernelBondFailOverMac::Follow,
+        });
+    }
+    if let Some(primary) = options.primary.as_deref() {
+        let index = link_index_by_name(handle, primary).await?;
+        builder = builder.primary(index);
+    }
+    if let Some(value) = options.primary_reselect {
+        builder = builder.primary_reselect(match value {
+            zyri::BondPrimaryReselect::Always => {
+                KernelBondPrimaryReselect::Always
+            }
+            zyri::BondPrimaryReselect::Better => {
+                KernelBondPrimaryReselect::Better
+            }
+            zyri::BondPrimaryReselect::Failure => {
+                KernelBondPrimaryReselect::Failure
+            }
+        });
+    }
+    if let Some(value) = options.resend_igmp {
+        builder = builder.resend_igmp(value);
+    }
+    if let Some(value) = options.num_grat_arp.or(options.num_unsol_na) {
+        builder = builder.num_peer_notif(value);
+    }
+    if let Some(value) = options.all_ports_active {
+        builder = builder.all_ports_active(match value {
+            zyri::BondAllPortActive::Dropped => {
+                KernelBondAllPortActive::Dropped
+            }
+            zyri::BondAllPortActive::Delivered => {
+                KernelBondAllPortActive::Delivered
+            }
+        });
+    }
+    if let Some(value) = options.min_links {
+        builder = builder.min_links(value);
+    }
+    if let Some(value) = options.lp_interval {
+        builder = builder.lp_interval(value);
+    }
+    if let Some(value) = options.packets_per_port {
+        builder = builder.packets_per_port(value);
+    }
+    if let Some(value) = options.lacp_rate {
+        builder = builder.ad_lacp_rate(match value {
+            zyri::BondLacpRate::Slow => KernelBondLacpRate::Slow,
+            zyri::BondLacpRate::Fast => KernelBondLacpRate::Fast,
+        });
+    }
+    if let Some(value) = options.lacp_active {
+        builder = builder.ad_lacp_active(value);
+    }
+    if let Some(value) = options.ad_select {
+        builder = builder.ad_select(match value {
+            zyri::BondAdSelect::Stable => KernelBondAdSelect::Stable,
+            zyri::BondAdSelect::Bandwidth => KernelBondAdSelect::Bandwidth,
+            zyri::BondAdSelect::Count => KernelBondAdSelect::Count,
+            zyri::BondAdSelect::ActorPortPrio => {
+                KernelBondAdSelect::ActorPortPrio
+            }
+        });
+    }
+    if let Some(value) = options.ad_actor_sys_prio {
+        builder = builder.ad_actor_sys_prio(value);
+    }
+    if let Some(value) = options.ad_actor_system.as_deref() {
+        builder = builder.ad_actor_system(bond_actor_system_mac(value)?);
+    }
+    if let Some(value) = options.ad_user_port_key {
+        builder = builder.ad_user_port_key(value);
+    }
+    if let Some(value) = options.tlb_dynamic_lb {
+        builder = builder.tlb_dynamic_lb(value);
+    }
+    if let Some(value) = options.peer_notif_delay {
+        builder = builder.peer_notif_delay(value);
+    }
+    if let Some(value) = options.xmit_hash_policy {
+        builder = builder.xmit_hash_policy(match value {
+            zyri::BondXmitHashPolicy::Layer2 => {
+                KernelBondXmitHashPolicy::Layer2
+            }
+            zyri::BondXmitHashPolicy::Layer34 => {
+                KernelBondXmitHashPolicy::Layer34
+            }
+            zyri::BondXmitHashPolicy::Layer23 => {
+                KernelBondXmitHashPolicy::Layer23
+            }
+            zyri::BondXmitHashPolicy::Encap23 => {
+                KernelBondXmitHashPolicy::Encap23
+            }
+            zyri::BondXmitHashPolicy::Encap34 => {
+                KernelBondXmitHashPolicy::Encap34
+            }
+            zyri::BondXmitHashPolicy::VlanSrcMac => {
+                KernelBondXmitHashPolicy::VlanSrcMac
+            }
+        });
+    }
+    if let Some(targets) = options.ns_ip6_target.as_deref()
+        && !targets.is_empty()
+    {
+        builder = builder.ns_ip6_target(targets.to_vec());
+    }
+    Ok(builder.build())
+}
+
+fn bond_arp_targets(value: &str) -> Result<Vec<std::net::Ipv4Addr>, Error> {
+    if value.is_empty() {
+        return Ok(Vec::new());
+    }
+    value
+        .split(',')
+        .map(|target| {
+            target.trim().parse::<std::net::Ipv4Addr>().map_err(|_| {
+                Error::new(
+                    ErrorCode::InvalidRequest,
+                    format!(
+                        "invalid bond arp_ip_target IPv4 address {target:?}"
+                    ),
+                    Retryability::Never,
+                )
+            })
+        })
+        .collect()
+}
+
+fn bond_actor_system_mac(value: &str) -> Result<[u8; 6], Error> {
+    let components = value.split(':').collect::<Vec<_>>();
+    if components.len() != 6
+        || components.iter().any(|component| component.len() != 2)
+    {
+        return Err(Error::new(
+            ErrorCode::InvalidRequest,
+            format!("invalid bond ad_actor_system MAC address {value:?}"),
+            Retryability::Never,
+        ));
+    }
+    let mut octets = [0_u8; 6];
+    for (index, component) in components.into_iter().enumerate() {
+        octets[index] = u8::from_str_radix(component, 16).map_err(|_| {
+            Error::new(
+                ErrorCode::InvalidRequest,
+                format!("invalid bond ad_actor_system MAC address {value:?}"),
+                Retryability::Never,
+            )
+        })?;
+    }
+    if octets[0] & 1 != 0 {
+        return Err(Error::new(
+            ErrorCode::InvalidRequest,
+            format!("bond ad_actor_system MAC address {value:?} is multicast"),
+            Retryability::Never,
+        ));
+    }
+    Ok(octets)
 }
 
 async fn parent_index(

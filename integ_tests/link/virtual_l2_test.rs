@@ -193,3 +193,179 @@ fn ifindex(name: &str) -> u32 {
         .parse()
         .expect("parse ifindex")
 }
+
+fn bond_link(
+    name: &str,
+    mode: BondMode,
+    options: Option<BondOptions>,
+) -> ManagedVirtualLink {
+    link(
+        name,
+        Interface::Bond(BondInterface {
+            base: base(name),
+            bond: Some(BondConfig {
+                mode: Some(mode),
+                ports: None,
+                options,
+            }),
+        }),
+    )
+}
+
+fn link_details(name: &str) -> serde_json::Value {
+    let output =
+        command_output("ip", &["-d", "-j", "link", "show", "dev", name]);
+    let value: serde_json::Value =
+        serde_json::from_str(&output).expect("parse ip JSON");
+    value[0]["linkinfo"]["info_data"].clone()
+}
+
+#[rstest]
+fn bond_options_are_applied_to_kernel(netns: NetworkNamespace) {
+    netns.run("bond_options_are_applied_to_kernel", || {
+        let executor = NetworkExecutor::new();
+        let deadline = || Instant::now() + Duration::from_secs(3);
+        for name in ["m06p0", "m06p1"] {
+            executor
+                .execute(
+                    &NetworkOperation::CreateVirtualLink(link(
+                        name,
+                        Interface::Dummy(DummyInterface { base: base(name) }),
+                    )),
+                    deadline(),
+                )
+                .expect("create dummy port");
+        }
+
+        let lacp = bond_link(
+            "m06lacp",
+            BondMode::Lacp,
+            Some(BondOptions {
+                miimon: Some(100),
+                updelay: Some(100),
+                downdelay: Some(100),
+                peer_notif_delay: Some(100),
+                use_carrier: Some(true),
+                lacp_rate: Some(zyri::BondLacpRate::Fast),
+                lacp_active: Some(true),
+                xmit_hash_policy: Some(zyri::BondXmitHashPolicy::Layer34),
+                ad_select: Some(zyri::BondAdSelect::ActorPortPrio),
+                ad_actor_sys_prio: Some(100),
+                ad_actor_system: Some("02:00:00:00:00:01".to_owned()),
+                ad_user_port_key: Some(5),
+                all_ports_active: Some(zyri::BondAllPortActive::Delivered),
+                min_links: Some(1),
+                lp_interval: Some(2),
+                resend_igmp: Some(3),
+                num_grat_arp: Some(2),
+                num_unsol_na: Some(2),
+                ..BondOptions::default()
+            }),
+        );
+        executor
+            .execute(&NetworkOperation::CreateVirtualLink(lacp), deadline())
+            .expect("create LACP bond");
+        let details = link_details("m06lacp");
+        assert_eq!(details["mode"], "802.3ad");
+        assert_eq!(details["miimon"], 100);
+        assert_eq!(details["updelay"], 100);
+        assert_eq!(details["downdelay"], 100);
+        assert_eq!(details["peer_notify_delay"], 100);
+        assert_eq!(details["use_carrier"], 1);
+        assert_eq!(details["ad_lacp_rate"], "fast");
+        assert_eq!(details["ad_lacp_active"], "on");
+        assert_eq!(details["xmit_hash_policy"], "layer3+4");
+        assert_eq!(details["ad_select"], "actor_port_prio");
+        assert_eq!(details["ad_actor_sys_prio"], 100);
+        assert_eq!(details["ad_actor_system"], "02:00:00:00:00:01");
+        assert_eq!(details["ad_user_port_key"], 5);
+        assert_eq!(details["all_slaves_active"], 1);
+        assert_eq!(details["min_links"], 1);
+        assert_eq!(details["lp_interval"], 2);
+        assert_eq!(details["resend_igmp"], 3);
+        assert_eq!(details["num_peer_notif"], 2);
+
+        let arp = bond_link(
+            "m06arp",
+            BondMode::ActiveBackup,
+            Some(BondOptions {
+                arp_interval: Some(100),
+                arp_ip_target: Some("192.0.2.1,192.0.2.2".to_owned()),
+                ns_ip6_target: Some(vec![
+                    "fd00::1".parse().expect("IPv6 target"),
+                    "fd00::2".parse().expect("IPv6 target"),
+                ]),
+                arp_validate: Some(zyri::BondArpValidate::FilterActive),
+                arp_all_targets: Some(zyri::BondArpAllTargets::All),
+                arp_missed_max: Some(5),
+                fail_over_mac: Some(zyri::BondFailOverMac::Follow),
+                primary: Some("m06p0".to_owned()),
+                primary_reselect: Some(zyri::BondPrimaryReselect::Failure),
+                ..BondOptions::default()
+            }),
+        );
+        executor
+            .execute(&NetworkOperation::CreateVirtualLink(arp), deadline())
+            .expect("create ARP bond");
+        let details = link_details("m06arp");
+        assert_eq!(details["mode"], "active-backup");
+        assert_eq!(details["arp_interval"], 100);
+        assert_eq!(details["arp_ip_target"][0], "192.0.2.1");
+        assert_eq!(details["arp_ip_target"][1], "192.0.2.2");
+        assert_eq!(details["ns_ip6_target"][0], "fd00::1");
+        assert_eq!(details["ns_ip6_target"][1], "fd00::2");
+        assert_eq!(details["arp_validate"], "filter_active");
+        assert_eq!(details["arp_all_targets"], "all");
+        assert_eq!(details["arp_missed_max"], 5);
+        assert_eq!(details["fail_over_mac"], "follow");
+        assert_eq!(details["primary_reselect"], "failure");
+
+        let rr = bond_link(
+            "m06rr",
+            BondMode::BalanceRr,
+            Some(BondOptions {
+                packets_per_port: Some(4),
+                ..BondOptions::default()
+            }),
+        );
+        executor
+            .execute(&NetworkOperation::CreateVirtualLink(rr), deadline())
+            .expect("create balance-rr bond");
+        assert_eq!(link_details("m06rr")["packets_per_slave"], 4);
+
+        let tlb = bond_link(
+            "m06tlb",
+            BondMode::BalanceTlb,
+            Some(BondOptions {
+                tlb_dynamic_lb: Some(false),
+                xmit_hash_policy: Some(zyri::BondXmitHashPolicy::Layer23),
+                primary: Some("m06p1".to_owned()),
+                ..BondOptions::default()
+            }),
+        );
+        executor
+            .execute(&NetworkOperation::CreateVirtualLink(tlb), deadline())
+            .expect("create balance-tlb bond");
+        let details = link_details("m06tlb");
+        assert_eq!(details["mode"], "balance-tlb");
+        assert_eq!(details["tlb_dynamic_lb"], 0);
+        assert_eq!(details["xmit_hash_policy"], "layer2+3");
+
+        let alb = bond_link(
+            "m06alb",
+            BondMode::BalanceAlb,
+            Some(BondOptions {
+                tlb_dynamic_lb: Some(true),
+                lp_interval: Some(3),
+                ..BondOptions::default()
+            }),
+        );
+        executor
+            .execute(&NetworkOperation::CreateVirtualLink(alb), deadline())
+            .expect("create balance-alb bond");
+        let details = link_details("m06alb");
+        assert_eq!(details["mode"], "balance-alb");
+        assert_eq!(details["tlb_dynamic_lb"], 1);
+        assert_eq!(details["lp_interval"], 3);
+    });
+}
