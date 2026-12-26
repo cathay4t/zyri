@@ -16,6 +16,28 @@ pub struct BondInterface {
     pub bond: Option<BondConfig>,
 }
 
+impl BondInterface {
+    /// Returns whether the kernel determines the bond MAC from its active port.
+    pub(crate) fn uses_active_port_mac(&self) -> bool {
+        let Some(config) = self.bond.as_ref() else {
+            return false;
+        };
+        config.mode == Some(BondMode::ActiveBackup)
+            && config
+                .options
+                .as_ref()
+                .and_then(|options| options.fail_over_mac)
+                == Some(BondFailOverMac::Active)
+    }
+
+    /// Drops a desired MAC address ignored by `fail_over_mac: active`.
+    pub(crate) fn clear_ignored_mac(&mut self) {
+        if self.uses_active_port_mac() {
+            self.base.mac_address = None;
+        }
+    }
+}
+
 /// Bond configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]

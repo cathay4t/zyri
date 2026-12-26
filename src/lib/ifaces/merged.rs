@@ -29,6 +29,10 @@ impl MergedInterface {
         current: Option<Interface>,
         saved: Option<Interface>,
     ) -> Result<Self, Error> {
+        let desired = desired.map(|mut interface| {
+            sanitize_merged_interface(&mut interface);
+            interface
+        });
         let for_save = match (saved.as_ref(), desired.as_ref()) {
             (Some(saved), Some(desired)) => {
                 Some(merge_interface(saved, desired)?)
@@ -576,7 +580,58 @@ fn merge_interface(
         })?;
     clear_cross_ssid_wifi_facts(saved, desired, &mut merged);
     preserve_wireguard_secrets(saved, desired, &mut merged);
+    reset_bond_on_mode_change(saved, desired, &mut merged);
+    sanitize_merged_interface(&mut merged);
     Ok(merged)
+}
+
+fn sanitize_merged_interface(interface: &mut Interface) {
+    if let Interface::Bond(bond) = interface {
+        bond.clear_ignored_mac();
+    }
+}
+
+fn reset_bond_on_mode_change(
+    saved: &Interface,
+    desired: &Interface,
+    merged: &mut Interface,
+) {
+    let (
+        Interface::Bond(saved),
+        Interface::Bond(desired),
+        Interface::Bond(merged),
+    ) = (saved, desired, merged)
+    else {
+        return;
+    };
+    let (Some(saved_bond), Some(desired_bond), Some(merged_bond)) = (
+        saved.bond.as_ref(),
+        desired.bond.as_ref(),
+        merged.bond.as_mut(),
+    ) else {
+        return;
+    };
+    let (Some(saved_mode), Some(desired_mode)) =
+        (saved_bond.mode, desired_bond.mode)
+    else {
+        return;
+    };
+    if saved_mode == desired_mode {
+        return;
+    }
+    merged_bond.options = desired_bond.options.clone();
+    merged_bond.ports = desired_bond.ports.clone().or_else(|| {
+        saved_bond.ports.as_ref().map(|ports| {
+            ports
+                .iter()
+                .map(|port| crate::BondPortConfig {
+                    name: port.name.clone(),
+                    priority: None,
+                    queue_id: None,
+                })
+                .collect()
+        })
+    });
 }
 
 /// A Wi-Fi passphrase and BSSID pin belong to one SSID. When a partial apply

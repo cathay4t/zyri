@@ -125,22 +125,19 @@ pub(crate) fn validate_virtual_link(link: &Interface) -> Result<(), Error> {
                     iface.base.name
                 ))
             })?;
-            if bond.mode.is_none() {
-                return Err(invalid(format!(
+            let mode = bond.mode.ok_or_else(|| {
+                invalid(format!(
                     "bond interface {:?} has no mode",
                     iface.base.name
-                )));
-            }
-            let ports: Vec<&str> = bond
-                .ports
-                .as_ref()
-                .map(|ports| {
-                    ports.iter().map(|port| port.name.as_str()).collect()
-                })
-                .unwrap_or_default();
+                ))
+            })?;
+            let port_configs = bond.ports.as_deref().unwrap_or_default();
+            let ports: Vec<&str> =
+                port_configs.iter().map(|port| port.name.as_str()).collect();
             validate_ports(&ports)?;
+            validate_bond_ports(port_configs, mode)?;
             if let Some(options) = bond.options.as_ref() {
-                validate_bond_options(options)?;
+                validate_bond_options(options, mode, port_configs)?;
             }
         }
         Interface::Vlan(iface) => {
@@ -403,25 +400,292 @@ fn validate_bridge_options(
     Ok(())
 }
 
-fn validate_bond_options(options: &crate::BondOptions) -> Result<(), Error> {
-    if options.miimon == Some(0)
-        && (options.updelay.is_some() || options.downdelay.is_some())
-    {
+fn validate_bond_ports(
+    ports: &[crate::BondPortConfig],
+    mode: crate::BondMode,
+) -> Result<(), Error> {
+    let supports_priority = matches!(
+        mode,
+        crate::BondMode::ActiveBackup
+            | crate::BondMode::BalanceTlb
+            | crate::BondMode::BalanceAlb
+    );
+    let mut queue_ids = BTreeMap::new();
+    for port in ports {
+        if port.priority.is_some() && !supports_priority {
+            return Err(invalid(format!(
+                "bond port {:?} priority is only valid in active-backup, \
+                 balance-tlb, and balance-alb modes",
+                port.name
+            )));
+        }
+        if let Some(queue_id) = port.queue_id
+            && queue_id != 0
+            && let Some(existing) =
+                queue_ids.insert(queue_id, port.name.as_str())
+        {
+            return Err(invalid(format!(
+                "bond ports {existing:?} and {:?} share queue-id {queue_id}",
+                port.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_bond_options(
+    options: &crate::BondOptions,
+    mode: crate::BondMode,
+    ports: &[crate::BondPortConfig],
+) -> Result<(), Error> {
+    if options.ad_actor_sys_prio == Some(0) {
         return Err(invalid(
-            "bond updelay and downdelay require a non-zero miimon",
+            "bond ad_actor_sys_prio must be in the range 1..=65535",
         ));
     }
-    if let Some(updelay) = options.updelay
-        && let Some(miimon) = options.miimon
-        && updelay % miimon != 0
+    if let Some(value) = options.ad_user_port_key
+        && value > 1023
     {
-        return Err(invalid("bond updelay must be a multiple of miimon"));
+        return Err(invalid(
+            "bond ad_user_port_key must be in the range 0..=1023",
+        ));
     }
-    if let Some(downdelay) = options.downdelay
-        && let Some(miimon) = options.miimon
-        && downdelay % miimon != 0
+    if options.arp_missed_max == Some(0) {
+        return Err(invalid(
+            "bond arp_missed_max must be in the range 1..=255",
+        ));
+    }
+    if let Some(value) = options.packets_per_port
+        && value > 65535
     {
-        return Err(invalid("bond downdelay must be a multiple of miimon"));
+        return Err(invalid("bond packets_per_slave must not exceed 65535"));
+    }
+    if options.lp_interval == Some(0) {
+        return Err(invalid("bond lp_interval must be at least 1"));
+    }
+    if let Some(value) = options.resend_igmp
+        && value > 255
+    {
+        return Err(invalid("bond resend_igmp must not exceed 255"));
+    }
+    if let Some(value) = options.peer_notif_delay
+        && value > 300_000
+    {
+        return Err(invalid("bond peer_notif_delay must not exceed 300000"));
+    }
+    if let Some(mac) = options.ad_actor_system.as_deref() {
+        validate_bond_actor_mac(mac)?;
+        if mode != crate::BondMode::Lacp {
+            return Err(invalid(
+                "bond ad_actor_system is only valid in 802.3ad mode",
+            ));
+        }
+    }
+
+    let arp_mode_unsupported = matches!(
+        mode,
+        crate::BondMode::Lacp
+            | crate::BondMode::BalanceTlb
+            | crate::BondMode::BalanceAlb
+    );
+    if arp_mode_unsupported {
+        if options.arp_interval.is_some_and(|value| value > 0) {
+            return Err(invalid(
+                "bond arp_interval is invalid in 802.3ad, balance-tlb, and \
+                 balance-alb modes",
+            ));
+        }
+        if options.arp_validate.is_some() {
+            return Err(invalid(
+                "bond arp_validate is not valid in 802.3ad, balance-tlb, and \
+                 balance-alb modes",
+            ));
+        }
+        if options.arp_missed_max.is_some() {
+            return Err(invalid(
+                "bond arp_missed_max is not valid in 802.3ad, balance-tlb, \
+                 and balance-alb modes",
+            ));
+        }
+    }
+
+    if mode != crate::BondMode::Lacp {
+        for (name, present) in [
+            ("lacp_rate", options.lacp_rate.is_some()),
+            ("lacp_active", options.lacp_active.is_some()),
+            ("ad_select", options.ad_select.is_some()),
+            ("ad_actor_sys_prio", options.ad_actor_sys_prio.is_some()),
+            ("ad_user_port_key", options.ad_user_port_key.is_some()),
+        ] {
+            if present {
+                return Err(invalid(format!(
+                    "bond {name} is only valid in 802.3ad mode"
+                )));
+            }
+        }
+    }
+
+    if !matches!(
+        mode,
+        crate::BondMode::BalanceXor
+            | crate::BondMode::Lacp
+            | crate::BondMode::BalanceTlb
+    ) && options.xmit_hash_policy.is_some()
+    {
+        return Err(invalid(
+            "bond xmit_hash_policy is only valid in balance-xor, 802.3ad, and \
+             balance-tlb modes",
+        ));
+    }
+
+    if mode != crate::BondMode::BalanceRr && options.packets_per_port.is_some()
+    {
+        return Err(invalid(
+            "bond packets_per_slave is only valid in balance-rr mode",
+        ));
+    }
+
+    if !matches!(
+        mode,
+        crate::BondMode::BalanceTlb | crate::BondMode::BalanceAlb
+    ) && options.tlb_dynamic_lb.is_some()
+    {
+        return Err(invalid(
+            "bond tlb_dynamic_lb is only valid in balance-tlb and balance-alb \
+             modes",
+        ));
+    }
+
+    if mode != crate::BondMode::ActiveBackup && options.fail_over_mac.is_some()
+    {
+        return Err(invalid(
+            "bond fail_over_mac is only valid in active-backup mode",
+        ));
+    }
+
+    let miimon = options.miimon.unwrap_or(0);
+    let arp_interval = options.arp_interval.unwrap_or(0);
+    if miimon > 0 && arp_interval > 0 {
+        return Err(invalid(
+            "bond miimon and arp_interval cannot be enabled together",
+        ));
+    }
+    for (name, value) in [
+        ("updelay", options.updelay),
+        ("downdelay", options.downdelay),
+        ("peer_notif_delay", options.peer_notif_delay),
+    ] {
+        let Some(value) = value else {
+            continue;
+        };
+        if miimon == 0 {
+            return Err(invalid(format!(
+                "bond {name} requires a non-zero miimon"
+            )));
+        }
+        if value % miimon != 0 {
+            return Err(invalid(format!(
+                "bond {name} must be a multiple of miimon"
+            )));
+        }
+    }
+
+    if let Some(targets) = options.arp_ip_target.as_deref()
+        && !targets.is_empty()
+    {
+        if arp_interval == 0 {
+            return Err(invalid(
+                "bond arp_ip_target is only valid when arp_interval is \
+                 greater than zero",
+            ));
+        }
+        let mut count = 0;
+        for target in targets.split(',') {
+            let target = target.trim();
+            if target.parse::<std::net::Ipv4Addr>().is_err() {
+                return Err(invalid(format!(
+                    "bond arp_ip_target contains invalid IPv4 address \
+                     {target:?}"
+                )));
+            }
+            count += 1;
+        }
+        if count > 16 {
+            return Err(invalid(
+                "bond arp_ip_target supports at most 16 addresses",
+            ));
+        }
+    }
+    if let Some(targets) = options.ns_ip6_target.as_deref()
+        && !targets.is_empty()
+    {
+        if arp_interval == 0 {
+            return Err(invalid(
+                "bond ns_ip6_target is only valid when arp_interval is \
+                 greater than zero",
+            ));
+        }
+        if targets.len() > 16 {
+            return Err(invalid(
+                "bond ns_ip6_target supports at most 16 addresses",
+            ));
+        }
+    }
+
+    if let (Some(grat_arp), Some(unsol_na)) =
+        (options.num_grat_arp, options.num_unsol_na)
+        && grat_arp != unsol_na
+    {
+        return Err(invalid(format!(
+            "bond num_grat_arp ({grat_arp}) and num_unsol_na ({unsol_na}) \
+             must be equal"
+        )));
+    }
+
+    if let Some(primary) = options.primary.as_deref() {
+        if !matches!(
+            mode,
+            crate::BondMode::ActiveBackup
+                | crate::BondMode::BalanceTlb
+                | crate::BondMode::BalanceAlb
+        ) {
+            return Err(invalid(
+                "bond primary is only valid in active-backup, balance-tlb, \
+                 and balance-alb modes",
+            ));
+        }
+        validate_link_name(primary, "bond primary port")?;
+        if !ports.is_empty() && !ports.iter().any(|port| port.name == primary) {
+            return Err(invalid(format!(
+                "bond primary port {primary:?} is not in the ports list"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_bond_actor_mac(value: &str) -> Result<(), Error> {
+    let components = value.split(':').collect::<Vec<_>>();
+    if components.len() != 6
+        || components.iter().any(|component| component.len() != 2)
+    {
+        return Err(invalid(format!(
+            "bond ad_actor_system {value:?} must contain six two-digit \
+             hexadecimal octets"
+        )));
+    }
+    let mut octets = [0_u8; 6];
+    for (index, component) in components.into_iter().enumerate() {
+        octets[index] = u8::from_str_radix(component, 16).map_err(|_| {
+            invalid(format!(
+                "bond ad_actor_system {value:?} is not hexadecimal"
+            ))
+        })?;
+    }
+    if octets[0] & 1 != 0 {
+        return Err(invalid(format!(
+            "bond ad_actor_system {value:?} cannot be a multicast MAC address"
+        )));
     }
     Ok(())
 }

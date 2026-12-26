@@ -2471,9 +2471,58 @@ fn merge_interface(
     let new = serde_json::to_value(next).map_err(|error| {
         invalid(format!("serialize merged interface: {error}"))
     })?;
-    serde_json::from_value(merge_json(old, new)).map_err(|error| {
-        invalid(format!("merge interface configuration: {error}"))
-    })
+    let mut merged: Interface = serde_json::from_value(merge_json(old, new))
+        .map_err(|error| {
+            invalid(format!("merge interface configuration: {error}"))
+        })?;
+    if let Interface::Bond(bond) = &mut merged {
+        bond.clear_ignored_mac();
+    }
+    reset_bond_on_mode_change(existing, next, &mut merged);
+    Ok(merged)
+}
+
+fn reset_bond_on_mode_change(
+    saved: &Interface,
+    desired: &Interface,
+    merged: &mut Interface,
+) {
+    let (
+        Interface::Bond(saved),
+        Interface::Bond(desired),
+        Interface::Bond(merged),
+    ) = (saved, desired, merged)
+    else {
+        return;
+    };
+    let (Some(saved_bond), Some(desired_bond), Some(merged_bond)) = (
+        saved.bond.as_ref(),
+        desired.bond.as_ref(),
+        merged.bond.as_mut(),
+    ) else {
+        return;
+    };
+    let (Some(saved_mode), Some(desired_mode)) =
+        (saved_bond.mode, desired_bond.mode)
+    else {
+        return;
+    };
+    if saved_mode == desired_mode {
+        return;
+    }
+    merged_bond.options = desired_bond.options.clone();
+    merged_bond.ports = desired_bond.ports.clone().or_else(|| {
+        saved_bond.ports.as_ref().map(|ports| {
+            ports
+                .iter()
+                .map(|port| crate::BondPortConfig {
+                    name: port.name.clone(),
+                    priority: None,
+                    queue_id: None,
+                })
+                .collect()
+        })
+    });
 }
 
 fn merge_json(
