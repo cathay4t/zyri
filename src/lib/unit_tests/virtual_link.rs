@@ -19,6 +19,9 @@ fn set_bridge_ports(state: &mut NetworkState, profile: &str, ports: Vec<&str>) {
             .into_iter()
             .map(|name| crate::LinuxBridgePortConfig {
                 name: name.to_owned(),
+                stp_hairpin_mode: None,
+                stp_path_cost: None,
+                stp_priority: None,
                 vlan: None,
             })
             .collect(),
@@ -117,6 +120,9 @@ fn virtual_link_requires_matching_profile_name_selector() {
             bridge: Some(crate::LinuxBridgeConfig {
                 ports: Some(vec![crate::LinuxBridgePortConfig {
                     name: "missing".to_owned(),
+                    stp_hairpin_mode: None,
+                    stp_path_cost: None,
+                    stp_priority: None,
                     vlan: None,
                 }]),
                 ..crate::LinuxBridgeConfig::default()

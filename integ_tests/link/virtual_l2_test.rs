@@ -65,6 +65,7 @@ fn virtual_l2_links_are_created_attached_and_deleted(netns: NetworkNamespace) {
                         }),
                         ..LinuxBridgeOptions::default()
                     }),
+                    ..LinuxBridgeConfig::default()
                 }),
             }),
         );

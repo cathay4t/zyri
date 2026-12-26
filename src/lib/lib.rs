@@ -59,8 +59,12 @@ pub use self::{
         interfaces::Interfaces,
         ipvlan::{IpVlanConfig, IpVlanInterface, IpVlanMode},
         linux_bridge::{
-            LinuxBridgeConfig, LinuxBridgeInterface, LinuxBridgeOptions,
+            BridgeVlanConfig, BridgeVlanMode, BridgeVlanRange,
+            BridgeVlanTrunkTag, LinuxBridgeConfig, LinuxBridgeInterface,
+            LinuxBridgeMulticastRouterType, LinuxBridgeOptions,
             LinuxBridgePortConfig, LinuxBridgePortVlan, LinuxBridgeStpOptions,
+            LinuxBridgeVlanMode, LinuxBridgeVlanRange, LinuxBridgeVlanTrunkTag,
+            VlanProtocol,
         },
         loopback::LoopbackInterface,
         macsec::{MacsecConfig, MacsecInterface},

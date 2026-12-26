@@ -105,17 +105,20 @@ pub(crate) fn validate_virtual_link(link: &Interface) -> Result<(), Error> {
         }
         Interface::LinuxBridge(iface) => {
             let bridge = iface.bridge.as_ref();
-            let ports: Vec<&str> = bridge
-                .and_then(|bridge| bridge.ports.as_ref())
-                .map(|ports| {
-                    ports.iter().map(|port| port.name.as_str()).collect()
-                })
+            let port_configs = bridge
+                .and_then(|bridge| bridge.ports.as_deref())
                 .unwrap_or_default();
+            let ports: Vec<&str> =
+                port_configs.iter().map(|port| port.name.as_str()).collect();
             validate_ports(&ports)?;
-            if let Some(options) =
-                bridge.and_then(|bridge| bridge.options.as_ref())
-            {
-                validate_bridge_options(options)?;
+            validate_bridge_ports(port_configs)?;
+            if let Some(bridge) = bridge {
+                if let Some(vlan) = bridge.vlan.as_ref() {
+                    validate_bridge_vlan_config(vlan, "bridge")?;
+                }
+                if let Some(options) = bridge.options.as_ref() {
+                    validate_bridge_options(options, iface)?;
+                }
             }
         }
         Interface::Bond(iface) => {
@@ -382,20 +385,160 @@ fn validate_parent(parent: &str) -> Result<(), Error> {
 
 fn validate_bridge_options(
     options: &crate::LinuxBridgeOptions,
+    interface: &crate::LinuxBridgeInterface,
 ) -> Result<(), Error> {
-    let Some(stp) = options.stp.as_ref() else {
-        return Ok(());
-    };
-    for (name, value) in [
-        ("forward_delay", stp.forward_delay),
-        ("hello_time", stp.hello_time),
-        ("max_age", stp.max_age),
-    ] {
-        if value == Some(0) {
+    if let Some(address) = options.group_addr.as_deref() {
+        validate_bridge_group_addr(address)?;
+    }
+    if let Some(hash_max) = options.hash_max
+        && (hash_max == 0 || !hash_max.is_power_of_two())
+    {
+        return Err(invalid(format!(
+            "bridge hash-max {hash_max} must be a power of 2"
+        )));
+    }
+    if let Some(pvid) = options.vlan_default_pvid {
+        if pvid > 4094 {
             return Err(invalid(format!(
-                "bridge option {name} must be greater than zero"
+                "bridge vlan-default-pvid {pvid} must be in 0..=4094"
             )));
         }
+        if pvid != 1 && !interface.vlan_filtering_enabled() {
+            return Err(invalid(
+                "bridge vlan-default-pvid cannot be changed to a value                  other than 1 unless VLAN filtering is enabled",
+            ));
+        }
+    }
+    if let Some(stp) = options.stp.as_ref() {
+        for (name, value, min, max) in [
+            ("forward_delay", stp.forward_delay, 2, 30),
+            ("hello_time", stp.hello_time, 1, 10),
+            ("max_age", stp.max_age, 6, 40),
+        ] {
+            if let Some(value) = value
+                && !(min..=max).contains(&value)
+            {
+                return Err(invalid(format!(
+                        "bridge option {name} {value} is outside the \
+                         supported                      range {min}..={max}"
+                    )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_bridge_ports(
+    ports: &[crate::LinuxBridgePortConfig],
+) -> Result<(), Error> {
+    for port in ports {
+        if let Some(priority) = port.stp_priority
+            && priority > 63
+        {
+            return Err(invalid(format!(
+                        "bridge port {:?} stp-priority {priority} must be in \
+                         the                  range 0..=63",
+                        port.name
+                    )));
+        }
+        if let Some(cost) = port.stp_path_cost
+            && !(1..=65535).contains(&cost)
+        {
+            return Err(invalid(format!(
+                    "bridge port {:?} stp-path-cost {cost} must be in the \
+                     range                  1..=65535",
+                    port.name
+                )));
+        }
+        if let Some(vlan) = port.vlan.as_ref() {
+            validate_bridge_vlan_config(
+                vlan,
+                &format!("port {:?}", port.name),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_bridge_vlan_config(
+    vlan: &crate::LinuxBridgePortVlan,
+    subject: &str,
+) -> Result<(), Error> {
+    let mode = vlan.effective_mode();
+    if let Some(tag) = vlan.tag
+        && !(1..=4094).contains(&tag)
+    {
+        return Err(invalid(format!(
+            "bridge {subject} VLAN tag {tag} must be in the range 1..=4094"
+        )));
+    }
+    if mode == crate::LinuxBridgeVlanMode::Access {
+        if vlan.enable_native == Some(true) {
+            return Err(invalid(format!(
+                "bridge {subject} enable-native cannot be set in access mode"
+            )));
+        }
+        if vlan
+            .trunk_tags
+            .as_ref()
+            .is_some_and(|tags| !tags.is_empty())
+        {
+            return Err(invalid(format!(
+                "bridge {subject} access mode cannot define trunk-tags"
+            )));
+        }
+    } else {
+        if vlan.trunk_tags.is_none() {
+            return Err(invalid(format!(
+                "bridge {subject} trunk mode requires trunk-tags"
+            )));
+        }
+        if vlan.tag.is_some() && vlan.enable_native != Some(true) {
+            return Err(invalid(format!(
+                "bridge {subject} VLAN tag in trunk mode requires                  enable-native to be true"
+            )));
+        }
+    }
+    if let Some(tags) = vlan.trunk_tags.as_ref() {
+        let mut seen = HashSet::new();
+        for tag in tags {
+            let ids = tag.vlan_ids().map_err(invalid)?;
+            for id in ids {
+                if !seen.insert(id) {
+                    return Err(invalid(format!(
+                            "bridge {subject} VLAN trunk tag {tag} overlaps \
+                             with                          another trunk tag"
+                        )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_bridge_group_addr(value: &str) -> Result<(), Error> {
+    let components = value.split(':').collect::<Vec<_>>();
+    if components.len() != 6
+        || components.iter().any(|component| component.len() != 2)
+    {
+        return Err(invalid(format!(
+            "bridge group-addr {value:?} must contain six two-digit \
+             hexadecimal octets"
+        )));
+    }
+    let mut octets = [0_u8; 6];
+    for (index, component) in components.into_iter().enumerate() {
+        octets[index] = u8::from_str_radix(component, 16).map_err(|_| {
+            invalid(format!("bridge group-addr {value:?} is not hexadecimal"))
+        })?;
+    }
+    if octets[..5] != [0x01, 0x80, 0xc2, 0x00, 0x00]
+        || !(octets[5] == 0x00 || (0x04..=0x0f).contains(&octets[5]))
+    {
+        return Err(invalid(format!(
+                "bridge group-addr {value:?} must be a link-local address of \
+                 the              form 01:80:C2:00:00:0X with X in 0 or 4..=f"
+            )));
     }
     Ok(())
 }

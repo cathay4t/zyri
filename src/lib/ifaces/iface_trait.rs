@@ -121,13 +121,7 @@ impl NipartInterface for LinuxBridgeInterface {
     }
 
     fn need_delete_before_change(&self, current: &Self) -> bool {
-        self.bridge
-            .as_ref()
-            .and_then(|bridge| bridge.options.as_ref())
-            != current
-                .bridge
-                .as_ref()
-                .and_then(|bridge| bridge.options.as_ref())
+        self.options_need_recreate(current)
     }
 }
 

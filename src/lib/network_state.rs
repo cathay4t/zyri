@@ -2476,8 +2476,15 @@ fn merge_interface(
             invalid(format!("merge interface configuration: {error}"))
         })?;
     reset_bond_on_mode_change(existing, next, &mut merged);
+    crate::ifaces::linux_bridge::merge_linux_bridge_values(
+        existing,
+        next,
+        &mut merged,
+    );
     if let Interface::Bond(bond) = &mut merged {
         bond.normalize();
+    } else if let Interface::LinuxBridge(bridge) = &mut merged {
+        bridge.sanitize_merged();
     }
     Ok(merged)
 }

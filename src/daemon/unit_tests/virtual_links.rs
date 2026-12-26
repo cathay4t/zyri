@@ -96,6 +96,9 @@ fn set_bridge_ports(state: &mut NetworkState, profile: &str, ports: Vec<&str>) {
             .into_iter()
             .map(|name| zyri::LinuxBridgePortConfig {
                 name: name.to_owned(),
+                stp_hairpin_mode: None,
+                stp_path_cost: None,
+                stp_priority: None,
                 vlan: None,
             })
             .collect(),

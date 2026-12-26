@@ -576,6 +576,11 @@ fn merge_interface(
     clear_cross_ssid_wifi_facts(saved, desired, &mut merged);
     preserve_wireguard_secrets(saved, desired, &mut merged);
     reset_bond_on_mode_change(saved, desired, &mut merged);
+    crate::ifaces::linux_bridge::merge_linux_bridge_values(
+        saved,
+        desired,
+        &mut merged,
+    );
     sanitize_merged_interface(&mut merged);
     Ok(merged)
 }
@@ -583,6 +588,8 @@ fn merge_interface(
 fn sanitize_merged_interface(interface: &mut Interface) {
     if let Interface::Bond(bond) = interface {
         bond.normalize();
+    } else if let Interface::LinuxBridge(bridge) = interface {
+        bridge.sanitize_merged();
     }
 }
 

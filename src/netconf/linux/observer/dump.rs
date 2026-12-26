@@ -411,6 +411,9 @@ fn interface_from_link(
                             .into_iter()
                             .map(|name| LinuxBridgePortConfig {
                                 name,
+                                stp_hairpin_mode: None,
+                                stp_path_cost: None,
+                                stp_priority: None,
                                 vlan: None,
                             })
                             .collect(),
