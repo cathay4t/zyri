@@ -611,3 +611,103 @@ fn vlan_observation_covers_documented_options() {
     assert_eq!(config.ingress_qos_map, None);
     assert_eq!(config.egress_qos_map, None);
 }
+
+#[test]
+fn vxlan_observation_covers_documented_options() {
+    use rtnetlink::packet_route::link::{
+        InfoData, InfoVxlan, LinkAttribute, LinkInfo, LinkMessage,
+        VxlanPortRange,
+    };
+
+    let mut message = LinkMessage::default();
+    message
+        .attributes
+        .push(LinkAttribute::LinkInfo(vec![LinkInfo::Data(
+            InfoData::Vxlan(vec![
+                InfoVxlan::Id(100),
+                InfoVxlan::Link(7),
+                InfoVxlan::Group("198.51.100.10".parse().expect("remote")),
+                InfoVxlan::Local("192.0.2.10".parse().expect("local")),
+                InfoVxlan::Port(4789),
+                InfoVxlan::Learning(false),
+                InfoVxlan::Ttl(16),
+                InfoVxlan::Tos(24),
+                InfoVxlan::Ageing(300),
+                InfoVxlan::Limit(512),
+                InfoVxlan::PortRange(VxlanPortRange::new(1000, 2000)),
+                InfoVxlan::Proxy(true),
+                InfoVxlan::Rsc(true),
+                InfoVxlan::L2Miss(true),
+                InfoVxlan::L3Miss(true),
+                InfoVxlan::CollectMetadata(true),
+                InfoVxlan::UdpCsum(true),
+                InfoVxlan::UdpZeroCsumTx(true),
+                InfoVxlan::UdpZeroCsumRx(true),
+                InfoVxlan::RemCsumTx(true),
+                InfoVxlan::RemCsumRx(true),
+                InfoVxlan::Gbp,
+                InfoVxlan::Gpe,
+                InfoVxlan::RemCsumNoPartial,
+                InfoVxlan::Label(12345),
+                InfoVxlan::TtlInheritInfo(true),
+            ]),
+        )]));
+    let observed =
+        super::link_vxlan_attributes(&message).expect("VXLAN observation");
+    assert_eq!(observed.base_ifindex, Some(7));
+    let config = observed.config;
+    assert_eq!(config.id, Some(100));
+    assert_eq!(
+        config.remote,
+        Some("198.51.100.10".parse().expect("remote"))
+    );
+    assert_eq!(config.local, Some("192.0.2.10".parse().expect("local")));
+    assert_eq!(config.destination_port, Some(4789));
+    assert_eq!(config.learning, Some(false));
+    assert_eq!(config.ttl, Some(16));
+    assert_eq!(config.tos, Some(24));
+    assert_eq!(config.ageing, Some(300));
+    assert_eq!(config.max_address, Some(512));
+    assert_eq!(config.src_port_min, Some(1000));
+    assert_eq!(config.src_port_max, Some(2000));
+    assert_eq!(config.proxy, Some(true));
+    assert_eq!(config.rsc, Some(true));
+    assert_eq!(config.l2miss, Some(true));
+    assert_eq!(config.l3miss, Some(true));
+    assert_eq!(config.collect_metadata, Some(true));
+    assert_eq!(config.udp_check_sum, Some(true));
+    assert_eq!(config.udp6_zero_check_sum_tx, Some(true));
+    assert_eq!(config.udp6_zero_check_sum_rx, Some(true));
+    assert_eq!(config.remote_check_sum_tx, Some(true));
+    assert_eq!(config.remote_check_sum_rx, Some(true));
+    assert_eq!(config.gbp, Some(true));
+    assert_eq!(config.gpe, Some(true));
+    assert_eq!(config.remote_check_sum_no_partial, Some(true));
+    assert_eq!(config.label, Some(12345));
+    assert_eq!(config.ttl_inherit, Some(true));
+
+    let mut message = LinkMessage::default();
+    message
+        .attributes
+        .push(LinkAttribute::LinkInfo(vec![LinkInfo::Data(
+            InfoData::Vxlan(vec![
+                InfoVxlan::Id(10),
+                InfoVxlan::Link(8),
+                InfoVxlan::Port(4789),
+                InfoVxlan::Learning(true),
+            ]),
+        )]));
+    let observed =
+        super::link_vxlan_attributes(&message).expect("minimal VXLAN");
+    assert_eq!(observed.base_ifindex, Some(8));
+    let config = observed.config;
+    assert_eq!(config.id, Some(10));
+    assert_eq!(config.destination_port, Some(4789));
+    assert_eq!(config.learning, Some(true));
+    assert_eq!(config.gbp, Some(false));
+    assert_eq!(config.gpe, Some(false));
+    assert_eq!(config.remote_check_sum_no_partial, Some(false));
+    assert_eq!(config.ttl_inherit, Some(false));
+    assert_eq!(config.ttl, None);
+    assert_eq!(config.tos, None);
+}

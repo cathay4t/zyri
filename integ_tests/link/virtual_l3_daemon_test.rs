@@ -227,6 +227,186 @@ interfaces:
     });
 }
 
+#[rstest]
+fn vxlan_apply_observes_options_and_updates(
+    netns: NetworkNamespace,
+    test_directory: TestDirectory,
+) {
+    netns.run("vxlan_apply_observes_options_and_updates", || {
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let (stop, thread) = start_daemon(&socket, &state_directory);
+        wait_for_socket(&socket);
+        let mut client = Client::connect(&socket).expect("connect");
+
+        let desired = vxlan_document();
+        apply_configuration(&mut client, &desired).expect("apply VXLAN");
+        assert!(ip_show("m07vxlan"), "VXLAN was not created");
+        let state = running_state(&mut client);
+        let Interface::Vxlan(vxlan) =
+            state.interface_by_name("m07vxlan").expect("observed VXLAN")
+        else {
+            panic!("m07vxlan is not observed as a VXLAN");
+        };
+        let config = vxlan.vxlan.as_ref().expect("VXLAN config");
+        assert_eq!(config.base_iface.as_deref(), Some("m07vbase"));
+        assert_eq!(config.id, Some(100));
+        assert_eq!(config.local, Some("192.0.2.10".parse().expect("local")));
+        assert_eq!(
+            config.remote,
+            Some("198.51.100.10".parse().expect("remote"))
+        );
+        assert_eq!(config.destination_port, Some(4789));
+        assert_eq!(config.learning, Some(false));
+        assert_eq!(config.ttl, Some(16));
+        assert_eq!(config.tos, Some(24));
+        assert_eq!(config.ageing, Some(300));
+        assert_eq!(config.max_address, Some(512));
+        assert_eq!(config.src_port_min, Some(1000));
+        assert_eq!(config.src_port_max, Some(2000));
+        assert_eq!(config.proxy, Some(true));
+        assert_eq!(config.rsc, Some(true));
+        assert_eq!(config.l2miss, Some(true));
+        assert_eq!(config.l3miss, Some(true));
+        assert_eq!(config.udp_check_sum, Some(true));
+        assert_eq!(config.udp6_zero_check_sum_tx, Some(true));
+        assert_eq!(config.udp6_zero_check_sum_rx, Some(true));
+        assert_eq!(config.remote_check_sum_tx, Some(true));
+        assert_eq!(config.remote_check_sum_rx, Some(true));
+        assert_eq!(config.gbp, Some(true));
+        assert_eq!(config.remote_check_sum_no_partial, Some(true));
+        assert_eq!(config.collect_metadata, Some(false));
+        assert_eq!(config.gpe, Some(false));
+        assert_eq!(config.ttl_inherit, Some(true));
+        assert_eq!(revision(&mut client), 1);
+
+        apply_configuration(&mut client, &desired).expect("reapply VXLAN");
+        assert_eq!(revision(&mut client), 1);
+
+        let update = r#"version: 1
+interfaces:
+- name: m07vxlan
+  type: vxlan
+  state: up
+  vxlan:
+    learning: true
+    ttl: 64
+    ageing: 600
+    max-address: 1024
+    proxy: false
+    rsc: false
+    ttl-inherit: false
+"#;
+        apply_configuration(
+            &mut client,
+            &NetworkState::from_yaml(update.as_bytes()).expect("parse update"),
+        )
+        .expect("update VXLAN");
+        assert!(ip_show("m07vxlan"), "VXLAN disappeared after update");
+        let state = running_state(&mut client);
+        let Interface::Vxlan(vxlan) =
+            state.interface_by_name("m07vxlan").expect("observed VXLAN")
+        else {
+            panic!("m07vxlan is not observed as a VXLAN");
+        };
+        let config = vxlan.vxlan.as_ref().expect("VXLAN config");
+        assert_eq!(config.id, Some(100));
+        assert_eq!(config.base_iface.as_deref(), Some("m07vbase"));
+        assert_eq!(config.destination_port, Some(4789));
+        assert_eq!(config.learning, Some(true));
+        assert_eq!(config.ttl, Some(64));
+        assert_eq!(config.tos, Some(24));
+        assert_eq!(config.ageing, Some(600));
+        assert_eq!(config.max_address, Some(1024));
+        assert_eq!(config.src_port_min, Some(1000));
+        assert_eq!(config.src_port_max, Some(2000));
+        assert_eq!(config.proxy, Some(false));
+        assert_eq!(config.rsc, Some(false));
+        assert_eq!(config.l2miss, Some(true));
+        assert_eq!(config.l3miss, Some(true));
+        assert_eq!(config.udp_check_sum, Some(true));
+        assert_eq!(config.udp6_zero_check_sum_tx, Some(true));
+        assert_eq!(config.udp6_zero_check_sum_rx, Some(true));
+        assert_eq!(config.remote_check_sum_tx, Some(true));
+        assert_eq!(config.remote_check_sum_rx, Some(true));
+        assert_eq!(config.gbp, Some(true));
+        assert_eq!(config.remote_check_sum_no_partial, Some(true));
+        assert_eq!(config.ttl_inherit, Some(false));
+        assert_eq!(revision(&mut client), 2);
+
+        apply_configuration(
+            &mut client,
+            &NetworkState::from_yaml(update.as_bytes()).expect("parse update"),
+        )
+        .expect("reapply VXLAN update");
+        assert_eq!(revision(&mut client), 2);
+
+        apply_configuration(
+            &mut client,
+            &NetworkState::from_yaml(
+                br#"version: 1
+interfaces:
+- name: m07vxlan
+  type: vxlan
+  state: absent
+- name: m07vbase
+  type: dummy
+  state: absent
+"#,
+            )
+            .expect("parse cleanup"),
+        )
+        .expect("remove VXLAN");
+        assert!(!ip_show("m07vxlan"));
+        assert!(!ip_show("m07vbase"));
+
+        stop.store(true, Ordering::Release);
+        thread.join().expect("join daemon");
+    });
+}
+
+fn vxlan_document() -> NetworkState {
+    NetworkState::from_yaml(
+        br#"version: 1
+interfaces:
+- name: m07vbase
+  type: dummy
+  state: up
+- name: m07vxlan
+  type: vxlan
+  state: up
+  vxlan:
+    base-iface: m07vbase
+    id: 100
+    local: 192.0.2.10
+    remote: 198.51.100.10
+    destination-port: 4789
+    learning: false
+    ttl: 16
+    tos: 24
+    ageing: 300
+    max-address: 512
+    src-port-min: 1000
+    src-port-max: 2000
+    proxy: true
+    rsc: true
+    l2miss: true
+    l3miss: true
+    udp-check-sum: true
+    udp6-zero-check-sum-tx: true
+    udp6-zero-check-sum-rx: true
+    remote-check-sum-tx: true
+    remote-check-sum-rx: true
+    gbp: true
+    remote-check-sum-no-partial: true
+    collect-metadata: false
+    ttl-inherit: true
+"#,
+    )
+    .expect("parse VXLAN configuration")
+}
+
 fn vlan_document() -> NetworkState {
     NetworkState::from_yaml(
         br#"version: 1

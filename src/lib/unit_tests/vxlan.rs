@@ -220,6 +220,15 @@ fn vxlan_validation_accepts_documented_values() {
     }))
     .validate()
     .expect("IPv6 VXLAN flow label");
+
+    vxlan_state(serde_json::json!({
+        "base-iface": "base0",
+        "id": 100,
+        "local": "192.0.2.10",
+        "label": 0
+    }))
+    .validate()
+    .expect("observed zero flow label is valid for IPv4 VXLAN");
 }
 
 #[test]

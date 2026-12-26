@@ -27,9 +27,9 @@ use rtnetlink::{
             BridgeMulticastRouterType as KernelBridgeRouter,
             BridgeStpState as KernelBridgeStpState, BridgeVlanInfoFlags,
             Inet6IfaceFlags, InfoBond, InfoBondPort, InfoBridge,
-            InfoBridgePort, InfoData, InfoPortData, InfoVlan, LinkAttribute,
-            LinkExtMask, LinkFlags, LinkInfo, LinkMessage, Prop, State,
-            VlanFlags, VlanProtocol as KernelVlanProtocol,
+            InfoBridgePort, InfoData, InfoPortData, InfoVlan, InfoVxlan,
+            LinkAttribute, LinkExtMask, LinkFlags, LinkInfo, LinkMessage, Prop,
+            State, VlanFlags, VlanProtocol as KernelVlanProtocol,
             VlanQosMapping as KernelVlanQosMapping,
         },
         route::{
@@ -53,9 +53,9 @@ use zyri::{
     LinuxBridgeVlanRange, LinuxBridgeVlanTrunkTag, LoopbackInterface,
     NetworkState, RouteEntry, RouteRuleEntry, RouteRules, Routes,
     UnknownInterface, VethInterface, VlanConfig, VlanInterface, VlanProtocol,
-    VlanQosMapping, VlanRegistrationProtocol, VrfInterface, VxlanInterface,
-    WifiPhyInterface, WireguardConfig, WireguardInterface, WireguardIpAddress,
-    WireguardPeerConfig,
+    VlanQosMapping, VlanRegistrationProtocol, VrfInterface, VxlanConfig,
+    VxlanInterface, WifiPhyInterface, WireguardConfig, WireguardInterface,
+    WireguardIpAddress, WireguardPeerConfig,
 };
 
 use super::{Shared, lifecycle::ObservationPhase, udev};
@@ -100,12 +100,19 @@ struct KernelLink {
     bridge_port: Option<KernelBridgePort>,
     bridge_vlans: Vec<KernelBridgeVlan>,
     vlan: Option<KernelVlan>,
+    vxlan: Option<KernelVxlan>,
 }
 
 #[derive(Debug, Clone, Default)]
 struct KernelVlan {
     base_ifindex: Option<u32>,
     config: VlanConfig,
+}
+
+#[derive(Debug, Clone, Default)]
+struct KernelVxlan {
+    base_ifindex: Option<u32>,
+    config: VxlanConfig,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -279,6 +286,7 @@ async fn read_links(
         let (bridge, bridge_port) =
             link_bridge_attributes(&message, kernel_user_hz);
         let vlan = link_vlan_attributes(&message);
+        let vxlan = link_vxlan_attributes(&message);
         let (ra_managed, ra_otherconf) = link_inet6_ra_flags(&message);
         let udev_ready = (wifi_phy
             || matches!(kind.as_deref(), Some("ethernet")))
@@ -307,6 +315,7 @@ async fn read_links(
             bridge_port,
             bridge_vlans: Vec::new(),
             vlan,
+            vxlan,
         });
         link_names.insert(index, name);
         if message
@@ -562,7 +571,17 @@ fn interface_from_link(
         }
         InterfaceType::Vrf => Interface::Vrf(VrfInterface { base, vrf: None }),
         InterfaceType::Vxlan => {
-            Interface::Vxlan(VxlanInterface { base, vxlan: None })
+            let vxlan = link.vxlan.clone().map(|observed| {
+                let mut config = observed.config;
+                config.base_iface = observed.base_ifindex.and_then(|ifindex| {
+                    links
+                        .iter()
+                        .find(|item| item.ifindex == ifindex)
+                        .map(|item| item.name.clone())
+                });
+                config
+            });
+            Interface::Vxlan(VxlanInterface { base, vxlan })
         }
         InterfaceType::Wireguard => {
             let wireguard = link.wireguard.clone().map(|mut config| {
@@ -1689,6 +1708,92 @@ fn parse_vlan_qos_maps(maps: &[KernelVlanQosMapping]) -> Vec<VlanQosMapping> {
             _ => None,
         })
         .collect()
+}
+
+fn link_vxlan_attributes(message: &LinkMessage) -> Option<KernelVxlan> {
+    let mut vxlan_nlas = None;
+    for attribute in &message.attributes {
+        let LinkAttribute::LinkInfo(infos) = attribute else {
+            continue;
+        };
+        for info in infos {
+            if let LinkInfo::Data(InfoData::Vxlan(nlas)) = info {
+                vxlan_nlas = Some(nlas);
+            }
+        }
+    }
+    let vxlan_nlas = vxlan_nlas?;
+    let mut base_ifindex = None;
+    let mut config = VxlanConfig {
+        gbp: Some(false),
+        remote_check_sum_no_partial: Some(false),
+        gpe: Some(false),
+        ttl_inherit: Some(false),
+        ..VxlanConfig::default()
+    };
+    for nla in vxlan_nlas {
+        match nla {
+            InfoVxlan::Id(value) => config.id = Some(*value),
+            InfoVxlan::Group(value) => {
+                config.remote = Some(IpAddr::V4(*value));
+            }
+            InfoVxlan::Group6(value) => {
+                config.remote = Some(IpAddr::V6(*value));
+            }
+            InfoVxlan::Link(value) => base_ifindex = Some(*value),
+            InfoVxlan::Local(value) => {
+                config.local = Some(IpAddr::V4(*value));
+            }
+            InfoVxlan::Local6(value) => {
+                config.local = Some(IpAddr::V6(*value));
+            }
+            InfoVxlan::Tos(value) => config.tos = Some(*value),
+            InfoVxlan::Ttl(value) => config.ttl = Some(*value),
+            InfoVxlan::Label(value) => config.label = Some(*value),
+            InfoVxlan::Learning(value) => config.learning = Some(*value),
+            InfoVxlan::Ageing(value) => config.ageing = Some(*value),
+            InfoVxlan::Limit(value) => config.max_address = Some(*value),
+            InfoVxlan::PortRange(range) => {
+                config.src_port_min = Some(range.low);
+                config.src_port_max = Some(range.high);
+            }
+            InfoVxlan::Port(value) => config.destination_port = Some(*value),
+            InfoVxlan::Proxy(value) => config.proxy = Some(*value),
+            InfoVxlan::Rsc(value) => config.rsc = Some(*value),
+            InfoVxlan::L2Miss(value) => config.l2miss = Some(*value),
+            InfoVxlan::L3Miss(value) => config.l3miss = Some(*value),
+            InfoVxlan::CollectMetadata(value) => {
+                config.collect_metadata = Some(*value);
+            }
+            InfoVxlan::UdpCsum(value) => config.udp_check_sum = Some(*value),
+            InfoVxlan::UdpZeroCsumTx(value) => {
+                config.udp6_zero_check_sum_tx = Some(*value);
+            }
+            InfoVxlan::UdpZeroCsumRx(value) => {
+                config.udp6_zero_check_sum_rx = Some(*value);
+            }
+            InfoVxlan::RemCsumTx(value) => {
+                config.remote_check_sum_tx = Some(*value);
+            }
+            InfoVxlan::RemCsumRx(value) => {
+                config.remote_check_sum_rx = Some(*value);
+            }
+            InfoVxlan::Gbp => config.gbp = Some(true),
+            InfoVxlan::Gpe => config.gpe = Some(true),
+            InfoVxlan::RemCsumNoPartial => {
+                config.remote_check_sum_no_partial = Some(true);
+            }
+            InfoVxlan::TtlInheritInfo(value) => {
+                config.ttl_inherit = Some(*value);
+            }
+            InfoVxlan::TtlInheritRequest => config.ttl_inherit = Some(true),
+            _ => {}
+        }
+    }
+    Some(KernelVxlan {
+        base_ifindex,
+        config,
+    })
 }
 
 fn link_bond_attributes(

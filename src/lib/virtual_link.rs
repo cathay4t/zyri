@@ -272,7 +272,9 @@ pub(crate) fn validate_virtual_link(link: &Interface) -> Result<(), Error> {
                 }
                 _ => {}
             }
-            if let Some(label) = vxlan.label {
+            if let Some(label) = vxlan.label
+                && label != 0
+            {
                 if label > 0x000f_ffff {
                     return Err(invalid(format!(
                         "VXLAN flow label {label} is outside the 20-bit range"
