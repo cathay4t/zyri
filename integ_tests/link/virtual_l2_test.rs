@@ -638,3 +638,155 @@ fn bridge_port_parameters_are_applied(netns: NetworkNamespace) {
         assert_eq!(details["priority"], 10);
     });
 }
+
+fn bridge_vlan_map(name: &str) -> std::collections::BTreeMap<u16, Vec<String>> {
+    let output = command_output("bridge", &["-j", "vlan", "show", "dev", name]);
+    let value: serde_json::Value =
+        serde_json::from_str(&output).expect("parse bridge vlan JSON");
+    let Some(entries) = value.as_array().and_then(|entries| {
+        entries
+            .iter()
+            .find(|entry| entry["ifname"] == name)
+            .and_then(|entry| entry["vlans"].as_array())
+    }) else {
+        return std::collections::BTreeMap::new();
+    };
+    let mut map = std::collections::BTreeMap::new();
+    for entry in entries {
+        let vid = entry["vlan"]
+            .as_u64()
+            .expect("VLAN id") as u16;
+        let flags = entry["flags"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|flag| flag.as_str().map(str::to_owned))
+            .collect::<Vec<_>>();
+        map.insert(vid, flags);
+    }
+    map
+}
+
+#[rstest]
+fn bridge_vlan_filtering_is_applied(netns: NetworkNamespace) {
+    netns.run("bridge_vlan_filtering_is_applied", || {
+        let executor = NetworkExecutor::new();
+        let deadline = || Instant::now() + Duration::from_secs(3);
+        let port = link(
+            "m06bvp0",
+            Interface::Dummy(DummyInterface {
+                base: base("m06bvp0"),
+            }),
+        );
+        let bridge = link(
+            "m06bvb0",
+            Interface::LinuxBridge(LinuxBridgeInterface {
+                base: base("m06bvb0"),
+                bridge: Some(LinuxBridgeConfig {
+                    ports: None,
+                    options: Some(LinuxBridgeOptions {
+                        vlan_filtering: Some(true),
+                        vlan_default_pvid: Some(1),
+                        ..LinuxBridgeOptions::default()
+                    }),
+                    ..LinuxBridgeConfig::default()
+                }),
+            }),
+        );
+        for link in [&port, &bridge] {
+            executor
+                .execute(
+                    &NetworkOperation::CreateVirtualLink(link.clone()),
+                    deadline(),
+                )
+                .unwrap_or_else(|error| {
+                    panic!("create {}: {error}", link.name)
+                });
+        }
+        let port_id = LinkId::new(ifindex("m06bvp0"));
+        let bridge_id = LinkId::new(ifindex("m06bvb0"));
+        executor
+            .execute(
+                &NetworkOperation::SetController {
+                    port: port_id,
+                    controller: Some(bridge_id),
+                },
+                deadline(),
+            )
+            .expect("attach bridge port");
+        let bridge_vlan = zyri::LinuxBridgePortVlan {
+            mode: Some(zyri::LinuxBridgeVlanMode::Access),
+            tag: Some(400),
+            ..zyri::LinuxBridgePortVlan::default()
+        };
+        executor
+            .execute(
+                &NetworkOperation::SetBridgeVlan {
+                    link: bridge_id,
+                    self_entry: true,
+                    vlan: Some(bridge_vlan),
+                },
+                deadline(),
+            )
+            .expect("configure bridge self VLAN");
+        let port_vlan = zyri::LinuxBridgePortVlan {
+            mode: Some(zyri::LinuxBridgeVlanMode::Trunk),
+            enable_native: Some(true),
+            tag: Some(300),
+            trunk_tags: Some(vec![
+                zyri::LinuxBridgeVlanTrunkTag::Id(100),
+                zyri::LinuxBridgeVlanTrunkTag::IdRange(
+                    zyri::LinuxBridgeVlanRange {
+                        min: 200,
+                        max: 290,
+                    },
+                ),
+            ]),
+        };
+        executor
+            .execute(
+                &NetworkOperation::SetBridgeVlan {
+                    link: port_id,
+                    self_entry: false,
+                    vlan: Some(port_vlan),
+                },
+                deadline(),
+            )
+            .expect("configure bridge port VLANs");
+
+        let bridge_vlans = bridge_vlan_map("m06bvb0");
+        assert_eq!(bridge_vlans.len(), 1);
+        assert!(bridge_vlans[&400].contains(&"PVID".to_owned()));
+        assert!(bridge_vlans[&400].contains(&"Egress Untagged".to_owned()));
+        let port_vlans = bridge_vlan_map("m06bvp0");
+        assert_eq!(port_vlans.len(), 93);
+        assert!(port_vlans[&100].is_empty());
+        assert!(port_vlans[&200].is_empty());
+        assert!(port_vlans[&290].is_empty());
+        assert!(port_vlans[&300].contains(&"PVID".to_owned()));
+        assert!(port_vlans[&300].contains(&"Egress Untagged".to_owned()));
+
+        executor
+            .execute(
+                &NetworkOperation::SetBridgeVlan {
+                    link: port_id,
+                    self_entry: false,
+                    vlan: Some(zyri::LinuxBridgePortVlan::default()),
+                },
+                deadline(),
+            )
+            .expect("clear bridge port VLANs");
+        assert!(bridge_vlan_map("m06bvp0").is_empty());
+        executor
+            .execute(
+                &NetworkOperation::SetBridgeVlan {
+                    link: bridge_id,
+                    self_entry: true,
+                    vlan: None,
+                },
+                deadline(),
+            )
+            .expect("clear bridge self VLANs");
+        assert!(bridge_vlan_map("m06bvb0").is_empty());
+    });
+}

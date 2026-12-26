@@ -8,8 +8,9 @@ use std::{
 use crate::{
     AddressId, Dhcp4Route, DhcpLease4, Error, ErrorCode, ErrorContext,
     Interface, InterfaceKind, InterfaceType, IpFamily, IpPrefix, LinkId,
-    NetworkState, NipartInterface, Retryability, RouteEntry, RouteRuleEntry,
-    RouteType, Routes, StaticRoute, StaticRule, dhcp4_route_table,
+    LinuxBridgePortVlan, NetworkState, NipartInterface, Retryability,
+    RouteEntry, RouteRuleEntry, RouteType, Routes, StaticRoute, StaticRule,
+    dhcp4_route_table,
 };
 
 /// Resource identity guarded by an in-memory operation lease.
@@ -992,6 +993,11 @@ pub enum NetworkOperation {
         path_cost: Option<u32>,
         priority: Option<u16>,
     },
+    SetBridgeVlan {
+        link: LinkId,
+        self_entry: bool,
+        vlan: Option<LinuxBridgePortVlan>,
+    },
     SetWireguard {
         link: LinkId,
         interface: Interface,
@@ -1016,6 +1022,7 @@ impl NetworkOperation {
             | Self::SetBondPort { port, .. }
             | Self::SetBridgePort { port, .. }
             | Self::SetWireguard { link: port, .. } => Some(*port),
+            Self::SetBridgeVlan { link, .. } => Some(*link),
             Self::AddRule(_)
             | Self::RemoveRule(_)
             | Self::CreateVirtualLink(_)
@@ -1058,6 +1065,9 @@ impl NetworkOperation {
             }
             Self::SetBridgePort { port, .. } => {
                 format!("bridge port configuration on {port}")
+            }
+            Self::SetBridgeVlan { link, .. } => {
+                format!("bridge VLAN configuration on {link}")
             }
             Self::SetWireguard { link, .. } => {
                 format!("WireGuard configuration on {link}")
@@ -1136,6 +1146,11 @@ pub enum NetworkExpectation {
         hairpin_mode: Option<bool>,
         path_cost: Option<u32>,
         priority: Option<u16>,
+    },
+    BridgeVlan {
+        link: LinkId,
+        self_entry: bool,
+        vlan: Option<LinuxBridgePortVlan>,
     },
 }
 
@@ -2943,6 +2958,11 @@ fn expectation_matches(
             *path_cost,
             *priority,
         ),
+        NetworkExpectation::BridgeVlan {
+            link,
+            self_entry,
+            vlan,
+        } => bridge_vlan_matches(observed, *link, *self_entry, vlan.as_ref()),
         NetworkExpectation::Route { route, present } => {
             running_routes(observed)
                 .iter()
@@ -3030,6 +3050,11 @@ pub fn operation_is_satisfied(
             *path_cost,
             *priority,
         ),
+        NetworkOperation::SetBridgeVlan {
+            link,
+            self_entry,
+            vlan,
+        } => bridge_vlan_matches(observed, *link, *self_entry, vlan.as_ref()),
         NetworkOperation::SetWireguard { .. } => true,
     }
 }
@@ -3124,6 +3149,72 @@ fn bridge_port_matches(
         return false;
     }
     true
+}
+
+fn bridge_vlan_matches(
+    observed: &NetworkState,
+    link: LinkId,
+    self_entry: bool,
+    expected: Option<&LinuxBridgePortVlan>,
+) -> bool {
+    let Some(live) = link_by_id(observed, link) else {
+        return false;
+    };
+    if self_entry {
+        let Interface::LinuxBridge(bridge) = &live.interface else {
+            return false;
+        };
+        let observed_vlan = bridge
+            .bridge
+            .as_ref()
+            .and_then(|config| config.vlan.as_ref());
+        return bridge_vlan_config_equal(expected, observed_vlan);
+    }
+    let Some(controller_name) = live.interface.base().controller.as_deref()
+    else {
+        return false;
+    };
+    let Some(controller) = link_by_name(observed, controller_name) else {
+        return false;
+    };
+    let Interface::LinuxBridge(bridge) = &controller.interface else {
+        return false;
+    };
+    let observed_vlan = bridge
+        .bridge
+        .as_ref()
+        .and_then(|config| config.ports.as_ref())
+        .and_then(|ports| ports.iter().find(|port| port.name == live.name))
+        .and_then(|port| port.vlan.as_ref());
+    bridge_vlan_config_equal(expected, observed_vlan)
+}
+
+fn bridge_vlan_config_equal(
+    left: Option<&LinuxBridgePortVlan>,
+    right: Option<&LinuxBridgePortVlan>,
+) -> bool {
+    canonical_bridge_vlan(left) == canonical_bridge_vlan(right)
+}
+
+fn canonical_bridge_vlan(
+    vlan: Option<&LinuxBridgePortVlan>,
+) -> (
+    crate::LinuxBridgeVlanMode,
+    Option<u16>,
+    bool,
+    Vec<crate::LinuxBridgeVlanTrunkTag>,
+) {
+    let Some(vlan) = vlan else {
+        return (crate::LinuxBridgeVlanMode::Access, None, false, Vec::new());
+    };
+    let mut vlan = vlan.clone();
+    vlan.normalize();
+    (
+        vlan.effective_mode(),
+        vlan.tag,
+        vlan.enable_native.unwrap_or(false),
+        vlan.trunk_tags.unwrap_or_default(),
+    )
 }
 
 fn observed_kind_matches(link: LiveLink<'_>, kind: InterfaceKind) -> bool {

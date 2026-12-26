@@ -825,3 +825,201 @@ fn bridge_phase_preserves_unspecified_port_parameters() {
             .is_empty()
     );
 }
+
+#[test]
+fn bridge_phase_applies_bridge_and_port_vlan_configuration() {
+    let desired = state(serde_json::json!({
+        "version": 1,
+        "interfaces": [
+            {
+                "name": "br0",
+                "type": "linux-bridge",
+                "state": "up",
+                "bridge": {
+                    "vlan": {"mode": "access", "tag": 400},
+                    "ports": [{
+                        "name": "port0",
+                        "vlan": {
+                            "mode": "trunk",
+                            "enable-native": true,
+                            "tag": 300,
+                            "trunk-tags": [
+                                {"id": 100},
+                                {"id-range": {"min": 200, "max": 290}}
+                            ]
+                        }
+                    }]
+                }
+            },
+            {"name": "port0", "type": "dummy", "state": "up"}
+        ]
+    }));
+    let mut port = observed_link("port0", 10, "dummy");
+    port.base_mut().controller = Some("br0".to_owned());
+    let mut bridge = observed_link("br0", 11, "bridge");
+    let Interface::LinuxBridge(bridge_interface) = &mut bridge else {
+        panic!("br0 is not a bridge");
+    };
+    bridge_interface.bridge = Some(zyri::LinuxBridgeConfig {
+        ports: Some(vec![zyri::LinuxBridgePortConfig {
+            name: "port0".to_owned(),
+            stp_hairpin_mode: Some(false),
+            stp_path_cost: Some(100),
+            stp_priority: Some(32),
+            vlan: None,
+        }]),
+        options: None,
+        vlan: None,
+    });
+    let observed = snapshot(vec![port.clone(), bridge.clone()]);
+    let port_id = port.link_id();
+    let bridge_id = bridge.link_id();
+
+    let plan = plan_bridge_phase(&desired, &observed)
+        .expect("plan bridge VLAN configuration");
+    let operations = plan
+        .resources
+        .iter()
+        .flat_map(|resource| &resource.operations)
+        .collect::<Vec<_>>();
+    assert_eq!(operations.len(), 2);
+    let self_vlan = &operations[0].operation;
+    assert!(matches!(
+        self_vlan,
+        NetworkOperation::SetBridgeVlan {
+            link,
+            self_entry: true,
+            vlan: Some(vlan),
+        } if *link == bridge_id
+            && vlan.mode == Some(zyri::LinuxBridgeVlanMode::Access)
+            && vlan.tag == Some(400)
+    ));
+    assert!(matches!(
+        &operations[0].inverse(),
+        NetworkOperation::SetBridgeVlan {
+            link,
+            self_entry: true,
+            vlan: None,
+        } if *link == bridge_id
+    ));
+    let port_vlan = &operations[1].operation;
+    assert!(matches!(
+        port_vlan,
+        NetworkOperation::SetBridgeVlan {
+            link,
+            self_entry: false,
+            vlan: Some(vlan),
+        } if *link == port_id
+            && vlan.mode == Some(zyri::LinuxBridgeVlanMode::Trunk)
+            && vlan.tag == Some(300)
+    ));
+    assert!(!zyri::operation_is_satisfied(self_vlan, &observed));
+    assert!(!zyri::operation_is_satisfied(port_vlan, &observed));
+    assert!(plan.resources[0].expectations().iter().any(|expectation| {
+        matches!(
+            expectation,
+            NetworkExpectation::BridgeVlan {
+                link,
+                self_entry: true,
+                vlan: Some(vlan),
+            } if *link == bridge_id && vlan.tag == Some(400)
+        )
+    }));
+
+    let mut updated_bridge = bridge;
+    let Interface::LinuxBridge(observed_bridge) = &mut updated_bridge else {
+        panic!("br0 is not a bridge");
+    };
+    let config = observed_bridge.bridge.as_mut().expect("bridge config");
+    config.vlan = Some(zyri::LinuxBridgePortVlan {
+        mode: Some(zyri::LinuxBridgeVlanMode::Access),
+        tag: Some(400),
+        ..zyri::LinuxBridgePortVlan::default()
+    });
+    config.ports.as_mut().expect("ports")[0].vlan =
+        Some(zyri::LinuxBridgePortVlan {
+            mode: Some(zyri::LinuxBridgeVlanMode::Trunk),
+            enable_native: Some(true),
+            tag: Some(300),
+            trunk_tags: Some(vec![
+                zyri::LinuxBridgeVlanTrunkTag::Id(100),
+                zyri::LinuxBridgeVlanTrunkTag::IdRange(
+                    zyri::LinuxBridgeVlanRange { min: 200, max: 290 },
+                ),
+            ]),
+        });
+    let updated = snapshot(vec![port, updated_bridge]);
+    assert!(zyri::operation_is_satisfied(self_vlan, &updated));
+    assert!(zyri::operation_is_satisfied(port_vlan, &updated));
+    assert!(
+        plan_bridge_phase(&desired, &updated)
+            .expect("plan unchanged bridge VLAN configuration")
+            .is_empty()
+    );
+}
+
+#[test]
+fn bridge_phase_removes_vlans_for_empty_config() {
+    let desired = state(serde_json::json!({
+        "version": 1,
+        "interfaces": [
+            {
+                "name": "br0",
+                "type": "linux-bridge",
+                "state": "up",
+                "bridge": {
+                    "vlan": {},
+                    "ports": [{"name": "port0", "vlan": {}}]
+                }
+            },
+            {"name": "port0", "type": "dummy", "state": "up"}
+        ]
+    }));
+    let mut port = observed_link("port0", 10, "dummy");
+    port.base_mut().controller = Some("br0".to_owned());
+    let mut bridge = observed_link("br0", 11, "bridge");
+    let Interface::LinuxBridge(bridge_interface) = &mut bridge else {
+        panic!("br0 is not a bridge");
+    };
+    let old_vlan = zyri::LinuxBridgePortVlan {
+        mode: Some(zyri::LinuxBridgeVlanMode::Access),
+        tag: Some(305),
+        ..zyri::LinuxBridgePortVlan::default()
+    };
+    bridge_interface.bridge = Some(zyri::LinuxBridgeConfig {
+        ports: Some(vec![zyri::LinuxBridgePortConfig {
+            name: "port0".to_owned(),
+            stp_hairpin_mode: Some(false),
+            stp_path_cost: Some(100),
+            stp_priority: Some(32),
+            vlan: Some(old_vlan.clone()),
+        }]),
+        options: None,
+        vlan: Some(old_vlan),
+    });
+    let observed = snapshot(vec![port, bridge]);
+    let plan = plan_bridge_phase(&desired, &observed)
+        .expect("plan bridge VLAN removal");
+    let operations = plan
+        .resources
+        .iter()
+        .flat_map(|resource| &resource.operations)
+        .collect::<Vec<_>>();
+    assert_eq!(operations.len(), 2);
+    for operation in operations {
+        let NetworkOperation::SetBridgeVlan {
+            vlan: Some(vlan), ..
+        } = &operation.operation
+        else {
+            panic!("expected SetBridgeVlan operation");
+        };
+        assert!(vlan.is_empty());
+        assert!(matches!(
+            operation.inverse(),
+            NetworkOperation::SetBridgeVlan {
+                vlan: Some(old),
+                ..
+            } if old.tag == Some(305)
+        ));
+    }
+}

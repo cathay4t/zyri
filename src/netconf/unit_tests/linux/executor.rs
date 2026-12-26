@@ -581,3 +581,61 @@ fn bridge_port_message_carries_hairpin_cost_and_priority() {
     assert!(attributes.contains(&InfoBridgePort::Cost(20)));
     assert!(attributes.contains(&InfoBridgePort::Priority(10)));
 }
+
+#[test]
+fn bridge_vlan_entries_cover_access_trunk_and_native() {
+    use rtnetlink::packet_route::link::BridgeVlanInfoFlags;
+    use zyri::{
+        LinuxBridgePortVlan, LinuxBridgeVlanMode, LinuxBridgeVlanRange,
+        LinuxBridgeVlanTrunkTag,
+    };
+
+    let access = LinuxBridgePortVlan {
+        mode: Some(LinuxBridgeVlanMode::Access),
+        tag: Some(300),
+        ..LinuxBridgePortVlan::default()
+    };
+    assert_eq!(
+        super::bridge_vlan_add_entries(&access),
+        vec![super::BridgeVlanRequest::Single {
+            vid: 300,
+            flags: BridgeVlanInfoFlags::Pvid | BridgeVlanInfoFlags::Untagged,
+        }]
+    );
+
+    let trunk = LinuxBridgePortVlan {
+        mode: Some(LinuxBridgeVlanMode::Trunk),
+        enable_native: Some(true),
+        tag: Some(300),
+        trunk_tags: Some(vec![
+            LinuxBridgeVlanTrunkTag::Id(100),
+            LinuxBridgeVlanTrunkTag::IdRange(LinuxBridgeVlanRange {
+                min: 200,
+                max: 290,
+            }),
+        ]),
+    };
+    assert_eq!(
+        super::bridge_vlan_add_entries(&trunk),
+        vec![
+            super::BridgeVlanRequest::Single {
+                vid: 100,
+                flags: BridgeVlanInfoFlags::empty(),
+            },
+            super::BridgeVlanRequest::Range {
+                start: 200,
+                end: 290,
+                flags: BridgeVlanInfoFlags::empty(),
+            },
+            super::BridgeVlanRequest::Single {
+                vid: 300,
+                flags: BridgeVlanInfoFlags::Pvid
+                    | BridgeVlanInfoFlags::Untagged,
+            },
+        ]
+    );
+    assert!(
+        super::bridge_vlan_add_entries(&LinuxBridgePortVlan::default())
+            .is_empty()
+    );
+}

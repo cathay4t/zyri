@@ -4,9 +4,10 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use zyri::{
     ApplyDelta, BondPortConfig, Error, ErrorCode, Interface, InterfaceKind,
-    LinkId, LinkSelector, LiveLink, ManagedVirtualLink, NetworkExpectation,
-    NetworkOperation, NetworkState, NipartInterface, Plan, PlannedOperation,
-    ResourceLeaseKey, ResourcePlan, Retryability, live_links, resolve_profile,
+    LinkId, LinkSelector, LinuxBridgePortVlan, LinuxBridgeVlanMode, LiveLink,
+    ManagedVirtualLink, NetworkExpectation, NetworkOperation, NetworkState,
+    NipartInterface, Plan, PlannedOperation, ResourceLeaseKey, ResourcePlan,
+    Retryability, live_links, resolve_profile,
 };
 
 /// Plans creation and deletion of virtual links before layer-3 work.
@@ -398,7 +399,7 @@ pub fn plan_controller_phase(
     ))
 }
 
-/// Plans Linux bridge port STP parameters after ports are attached.
+/// Plans Linux bridge port parameters and VLAN filtering after ports attach.
 pub fn plan_bridge_phase(
     desired: &NetworkState,
     observed: &NetworkState,
@@ -413,10 +414,8 @@ pub fn plan_bridge_phase(
         let Some(bridge_config) = iface.bridge.as_ref() else {
             continue;
         };
-        let Some(desired_ports) = bridge_config.ports.as_ref() else {
-            continue;
-        };
-        if desired_ports.is_empty() {
+        let desired_ports = bridge_config.ports.as_deref().unwrap_or_default();
+        if bridge_config.vlan.is_none() && desired_ports.is_empty() {
             continue;
         }
         let observed_bridge =
@@ -426,6 +425,29 @@ pub fn plan_bridge_phase(
             continue;
         };
         let observed_config = observed_iface.bridge.as_ref();
+        if let Some(desired_vlan) = bridge_config.vlan.as_ref() {
+            let observed_vlan =
+                observed_config.and_then(|config| config.vlan.as_ref());
+            if !bridge_vlan_config_equal(Some(desired_vlan), observed_vlan) {
+                operations.push(PlannedOperation::new(
+                    NetworkOperation::SetBridgeVlan {
+                        link: observed_bridge.id,
+                        self_entry: true,
+                        vlan: Some(desired_vlan.clone()),
+                    },
+                    NetworkOperation::SetBridgeVlan {
+                        link: observed_bridge.id,
+                        self_entry: true,
+                        vlan: observed_vlan.cloned(),
+                    },
+                ));
+                expectations.push(NetworkExpectation::BridgeVlan {
+                    link: observed_bridge.id,
+                    self_entry: true,
+                    vlan: Some(desired_vlan.clone()),
+                });
+            }
+        }
         for port_config in desired_ports {
             let port_link =
                 resolve_observed(desired, &port_config.name, observed)?;
@@ -461,32 +483,55 @@ pub fn plan_bridge_phase(
                     (desired_value != observed_value)
                         .then_some((desired_value, observed_value))
                 });
-            if hairpin_change.is_none()
-                && path_cost_change.is_none()
-                && priority_change.is_none()
+            if hairpin_change.is_some()
+                || path_cost_change.is_some()
+                || priority_change.is_some()
             {
-                continue;
-            }
-            operations.push(PlannedOperation::new(
-                NetworkOperation::SetBridgePort {
+                operations.push(PlannedOperation::new(
+                    NetworkOperation::SetBridgePort {
+                        port: port_link.id,
+                        hairpin_mode: hairpin_change.map(|(value, _)| value),
+                        path_cost: path_cost_change.map(|(value, _)| value),
+                        priority: priority_change.map(|(value, _)| value),
+                    },
+                    NetworkOperation::SetBridgePort {
+                        port: port_link.id,
+                        hairpin_mode: hairpin_change.map(|(_, old)| old),
+                        path_cost: path_cost_change.map(|(_, old)| old),
+                        priority: priority_change.map(|(_, old)| old),
+                    },
+                ));
+                expectations.push(NetworkExpectation::BridgePort {
                     port: port_link.id,
                     hairpin_mode: hairpin_change.map(|(value, _)| value),
                     path_cost: path_cost_change.map(|(value, _)| value),
                     priority: priority_change.map(|(value, _)| value),
-                },
-                NetworkOperation::SetBridgePort {
-                    port: port_link.id,
-                    hairpin_mode: hairpin_change.map(|(_, old)| old),
-                    path_cost: path_cost_change.map(|(_, old)| old),
-                    priority: priority_change.map(|(_, old)| old),
-                },
-            ));
-            expectations.push(NetworkExpectation::BridgePort {
-                port: port_link.id,
-                hairpin_mode: hairpin_change.map(|(value, _)| value),
-                path_cost: path_cost_change.map(|(value, _)| value),
-                priority: priority_change.map(|(value, _)| value),
-            });
+                });
+            }
+            if let Some(desired_vlan) = port_config.vlan.as_ref() {
+                let observed_vlan =
+                    observed_port_config.and_then(|port| port.vlan.as_ref());
+                if !bridge_vlan_config_equal(Some(desired_vlan), observed_vlan)
+                {
+                    operations.push(PlannedOperation::new(
+                        NetworkOperation::SetBridgeVlan {
+                            link: port_link.id,
+                            self_entry: false,
+                            vlan: Some(desired_vlan.clone()),
+                        },
+                        NetworkOperation::SetBridgeVlan {
+                            link: port_link.id,
+                            self_entry: false,
+                            vlan: observed_vlan.cloned(),
+                        },
+                    ));
+                    expectations.push(NetworkExpectation::BridgeVlan {
+                        link: port_link.id,
+                        self_entry: false,
+                        vlan: Some(desired_vlan.clone()),
+                    });
+                }
+            }
         }
     }
     Ok(plan_from_parts(
@@ -495,6 +540,52 @@ pub fn plan_bridge_phase(
         expectations,
         "bridges",
     ))
+}
+
+fn bridge_vlan_config_equal(
+    left: Option<&LinuxBridgePortVlan>,
+    right: Option<&LinuxBridgePortVlan>,
+) -> bool {
+    canonical_bridge_vlan(left) == canonical_bridge_vlan(right)
+}
+
+#[allow(clippy::type_complexity)]
+fn canonical_bridge_vlan(
+    vlan: Option<&LinuxBridgePortVlan>,
+) -> (LinuxBridgeVlanMode, Option<u16>, bool, BTreeSet<u16>) {
+    let Some(vlan) = vlan else {
+        return (LinuxBridgeVlanMode::Access, None, false, BTreeSet::new());
+    };
+    let mode = vlan.mode.unwrap_or_else(|| {
+        if vlan.trunk_tags.is_some() {
+            LinuxBridgeVlanMode::Trunk
+        } else {
+            LinuxBridgeVlanMode::Access
+        }
+    });
+    let mut trunk_ids = BTreeSet::new();
+    if let Some(tags) = vlan.trunk_tags.as_ref() {
+        for tag in tags {
+            match tag {
+                zyri::LinuxBridgeVlanTrunkTag::Id(id) => {
+                    trunk_ids.insert(*id);
+                }
+                zyri::LinuxBridgeVlanTrunkTag::IdRange(range) => {
+                    if range.min <= range.max && range.max <= 4094 {
+                        for id in range.min..=range.max {
+                            trunk_ids.insert(id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (
+        mode,
+        vlan.tag,
+        vlan.enable_native.unwrap_or(false),
+        trunk_ids,
+    )
 }
 
 fn observed_bond_port_config<'a>(

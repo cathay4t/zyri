@@ -268,6 +268,11 @@ async fn execute_with_handle(
                 .await
                 .map_err(netlink_error)
         }
+        NetworkOperation::SetBridgeVlan {
+            link,
+            self_entry,
+            vlan,
+        } => set_bridge_vlan(handle, *link, *self_entry, vlan.as_ref()).await,
         NetworkOperation::SetWireguard { link, interface } => {
             set_wireguard(handle, link, interface).await
         }
@@ -574,6 +579,191 @@ fn bridge_mac_address(value: &str) -> Result<[u8; 6], Error> {
         })?;
     }
     Ok(octets)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BridgeVlanRequest {
+    Single {
+        vid: u16,
+        flags: rtnetlink::packet_route::link::BridgeVlanInfoFlags,
+    },
+    Range {
+        start: u16,
+        end: u16,
+        flags: rtnetlink::packet_route::link::BridgeVlanInfoFlags,
+    },
+}
+
+fn bridge_vlan_add_entries(
+    vlan: &zyri::LinuxBridgePortVlan,
+) -> Vec<BridgeVlanRequest> {
+    use rtnetlink::packet_route::link::BridgeVlanInfoFlags;
+    let mode = vlan.mode.unwrap_or_else(|| {
+        if vlan.trunk_tags.is_some() {
+            zyri::LinuxBridgeVlanMode::Trunk
+        } else {
+            zyri::LinuxBridgeVlanMode::Access
+        }
+    });
+    let mut entries = Vec::new();
+    match mode {
+        zyri::LinuxBridgeVlanMode::Access => {
+            if let Some(tag) = vlan.tag {
+                entries.push(BridgeVlanRequest::Single {
+                    vid: tag,
+                    flags: BridgeVlanInfoFlags::Pvid
+                        | BridgeVlanInfoFlags::Untagged,
+                });
+            }
+        }
+        zyri::LinuxBridgeVlanMode::Trunk => {
+            if let Some(tags) = vlan.trunk_tags.as_ref() {
+                for tag in tags {
+                    match tag {
+                        zyri::LinuxBridgeVlanTrunkTag::Id(id) => {
+                            entries.push(BridgeVlanRequest::Single {
+                                vid: *id,
+                                flags: BridgeVlanInfoFlags::empty(),
+                            });
+                        }
+                        zyri::LinuxBridgeVlanTrunkTag::IdRange(range) => {
+                            if range.min == range.max {
+                                entries.push(BridgeVlanRequest::Single {
+                                    vid: range.min,
+                                    flags: BridgeVlanInfoFlags::empty(),
+                                });
+                            } else {
+                                entries.push(BridgeVlanRequest::Range {
+                                    start: range.min,
+                                    end: range.max,
+                                    flags: BridgeVlanInfoFlags::empty(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            if vlan.enable_native == Some(true)
+                && let Some(tag) = vlan.tag
+            {
+                entries.push(BridgeVlanRequest::Single {
+                    vid: tag,
+                    flags: BridgeVlanInfoFlags::Pvid
+                        | BridgeVlanInfoFlags::Untagged,
+                });
+            }
+        }
+    }
+    entries
+}
+
+fn parse_bridge_vlan_ranges(
+    message: &rtnetlink::packet_route::link::LinkMessage,
+) -> Vec<(u16, u16)> {
+    use rtnetlink::packet_route::link::{
+        AfSpecBridge, BridgeVlanInfoFlags, LinkAttribute,
+    };
+    let mut ranges = Vec::new();
+    let mut range_start = None;
+    for attribute in &message.attributes {
+        let LinkAttribute::AfSpecBridge(specs) = attribute else {
+            continue;
+        };
+        for spec in specs {
+            let AfSpecBridge::VlanInfo(info) = spec else {
+                continue;
+            };
+            if info.flags.contains(BridgeVlanInfoFlags::RangeBegin) {
+                range_start = Some(info.vid);
+            } else if info.flags.contains(BridgeVlanInfoFlags::RangeEnd) {
+                if let Some(start) = range_start.take() {
+                    if start <= info.vid {
+                        ranges.push((start, info.vid));
+                    }
+                } else {
+                    ranges.push((info.vid, info.vid));
+                }
+            } else if range_start.is_none() {
+                ranges.push((info.vid, info.vid));
+            }
+        }
+    }
+    ranges
+}
+
+async fn set_bridge_vlan(
+    handle: &rtnetlink::Handle,
+    link: zyri::LinkId,
+    self_entry: bool,
+    vlan: Option<&zyri::LinuxBridgePortVlan>,
+) -> Result<(), Error> {
+    use rtnetlink::{
+        LinkBridgeVlan,
+        packet_route::link::{BridgeVlanInfoFlags, LinkExtMask},
+    };
+    let mut stream = handle
+        .link()
+        .dump()
+        .set_filter_mask(
+            AddressFamily::Bridge,
+            LinkExtMask::BrVlanCompressed | LinkExtMask::SkipStats,
+        )
+        .execute();
+    let mut ranges = Vec::new();
+    while let Some(message) = stream.try_next().await.map_err(netlink_error)? {
+        if message.header.index == link.ifindex {
+            ranges.extend(parse_bridge_vlan_ranges(&message));
+        }
+    }
+    for (start, end) in ranges {
+        let builder = LinkBridgeVlan::new(link.ifindex);
+        let builder = if self_entry {
+            builder.bridge_self()
+        } else {
+            builder
+        };
+        let message = if start == end {
+            builder.vlan(start, BridgeVlanInfoFlags::empty()).build()
+        } else {
+            builder
+                .vlan_range_start(start, BridgeVlanInfoFlags::empty())
+                .vlan_range_end(end, BridgeVlanInfoFlags::empty())
+                .build()
+        };
+        handle
+            .link()
+            .del(message)
+            .execute()
+            .await
+            .map_err(netlink_error)
+            .or_else(ignore_missing)?;
+    }
+    if let Some(vlan) = vlan {
+        for entry in bridge_vlan_add_entries(vlan) {
+            let builder = LinkBridgeVlan::new(link.ifindex);
+            let builder = if self_entry {
+                builder.bridge_self()
+            } else {
+                builder
+            };
+            let message = match entry {
+                BridgeVlanRequest::Single { vid, flags } => {
+                    builder.vlan(vid, flags).build()
+                }
+                BridgeVlanRequest::Range { start, end, flags } => builder
+                    .vlan_range_start(start, flags)
+                    .vlan_range_end(end, flags)
+                    .build(),
+            };
+            handle
+                .link()
+                .set(message)
+                .execute()
+                .await
+                .map_err(netlink_error)?;
+        }
+    }
+    Ok(())
 }
 
 fn bridge_port_message(

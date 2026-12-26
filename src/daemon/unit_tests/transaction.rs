@@ -336,6 +336,7 @@ fn apply_operation(snapshot: &mut NetworkState, operation: &NetworkOperation) {
         | NetworkOperation::SetController { .. }
         | NetworkOperation::SetBondPort { .. }
         | NetworkOperation::SetBridgePort { .. }
+        | NetworkOperation::SetBridgeVlan { .. }
         | NetworkOperation::SetWireguard { .. } => {}
     }
 }
