@@ -15,16 +15,21 @@ use rtnetlink::{
         AddressFamily as RtAddressFamily,
         address::{AddressAttribute, AddressMessage},
         link::{
-            AfSpecInet6, AfSpecUnspec, BondAdSelect as KernelBondAdSelect,
+            AfSpecBridge, AfSpecInet6, AfSpecUnspec,
+            BondAdSelect as KernelBondAdSelect,
             BondAllPortActive as KernelBondAllPortActive,
             BondArpAllTargets as KernelBondArpAllTargets,
             BondArpValidate as KernelBondArpValidate,
             BondFailOverMac as KernelBondFailOverMac,
             BondLacpRate as KernelBondLacpRate, BondMode as KernelBondMode,
             BondPrimaryReselect as KernelBondPrimaryReselect,
-            BondXmitHashPolicy as KernelBondXmitHashPolicy, Inet6IfaceFlags,
-            InfoBond, InfoBondPort, InfoData, InfoPortData, LinkAttribute,
-            LinkExtMask, LinkFlags, LinkInfo, LinkMessage, Prop, State,
+            BondXmitHashPolicy as KernelBondXmitHashPolicy,
+            BridgeMulticastRouterType as KernelBridgeRouter,
+            BridgeStpState as KernelBridgeStpState, BridgeVlanInfoFlags,
+            Inet6IfaceFlags, InfoBond, InfoBondPort, InfoBridge,
+            InfoBridgePort, InfoData, InfoPortData, LinkAttribute, LinkExtMask,
+            LinkFlags, LinkInfo, LinkMessage, Prop, State,
+            VlanProtocol as KernelVlanProtocol,
         },
         route::{
             RouteAddress, RouteAttribute, RouteMessage, RouteMetric,
@@ -42,14 +47,17 @@ use zyri::{
     Interface, InterfaceIpAddr, InterfaceIpv4, InterfaceIpv6,
     InterfaceLinkState, InterfaceState, InterfaceType, Interfaces, IpFamily,
     IpPrefix, IpVlanInterface, LinuxBridgeConfig, LinuxBridgeInterface,
-    LinuxBridgePortConfig, LoopbackInterface, NetworkState, RouteEntry,
-    RouteRuleEntry, RouteRules, Routes, UnknownInterface, VethInterface,
-    VlanInterface, VrfInterface, VxlanInterface, WifiPhyInterface,
-    WireguardConfig, WireguardInterface, WireguardIpAddress,
-    WireguardPeerConfig,
+    LinuxBridgeMulticastRouterType, LinuxBridgeOptions, LinuxBridgePortConfig,
+    LinuxBridgePortVlan, LinuxBridgeStpOptions, LinuxBridgeVlanMode,
+    LinuxBridgeVlanRange, LinuxBridgeVlanTrunkTag, LoopbackInterface,
+    NetworkState, RouteEntry, RouteRuleEntry, RouteRules, Routes,
+    UnknownInterface, VethInterface, VlanInterface, VlanProtocol, VrfInterface,
+    VxlanInterface, WifiPhyInterface, WireguardConfig, WireguardInterface,
+    WireguardIpAddress, WireguardPeerConfig,
 };
 
 use super::{Shared, lifecycle::ObservationPhase, udev};
+use crate::linux::user_hz;
 
 const MAX_LINKS: usize = 512;
 const MAX_ADDRESSES: usize = 2048;
@@ -86,6 +94,9 @@ struct KernelLink {
     wireguard: Option<WireguardConfig>,
     bond: Option<KernelBond>,
     bond_port: Option<KernelBondPort>,
+    bridge: Option<KernelBridge>,
+    bridge_port: Option<KernelBridgePort>,
+    bridge_vlans: Vec<KernelBridgeVlan>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -99,6 +110,26 @@ struct KernelBond {
 struct KernelBondPort {
     priority: Option<i32>,
     queue_id: Option<u16>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct KernelBridge {
+    options: LinuxBridgeOptions,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct KernelBridgePort {
+    hairpin_mode: Option<bool>,
+    path_cost: Option<u32>,
+    priority: Option<u16>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KernelBridgeVlan {
+    vid_start: u16,
+    vid_end: u16,
+    pvid: bool,
+    untagged: bool,
 }
 
 #[derive(Debug)]
@@ -195,6 +226,7 @@ async fn read_links(
         .dump()
         .set_filter_mask(RtAddressFamily::Unspec, LinkExtMask::SkipStats)
         .execute();
+    let kernel_user_hz = user_hz();
     let mut links = Vec::new();
     let mut link_names = HashMap::new();
     while let Some(message) = stream
@@ -235,6 +267,8 @@ async fn read_links(
         let kind = link_kind(sysfs_device, &message);
         let wifi_phy = is_wifi_phy(sysfs_device);
         let (bond, bond_port) = link_bond_attributes(&message);
+        let (bridge, bridge_port) =
+            link_bridge_attributes(&message, kernel_user_hz);
         let (ra_managed, ra_otherconf) = link_inet6_ra_flags(&message);
         let udev_ready = (wifi_phy
             || matches!(kind.as_deref(), Some("ethernet")))
@@ -259,6 +293,9 @@ async fn read_links(
             wireguard: None,
             bond,
             bond_port,
+            bridge,
+            bridge_port,
+            bridge_vlans: Vec::new(),
         });
         link_names.insert(index, name);
         if message
@@ -270,6 +307,17 @@ async fn read_links(
                 warnings,
                 format!("link {index} contains unsupported attributes"),
             );
+        }
+    }
+    if links
+        .iter()
+        .any(|link| link.kind.as_deref() == Some("bridge"))
+    {
+        let bridge_vlans = read_bridge_vlans(handle, warnings).await;
+        for link in &mut links {
+            if let Some(entries) = bridge_vlans.get(&link.ifindex) {
+                link.bridge_vlans.clone_from(entries);
+            }
         }
     }
     Ok((links, link_names))
@@ -384,13 +432,6 @@ fn interface_from_link(
         }),
         ..BaseInterface::default()
     };
-    let ports = || {
-        links
-            .iter()
-            .filter(|item| item.controller_index == Some(link.ifindex))
-            .map(|item| item.name.clone())
-            .collect::<Vec<_>>()
-    };
     match iface_type {
         InterfaceType::Loopback => {
             Interface::Loopback(LoopbackInterface { base })
@@ -403,22 +444,44 @@ fn interface_from_link(
             Interface::Veth(VethInterface { base, veth: None })
         }
         InterfaceType::LinuxBridge => {
+            let bridge_options =
+                link.bridge.as_ref().map(|bridge| bridge.options.clone());
+            let default_pvid = bridge_options
+                .as_ref()
+                .and_then(|options| options.vlan_default_pvid);
+            let mut bridge_ports = links
+                .iter()
+                .filter(|item| item.controller_index == Some(link.ifindex))
+                .map(|item| LinuxBridgePortConfig {
+                    name: item.name.clone(),
+                    stp_hairpin_mode: item
+                        .bridge_port
+                        .as_ref()
+                        .and_then(|port| port.hairpin_mode),
+                    stp_path_cost: item
+                        .bridge_port
+                        .as_ref()
+                        .and_then(|port| port.path_cost),
+                    stp_priority: item
+                        .bridge_port
+                        .as_ref()
+                        .and_then(|port| port.priority),
+                    vlan: parse_bridge_vlan_config(
+                        &item.bridge_vlans,
+                        default_pvid,
+                    ),
+                })
+                .collect::<Vec<_>>();
+            bridge_ports.sort_by(|left, right| left.name.cmp(&right.name));
             Interface::LinuxBridge(LinuxBridgeInterface {
                 base,
                 bridge: Some(LinuxBridgeConfig {
-                    ports: Some(
-                        ports()
-                            .into_iter()
-                            .map(|name| LinuxBridgePortConfig {
-                                name,
-                                stp_hairpin_mode: None,
-                                stp_path_cost: None,
-                                stp_priority: None,
-                                vlan: None,
-                            })
-                            .collect(),
+                    ports: Some(bridge_ports),
+                    options: bridge_options,
+                    vlan: parse_bridge_vlan_config(
+                        &link.bridge_vlans,
+                        default_pvid,
                     ),
-                    ..LinuxBridgeConfig::default()
                 }),
             })
         }
@@ -1162,6 +1225,363 @@ fn rule_address(message: &RuleMessage, source: bool) -> Option<IpAddr> {
 
 fn rule_prefix(address: Option<IpAddr>, prefix_len: u8) -> Option<IpPrefix> {
     address.and_then(|address| IpPrefix::new(address, prefix_len).ok())
+}
+
+async fn read_bridge_vlans(
+    handle: &Handle,
+    warnings: &mut Vec<String>,
+) -> HashMap<u32, Vec<KernelBridgeVlan>> {
+    let mut vlans = HashMap::new();
+    let mut stream = handle
+        .link()
+        .dump()
+        .set_filter_mask(
+            RtAddressFamily::Bridge,
+            LinkExtMask::BrVlanCompressed | LinkExtMask::SkipStats,
+        )
+        .execute();
+    loop {
+        match stream.try_next().await {
+            Ok(Some(message)) => {
+                let entries = parse_link_bridge_vlans(&message);
+                if !entries.is_empty() {
+                    vlans.insert(message.header.index, entries);
+                }
+            }
+            Ok(None) => break,
+            Err(error) => {
+                push_warning(
+                    warnings,
+                    format!("dump bridge VLAN information failed: {error}"),
+                );
+                break;
+            }
+        }
+    }
+    vlans
+}
+
+fn parse_link_bridge_vlans(message: &LinkMessage) -> Vec<KernelBridgeVlan> {
+    let mut entries = Vec::new();
+    let mut range_start: Option<(u16, bool, bool)> = None;
+    for attribute in &message.attributes {
+        let LinkAttribute::AfSpecBridge(specs) = attribute else {
+            continue;
+        };
+        for spec in specs {
+            let AfSpecBridge::VlanInfo(info) = spec else {
+                continue;
+            };
+            let pvid = info.flags.contains(BridgeVlanInfoFlags::Pvid);
+            let untagged = info.flags.contains(BridgeVlanInfoFlags::Untagged);
+            if info.flags.contains(BridgeVlanInfoFlags::RangeBegin) {
+                range_start = Some((info.vid, pvid, untagged));
+            } else if info.flags.contains(BridgeVlanInfoFlags::RangeEnd) {
+                if let Some((start, start_pvid, start_untagged)) =
+                    range_start.take()
+                {
+                    if start <= info.vid {
+                        entries.push(KernelBridgeVlan {
+                            vid_start: start,
+                            vid_end: info.vid,
+                            pvid: start_pvid,
+                            untagged: start_untagged,
+                        });
+                    }
+                } else {
+                    entries.push(KernelBridgeVlan {
+                        vid_start: info.vid,
+                        vid_end: info.vid,
+                        pvid,
+                        untagged,
+                    });
+                }
+            } else if range_start.is_none() {
+                entries.push(KernelBridgeVlan {
+                    vid_start: info.vid,
+                    vid_end: info.vid,
+                    pvid,
+                    untagged,
+                });
+            }
+        }
+    }
+    entries
+}
+
+fn parse_bridge_vlan_config(
+    entries: &[KernelBridgeVlan],
+    default_pvid: Option<u16>,
+) -> Option<LinuxBridgePortVlan> {
+    let default_pvid = default_pvid.unwrap_or(1);
+    let mut filtered = Vec::new();
+    for entry in entries {
+        if default_pvid == 0
+            || default_pvid < entry.vid_start
+            || default_pvid > entry.vid_end
+        {
+            filtered.push(*entry);
+            continue;
+        }
+        if entry.vid_start < default_pvid {
+            filtered.push(KernelBridgeVlan {
+                vid_end: default_pvid - 1,
+                ..*entry
+            });
+        }
+        if default_pvid < entry.vid_end {
+            filtered.push(KernelBridgeVlan {
+                vid_start: default_pvid + 1,
+                ..*entry
+            });
+        }
+    }
+    if filtered.is_empty() {
+        return None;
+    }
+    if filtered.len() == 1 {
+        let entry = filtered[0];
+        if entry.vid_start == entry.vid_end && entry.pvid && entry.untagged {
+            return Some(LinuxBridgePortVlan {
+                enable_native: None,
+                mode: Some(LinuxBridgeVlanMode::Access),
+                tag: Some(entry.vid_start),
+                trunk_tags: None,
+            });
+        }
+    }
+    let mut tag = None;
+    let mut is_native = false;
+    let mut trunk_ids = std::collections::BTreeSet::new();
+    for entry in filtered {
+        if entry.pvid && entry.untagged {
+            tag = Some(entry.vid_end);
+            is_native = true;
+        } else if entry.pvid {
+            tag = Some(entry.vid_end);
+        } else {
+            for vid in entry.vid_start..=entry.vid_end {
+                trunk_ids.insert(vid);
+            }
+        }
+    }
+    if tag.is_none() && trunk_ids.is_empty() {
+        return None;
+    }
+    let trunk_tags = compress_bridge_vlan_ids(trunk_ids);
+    Some(LinuxBridgePortVlan {
+        enable_native: Some(is_native),
+        mode: Some(LinuxBridgeVlanMode::Trunk),
+        tag,
+        trunk_tags: Some(trunk_tags),
+    })
+}
+
+fn compress_bridge_vlan_ids(
+    ids: std::collections::BTreeSet<u16>,
+) -> Vec<LinuxBridgeVlanTrunkTag> {
+    let mut tags = Vec::new();
+    let mut start: Option<u16> = None;
+    let mut previous: Option<u16> = None;
+    for id in ids {
+        match (start, previous) {
+            (None, _) => {
+                start = Some(id);
+                previous = Some(id);
+            }
+            (Some(_), Some(prev)) if id == prev.saturating_add(1) => {
+                previous = Some(id);
+            }
+            (Some(first), Some(prev)) => {
+                push_bridge_vlan_range(&mut tags, first, prev);
+                start = Some(id);
+                previous = Some(id);
+            }
+            _ => {}
+        }
+    }
+    if let (Some(first), Some(last)) = (start, previous) {
+        push_bridge_vlan_range(&mut tags, first, last);
+    }
+    tags
+}
+
+fn push_bridge_vlan_range(
+    target: &mut Vec<LinuxBridgeVlanTrunkTag>,
+    first: u16,
+    last: u16,
+) {
+    if first == last {
+        target.push(LinuxBridgeVlanTrunkTag::Id(first));
+    } else {
+        target.push(LinuxBridgeVlanTrunkTag::IdRange(LinuxBridgeVlanRange {
+            min: first,
+            max: last,
+        }));
+    }
+}
+
+fn link_bridge_attributes(
+    message: &LinkMessage,
+    kernel_user_hz: u32,
+) -> (Option<KernelBridge>, Option<KernelBridgePort>) {
+    let mut bridge_nlas = None;
+    let mut port_nlas = None;
+    for attribute in &message.attributes {
+        let LinkAttribute::LinkInfo(infos) = attribute else {
+            continue;
+        };
+        for info in infos {
+            match info {
+                LinkInfo::Data(InfoData::Bridge(nlas)) => {
+                    bridge_nlas = Some(nlas)
+                }
+                LinkInfo::PortData(InfoPortData::BridgePort(nlas)) => {
+                    port_nlas = Some(nlas)
+                }
+                _ => {}
+            }
+        }
+    }
+    (
+        bridge_nlas.map(|nlas| kernel_bridge_info(nlas, kernel_user_hz)),
+        port_nlas.map(|nlas| kernel_bridge_port_info(nlas)),
+    )
+}
+
+fn kernel_bridge_info(
+    nlas: &[InfoBridge],
+    kernel_user_hz: u32,
+) -> KernelBridge {
+    let mut options = LinuxBridgeOptions::default();
+    let mut stp = LinuxBridgeStpOptions::default();
+    for nla in nlas {
+        match nla {
+            InfoBridge::GroupAddr(bytes) => {
+                options.group_addr =
+                    format_mac(bytes).map(|value| value.to_ascii_uppercase());
+            }
+            InfoBridge::GroupFwdMask(mask) => {
+                options.group_fwd_mask = Some(mask.bits());
+            }
+            InfoBridge::MulticastHashMax(value) => {
+                options.hash_max = Some(*value);
+            }
+            InfoBridge::AgeingTime(value) => {
+                options.mac_ageing_time =
+                    Some(divide_by_user_hz(*value, kernel_user_hz));
+            }
+            InfoBridge::ForwardDelay(value) => {
+                stp.forward_delay =
+                    Some(divide_by_user_hz(*value, kernel_user_hz));
+            }
+            InfoBridge::HelloTime(value) => {
+                stp.hello_time =
+                    Some(divide_by_user_hz(*value, kernel_user_hz));
+            }
+            InfoBridge::MaxAge(value) => {
+                stp.max_age = Some(divide_by_user_hz(*value, kernel_user_hz));
+            }
+            InfoBridge::StpState(state) => {
+                stp.enabled = match state {
+                    KernelBridgeStpState::Disabled => Some(false),
+                    KernelBridgeStpState::KernelStp
+                    | KernelBridgeStpState::UserStp => Some(true),
+                    _ => None,
+                };
+            }
+            InfoBridge::Priority(value) => stp.priority = Some(*value),
+            InfoBridge::VlanFiltering(value) => {
+                options.vlan_filtering = Some(*value);
+            }
+            InfoBridge::VlanProtocol(protocol) => {
+                options.vlan_protocol = match protocol {
+                    KernelVlanProtocol::Ieee8021Q => {
+                        Some(VlanProtocol::Ieee8021Q)
+                    }
+                    KernelVlanProtocol::Ieee8021Ad => {
+                        Some(VlanProtocol::Ieee8021Ad)
+                    }
+                    _ => None,
+                };
+            }
+            InfoBridge::VlanDefaultPvid(value) => {
+                options.vlan_default_pvid = Some(*value);
+            }
+            InfoBridge::MulticastLastMemberCount(value) => {
+                options.multicast_last_member_count = Some(*value);
+            }
+            InfoBridge::MulticastLastMemberInterval(value) => {
+                options.multicast_last_member_interval = Some(*value);
+            }
+            InfoBridge::MulticastMembershipInterval(value) => {
+                options.multicast_membership_interval = Some(*value);
+            }
+            InfoBridge::MulticastQuerier(value) => {
+                options.multicast_querier = Some(*value);
+            }
+            InfoBridge::MulticastQuerierInterval(value) => {
+                options.multicast_querier_interval = Some(*value);
+            }
+            InfoBridge::MulticastQueryInterval(value) => {
+                options.multicast_query_interval = Some(*value);
+            }
+            InfoBridge::MulticastQueryResponseInterval(value) => {
+                options.multicast_query_response_interval = Some(*value);
+            }
+            InfoBridge::MulticastQueryUseIfaddr(value) => {
+                options.multicast_query_use_ifaddr = Some(*value);
+            }
+            InfoBridge::MulticastRouter(router) => {
+                options.multicast_router = match router {
+                    KernelBridgeRouter::TempQuery => {
+                        Some(LinuxBridgeMulticastRouterType::Auto)
+                    }
+                    KernelBridgeRouter::Disabled => {
+                        Some(LinuxBridgeMulticastRouterType::Disabled)
+                    }
+                    KernelBridgeRouter::Permanent => {
+                        Some(LinuxBridgeMulticastRouterType::Enabled)
+                    }
+                    _ => None,
+                };
+            }
+            InfoBridge::MulticastSnooping(value) => {
+                options.multicast_snooping = Some(*value);
+            }
+            InfoBridge::MulticastStartupQueryCount(value) => {
+                options.multicast_startup_query_count = Some(*value);
+            }
+            InfoBridge::MulticastStartupQueryInterval(value) => {
+                options.multicast_startup_query_interval = Some(*value);
+            }
+            _ => {}
+        }
+    }
+    options.stp = Some(stp);
+    KernelBridge { options }
+}
+
+fn kernel_bridge_port_info(nlas: &[InfoBridgePort]) -> KernelBridgePort {
+    let mut port = KernelBridgePort::default();
+    for nla in nlas {
+        match nla {
+            InfoBridgePort::HairpinMode(value) => {
+                port.hairpin_mode = Some(*value);
+            }
+            InfoBridgePort::Cost(value) => port.path_cost = Some(*value),
+            InfoBridgePort::Priority(value) => port.priority = Some(*value),
+            _ => {}
+        }
+    }
+    port
+}
+
+fn divide_by_user_hz(value: u32, kernel_user_hz: u32) -> u32 {
+    if value == 0 || kernel_user_hz <= 1 {
+        return value;
+    }
+    value.saturating_add(kernel_user_hz - 1) / kernel_user_hz
 }
 
 fn link_bond_attributes(

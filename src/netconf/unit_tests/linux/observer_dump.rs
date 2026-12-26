@@ -373,3 +373,151 @@ fn bond_observation_reads_lacp_and_arp_options() {
     assert_eq!(port.priority, Some(-5));
     assert_eq!(port.queue_id, Some(3));
 }
+
+#[test]
+fn bridge_observation_covers_documented_options_and_port_parameters() {
+    use rtnetlink::packet_route::link::{
+        BridgeGroupFwdMask, BridgeMulticastRouterType as KernelBridgeRouter,
+        BridgeStpState as KernelBridgeStpState, InfoBridge, InfoBridgePort,
+        VlanProtocol as KernelVlanProtocol,
+    };
+
+    let mut message = LinkMessage::default();
+    message.attributes.push(LinkAttribute::LinkInfo(vec![
+        LinkInfo::Data(InfoData::Bridge(vec![
+            InfoBridge::GroupAddr([1, 0x80, 0xc2, 0, 0, 5]),
+            InfoBridge::GroupFwdMask(BridgeGroupFwdMask::from_bits_retain(
+                0x08,
+            )),
+            InfoBridge::MulticastHashMax(256),
+            InfoBridge::AgeingTime(100000),
+            InfoBridge::StpState(KernelBridgeStpState::KernelStp),
+            InfoBridge::ForwardDelay(3000),
+            InfoBridge::HelloTime(400),
+            InfoBridge::MaxAge(4000),
+            InfoBridge::Priority(10000),
+            InfoBridge::VlanFiltering(true),
+            InfoBridge::VlanDefaultPvid(2),
+            InfoBridge::VlanProtocol(KernelVlanProtocol::Ieee8021Ad),
+            InfoBridge::MulticastLastMemberCount(10),
+            InfoBridge::MulticastLastMemberInterval(200),
+            InfoBridge::MulticastMembershipInterval(30000),
+            InfoBridge::MulticastQuerier(true),
+            InfoBridge::MulticastQuerierInterval(26500),
+            InfoBridge::MulticastQueryInterval(12800),
+            InfoBridge::MulticastQueryResponseInterval(2000),
+            InfoBridge::MulticastQueryUseIfaddr(true),
+            InfoBridge::MulticastRouter(KernelBridgeRouter::Permanent),
+            InfoBridge::MulticastSnooping(true),
+            InfoBridge::MulticastStartupQueryCount(4),
+            InfoBridge::MulticastStartupQueryInterval(4000),
+        ])),
+        LinkInfo::PortData(InfoPortData::BridgePort(vec![
+            InfoBridgePort::Priority(20),
+            InfoBridgePort::Cost(200),
+            InfoBridgePort::HairpinMode(true),
+        ])),
+    ]));
+    let (bridge, port) = super::link_bridge_attributes(&message, 100);
+    let options = bridge.expect("bridge observation").options;
+    assert_eq!(options.group_addr.as_deref(), Some("01:80:C2:00:00:05"));
+    assert_eq!(options.group_fwd_mask, Some(0x08));
+    assert_eq!(options.hash_max, Some(256));
+    assert_eq!(options.mac_ageing_time, Some(1000));
+    assert_eq!(options.multicast_last_member_count, Some(10));
+    assert_eq!(options.multicast_last_member_interval, Some(200));
+    assert_eq!(options.multicast_membership_interval, Some(30000));
+    assert_eq!(options.multicast_querier, Some(true));
+    assert_eq!(options.multicast_querier_interval, Some(26500));
+    assert_eq!(options.multicast_query_interval, Some(12800));
+    assert_eq!(options.multicast_query_response_interval, Some(2000));
+    assert_eq!(options.multicast_query_use_ifaddr, Some(true));
+    assert_eq!(
+        options.multicast_router,
+        Some(zyri::LinuxBridgeMulticastRouterType::Enabled)
+    );
+    assert_eq!(options.multicast_snooping, Some(true));
+    assert_eq!(options.multicast_startup_query_count, Some(4));
+    assert_eq!(options.multicast_startup_query_interval, Some(4000));
+    assert_eq!(options.vlan_filtering, Some(true));
+    assert_eq!(options.vlan_default_pvid, Some(2));
+    assert_eq!(options.vlan_protocol, Some(zyri::VlanProtocol::Ieee8021Ad));
+    let stp = options.stp.expect("stp observation");
+    assert_eq!(stp.enabled, Some(true));
+    assert_eq!(stp.forward_delay, Some(30));
+    assert_eq!(stp.hello_time, Some(4));
+    assert_eq!(stp.max_age, Some(40));
+    assert_eq!(stp.priority, Some(10000));
+
+    let port = port.expect("bridge port observation");
+    assert_eq!(port.hairpin_mode, Some(true));
+    assert_eq!(port.path_cost, Some(200));
+    assert_eq!(port.priority, Some(20));
+}
+
+#[test]
+fn bridge_vlan_observation_parses_access_trunk_and_ranges() {
+    use rtnetlink::packet_route::link::{
+        AfSpecBridge, BridgeVlanInfo, BridgeVlanInfoFlags,
+    };
+    use zyri::{
+        LinuxBridgeVlanMode, LinuxBridgeVlanRange, LinuxBridgeVlanTrunkTag,
+    };
+
+    let mut message = LinkMessage::default();
+    message.attributes.push(LinkAttribute::AfSpecBridge(vec![
+        AfSpecBridge::VlanInfo(BridgeVlanInfo::new(
+            BridgeVlanInfoFlags::Pvid | BridgeVlanInfoFlags::Untagged,
+            100,
+        )),
+    ]));
+    let entries = super::parse_link_bridge_vlans(&message);
+    let vlan = super::parse_bridge_vlan_config(&entries, Some(1))
+        .expect("access VLAN");
+    assert_eq!(vlan.mode, Some(LinuxBridgeVlanMode::Access));
+    assert_eq!(vlan.tag, Some(100));
+    assert_eq!(vlan.trunk_tags, None);
+
+    let mut message = LinkMessage::default();
+    message.attributes.push(LinkAttribute::AfSpecBridge(vec![
+        AfSpecBridge::VlanInfo(BridgeVlanInfo::new(
+            BridgeVlanInfoFlags::RangeBegin,
+            200,
+        )),
+        AfSpecBridge::VlanInfo(BridgeVlanInfo::new(
+            BridgeVlanInfoFlags::RangeEnd,
+            300,
+        )),
+    ]));
+    let entries = super::parse_link_bridge_vlans(&message);
+    assert_eq!(
+        entries,
+        vec![super::KernelBridgeVlan {
+            vid_start: 200,
+            vid_end: 300,
+            pvid: false,
+            untagged: false,
+        }]
+    );
+    let vlan = super::parse_bridge_vlan_config(&entries, Some(1))
+        .expect("trunk range VLAN");
+    assert_eq!(vlan.mode, Some(LinuxBridgeVlanMode::Trunk));
+    assert_eq!(vlan.enable_native, Some(false));
+    assert_eq!(vlan.tag, None);
+    assert_eq!(
+        vlan.trunk_tags,
+        Some(vec![LinuxBridgeVlanTrunkTag::IdRange(
+            LinuxBridgeVlanRange { min: 200, max: 300 }
+        )])
+    );
+
+    let mut message = LinkMessage::default();
+    message.attributes.push(LinkAttribute::AfSpecBridge(vec![
+        AfSpecBridge::VlanInfo(BridgeVlanInfo::new(
+            BridgeVlanInfoFlags::Pvid | BridgeVlanInfoFlags::Untagged,
+            1,
+        )),
+    ]));
+    let entries = super::parse_link_bridge_vlans(&message);
+    assert_eq!(super::parse_bridge_vlan_config(&entries, Some(1)), None);
+}
