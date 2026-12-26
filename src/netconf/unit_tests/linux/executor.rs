@@ -756,3 +756,136 @@ fn vlan_link_message_encodes_all_documented_options() {
             | InfoVlan::EgressQos(_)
     )));
 }
+
+#[test]
+fn vxlan_link_message_encodes_all_documented_options() {
+    use rtnetlink::packet_route::link::{
+        InfoData, InfoVxlan, LinkAttribute, LinkInfo, VxlanPortRange,
+    };
+    use zyri::{VxlanConfig, VxlanInterface};
+
+    let interface = VxlanInterface {
+        base: zyri::BaseInterface {
+            name: "vxlan0".to_owned(),
+            ..zyri::BaseInterface::default()
+        },
+        vxlan: Some(VxlanConfig {
+            id: Some(100),
+            base_iface: Some("base0".to_owned()),
+            remote: Some("2001:db8::1".parse().expect("remote")),
+            local: Some("2001:db8::2".parse().expect("local")),
+            destination_port: Some(4789),
+            learning: Some(false),
+            ttl: Some(16),
+            tos: Some(24),
+            ageing: Some(300),
+            max_address: Some(512),
+            src_port_min: Some(1000),
+            src_port_max: Some(2000),
+            proxy: Some(true),
+            rsc: Some(true),
+            l2miss: Some(true),
+            l3miss: Some(true),
+            udp_check_sum: Some(true),
+            udp6_zero_check_sum_tx: Some(true),
+            udp6_zero_check_sum_rx: Some(true),
+            remote_check_sum_tx: Some(true),
+            remote_check_sum_rx: Some(true),
+            gbp: Some(true),
+            remote_check_sum_no_partial: Some(true),
+            collect_metadata: Some(true),
+            label: Some(12345),
+            gpe: Some(true),
+            ttl_inherit: Some(true),
+        }),
+    };
+    let message = super::vxlan_link_message(&interface, "vxlan0", 7)
+        .expect("VXLAN link message");
+    let nlas = message
+        .attributes
+        .iter()
+        .find_map(|attribute| {
+            let LinkAttribute::LinkInfo(infos) = attribute else {
+                return None;
+            };
+            infos.iter().find_map(|info| match info {
+                LinkInfo::Data(InfoData::Vxlan(nlas)) => Some(nlas),
+                _ => None,
+            })
+        })
+        .expect("VXLAN info data");
+    for expected in [
+        InfoVxlan::Id(100),
+        InfoVxlan::Link(7),
+        InfoVxlan::Group6("2001:db8::1".parse().expect("remote")),
+        InfoVxlan::Local6("2001:db8::2".parse().expect("local")),
+        InfoVxlan::Port(4789),
+        InfoVxlan::Learning(false),
+        InfoVxlan::Ttl(16),
+        InfoVxlan::Tos(24),
+        InfoVxlan::Ageing(300),
+        InfoVxlan::Limit(512),
+        InfoVxlan::PortRange(VxlanPortRange::new(1000, 2000)),
+        InfoVxlan::Proxy(true),
+        InfoVxlan::Rsc(true),
+        InfoVxlan::L2Miss(true),
+        InfoVxlan::L3Miss(true),
+        InfoVxlan::UdpCsum(true),
+        InfoVxlan::UdpZeroCsumTx(true),
+        InfoVxlan::UdpZeroCsumRx(true),
+        InfoVxlan::RemCsumTx(true),
+        InfoVxlan::RemCsumRx(true),
+        InfoVxlan::Gbp,
+        InfoVxlan::Gpe,
+        InfoVxlan::RemCsumNoPartial,
+        InfoVxlan::CollectMetadata(true),
+        InfoVxlan::Label(12345),
+        InfoVxlan::TtlInheritRequest,
+    ] {
+        assert!(nlas.contains(&expected), "missing {expected:?} in {nlas:?}");
+    }
+
+    let minimal = VxlanInterface {
+        base: zyri::BaseInterface {
+            name: "vxlan1".to_owned(),
+            ..zyri::BaseInterface::default()
+        },
+        vxlan: Some(VxlanConfig {
+            id: Some(0),
+            base_iface: Some("base0".to_owned()),
+            ..VxlanConfig::default()
+        }),
+    };
+    let message = super::vxlan_link_message(&minimal, "vxlan1", 8)
+        .expect("minimal VXLAN link message");
+    let nlas = message
+        .attributes
+        .iter()
+        .find_map(|attribute| {
+            let LinkAttribute::LinkInfo(infos) = attribute else {
+                return None;
+            };
+            infos.iter().find_map(|info| match info {
+                LinkInfo::Data(InfoData::Vxlan(nlas)) => Some(nlas),
+                _ => None,
+            })
+        })
+        .expect("minimal VXLAN info data");
+    assert!(nlas.contains(&InfoVxlan::Id(0)));
+    assert!(nlas.contains(&InfoVxlan::Link(8)));
+    assert!(nlas.contains(&InfoVxlan::Port(4789)));
+    assert!(nlas.contains(&InfoVxlan::Learning(true)));
+    assert!(!nlas.iter().any(|nla| matches!(
+        nla,
+        InfoVxlan::Ttl(_)
+            | InfoVxlan::Tos(_)
+            | InfoVxlan::Ageing(_)
+            | InfoVxlan::Limit(_)
+            | InfoVxlan::PortRange(_)
+            | InfoVxlan::Proxy(_)
+            | InfoVxlan::Gbp
+            | InfoVxlan::Gpe
+            | InfoVxlan::Label(_)
+            | InfoVxlan::TtlInheritRequest
+    )));
+}

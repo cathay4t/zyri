@@ -275,6 +275,176 @@ fn vlan_options_are_applied_to_kernel(netns: NetworkNamespace) {
     });
 }
 
+#[rstest]
+fn vxlan_options_are_applied_to_kernel(netns: NetworkNamespace) {
+    netns.run("vxlan_options_are_applied_to_kernel", || {
+        let executor = NetworkExecutor::new();
+        let deadline = || Instant::now() + Duration::from_secs(5);
+        let base = link(
+            "m07vbase",
+            None,
+            Interface::Dummy(DummyInterface {
+                base: base_iface("m07vbase"),
+            }),
+        );
+        let full = link(
+            "m07vxlan",
+            Some("m07vbase"),
+            Interface::Vxlan(VxlanInterface {
+                base: base_iface("m07vxlan"),
+                vxlan: Some(VxlanConfig {
+                    id: Some(100),
+                    base_iface: Some("m07vbase".to_owned()),
+                    remote: Some("198.51.100.10".parse().expect("remote")),
+                    local: Some("192.0.2.10".parse().expect("local")),
+                    destination_port: Some(4790),
+                    learning: Some(false),
+                    ttl: Some(16),
+                    tos: Some(24),
+                    ageing: Some(300),
+                    max_address: Some(512),
+                    src_port_min: Some(1000),
+                    src_port_max: Some(2000),
+                    proxy: Some(true),
+                    rsc: Some(true),
+                    l2miss: Some(true),
+                    l3miss: Some(true),
+                    udp_check_sum: Some(true),
+                    udp6_zero_check_sum_tx: Some(true),
+                    udp6_zero_check_sum_rx: Some(true),
+                    remote_check_sum_tx: Some(true),
+                    remote_check_sum_rx: Some(true),
+                    gbp: Some(true),
+                    remote_check_sum_no_partial: Some(true),
+                    collect_metadata: Some(false),
+                    ttl_inherit: Some(true),
+                    ..VxlanConfig::default()
+                }),
+            }),
+        );
+        let ipv6 = link(
+            "m07vxlan6",
+            Some("m07vbase"),
+            Interface::Vxlan(VxlanInterface {
+                base: base_iface("m07vxlan6"),
+                vxlan: Some(VxlanConfig {
+                    id: Some(101),
+                    base_iface: Some("m07vbase".to_owned()),
+                    remote: Some("2001:db8::1".parse().expect("remote")),
+                    local: Some("2001:db8::2".parse().expect("local")),
+                    destination_port: Some(4788),
+                    ttl: Some(16),
+                    label: Some(12345),
+                    ..VxlanConfig::default()
+                }),
+            }),
+        );
+        let gpe = link(
+            "m07vxlangpe",
+            Some("m07vbase"),
+            Interface::Vxlan(VxlanInterface {
+                base: base_iface("m07vxlangpe"),
+                vxlan: Some(VxlanConfig {
+                    id: Some(0),
+                    base_iface: Some("m07vbase".to_owned()),
+                    destination_port: Some(4787),
+                    learning: Some(false),
+                    udp_check_sum: Some(false),
+                    collect_metadata: Some(true),
+                    gpe: Some(true),
+                    ..VxlanConfig::default()
+                }),
+            }),
+        );
+        let defaults = link(
+            "m07vxlandefault",
+            Some("m07vbase"),
+            Interface::Vxlan(VxlanInterface {
+                base: base_iface("m07vxlandefault"),
+                vxlan: Some(VxlanConfig {
+                    id: Some(102),
+                    base_iface: Some("m07vbase".to_owned()),
+                    ..VxlanConfig::default()
+                }),
+            }),
+        );
+        for item in [&base, &full, &ipv6, &gpe, &defaults] {
+            executor
+                .execute(
+                    &NetworkOperation::CreateVirtualLink(item.clone()),
+                    deadline(),
+                )
+                .unwrap_or_else(|error| {
+                    panic!("create {}: {error}", item.name)
+                });
+        }
+
+        let details = &link_json("m07vxlan")["linkinfo"]["info_data"];
+        assert_eq!(details["id"], 100);
+        assert_eq!(details["remote"], "198.51.100.10");
+        assert_eq!(details["local"], "192.0.2.10");
+        assert_eq!(details["port"], 4790);
+        assert_eq!(details["learning"], false);
+        assert_eq!(details["tos"], "0x18");
+        assert_eq!(details["ageing"], 300);
+        assert_eq!(details["limit"], 512);
+        assert_eq!(details["port_range"]["low"], 1000);
+        assert_eq!(details["port_range"]["high"], 2000);
+        assert_eq!(details["proxy"], true);
+        assert_eq!(details["rsc"], true);
+        assert_eq!(details["l2miss"], true);
+        assert_eq!(details["l3miss"], true);
+        assert_eq!(details["udp_csum"], true);
+        assert_eq!(details["udp_zero_csum6_tx"], true);
+        assert_eq!(details["udp_zero_csum6_rx"], true);
+        assert_eq!(details["remcsum_tx"], true);
+        assert_eq!(details["remcsum_rx"], true);
+        assert!(
+            details
+                .as_object()
+                .is_some_and(|data| data.contains_key("gbp")),
+            "missing GBP flag: {details}"
+        );
+
+        let details = &link_json("m07vxlan6")["linkinfo"]["info_data"];
+        assert_eq!(details["id"], 101);
+        assert_eq!(details["remote6"], "2001:db8::1");
+        assert_eq!(details["local6"], "2001:db8::2");
+        assert_eq!(details["port"], 4788);
+        assert_eq!(details["ttl"], 16);
+        assert_eq!(details["label"], "0x3039");
+
+        let details = &link_json("m07vxlangpe")["linkinfo"]["info_data"];
+        assert_eq!(details["id"], 0);
+        assert_eq!(details["port"], 4787);
+        assert_eq!(details["learning"], false);
+        assert_eq!(details["udp_csum"], false);
+        assert_eq!(details["external"], true);
+        assert!(
+            details
+                .as_object()
+                .is_some_and(|data| data.contains_key("gpe")),
+            "missing GPE flag: {details}"
+        );
+
+        let details = &link_json("m07vxlandefault")["linkinfo"]["info_data"];
+        assert_eq!(details["id"], 102);
+        assert_eq!(details["port"], 4789);
+        assert_eq!(details["learning"], true);
+
+        for item in [&defaults, &gpe, &ipv6, &full, &base] {
+            executor
+                .execute(
+                    &NetworkOperation::DeleteVirtualLink(item.clone()),
+                    deadline(),
+                )
+                .unwrap_or_else(|error| {
+                    panic!("delete {}: {error}", item.name)
+                });
+        }
+    });
+}
+
 fn link_json(name: &str) -> serde_json::Value {
     let output = Command::new("ip")
         .args(["-d", "-j", "link", "show", "dev", name])

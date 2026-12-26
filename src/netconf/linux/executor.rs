@@ -357,38 +357,8 @@ async fn virtual_link_message(
             LinkVrf::new(&link.name, vrf.table_id).build()
         }
         Interface::Vxlan(iface) => {
-            let vxlan = iface.vxlan.as_ref().ok_or_else(|| {
-                Error::new(
-                    ErrorCode::InvalidRequest,
-                    format!("VXLAN link {:?} has no vxlan section", link.name),
-                    Retryability::Never,
-                )
-            })?;
-            let id = vxlan.id.ok_or_else(|| {
-                Error::new(
-                    ErrorCode::InvalidRequest,
-                    format!("VXLAN link {:?} has no id", link.name),
-                    Retryability::Never,
-                )
-            })?;
             let parent = parent_index(handle, link).await?;
-            let mut builder = LinkVxlan::new(&link.name, id)
-                .dev(parent)
-                .port(vxlan.destination_port.unwrap_or(4789))
-                .learning(vxlan.learning.unwrap_or(true));
-            if let Some(local) = vxlan.local {
-                builder = match local {
-                    std::net::IpAddr::V4(address) => builder.local(address),
-                    std::net::IpAddr::V6(address) => builder.local6(address),
-                };
-            }
-            if let Some(remote) = vxlan.remote {
-                builder = match remote {
-                    std::net::IpAddr::V4(address) => builder.remote(address),
-                    std::net::IpAddr::V6(address) => builder.remote6(address),
-                };
-            }
-            builder.build()
+            vxlan_link_message(iface, &link.name, parent)?
         }
         Interface::Wireguard(_) => LinkWireguard::new(&link.name).build(),
         Interface::Macsec(_) => {
@@ -495,6 +465,106 @@ fn vlan_link_message(
         .iter()
         .map(|map| QosMapping::new(map.from, map.to));
     builder = builder.qos(ingress, egress);
+    Ok(builder.build())
+}
+
+fn vxlan_link_message(
+    iface: &zyri::VxlanInterface,
+    name: &str,
+    parent: u32,
+) -> Result<rtnetlink::packet_route::link::LinkMessage, Error> {
+    use rtnetlink::packet_route::link::InfoVxlan;
+
+    let vxlan = iface.vxlan.as_ref().ok_or_else(|| {
+        Error::new(
+            ErrorCode::InvalidRequest,
+            format!("VXLAN link {name:?} has no vxlan section"),
+            Retryability::Never,
+        )
+    })?;
+    let id = vxlan.id.ok_or_else(|| {
+        Error::new(
+            ErrorCode::InvalidRequest,
+            format!("VXLAN link {name:?} has no id"),
+            Retryability::Never,
+        )
+    })?;
+    let mut builder = LinkVxlan::new(name, id)
+        .dev(parent)
+        .port(vxlan.destination_port.unwrap_or(4789))
+        .learning(vxlan.learning.unwrap_or(true));
+    if let Some(local) = vxlan.local {
+        builder = match local {
+            std::net::IpAddr::V4(address) => builder.local(address),
+            std::net::IpAddr::V6(address) => builder.local6(address),
+        };
+    }
+    if let Some(remote) = vxlan.remote {
+        builder = match remote {
+            std::net::IpAddr::V4(address) => builder.remote(address),
+            std::net::IpAddr::V6(address) => builder.remote6(address),
+        };
+    }
+    if let Some(value) = vxlan.ttl {
+        builder = builder.ttl(value);
+    }
+    if let Some(value) = vxlan.tos {
+        builder = builder.tos(value);
+    }
+    if let Some(value) = vxlan.ageing {
+        builder = builder.ageing(value);
+    }
+    if let Some(value) = vxlan.max_address {
+        builder = builder.limit(value);
+    }
+    if let (Some(min), Some(max)) = (vxlan.src_port_min, vxlan.src_port_max) {
+        builder = builder.port_range(min, max);
+    }
+    if let Some(value) = vxlan.proxy {
+        builder = builder.proxy(value);
+    }
+    if let Some(value) = vxlan.rsc {
+        builder = builder.rsc(value);
+    }
+    if let Some(value) = vxlan.l2miss {
+        builder = builder.l2miss(value);
+    }
+    if let Some(value) = vxlan.l3miss {
+        builder = builder.l3miss(value);
+    }
+    if let Some(value) = vxlan.udp_check_sum {
+        builder = builder.udp_csum(value);
+    }
+    if let Some(value) = vxlan.udp6_zero_check_sum_tx {
+        builder = builder.append_info_data(InfoVxlan::UdpZeroCsumTx(value));
+    }
+    if let Some(value) = vxlan.udp6_zero_check_sum_rx {
+        builder = builder.append_info_data(InfoVxlan::UdpZeroCsumRx(value));
+    }
+    if let Some(value) = vxlan.remote_check_sum_tx {
+        builder = builder.append_info_data(InfoVxlan::RemCsumTx(value));
+    }
+    if let Some(value) = vxlan.remote_check_sum_rx {
+        builder = builder.append_info_data(InfoVxlan::RemCsumRx(value));
+    }
+    if vxlan.gbp == Some(true) {
+        builder = builder.gbp();
+    }
+    if vxlan.remote_check_sum_no_partial == Some(true) {
+        builder = builder.remcsum_no_partial();
+    }
+    if let Some(value) = vxlan.collect_metadata {
+        builder = builder.collect_metadata(value);
+    }
+    if let Some(value) = vxlan.label {
+        builder = builder.label(value);
+    }
+    if vxlan.gpe == Some(true) {
+        builder = builder.gpe();
+    }
+    if vxlan.ttl_inherit == Some(true) {
+        builder = builder.ttl_inherit();
+    }
     Ok(builder.build())
 }
 
