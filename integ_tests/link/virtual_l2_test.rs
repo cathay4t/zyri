@@ -472,3 +472,112 @@ fn bond_port_priority_and_queue_id_are_applied(netns: NetworkNamespace) {
         assert_eq!(details["primary"], "m06bpp0");
     });
 }
+
+#[rstest]
+fn bridge_options_are_applied_to_kernel(netns: NetworkNamespace) {
+    netns.run("bridge_options_are_applied_to_kernel", || {
+        let executor = NetworkExecutor::new();
+        let deadline = || Instant::now() + Duration::from_secs(3);
+        let bridge = link(
+            "m06bro",
+            Interface::LinuxBridge(LinuxBridgeInterface {
+                base: base("m06bro"),
+                bridge: Some(LinuxBridgeConfig {
+                    ports: None,
+                    options: Some(LinuxBridgeOptions {
+                        group_addr: Some("01:80:C2:00:00:05".to_owned()),
+                        group_fwd_mask: Some(0x08),
+                        hash_max: Some(256),
+                        mac_ageing_time: Some(1000),
+                        multicast_last_member_count: Some(10),
+                        multicast_last_member_interval: Some(200),
+                        multicast_membership_interval: Some(30000),
+                        multicast_querier: Some(true),
+                        multicast_querier_interval: Some(26500),
+                        multicast_query_interval: Some(12800),
+                        multicast_query_response_interval: Some(2000),
+                        multicast_query_use_ifaddr: Some(true),
+                        multicast_router: Some(
+                            zyri::LinuxBridgeMulticastRouterType::Enabled,
+                        ),
+                        multicast_snooping: Some(true),
+                        multicast_startup_query_count: Some(4),
+                        multicast_startup_query_interval: Some(4000),
+                        vlan_filtering: Some(true),
+                        vlan_default_pvid: Some(2),
+                        vlan_protocol: Some(zyri::VlanProtocol::Ieee8021Ad),
+                        stp: Some(LinuxBridgeStpOptions {
+                            enabled: Some(true),
+                            forward_delay: Some(30),
+                            hello_time: Some(4),
+                            max_age: Some(40),
+                            priority: Some(10000),
+                        }),
+                    }),
+                    ..LinuxBridgeConfig::default()
+                }),
+            }),
+        );
+        executor
+            .execute(&NetworkOperation::CreateVirtualLink(bridge), deadline())
+            .expect("create bridge with all options");
+        let details = link_details("m06bro");
+        assert_eq!(details["group_addr"], "01:80:c2:00:00:05");
+        assert_eq!(details["group_fwd_mask"], "0x8");
+        assert_eq!(details["mcast_hash_max"], 256);
+        assert_eq!(details["ageing_time"], 100000);
+        assert_eq!(details["mcast_last_member_cnt"], 10);
+        assert_eq!(details["mcast_last_member_intvl"], 200);
+        assert_eq!(details["mcast_membership_intvl"], 30000);
+        assert_eq!(details["mcast_querier"], 1);
+        assert_eq!(details["mcast_querier_intvl"], 26500);
+        assert_eq!(details["mcast_query_intvl"], 12800);
+        assert_eq!(details["mcast_query_response_intvl"], 2000);
+        assert_eq!(details["mcast_query_use_ifaddr"], 1);
+        assert_eq!(details["mcast_router"], 2);
+        assert_eq!(details["mcast_snooping"], 1);
+        assert_eq!(details["mcast_startup_query_cnt"], 4);
+        assert_eq!(details["mcast_startup_query_intvl"], 4000);
+        assert_eq!(details["vlan_filtering"], 1);
+        assert_eq!(details["vlan_default_pvid"], 2);
+        assert_eq!(details["vlan_protocol"], "802.1ad");
+        assert_eq!(details["stp_state"], 1);
+        assert_eq!(details["forward_delay"], 3000);
+        assert_eq!(details["hello_time"], 400);
+        assert_eq!(details["max_age"], 4000);
+        assert_eq!(details["priority"], 10000);
+
+        let disabled = link(
+            "m06brd",
+            Interface::LinuxBridge(LinuxBridgeInterface {
+                base: base("m06brd"),
+                bridge: Some(LinuxBridgeConfig {
+                    ports: None,
+                    options: Some(LinuxBridgeOptions {
+                        stp: Some(LinuxBridgeStpOptions {
+                            enabled: Some(false),
+                            forward_delay: Some(20),
+                            hello_time: Some(4),
+                            max_age: Some(30),
+                            priority: Some(1000),
+                        }),
+                        ..LinuxBridgeOptions::default()
+                    }),
+                    ..LinuxBridgeConfig::default()
+                }),
+            }),
+        );
+        executor
+            .execute(
+                &NetworkOperation::CreateVirtualLink(disabled),
+                deadline(),
+            )
+            .expect("create bridge with STP disabled");
+        let details = link_details("m06brd");
+        assert_eq!(details["stp_state"], 0);
+        assert_eq!(details["forward_delay"], 1500);
+        assert_eq!(details["hello_time"], 200);
+        assert_eq!(details["max_age"], 2000);
+        assert_eq!(details["priority"], 32768);
+    });
+}

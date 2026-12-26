@@ -278,9 +278,7 @@ async fn virtual_link_message(
     handle: &rtnetlink::Handle,
     link: &ManagedVirtualLink,
 ) -> Result<rtnetlink::packet_route::link::LinkMessage, Error> {
-    use rtnetlink::packet_route::link::{
-        BridgeStpState, IpVlanMode as KernelIpVlanMode,
-    };
+    use rtnetlink::packet_route::link::IpVlanMode as KernelIpVlanMode;
     use zyri::Interface;
 
     let message = match &link.interface {
@@ -296,47 +294,7 @@ async fn virtual_link_message(
             LinkVeth::new(&link.name, &peer.peer).build()
         }
         Interface::LinuxBridge(iface) => {
-            let options = iface
-                .bridge
-                .as_ref()
-                .and_then(|bridge| bridge.options.as_ref());
-            let stp = options.and_then(|options| options.stp.as_ref());
-            let mut builder = LinkBridge::new(&link.name)
-                .stp_state(
-                    if stp.and_then(|stp| stp.enabled).unwrap_or(false) {
-                        BridgeStpState::KernelStp
-                    } else {
-                        BridgeStpState::Disabled
-                    },
-                )
-                .vlan_filtering(
-                    options
-                        .and_then(|options| options.vlan_filtering)
-                        .unwrap_or(false),
-                )
-                .mcast_snooping(
-                    options
-                        .and_then(|options| options.multicast_snooping)
-                        .unwrap_or(false),
-                );
-            if let Some(value) = stp.and_then(|stp| stp.forward_delay) {
-                builder = builder.forward_delay(value);
-            }
-            if let Some(value) = stp.and_then(|stp| stp.hello_time) {
-                builder = builder.hello_time(value);
-            }
-            if let Some(value) = stp.and_then(|stp| stp.max_age) {
-                builder = builder.max_age(value);
-            }
-            if let Some(value) = stp.and_then(|stp| stp.priority) {
-                builder = builder.priority(value);
-            }
-            if let Some(value) =
-                options.and_then(|options| options.vlan_default_pvid)
-            {
-                builder = builder.vlan_default_pvid(value);
-            }
-            builder.build()
+            bridge_link_message(iface, &link.name)?
         }
         Interface::Bond(_) => {
             bond_link_message(handle, link, &link.name).await?
@@ -430,6 +388,173 @@ async fn virtual_link_message(
         }
     };
     Ok(message)
+}
+
+fn bridge_link_message(
+    iface: &zyri::LinuxBridgeInterface,
+    name: &str,
+) -> Result<rtnetlink::packet_route::link::LinkMessage, Error> {
+    use rtnetlink::packet_route::link::{
+        BridgeGroupFwdMask, BridgeMulticastRouterType as KernelBridgeRouter,
+        BridgeStpState, VlanProtocol as KernelVlanProtocol,
+    };
+    let mut builder = LinkBridge::new(name);
+    let bridge = iface.bridge.as_ref();
+    let options = bridge.and_then(|bridge| bridge.options.as_ref());
+    let user_hz = u64::from(super::user_hz());
+    if let Some(options) = options {
+        if let Some(stp) = options.stp.as_ref() {
+            if let Some(enabled) = stp.enabled {
+                builder = builder.stp_state(if enabled {
+                    BridgeStpState::KernelStp
+                } else {
+                    BridgeStpState::Disabled
+                });
+            }
+            if stp.enabled != Some(false) {
+                if let Some(value) = stp.forward_delay {
+                    builder = builder.forward_delay(scale_bridge_time(
+                        value,
+                        user_hz,
+                        "forward-delay",
+                    )?);
+                }
+                if let Some(value) = stp.hello_time {
+                    builder = builder.hello_time(scale_bridge_time(
+                        value,
+                        user_hz,
+                        "hello-time",
+                    )?);
+                }
+                if let Some(value) = stp.max_age {
+                    builder = builder
+                        .max_age(scale_bridge_time(value, user_hz, "max-age")?);
+                }
+                if let Some(value) = stp.priority {
+                    builder = builder.priority(value);
+                }
+            }
+        }
+        if let Some(value) = options.vlan_filtering {
+            builder = builder.vlan_filtering(value);
+        } else if iface.vlan_filtering_enabled() {
+            builder = builder.vlan_filtering(true);
+        }
+        if let Some(value) = options.vlan_default_pvid {
+            builder = builder.vlan_default_pvid(value);
+        }
+        if let Some(value) = options.group_addr.as_deref() {
+            builder = builder.group_address(bridge_mac_address(value)?);
+        }
+        if let Some(value) = options.group_fwd_mask {
+            builder = builder
+                .group_fwd_mask(BridgeGroupFwdMask::from_bits_retain(value));
+        }
+        if let Some(value) = options.hash_max {
+            builder = builder.mcast_hash_max(value);
+        }
+        if let Some(value) = options.mac_ageing_time {
+            builder = builder.ageing_time(scale_bridge_time(
+                value,
+                user_hz,
+                "mac-ageing-time",
+            )?);
+        }
+        if let Some(value) = options.multicast_last_member_count {
+            builder = builder.mcast_last_member_count(value);
+        }
+        if let Some(value) = options.multicast_last_member_interval {
+            builder = builder.mcast_last_member_interval(value);
+        }
+        if let Some(value) = options.multicast_membership_interval {
+            builder = builder.mcast_membership_interval(value);
+        }
+        if let Some(value) = options.multicast_querier {
+            builder = builder.mcast_querier(value);
+        }
+        if let Some(value) = options.multicast_querier_interval {
+            builder = builder.mcast_querier_interval(value);
+        }
+        if let Some(value) = options.multicast_query_interval {
+            builder = builder.mcast_query_interval(value);
+        }
+        if let Some(value) = options.multicast_query_response_interval {
+            builder = builder.mcast_query_response_interval(value);
+        }
+        if let Some(value) = options.multicast_query_use_ifaddr {
+            builder = builder.mcast_query_use_ifaddr(value);
+        }
+        if let Some(value) = options.multicast_router {
+            builder = builder.mcast_router(match value {
+                zyri::LinuxBridgeMulticastRouterType::Auto => {
+                    KernelBridgeRouter::TempQuery
+                }
+                zyri::LinuxBridgeMulticastRouterType::Disabled => {
+                    KernelBridgeRouter::Disabled
+                }
+                zyri::LinuxBridgeMulticastRouterType::Enabled => {
+                    KernelBridgeRouter::Permanent
+                }
+            });
+        }
+        if let Some(value) = options.multicast_snooping {
+            builder = builder.mcast_snooping(value);
+        }
+        if let Some(value) = options.multicast_startup_query_count {
+            builder = builder.mcast_startup_query_count(value);
+        }
+        if let Some(value) = options.multicast_startup_query_interval {
+            builder = builder.mcast_startup_query_interval(value);
+        }
+        if let Some(value) = options.vlan_protocol {
+            builder = builder.vlan_protocol(match value {
+                zyri::VlanProtocol::Ieee8021Q => KernelVlanProtocol::Ieee8021Q,
+                zyri::VlanProtocol::Ieee8021Ad => {
+                    KernelVlanProtocol::Ieee8021Ad
+                }
+            });
+        }
+    }
+    if options.is_none() && iface.vlan_filtering_enabled() {
+        builder = builder.vlan_filtering(true);
+    }
+    Ok(builder.build())
+}
+
+fn scale_bridge_time(
+    value: u32,
+    user_hz: u64,
+    field: &str,
+) -> Result<u32, Error> {
+    u32::try_from(u64::from(value).saturating_mul(user_hz)).map_err(|_| {
+        invalid(format!(
+            "bridge {field} value {value} overflows kernel time units"
+        ))
+    })
+}
+
+fn bridge_mac_address(value: &str) -> Result<[u8; 6], Error> {
+    let components = value.split(':').collect::<Vec<_>>();
+    if components.len() != 6
+        || components.iter().any(|component| component.len() != 2)
+    {
+        return Err(Error::new(
+            ErrorCode::InvalidRequest,
+            format!("invalid bridge group-addr {value:?}"),
+            Retryability::Never,
+        ));
+    }
+    let mut octets = [0_u8; 6];
+    for (index, component) in components.into_iter().enumerate() {
+        octets[index] = u8::from_str_radix(component, 16).map_err(|_| {
+            Error::new(
+                ErrorCode::InvalidRequest,
+                format!("invalid bridge group-addr {value:?}"),
+                Retryability::Never,
+            )
+        })?;
+    }
+    Ok(octets)
 }
 
 fn bond_port_message(

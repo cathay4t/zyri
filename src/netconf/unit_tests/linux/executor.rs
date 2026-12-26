@@ -395,3 +395,156 @@ fn bond_port_message_carries_priority_and_queue_id() {
             .any(|attribute| matches!(attribute, InfoBondPort::QueueId(3)))
     );
 }
+
+#[test]
+fn bridge_link_message_encodes_all_documented_options() {
+    use rtnetlink::packet_route::link::{
+        BridgeGroupFwdMask, BridgeMulticastRouterType, BridgeStpState,
+        InfoBridge, InfoData, LinkAttribute, LinkInfo, VlanProtocol,
+    };
+
+    let user_hz = super::super::user_hz();
+    let interface = zyri::LinuxBridgeInterface {
+        base: zyri::BaseInterface {
+            name: "br0".to_owned(),
+            ..zyri::BaseInterface::default()
+        },
+        bridge: Some(zyri::LinuxBridgeConfig {
+            ports: None,
+            options: Some(zyri::LinuxBridgeOptions {
+                group_addr: Some("01:80:C2:00:00:05".to_owned()),
+                group_fwd_mask: Some(0x08),
+                hash_max: Some(256),
+                mac_ageing_time: Some(1000),
+                multicast_last_member_count: Some(10),
+                multicast_last_member_interval: Some(200),
+                multicast_membership_interval: Some(30000),
+                multicast_querier: Some(true),
+                multicast_querier_interval: Some(26500),
+                multicast_query_interval: Some(12800),
+                multicast_query_response_interval: Some(2000),
+                multicast_query_use_ifaddr: Some(true),
+                multicast_router: Some(
+                    zyri::LinuxBridgeMulticastRouterType::Enabled,
+                ),
+                multicast_snooping: Some(true),
+                multicast_startup_query_count: Some(4),
+                multicast_startup_query_interval: Some(4000),
+                vlan_filtering: Some(true),
+                vlan_default_pvid: Some(1),
+                vlan_protocol: Some(zyri::VlanProtocol::Ieee8021Ad),
+                stp: Some(zyri::LinuxBridgeStpOptions {
+                    enabled: Some(true),
+                    forward_delay: Some(30),
+                    hello_time: Some(4),
+                    max_age: Some(40),
+                    priority: Some(10000),
+                }),
+            }),
+            vlan: None,
+        }),
+    };
+    let message =
+        super::bridge_link_message(&interface, "br0").expect("bridge message");
+    let attributes = message
+        .attributes
+        .iter()
+        .find_map(|attribute| match attribute {
+            LinkAttribute::LinkInfo(infos) => {
+                infos.iter().find_map(|info| match info {
+                    LinkInfo::Data(InfoData::Bridge(attributes)) => {
+                        Some(attributes)
+                    }
+                    _ => None,
+                })
+            }
+            _ => None,
+        })
+        .expect("bridge attributes");
+    for expected in [
+        InfoBridge::GroupAddr([1, 0x80, 0xc2, 0, 0, 5]),
+        InfoBridge::GroupFwdMask(BridgeGroupFwdMask::from_bits_retain(0x08)),
+        InfoBridge::MulticastHashMax(256),
+        InfoBridge::AgeingTime(1000 * user_hz),
+        InfoBridge::MulticastLastMemberCount(10),
+        InfoBridge::MulticastLastMemberInterval(200),
+        InfoBridge::MulticastMembershipInterval(30000),
+        InfoBridge::MulticastQuerier(true),
+        InfoBridge::MulticastQuerierInterval(26500),
+        InfoBridge::MulticastQueryInterval(12800),
+        InfoBridge::MulticastQueryResponseInterval(2000),
+        InfoBridge::MulticastQueryUseIfaddr(true),
+        InfoBridge::MulticastRouter(BridgeMulticastRouterType::Permanent),
+        InfoBridge::MulticastSnooping(true),
+        InfoBridge::MulticastStartupQueryCount(4),
+        InfoBridge::MulticastStartupQueryInterval(4000),
+        InfoBridge::StpState(BridgeStpState::KernelStp),
+        InfoBridge::ForwardDelay(30 * user_hz),
+        InfoBridge::HelloTime(4 * user_hz),
+        InfoBridge::MaxAge(40 * user_hz),
+        InfoBridge::Priority(10000),
+        InfoBridge::VlanFiltering(true),
+        InfoBridge::VlanDefaultPvid(1),
+        InfoBridge::VlanProtocol(VlanProtocol::Ieee8021Ad),
+    ] {
+        assert!(
+            attributes.contains(&expected),
+            "missing {expected:?} in {attributes:?}"
+        );
+    }
+}
+
+#[test]
+fn bridge_link_message_discards_stp_options_when_disabled() {
+    use rtnetlink::packet_route::link::{
+        BridgeStpState, InfoBridge, InfoData, LinkAttribute, LinkInfo,
+    };
+
+    let interface = zyri::LinuxBridgeInterface {
+        base: zyri::BaseInterface {
+            name: "br0".to_owned(),
+            ..zyri::BaseInterface::default()
+        },
+        bridge: Some(zyri::LinuxBridgeConfig {
+            ports: None,
+            options: Some(zyri::LinuxBridgeOptions {
+                stp: Some(zyri::LinuxBridgeStpOptions {
+                    enabled: Some(false),
+                    forward_delay: Some(20),
+                    hello_time: Some(4),
+                    max_age: Some(30),
+                    priority: Some(1000),
+                }),
+                ..zyri::LinuxBridgeOptions::default()
+            }),
+            vlan: None,
+        }),
+    };
+    let message =
+        super::bridge_link_message(&interface, "br0").expect("bridge message");
+    let attributes = message
+        .attributes
+        .iter()
+        .find_map(|attribute| match attribute {
+            LinkAttribute::LinkInfo(infos) => {
+                infos.iter().find_map(|info| match info {
+                    LinkInfo::Data(InfoData::Bridge(attributes)) => {
+                        Some(attributes)
+                    }
+                    _ => None,
+                })
+            }
+            _ => None,
+        })
+        .expect("bridge attributes");
+    assert!(
+        attributes.contains(&InfoBridge::StpState(BridgeStpState::Disabled))
+    );
+    assert!(!attributes.iter().any(|attribute| matches!(
+        attribute,
+        InfoBridge::ForwardDelay(_)
+            | InfoBridge::HelloTime(_)
+            | InfoBridge::MaxAge(_)
+            | InfoBridge::Priority(_)
+    )));
+}
