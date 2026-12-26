@@ -47,7 +47,10 @@ pub use self::{
             InterfaceState, InterfaceType,
         },
         bond::{
-            BondConfig, BondInterface, BondMode, BondOptions, BondPortConfig,
+            BondAdSelect, BondAllPortActive, BondArpAllTargets,
+            BondArpValidate, BondConfig, BondFailOverMac, BondInterface,
+            BondLacpRate, BondMode, BondOptions, BondPortConfig,
+            BondPrimaryReselect, BondXmitHashPolicy,
         },
         dummy::DummyInterface,
         ethernet::{EthernetInterface, VethConfig, VethInterface},

@@ -397,7 +397,11 @@ fn interface_from_link(
                 ports: Some(
                     ports()
                         .into_iter()
-                        .map(|name| BondPortConfig { name })
+                        .map(|name| BondPortConfig {
+                            name,
+                            priority: None,
+                            queue_id: None,
+                        })
                         .collect(),
                 ),
                 options: None,

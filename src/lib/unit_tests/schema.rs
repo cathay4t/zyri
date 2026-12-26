@@ -594,3 +594,247 @@ interfaces:
     assert_eq!(wifi.ssid, "12345");
     assert_eq!(wifi.password.as_deref(), Some("12345678"));
 }
+
+#[test]
+fn bond_schema_supports_documented_options_and_ports() {
+    let yaml = r#"
+version: 1
+interfaces:
+- name: bond0
+  type: bond
+  state: up
+  bond:
+    mode: 802.3ad
+    options:
+      miimon: 100
+      updelay: 100
+      downdelay: 100
+      use_carrier: true
+      arp_interval: 0
+      arp_ip_target: ""
+      arp_all_targets: any
+      arp_validate: none
+      arp_missed_max: 2
+      fail_over_mac: none
+      primary: eth1
+      primary_reselect: always
+      lacp_rate: fast
+      lacp_active: true
+      xmit_hash_policy: layer3+4
+      ad_select: actor_port_prio
+      ad_actor_sys_prio: 100
+      ad_actor_system: 02:00:00:00:00:01
+      ad_user_port_key: 5
+      all_slaves_active: delivered
+      min_links: 2
+      lp_interval: 2
+      packets_per_slave: 3
+      resend_igmp: 3
+      num_grat_arp: 2
+      num_unsol_na: 2
+      peer_notif_delay: 100
+      tlb_dynamic_lb: true
+      ns_ip6_target:
+      - "fd00::1"
+      - "fd00::2"
+    ports:
+    - name: eth1
+      priority: 5
+      queue-id: 1
+    - name: eth2
+      priority: -1
+      queue-id: 2
+"#;
+    let state: NetworkState =
+        NetworkState::from_yaml(yaml.as_bytes()).expect("parse bond");
+    let crate::Interface::Bond(bond) =
+        state.interfaces.get("bond0").expect("bond0")
+    else {
+        panic!("bond0 is not a bond");
+    };
+    let config = bond.bond.as_ref().expect("bond config");
+    assert_eq!(config.mode, Some(crate::BondMode::Lacp));
+    let ports = config.ports.as_ref().expect("ports");
+    assert_eq!(ports.len(), 2);
+    assert_eq!(ports[0].name, "eth1");
+    assert_eq!(ports[0].priority, Some(5));
+    assert_eq!(ports[0].queue_id, Some(1));
+    assert_eq!(ports[1].priority, Some(-1));
+    assert_eq!(ports[1].queue_id, Some(2));
+
+    let options = config.options.as_ref().expect("bond options");
+    assert_eq!(options.miimon, Some(100));
+    assert_eq!(options.updelay, Some(100));
+    assert_eq!(options.downdelay, Some(100));
+    assert_eq!(options.use_carrier, Some(true));
+    assert_eq!(options.arp_interval, Some(0));
+    assert_eq!(options.arp_ip_target.as_deref(), Some(""));
+    assert_eq!(options.arp_all_targets, Some(crate::BondArpAllTargets::Any));
+    assert_eq!(options.arp_validate, Some(crate::BondArpValidate::None));
+    assert_eq!(options.arp_missed_max, Some(2));
+    assert_eq!(options.fail_over_mac, Some(crate::BondFailOverMac::None));
+    assert_eq!(options.primary.as_deref(), Some("eth1"));
+    assert_eq!(
+        options.primary_reselect,
+        Some(crate::BondPrimaryReselect::Always)
+    );
+    assert_eq!(options.lacp_rate, Some(crate::BondLacpRate::Fast));
+    assert_eq!(options.lacp_active, Some(true));
+    assert_eq!(
+        options.xmit_hash_policy,
+        Some(crate::BondXmitHashPolicy::Layer34)
+    );
+    assert_eq!(options.ad_select, Some(crate::BondAdSelect::ActorPortPrio));
+    assert_eq!(options.ad_actor_sys_prio, Some(100));
+    assert_eq!(
+        options.ad_actor_system.as_deref(),
+        Some("02:00:00:00:00:01")
+    );
+    assert_eq!(options.ad_user_port_key, Some(5));
+    assert_eq!(
+        options.all_ports_active,
+        Some(crate::BondAllPortActive::Delivered)
+    );
+    assert_eq!(options.min_links, Some(2));
+    assert_eq!(options.lp_interval, Some(2));
+    assert_eq!(options.packets_per_port, Some(3));
+    assert_eq!(options.resend_igmp, Some(3));
+    assert_eq!(options.num_grat_arp, Some(2));
+    assert_eq!(options.num_unsol_na, Some(2));
+    assert_eq!(options.peer_notif_delay, Some(100));
+    assert_eq!(options.tlb_dynamic_lb, Some(true));
+    assert_eq!(
+        options.ns_ip6_target.as_deref(),
+        Some(
+            [
+                "fd00::1".parse().expect("IPv6 target"),
+                "fd00::2".parse().expect("IPv6 target"),
+            ]
+            .as_slice()
+        )
+    );
+
+    let encoded = state.to_yaml().expect("serialize bond");
+    for expected in [
+        "all_slaves_active: delivered",
+        "arp_all_targets: any",
+        "arp_validate: none",
+        "lacp_rate: fast",
+        "primary_reselect: always",
+        "packets_per_slave: 3",
+        "xmit_hash_policy: layer3+4",
+        "queue-id: 1",
+    ] {
+        assert!(
+            encoded.contains(expected),
+            "missing {expected:?} in {encoded}"
+        );
+    }
+    let reparsed: NetworkState =
+        NetworkState::from_yaml(encoded.as_bytes()).expect("reparse bond");
+    assert_eq!(reparsed, state);
+}
+
+#[test]
+fn bond_schema_accepts_numeric_value_and_legacy_aliases() {
+    let yaml = r#"
+version: 1
+interfaces:
+- name: bond0
+  type: bond
+  state: up
+  bond:
+    mode: 1
+    options:
+      all_ports_active: 1
+      arp_all_targets: 1
+      arp_validate: 5
+      fail_over_mac: 2
+      primary_reselect: 2
+      lacp_rate: 1
+      xmit_hash_policy: 2
+      ad_select: 3
+      packets_per_port: 4
+      min-links: "3"
+      use-carrier: "yes"
+- name: bond1
+  type: bond
+  state: up
+  bond:
+    mode: lacp
+    options:
+      arp_validate: filter_backup
+      all_slaves_active: 0
+      packets_per_slave: 0
+- name: bond2
+  type: bond
+  state: up
+  bond:
+    mode: "0"
+    options:
+      updelay: "0x10"
+"#;
+    let state: NetworkState =
+        NetworkState::from_yaml(yaml.as_bytes()).expect("parse aliases");
+    let crate::Interface::Bond(bond0) =
+        state.interfaces.get("bond0").expect("bond0")
+    else {
+        panic!("bond0 is not a bond");
+    };
+    let bond0 = bond0.bond.as_ref().expect("bond0 config");
+    assert_eq!(bond0.mode, Some(crate::BondMode::ActiveBackup));
+    let options = bond0.options.as_ref().expect("bond0 options");
+    assert_eq!(
+        options.all_ports_active,
+        Some(crate::BondAllPortActive::Delivered)
+    );
+    assert_eq!(options.arp_all_targets, Some(crate::BondArpAllTargets::All));
+    assert_eq!(
+        options.arp_validate,
+        Some(crate::BondArpValidate::FilterActive)
+    );
+    assert_eq!(options.fail_over_mac, Some(crate::BondFailOverMac::Follow));
+    assert_eq!(
+        options.primary_reselect,
+        Some(crate::BondPrimaryReselect::Failure)
+    );
+    assert_eq!(options.lacp_rate, Some(crate::BondLacpRate::Fast));
+    assert_eq!(
+        options.xmit_hash_policy,
+        Some(crate::BondXmitHashPolicy::Layer23)
+    );
+    assert_eq!(options.ad_select, Some(crate::BondAdSelect::ActorPortPrio));
+    assert_eq!(options.packets_per_port, Some(4));
+    assert_eq!(options.min_links, Some(3));
+    assert_eq!(options.use_carrier, Some(true));
+
+    let crate::Interface::Bond(bond1) =
+        state.interfaces.get("bond1").expect("bond1")
+    else {
+        panic!("bond1 is not a bond");
+    };
+    let bond1 = bond1.bond.as_ref().expect("bond1 config");
+    assert_eq!(bond1.mode, Some(crate::BondMode::Lacp));
+    let options = bond1.options.as_ref().expect("bond1 options");
+    assert_eq!(
+        options.arp_validate,
+        Some(crate::BondArpValidate::FilterBackup)
+    );
+    assert_eq!(
+        options.all_ports_active,
+        Some(crate::BondAllPortActive::Dropped)
+    );
+    assert_eq!(options.packets_per_port, Some(0));
+
+    let crate::Interface::Bond(bond2) =
+        state.interfaces.get("bond2").expect("bond2")
+    else {
+        panic!("bond2 is not a bond");
+    };
+    let bond2 = bond2.bond.as_ref().expect("bond2 config");
+    assert_eq!(bond2.mode, Some(crate::BondMode::BalanceRr));
+    assert_eq!(
+        bond2.options.as_ref().expect("bond2 options").updelay,
+        Some(16)
+    );
+}
