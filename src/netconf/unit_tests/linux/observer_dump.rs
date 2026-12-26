@@ -521,3 +521,93 @@ fn bridge_vlan_observation_parses_access_trunk_and_ranges() {
     let entries = super::parse_link_bridge_vlans(&message);
     assert_eq!(super::parse_bridge_vlan_config(&entries, Some(1)), None);
 }
+
+#[test]
+fn vlan_observation_covers_documented_options() {
+    use rtnetlink::packet_route::link::{
+        InfoData, InfoVlan, InfoVlanFlags, LinkAttribute, LinkInfo,
+        LinkMessage, VlanFlags, VlanProtocol as KernelVlanProtocol,
+        VlanQosMapping as KernelVlanQosMapping, VlanQosMappingEntry,
+    };
+
+    let flags =
+        VlanFlags::Gvrp | VlanFlags::LooseBinding | VlanFlags::BridgeBinding;
+    let mut message = LinkMessage::default();
+    message.attributes.push(LinkAttribute::Link(7));
+    message
+        .attributes
+        .push(LinkAttribute::LinkInfo(vec![LinkInfo::Data(
+            InfoData::Vlan(vec![
+                InfoVlan::Id(100),
+                InfoVlan::Protocol(KernelVlanProtocol::Ieee8021Ad),
+                InfoVlan::Flags(InfoVlanFlags::new(
+                    flags,
+                    VlanFlags::from_bits_retain(u32::MAX),
+                )),
+                InfoVlan::IngressQos(vec![
+                    KernelVlanQosMapping::Mapping(VlanQosMappingEntry::new(
+                        3, 5,
+                    )),
+                    KernelVlanQosMapping::Mapping(VlanQosMappingEntry::new(
+                        2, 4,
+                    )),
+                ]),
+                InfoVlan::EgressQos(vec![
+                    KernelVlanQosMapping::Mapping(VlanQosMappingEntry::new(
+                        3, 6,
+                    )),
+                    KernelVlanQosMapping::Mapping(VlanQosMappingEntry::new(
+                        1, 2,
+                    )),
+                ]),
+            ]),
+        )]));
+    let observed =
+        super::link_vlan_attributes(&message).expect("VLAN observation");
+    assert_eq!(observed.base_ifindex, Some(7));
+    let config = observed.config;
+    assert_eq!(config.id, Some(100));
+    assert_eq!(config.protocol, Some(zyri::VlanProtocol::Ieee8021Ad));
+    assert_eq!(
+        config.registration_protocol,
+        Some(zyri::VlanRegistrationProtocol::Gvrp)
+    );
+    assert_eq!(config.reorder_headers, Some(false));
+    assert_eq!(config.loose_binding, Some(true));
+    assert_eq!(config.bridge_binding, Some(true));
+    assert_eq!(
+        config.ingress_qos_map,
+        Some(vec![
+            zyri::VlanQosMapping { from: 2, to: 4 },
+            zyri::VlanQosMapping { from: 3, to: 5 },
+        ])
+    );
+    assert_eq!(
+        config.egress_qos_map,
+        Some(vec![
+            zyri::VlanQosMapping { from: 1, to: 2 },
+            zyri::VlanQosMapping { from: 3, to: 6 },
+        ])
+    );
+
+    let mut message = LinkMessage::default();
+    message
+        .attributes
+        .push(LinkAttribute::LinkInfo(vec![LinkInfo::Data(
+            InfoData::Vlan(vec![
+                InfoVlan::Id(10),
+                InfoVlan::Protocol(KernelVlanProtocol::Ieee8021Q),
+            ]),
+        )]));
+    let observed = super::link_vlan_attributes(&message).expect("default VLAN");
+    let config = observed.config;
+    assert_eq!(config.reorder_headers, Some(false));
+    assert_eq!(config.loose_binding, Some(false));
+    assert_eq!(config.bridge_binding, Some(false));
+    assert_eq!(
+        config.registration_protocol,
+        Some(zyri::VlanRegistrationProtocol::None)
+    );
+    assert_eq!(config.ingress_qos_map, None);
+    assert_eq!(config.egress_qos_map, None);
+}

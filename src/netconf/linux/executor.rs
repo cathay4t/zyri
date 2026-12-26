@@ -324,22 +324,8 @@ async fn virtual_link_message(
             bond_link_message(handle, link, &link.name).await?
         }
         Interface::Vlan(iface) => {
-            let vlan = iface.vlan.as_ref().ok_or_else(|| {
-                Error::new(
-                    ErrorCode::InvalidRequest,
-                    format!("VLAN link {:?} has no vlan section", link.name),
-                    Retryability::Never,
-                )
-            })?;
             let parent = parent_index(handle, link).await?;
-            let id = vlan.id.ok_or_else(|| {
-                Error::new(
-                    ErrorCode::InvalidRequest,
-                    format!("VLAN link {:?} has no id", link.name),
-                    Retryability::Never,
-                )
-            })?;
-            LinkVlan::new(&link.name, parent, id).build()
+            vlan_link_message(iface, &link.name, parent)?
         }
         Interface::IpVlan(iface) => {
             let ipvlan = iface.ipvlan.as_ref().ok_or_else(|| {
@@ -419,6 +405,90 @@ async fn virtual_link_message(
         }
     };
     Ok(message)
+}
+
+fn vlan_link_message(
+    iface: &zyri::VlanInterface,
+    name: &str,
+    parent: u32,
+) -> Result<rtnetlink::packet_route::link::LinkMessage, Error> {
+    use rtnetlink::{
+        QosMapping,
+        packet_route::link::{VlanFlags, VlanProtocol as KernelVlanProtocol},
+    };
+
+    let vlan = iface.vlan.as_ref().ok_or_else(|| {
+        Error::new(
+            ErrorCode::InvalidRequest,
+            format!("VLAN link {name:?} has no vlan section"),
+            Retryability::Never,
+        )
+    })?;
+    let id = vlan.id.ok_or_else(|| {
+        Error::new(
+            ErrorCode::InvalidRequest,
+            format!("VLAN link {name:?} has no id"),
+            Retryability::Never,
+        )
+    })?;
+    let mut builder = LinkVlan::new(name, parent, id);
+    if let Some(protocol) = vlan.protocol {
+        builder = builder.protocol(match protocol {
+            zyri::VlanProtocol::Ieee8021Q => KernelVlanProtocol::Ieee8021Q,
+            zyri::VlanProtocol::Ieee8021Ad => KernelVlanProtocol::Ieee8021Ad,
+        });
+    }
+    let mut flags = VlanFlags::empty();
+    let mut mask = VlanFlags::empty();
+    if let Some(value) = vlan.reorder_headers {
+        mask |= VlanFlags::ReorderHdr;
+        if value {
+            flags |= VlanFlags::ReorderHdr;
+        }
+    }
+    match vlan.registration_protocol {
+        Some(zyri::VlanRegistrationProtocol::Gvrp) => {
+            mask |= VlanFlags::Gvrp | VlanFlags::Mvrp;
+            flags |= VlanFlags::Gvrp;
+        }
+        Some(zyri::VlanRegistrationProtocol::Mvrp) => {
+            mask |= VlanFlags::Gvrp | VlanFlags::Mvrp;
+            flags |= VlanFlags::Mvrp;
+        }
+        Some(zyri::VlanRegistrationProtocol::None) => {
+            mask |= VlanFlags::Gvrp | VlanFlags::Mvrp;
+        }
+        None => {}
+    }
+    if let Some(value) = vlan.loose_binding {
+        mask |= VlanFlags::LooseBinding;
+        if value {
+            flags |= VlanFlags::LooseBinding;
+        }
+    }
+    if let Some(value) = vlan.bridge_binding {
+        mask |= VlanFlags::BridgeBinding;
+        if value {
+            flags |= VlanFlags::BridgeBinding;
+        }
+    }
+    if !mask.is_empty() {
+        builder = builder.flags(flags, mask);
+    }
+    let ingress = vlan
+        .ingress_qos_map
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|map| QosMapping::new(map.from, map.to));
+    let egress = vlan
+        .egress_qos_map
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|map| QosMapping::new(map.from, map.to));
+    builder = builder.qos(ingress, egress);
+    Ok(builder.build())
 }
 
 fn bridge_link_message(

@@ -9,11 +9,14 @@ use std::{
 };
 
 use rstest::rstest;
-use zyri::NetworkState;
+use zyri::{
+    Interface, NetworkState, VlanProtocol, VlanQosMapping,
+    VlanRegistrationProtocol,
+};
 use zyri_integ_tests::support::{
     NetworkNamespace, TestDirectory, apply_configuration, netns, test_directory,
 };
-use zyri_ipc::{Client, RestorePolicy};
+use zyri_ipc::{Client, Command, ReplyPayload, RestorePolicy};
 use zyrid::{Daemon, DaemonConfig};
 
 const PRIVATE_KEY: &str = "6LTHiAM4vgKEgi5vm30f/EBIEWFDmySkTc9EWCcIqEs=";
@@ -89,6 +92,200 @@ fn virtual_l3_apply_and_remove(
         stop.store(true, Ordering::Release);
         thread.join().expect("join daemon");
     });
+}
+
+#[rstest]
+fn vlan_apply_observes_options_and_updates(
+    netns: NetworkNamespace,
+    test_directory: TestDirectory,
+) {
+    netns.run("vlan_apply_observes_options_and_updates", || {
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let (stop, thread) = start_daemon(&socket, &state_directory);
+        wait_for_socket(&socket);
+        let mut client = Client::connect(&socket).expect("connect");
+
+        let desired = vlan_document();
+        apply_configuration(&mut client, &desired).expect("apply VLAN");
+        assert!(ip_show("m07vlan"), "VLAN was not created");
+        let state = running_state(&mut client);
+        let Interface::Vlan(vlan) =
+            state.interface_by_name("m07vlan").expect("observed VLAN")
+        else {
+            panic!("m07vlan is not observed as a VLAN");
+        };
+        let config = vlan.vlan.as_ref().expect("VLAN config");
+        assert_eq!(config.base_iface.as_deref(), Some("m07vbase"));
+        assert_eq!(config.id, Some(100));
+        assert_eq!(config.protocol, Some(VlanProtocol::Ieee8021Ad));
+        assert_eq!(
+            config.registration_protocol,
+            Some(VlanRegistrationProtocol::Gvrp)
+        );
+        assert_eq!(config.reorder_headers, Some(false));
+        assert_eq!(config.loose_binding, Some(true));
+        assert_eq!(config.bridge_binding, Some(true));
+        assert_eq!(
+            config.ingress_qos_map.as_deref(),
+            Some(
+                [
+                    VlanQosMapping { from: 2, to: 4 },
+                    VlanQosMapping { from: 3, to: 5 },
+                ]
+                .as_slice()
+            )
+        );
+        assert_eq!(
+            config.egress_qos_map.as_deref(),
+            Some(
+                [
+                    VlanQosMapping { from: 1, to: 2 },
+                    VlanQosMapping { from: 3, to: 6 },
+                ]
+                .as_slice()
+            )
+        );
+        assert_eq!(revision(&mut client), 1);
+
+        apply_configuration(&mut client, &desired).expect("reapply VLAN");
+        assert_eq!(revision(&mut client), 1);
+
+        let update = r#"version: 1
+interfaces:
+- name: m07vlan
+  type: vlan
+  state: up
+  vlan:
+    registration-protocol: mvrp
+    reorder-headers: true
+    loose-binding: false
+    ingress-qos-map:
+    - from: 4
+      to: 6
+    egress-qos-map: []
+"#;
+        apply_configuration(
+            &mut client,
+            &NetworkState::from_yaml(update.as_bytes()).expect("parse update"),
+        )
+        .expect("update VLAN");
+        assert!(ip_show("m07vlan"), "VLAN disappeared after update");
+        let state = running_state(&mut client);
+        let Interface::Vlan(vlan) =
+            state.interface_by_name("m07vlan").expect("observed VLAN")
+        else {
+            panic!("m07vlan is not observed as a VLAN");
+        };
+        let config = vlan.vlan.as_ref().expect("VLAN config");
+        assert_eq!(config.base_iface.as_deref(), Some("m07vbase"));
+        assert_eq!(config.id, Some(100));
+        assert_eq!(config.protocol, Some(VlanProtocol::Ieee8021Ad));
+        assert_eq!(
+            config.registration_protocol,
+            Some(VlanRegistrationProtocol::Mvrp)
+        );
+        assert_eq!(config.reorder_headers, Some(true));
+        assert_eq!(config.loose_binding, Some(false));
+        assert_eq!(config.bridge_binding, Some(true));
+        assert_eq!(
+            config.ingress_qos_map.as_deref(),
+            Some([VlanQosMapping { from: 4, to: 6 }].as_slice())
+        );
+        assert_eq!(config.egress_qos_map, None);
+        assert_eq!(revision(&mut client), 2);
+
+        apply_configuration(
+            &mut client,
+            &NetworkState::from_yaml(update.as_bytes()).expect("parse update"),
+        )
+        .expect("reapply VLAN update");
+        assert_eq!(revision(&mut client), 2);
+
+        apply_configuration(
+            &mut client,
+            &NetworkState::from_yaml(
+                br#"version: 1
+interfaces:
+- name: m07vlan
+  type: vlan
+  state: absent
+- name: m07vbase
+  type: dummy
+  state: absent
+"#,
+            )
+            .expect("parse cleanup"),
+        )
+        .expect("remove VLAN");
+        assert!(!ip_show("m07vlan"));
+        assert!(!ip_show("m07vbase"));
+
+        stop.store(true, Ordering::Release);
+        thread.join().expect("join daemon");
+    });
+}
+
+fn vlan_document() -> NetworkState {
+    NetworkState::from_yaml(
+        br#"version: 1
+interfaces:
+- name: m07vbase
+  type: dummy
+  state: up
+- name: m07vlan
+  type: vlan
+  state: up
+  vlan:
+    base-iface: m07vbase
+    id: 100
+    protocol: 802.1ad
+    registration-protocol: gvrp
+    reorder-headers: false
+    loose-binding: true
+    bridge-binding: true
+    ingress-qos-map:
+    - from: 3
+      to: 5
+    - from: 2
+      to: 4
+    egress-qos-map:
+    - from: 1
+      to: 2
+    - from: 3
+      to: 6
+"#,
+    )
+    .expect("parse VLAN configuration")
+}
+
+fn running_state(client: &mut Client) -> NetworkState {
+    match client
+        .execute(Command::ShowRunning, 30_000)
+        .expect("show running")
+    {
+        ReplyPayload::RunningState { state_yaml, .. } => {
+            NetworkState::from_yaml(state_yaml.as_bytes())
+                .expect("parse running state")
+        }
+        _ => panic!("unexpected show running reply"),
+    }
+}
+
+fn revision(client: &mut Client) -> u64 {
+    match client
+        .execute(
+            Command::ShowConfig {
+                include_secrets: false,
+            },
+            30_000,
+        )
+        .expect("show config")
+    {
+        ReplyPayload::DesiredConfiguration { revision, .. } => revision,
+        _ => panic!("unexpected show config reply"),
+    }
 }
 
 fn configuration() -> NetworkState {

@@ -639,3 +639,120 @@ fn bridge_vlan_entries_cover_access_trunk_and_native() {
             .is_empty()
     );
 }
+
+#[test]
+fn vlan_link_message_encodes_all_documented_options() {
+    use rtnetlink::packet_route::link::{
+        InfoData, InfoVlan, LinkAttribute, LinkInfo, VlanFlags,
+        VlanProtocol as KernelVlanProtocol, VlanQosMapping,
+        VlanQosMappingEntry,
+    };
+    use zyri::{
+        VlanConfig, VlanInterface, VlanProtocol, VlanQosMapping as ConfigMap,
+        VlanRegistrationProtocol,
+    };
+
+    let interface = VlanInterface {
+        base: zyri::BaseInterface {
+            name: "vlan0".to_owned(),
+            ..zyri::BaseInterface::default()
+        },
+        vlan: Some(VlanConfig {
+            base_iface: Some("base0".to_owned()),
+            id: Some(100),
+            protocol: Some(VlanProtocol::Ieee8021Ad),
+            registration_protocol: Some(VlanRegistrationProtocol::Gvrp),
+            reorder_headers: Some(false),
+            loose_binding: Some(true),
+            bridge_binding: Some(true),
+            ingress_qos_map: Some(vec![
+                ConfigMap { from: 2, to: 4 },
+                ConfigMap { from: 3, to: 5 },
+            ]),
+            egress_qos_map: Some(vec![
+                ConfigMap { from: 1, to: 2 },
+                ConfigMap { from: 3, to: 6 },
+            ]),
+        }),
+    };
+    let message = super::vlan_link_message(&interface, "vlan0", 7)
+        .expect("VLAN link message");
+    assert!(message.attributes.contains(&LinkAttribute::Link(7)));
+    let nlas = message
+        .attributes
+        .iter()
+        .find_map(|attribute| {
+            let LinkAttribute::LinkInfo(infos) = attribute else {
+                return None;
+            };
+            infos.iter().find_map(|info| match info {
+                LinkInfo::Data(InfoData::Vlan(nlas)) => Some(nlas),
+                _ => None,
+            })
+        })
+        .expect("VLAN info data");
+    assert!(nlas.contains(&InfoVlan::Id(100)));
+    assert!(nlas.contains(&InfoVlan::Protocol(KernelVlanProtocol::Ieee8021Ad)));
+    let flags = nlas
+        .iter()
+        .find_map(|nla| match nla {
+            InfoVlan::Flags(flags) => Some(flags),
+            _ => None,
+        })
+        .expect("VLAN flags");
+    assert_eq!(
+        flags.flags,
+        VlanFlags::Gvrp | VlanFlags::LooseBinding | VlanFlags::BridgeBinding
+    );
+    assert_eq!(
+        flags.mask,
+        VlanFlags::ReorderHdr
+            | VlanFlags::Gvrp
+            | VlanFlags::Mvrp
+            | VlanFlags::LooseBinding
+            | VlanFlags::BridgeBinding
+    );
+    assert!(nlas.contains(&InfoVlan::IngressQos(vec![
+        VlanQosMapping::Mapping(VlanQosMappingEntry::new(2, 4)),
+        VlanQosMapping::Mapping(VlanQosMappingEntry::new(3, 5)),
+    ])));
+    assert!(nlas.contains(&InfoVlan::EgressQos(vec![
+        VlanQosMapping::Mapping(VlanQosMappingEntry::new(1, 2)),
+        VlanQosMapping::Mapping(VlanQosMappingEntry::new(3, 6)),
+    ])));
+
+    let minimal = VlanInterface {
+        base: zyri::BaseInterface {
+            name: "vlan1".to_owned(),
+            ..zyri::BaseInterface::default()
+        },
+        vlan: Some(VlanConfig {
+            base_iface: Some("base0".to_owned()),
+            id: Some(0),
+            ..VlanConfig::default()
+        }),
+    };
+    let message = super::vlan_link_message(&minimal, "vlan1", 8)
+        .expect("minimal VLAN link message");
+    let nlas = message
+        .attributes
+        .iter()
+        .find_map(|attribute| {
+            let LinkAttribute::LinkInfo(infos) = attribute else {
+                return None;
+            };
+            infos.iter().find_map(|info| match info {
+                LinkInfo::Data(InfoData::Vlan(nlas)) => Some(nlas),
+                _ => None,
+            })
+        })
+        .expect("minimal VLAN info data");
+    assert!(nlas.contains(&InfoVlan::Id(0)));
+    assert!(!nlas.iter().any(|nla| matches!(
+        nla,
+        InfoVlan::Protocol(_)
+            | InfoVlan::Flags(_)
+            | InfoVlan::IngressQos(_)
+            | InfoVlan::EgressQos(_)
+    )));
+}

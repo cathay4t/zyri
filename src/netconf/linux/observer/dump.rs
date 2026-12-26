@@ -27,9 +27,10 @@ use rtnetlink::{
             BridgeMulticastRouterType as KernelBridgeRouter,
             BridgeStpState as KernelBridgeStpState, BridgeVlanInfoFlags,
             Inet6IfaceFlags, InfoBond, InfoBondPort, InfoBridge,
-            InfoBridgePort, InfoData, InfoPortData, LinkAttribute, LinkExtMask,
-            LinkFlags, LinkInfo, LinkMessage, Prop, State,
-            VlanProtocol as KernelVlanProtocol,
+            InfoBridgePort, InfoData, InfoPortData, InfoVlan, LinkAttribute,
+            LinkExtMask, LinkFlags, LinkInfo, LinkMessage, Prop, State,
+            VlanFlags, VlanProtocol as KernelVlanProtocol,
+            VlanQosMapping as KernelVlanQosMapping,
         },
         route::{
             RouteAddress, RouteAttribute, RouteMessage, RouteMetric,
@@ -51,9 +52,10 @@ use zyri::{
     LinuxBridgePortVlan, LinuxBridgeStpOptions, LinuxBridgeVlanMode,
     LinuxBridgeVlanRange, LinuxBridgeVlanTrunkTag, LoopbackInterface,
     NetworkState, RouteEntry, RouteRuleEntry, RouteRules, Routes,
-    UnknownInterface, VethInterface, VlanInterface, VlanProtocol, VrfInterface,
-    VxlanInterface, WifiPhyInterface, WireguardConfig, WireguardInterface,
-    WireguardIpAddress, WireguardPeerConfig,
+    UnknownInterface, VethInterface, VlanConfig, VlanInterface, VlanProtocol,
+    VlanQosMapping, VlanRegistrationProtocol, VrfInterface, VxlanInterface,
+    WifiPhyInterface, WireguardConfig, WireguardInterface, WireguardIpAddress,
+    WireguardPeerConfig,
 };
 
 use super::{Shared, lifecycle::ObservationPhase, udev};
@@ -97,6 +99,13 @@ struct KernelLink {
     bridge: Option<KernelBridge>,
     bridge_port: Option<KernelBridgePort>,
     bridge_vlans: Vec<KernelBridgeVlan>,
+    vlan: Option<KernelVlan>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct KernelVlan {
+    base_ifindex: Option<u32>,
+    config: VlanConfig,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -269,6 +278,7 @@ async fn read_links(
         let (bond, bond_port) = link_bond_attributes(&message);
         let (bridge, bridge_port) =
             link_bridge_attributes(&message, kernel_user_hz);
+        let vlan = link_vlan_attributes(&message);
         let (ra_managed, ra_otherconf) = link_inet6_ra_flags(&message);
         let udev_ready = (wifi_phy
             || matches!(kind.as_deref(), Some("ethernet")))
@@ -296,6 +306,7 @@ async fn read_links(
             bridge,
             bridge_port,
             bridge_vlans: Vec::new(),
+            vlan,
         });
         link_names.insert(index, name);
         if message
@@ -534,7 +545,17 @@ fn interface_from_link(
             })
         }
         InterfaceType::Vlan => {
-            Interface::Vlan(VlanInterface { base, vlan: None })
+            let vlan = link.vlan.clone().map(|observed| {
+                let mut config = observed.config;
+                config.base_iface = observed.base_ifindex.and_then(|ifindex| {
+                    links
+                        .iter()
+                        .find(|item| item.ifindex == ifindex)
+                        .map(|item| item.name.clone())
+                });
+                config
+            });
+            Interface::Vlan(VlanInterface { base, vlan })
         }
         InterfaceType::IpVlan => {
             Interface::IpVlan(IpVlanInterface { base, ipvlan: None })
@@ -1582,6 +1603,92 @@ fn divide_by_user_hz(value: u32, kernel_user_hz: u32) -> u32 {
         return value;
     }
     value.saturating_add(kernel_user_hz - 1) / kernel_user_hz
+}
+
+fn link_vlan_attributes(message: &LinkMessage) -> Option<KernelVlan> {
+    let base_ifindex = message.attributes.iter().find_map(|attribute| {
+        if let LinkAttribute::Link(index) = attribute {
+            Some(*index)
+        } else {
+            None
+        }
+    });
+    let mut vlan_nlas = None;
+    for attribute in &message.attributes {
+        let LinkAttribute::LinkInfo(infos) = attribute else {
+            continue;
+        };
+        for info in infos {
+            if let LinkInfo::Data(InfoData::Vlan(nlas)) = info {
+                vlan_nlas = Some(nlas);
+            }
+        }
+    }
+    let vlan_nlas = vlan_nlas?;
+    let mut id = None;
+    let mut protocol = VlanProtocol::Ieee8021Q;
+    let mut flags = VlanFlags::empty();
+    let mut ingress_qos_map = Vec::new();
+    let mut egress_qos_map = Vec::new();
+    for nla in vlan_nlas {
+        match nla {
+            InfoVlan::Id(value) => id = Some(*value),
+            InfoVlan::Protocol(value) => {
+                protocol = match value {
+                    KernelVlanProtocol::Ieee8021Q => VlanProtocol::Ieee8021Q,
+                    KernelVlanProtocol::Ieee8021Ad => VlanProtocol::Ieee8021Ad,
+                    _ => VlanProtocol::Ieee8021Q,
+                };
+            }
+            InfoVlan::Flags(info) => flags = info.flags,
+            InfoVlan::IngressQos(maps) => {
+                ingress_qos_map = parse_vlan_qos_maps(maps);
+            }
+            InfoVlan::EgressQos(maps) => {
+                egress_qos_map = parse_vlan_qos_maps(maps);
+            }
+            _ => {}
+        }
+    }
+    ingress_qos_map.sort_unstable();
+    ingress_qos_map.dedup();
+    egress_qos_map.sort_unstable();
+    egress_qos_map.dedup();
+    let registration_protocol = if flags.contains(VlanFlags::Gvrp) {
+        Some(VlanRegistrationProtocol::Gvrp)
+    } else if flags.contains(VlanFlags::Mvrp) {
+        Some(VlanRegistrationProtocol::Mvrp)
+    } else {
+        Some(VlanRegistrationProtocol::None)
+    };
+    Some(KernelVlan {
+        base_ifindex,
+        config: VlanConfig {
+            base_iface: None,
+            id,
+            protocol: Some(protocol),
+            registration_protocol,
+            reorder_headers: Some(flags.contains(VlanFlags::ReorderHdr)),
+            loose_binding: Some(flags.contains(VlanFlags::LooseBinding)),
+            bridge_binding: Some(flags.contains(VlanFlags::BridgeBinding)),
+            ingress_qos_map: (!ingress_qos_map.is_empty())
+                .then_some(ingress_qos_map),
+            egress_qos_map: (!egress_qos_map.is_empty())
+                .then_some(egress_qos_map),
+        },
+    })
+}
+
+fn parse_vlan_qos_maps(maps: &[KernelVlanQosMapping]) -> Vec<VlanQosMapping> {
+    maps.iter()
+        .filter_map(|mapping| match mapping {
+            KernelVlanQosMapping::Mapping(entry) => Some(VlanQosMapping {
+                from: entry.from,
+                to: entry.to,
+            }),
+            _ => None,
+        })
+        .collect()
 }
 
 fn link_bond_attributes(

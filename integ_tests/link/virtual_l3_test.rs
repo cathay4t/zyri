@@ -10,7 +10,8 @@ use rstest::rstest;
 use zyri::{
     BaseInterface, DummyInterface, Interface, InterfaceState, IpVlanConfig,
     IpVlanInterface, IpVlanMode, LinkId, ManagedVirtualLink, NetworkOperation,
-    VlanConfig, VlanInterface, VrfConfig, VrfInterface, VxlanConfig,
+    VlanConfig, VlanInterface, VlanProtocol, VlanQosMapping,
+    VlanRegistrationProtocol, VrfConfig, VrfInterface, VxlanConfig,
     VxlanInterface, WireguardConfig, WireguardInterface, WireguardIpAddress,
     WireguardPeerConfig,
 };
@@ -195,6 +196,107 @@ fn virtual_l3_and_wireguard_are_created_and_configured(
             }
         },
     );
+}
+
+#[rstest]
+fn vlan_options_are_applied_to_kernel(netns: NetworkNamespace) {
+    netns.run("vlan_options_are_applied_to_kernel", || {
+        let executor = NetworkExecutor::new();
+        let deadline = || Instant::now() + Duration::from_secs(5);
+        let base = link(
+            "m07vbase",
+            None,
+            Interface::Dummy(DummyInterface {
+                base: base_iface("m07vbase"),
+            }),
+        );
+        let vlan = link(
+            "m07vlan",
+            Some("m07vbase"),
+            Interface::Vlan(VlanInterface {
+                base: base_iface("m07vlan"),
+                vlan: Some(VlanConfig {
+                    base_iface: Some("m07vbase".to_owned()),
+                    id: Some(100),
+                    protocol: Some(VlanProtocol::Ieee8021Ad),
+                    registration_protocol: Some(VlanRegistrationProtocol::Gvrp),
+                    reorder_headers: Some(false),
+                    loose_binding: Some(true),
+                    bridge_binding: Some(true),
+                    ingress_qos_map: Some(vec![
+                        VlanQosMapping { from: 2, to: 4 },
+                        VlanQosMapping { from: 3, to: 5 },
+                    ]),
+                    egress_qos_map: Some(vec![
+                        VlanQosMapping { from: 1, to: 2 },
+                        VlanQosMapping { from: 3, to: 6 },
+                    ]),
+                }),
+            }),
+        );
+        for item in [&base, &vlan] {
+            executor
+                .execute(
+                    &NetworkOperation::CreateVirtualLink(item.clone()),
+                    deadline(),
+                )
+                .unwrap_or_else(|error| {
+                    panic!("create {}: {error}", item.name)
+                });
+        }
+        let json = link_json("m07vlan");
+        let details = &json["linkinfo"]["info_data"];
+        assert_eq!(details["id"], 100);
+        assert_eq!(details["protocol"], "802.1ad");
+        let flags = details["flags"]
+            .as_array()
+            .expect("VLAN flags")
+            .iter()
+            .map(|flag| flag.as_str().expect("flag name"))
+            .collect::<Vec<_>>();
+        assert!(flags.contains(&"GVRP"), "{flags:?}");
+        assert!(flags.contains(&"LOOSE_BINDING"), "{flags:?}");
+        assert!(flags.contains(&"BRIDGE_BINDING"), "{flags:?}");
+        assert!(!flags.contains(&"REORDER_HDR"), "{flags:?}");
+        assert_eq!(qos_entries(&details["ingress_qos"]), vec![(2, 4), (3, 5)]);
+        assert_eq!(qos_entries(&details["egress_qos"]), vec![(1, 2), (3, 6)]);
+
+        for item in [&vlan, &base] {
+            executor
+                .execute(
+                    &NetworkOperation::DeleteVirtualLink(item.clone()),
+                    deadline(),
+                )
+                .unwrap_or_else(|error| {
+                    panic!("delete {}: {error}", item.name)
+                });
+        }
+    });
+}
+
+fn link_json(name: &str) -> serde_json::Value {
+    let output = Command::new("ip")
+        .args(["-d", "-j", "link", "show", "dev", name])
+        .output()
+        .expect("run ip -d -j link show");
+    assert_output_success(output.status, "ip", &["-d", "-j", "link", name]);
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("parse ip JSON");
+    value[0].clone()
+}
+
+fn qos_entries(value: &serde_json::Value) -> Vec<(u64, u64)> {
+    value
+        .as_array()
+        .expect("QoS entries")
+        .iter()
+        .map(|entry| {
+            (
+                entry["from"].as_u64().expect("QoS from"),
+                entry["to"].as_u64().expect("QoS to"),
+            )
+        })
+        .collect()
 }
 
 fn ip_show(name: &str) -> bool {
