@@ -565,3 +565,56 @@ fn partial_bond_port_update_merges_saved_mode_and_profile_context() {
     assert_eq!(ports[0].priority, Some(20));
     assert_eq!(ports[0].queue_id, Some(3));
 }
+
+#[test]
+fn bond_normalization_sorts_ports_and_uppercases_actor_mac() {
+    let desired: NetworkState = serde_json::from_value(json!({
+        "version": 1,
+        "interfaces": [{
+            "name": "bond0",
+            "type": "bond",
+            "state": "up",
+            "bond": {
+                "mode": "802.3ad",
+                "options": {
+                    "ad_actor_system": "02:aa:bb:cc:dd:ee"
+                },
+                "ports": [
+                    {"name": "port1", "queue-id": 2},
+                    {"name": "port0", "queue-id": 1}
+                ]
+            }
+        }, {
+            "name": "port0",
+            "type": "dummy",
+            "state": "up"
+        }, {
+            "name": "port1",
+            "type": "dummy",
+            "state": "up"
+        }]
+    }))
+    .expect("bond state");
+    let merged =
+        crate::MergedNetworkState::new(desired, NetworkState::empty(), None)
+            .expect("merged bond");
+    let saved = merged.gen_state_for_save();
+    let crate::Interface::Bond(bond) =
+        saved.interfaces.get("bond0").expect("saved bond")
+    else {
+        panic!("bond0 is not a bond");
+    };
+    let config = bond.bond.as_ref().expect("bond config");
+    assert_eq!(
+        config
+            .options
+            .as_ref()
+            .expect("options")
+            .ad_actor_system
+            .as_deref(),
+        Some("02:AA:BB:CC:DD:EE")
+    );
+    let ports = config.ports.as_ref().expect("ports");
+    assert_eq!(ports[0].name, "port0");
+    assert_eq!(ports[1].name, "port1");
+}

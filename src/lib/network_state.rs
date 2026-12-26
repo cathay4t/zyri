@@ -2475,10 +2475,10 @@ fn merge_interface(
         .map_err(|error| {
             invalid(format!("merge interface configuration: {error}"))
         })?;
-    if let Interface::Bond(bond) = &mut merged {
-        bond.clear_ignored_mac();
-    }
     reset_bond_on_mode_change(existing, next, &mut merged);
+    if let Interface::Bond(bond) = &mut merged {
+        bond.normalize();
+    }
     Ok(merged)
 }
 

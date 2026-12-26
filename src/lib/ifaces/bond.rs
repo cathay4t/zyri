@@ -30,10 +30,23 @@ impl BondInterface {
                 == Some(BondFailOverMac::Active)
     }
 
-    /// Drops a desired MAC address ignored by `fail_over_mac: active`.
-    pub(crate) fn clear_ignored_mac(&mut self) {
+    /// Normalizes apply-time bond values for stable persisted state.
+    pub(crate) fn normalize(&mut self) {
         if self.uses_active_port_mac() {
             self.base.mac_address = None;
+        }
+        let Some(config) = self.bond.as_mut() else {
+            return;
+        };
+        if let Some(mac) = config
+            .options
+            .as_mut()
+            .and_then(|options| options.ad_actor_system.as_mut())
+        {
+            mac.make_ascii_uppercase();
+        }
+        if let Some(ports) = config.ports.as_mut() {
+            ports.sort_by(|left, right| left.name.cmp(&right.name));
         }
     }
 }

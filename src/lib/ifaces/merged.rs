@@ -582,7 +582,7 @@ fn merge_interface(
 
 fn sanitize_merged_interface(interface: &mut Interface) {
     if let Interface::Bond(bond) = interface {
-        bond.clear_ignored_mac();
+        bond.normalize();
     }
 }
 
