@@ -203,7 +203,7 @@ fn virtual_l3_types_validate_ordering_and_redaction() {
     else {
         panic!("vlan");
     };
-    vlan.vlan.as_mut().unwrap().id = 0;
+    vlan.vlan.as_mut().unwrap().id = Some(4095);
     assert!(invalid.validate().is_err());
 
     let mut invalid = state;

@@ -73,7 +73,9 @@ pub use self::{
             MergedNetworkState,
         },
         unknown::UnknownInterface,
-        vlan::{VlanConfig, VlanInterface},
+        vlan::{
+            VlanConfig, VlanInterface, VlanQosMapping, VlanRegistrationProtocol,
+        },
         vrf::{VrfConfig, VrfInterface},
         vxlan::{VxlanConfig, VxlanInterface},
         wifi::{

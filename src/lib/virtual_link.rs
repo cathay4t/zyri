@@ -150,11 +150,38 @@ pub(crate) fn validate_virtual_link(link: &Interface) -> Result<(), Error> {
                     iface.base.name
                 ))
             })?;
-            if vlan.id == 0 || vlan.id > 4094 {
+            let id = vlan.id.ok_or_else(|| {
+                invalid(format!(
+                    "VLAN interface {:?} has no id",
+                    iface.base.name
+                ))
+            })?;
+            if id > 4094 {
                 return Err(invalid(format!(
-                    "VLAN ID {} is outside the supported range 1..=4094",
-                    vlan.id
+                    "VLAN ID {id} is outside the supported range 0..=4094"
                 )));
+            }
+            if let Some(maps) = vlan.ingress_qos_map.as_ref() {
+                for map in maps {
+                    if map.from > 7 {
+                        return Err(invalid(format!(
+                            "VLAN ingress QoS map from value {} must be in \
+                             the range 0..=7",
+                            map.from
+                        )));
+                    }
+                }
+            }
+            if let Some(maps) = vlan.egress_qos_map.as_ref() {
+                for map in maps {
+                    if map.to > 7 {
+                        return Err(invalid(format!(
+                            "VLAN egress QoS map to value {} must be in the \
+                             range 0..=7",
+                            map.to
+                        )));
+                    }
+                }
             }
             let parent = vlan.base_iface.as_deref().ok_or_else(|| {
                 invalid(format!(

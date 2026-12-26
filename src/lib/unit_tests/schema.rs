@@ -538,7 +538,7 @@ interfaces:
     else {
         panic!("vlan10 is not a VLAN");
     };
-    assert_eq!(vlan.vlan.as_ref().expect("vlan").id, 10);
+    assert_eq!(vlan.vlan.as_ref().expect("vlan").id, Some(10));
 
     let crate::Interface::Vrf(vrf) =
         state.interfaces.get("vrf0").expect("vrf0")

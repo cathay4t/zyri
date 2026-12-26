@@ -332,7 +332,14 @@ async fn virtual_link_message(
                 )
             })?;
             let parent = parent_index(handle, link).await?;
-            LinkVlan::new(&link.name, parent, vlan.id).build()
+            let id = vlan.id.ok_or_else(|| {
+                Error::new(
+                    ErrorCode::InvalidRequest,
+                    format!("VLAN link {:?} has no id", link.name),
+                    Retryability::Never,
+                )
+            })?;
+            LinkVlan::new(&link.name, parent, id).build()
         }
         Interface::IpVlan(iface) => {
             let ipvlan = iface.ipvlan.as_ref().ok_or_else(|| {

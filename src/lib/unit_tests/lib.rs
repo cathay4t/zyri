@@ -4,6 +4,7 @@ mod bond;
 mod bridge;
 mod deserializer;
 mod schema;
+mod vlan;
 mod wait_online;
 
 pub(crate) mod support;

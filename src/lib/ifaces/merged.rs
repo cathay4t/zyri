@@ -590,6 +590,10 @@ fn sanitize_merged_interface(interface: &mut Interface) {
         bond.normalize();
     } else if let Interface::LinuxBridge(bridge) = interface {
         bridge.sanitize_merged();
+    } else if let Interface::Vlan(vlan) = interface
+        && let Some(config) = vlan.vlan.as_mut()
+    {
+        config.normalize();
     }
 }
 

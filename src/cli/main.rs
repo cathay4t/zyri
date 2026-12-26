@@ -1264,7 +1264,7 @@ fn link_info(interface: &Interface) -> String {
                 format!(
                     "parent {} id {}",
                     vlan.base_iface.as_deref().unwrap_or_default(),
-                    vlan.id
+                    vlan.id.unwrap_or_default()
                 )
             })
             .unwrap_or_default(),

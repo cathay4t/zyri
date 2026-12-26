@@ -167,10 +167,7 @@ impl NipartInterface for VlanInterface {
     }
 
     fn need_delete_before_change(&self, current: &Self) -> bool {
-        let desired = self.vlan.as_ref();
-        let current = current.vlan.as_ref();
-        desired.map(|vlan| (vlan.id, vlan.base_iface.as_deref()))
-            != current.map(|vlan| (vlan.id, vlan.base_iface.as_deref()))
+        self.config_differs_from(current)
     }
 }
 

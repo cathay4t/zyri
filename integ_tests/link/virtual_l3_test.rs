@@ -63,8 +63,9 @@ fn virtual_l3_and_wireguard_are_created_and_configured(
                 Interface::Vlan(VlanInterface {
                     base: base_iface("m07vlan"),
                     vlan: Some(VlanConfig {
-                        id: 10,
+                        id: Some(10),
                         base_iface: Some("base".to_owned()),
+                        ..VlanConfig::default()
                     }),
                 }),
             );
