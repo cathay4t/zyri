@@ -98,7 +98,7 @@ fn resolver_and_cache_lifecycle(
         let upstream = TestDnsUpstream::start();
         desired.dns_resolver.as_mut().expect("dns resolver").config =
             Some(DnsResolverClient {
-                server: Some(vec!["192.0.2.53".to_owned()]),
+                server: Some(vec!["127.0.0.1".to_owned()]),
                 search: None,
                 options: None,
             });
@@ -143,8 +143,7 @@ fn resolver_and_cache_lifecycle(
         });
         apply(&mut client, without_cache);
         let content = fs::read_to_string(&resolver).expect("read resolver");
-        assert!(content.contains("nameserver 192.0.2.53\n"));
-        assert!(!content.contains("nameserver 127.0.0.1\n"));
+        assert!(content.contains("nameserver 127.0.0.1\n"));
         let status = status_of(&mut client);
         assert!(!status.dns_cache.enabled);
 
@@ -186,8 +185,11 @@ fn cache_config(upstream: SocketAddr) -> DnsCacheConfig {
         bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 53)).to_string(),
         max_cache_size: Some(64),
         load_etc_hosts: true,
-        auto_dns: true,
-        fallback: NipartDnsFallback::default(),
+        fallback: NipartDnsFallback {
+            auto_dns: false,
+            nameservers: Vec::new(),
+            disable_ipv6: false,
+        },
         groups: vec![NipartDnsUpstreamGroup {
             name: "default".to_owned(),
             domains: Vec::new(),

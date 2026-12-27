@@ -901,3 +901,230 @@ interfaces:
         Some(16)
     );
 }
+
+#[test]
+fn documented_dns_cache_example_parses_and_validates() {
+    let state = NetworkState::from_yaml(
+        br#"version: 1
+dns-resolver:
+  config:
+    search:
+    - example.org
+    server:
+    - 127.0.0.1
+    options:
+    - trust-ad
+  cache:
+    enabled: true
+    bind: 127.0.0.1:53
+    max-cache-size: 4096
+    load-etc-hosts: true
+    fallback:
+      auto-dns: true
+      nameservers:
+      - 192.0.2.53
+    groups:
+    - name: corp
+      domains:
+      - corp.example.org
+      nameservers:
+      - 192.0.2.54
+"#,
+    )
+    .expect("parse documented DNS example");
+    state.validate().expect("documented DNS example is valid");
+    let cache = state.cache().expect("cache").expect("enabled cache");
+    assert!(cache.fallback_auto_dns);
+    assert!(cache.load_etc_hosts);
+    assert_eq!(cache.max_entries, 4096);
+    let default = cache
+        .groups
+        .iter()
+        .find(|group| group.id == "default")
+        .expect("fallback group");
+    assert_eq!(
+        default.upstreams[0].address,
+        "192.0.2.53".parse::<std::net::IpAddr>().expect("server")
+    );
+    let corp = cache
+        .groups
+        .iter()
+        .find(|group| group.id == "corp")
+        .expect("corp group");
+    assert_eq!(corp.domains, ["corp.example.org"]);
+    assert_eq!(
+        corp.upstreams[0].address,
+        "192.0.2.54".parse::<std::net::IpAddr>().expect("server")
+    );
+}
+
+#[test]
+fn dns_cache_defaults_follow_the_documented_schema() {
+    let state = NetworkState::from_yaml(
+        br#"version: 1
+dns-resolver:
+  config:
+    server:
+    - 127.0.0.1
+  cache:
+    enabled: true
+"#,
+    )
+    .expect("parse cache defaults");
+    let dns = state.dns_resolver.as_ref().expect("dns resolver");
+    let config = dns.cache.as_ref().expect("cache config");
+    assert_eq!(config.bind, "127.0.0.1:53");
+    assert_eq!(config.max_cache_size, Some(4096));
+    assert!(config.load_etc_hosts);
+    assert!(config.fallback.auto_dns);
+    assert!(!config.fallback.disable_ipv6);
+    state.validate().expect("cache defaults are valid");
+    let cache = state.cache().expect("cache").expect("enabled cache");
+    assert!(cache.load_etc_hosts);
+    assert!(cache.fallback_auto_dns);
+    assert!(!cache.fallback_disable_ipv6);
+}
+
+#[test]
+fn enabled_dns_cache_requires_bind_as_first_server() {
+    let invalid = NetworkState::from_yaml(
+        br#"version: 1
+dns-resolver:
+  config:
+    server:
+    - 192.0.2.53
+    - 127.0.0.1
+  cache:
+    enabled: true
+    bind: 127.0.0.1:53
+"#,
+    )
+    .expect("parse cache state");
+    let error = invalid.validate().expect_err("bind is not first server");
+    assert!(
+        error.message().contains("must be the first entry"),
+        "{error}"
+    );
+
+    let missing = NetworkState::from_yaml(
+        br#"version: 1
+dns-resolver:
+  cache:
+    enabled: true
+    bind: 127.0.0.1:53
+"#,
+    )
+    .expect("parse cache state without server");
+    let error = missing.validate().expect_err("server must be defined");
+    assert!(
+        error.message().contains("config.server is not defined"),
+        "{error}"
+    );
+
+    let valid = NetworkState::from_yaml(
+        br#"version: 1
+dns-resolver:
+  config:
+    server:
+    - 127.0.0.1
+    - 192.0.2.53
+  cache:
+    enabled: true
+    bind: 127.0.0.1:53
+"#,
+    )
+    .expect("parse valid cache state");
+    valid.validate().expect("cache bind is first server");
+
+    let disabled = NetworkState::from_yaml(
+        br#"version: 1
+dns-resolver:
+  cache:
+    enabled: false
+"#,
+    )
+    .expect("parse disabled cache");
+    disabled
+        .validate()
+        .expect("disabled cache does not require resolver server");
+}
+
+#[test]
+fn dns_cache_group_flags_and_nameserver_ports_are_mapped() {
+    let state = NetworkState::from_yaml(
+        br#"version: 1
+dns-resolver:
+  config:
+    server:
+    - 127.0.0.1
+  cache:
+    enabled: true
+    bind: 127.0.0.1:53
+    fallback:
+      auto-dns: false
+      disable-ipv6: true
+      nameservers:
+      - 192.0.2.53:5353
+    groups:
+    - name: corp
+      domains:
+      - corp.example.org
+      nameservers:
+      - 192.0.2.54
+      disable-ipv6: true
+      from-dhcp: true
+"#,
+    )
+    .expect("parse cache flags");
+    state.validate().expect("cache flags are valid");
+    let cache = state.cache().expect("cache").expect("enabled cache");
+    assert!(!cache.fallback_auto_dns);
+    assert!(cache.fallback_disable_ipv6);
+    let default = cache
+        .groups
+        .iter()
+        .find(|group| group.id == "default")
+        .expect("fallback group");
+    assert_eq!(default.upstreams[0].port, 5353);
+    let corp = cache
+        .groups
+        .iter()
+        .find(|group| group.id == "corp")
+        .expect("corp group");
+    assert!(corp.disable_ipv6);
+    assert!(corp.from_dhcp);
+    assert_eq!(corp.upstreams[0].port, 53);
+}
+
+#[test]
+fn invalid_dns_resolver_server_and_cache_bind_are_rejected() {
+    let invalid_server = NetworkState::from_yaml(
+        br#"version: 1
+dns-resolver:
+  config:
+    server:
+    - dns.example.org
+"#,
+    )
+    .expect("parse invalid server");
+    invalid_server
+        .validate()
+        .expect_err("resolver server must be an IP address");
+
+    let invalid_bind = NetworkState::from_yaml(
+        br#"version: 1
+dns-resolver:
+  config:
+    server:
+    - 127.0.0.1
+  cache:
+    enabled: true
+    bind: 127.0.0.1
+"#,
+    )
+    .expect("parse invalid bind");
+    let error = invalid_bind
+        .validate()
+        .expect_err("cache bind requires a port");
+    assert!(error.message().contains("invalid DNS cache bind address"));
+}

@@ -22,6 +22,8 @@ fn group(id: &str, domains: &[&str]) -> DnsGroupDesired {
             interface: None,
             mark: None,
         }],
+        disable_ipv6: false,
+        from_dhcp: false,
     }
 }
 
@@ -121,7 +123,11 @@ fn cache_wire_shape_defaults_optional_fields() {
     }))
     .expect("deserialize cache");
     assert_eq!(decoded.udp_bind, DNS_DEFAULT_BIND);
-    assert!(!decoded.load_etc_hosts);
+    assert!(decoded.load_etc_hosts);
+    assert!(decoded.fallback_auto_dns);
+    assert!(!decoded.fallback_disable_ipv6);
     assert!(decoded.bind_resolver);
     assert_eq!(decoded.groups[0].upstreams[0].port, 53);
+    assert!(!decoded.groups[0].disable_ipv6);
+    assert!(!decoded.groups[0].from_dhcp);
 }

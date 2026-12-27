@@ -138,8 +138,14 @@ pub struct DnsCacheDesired {
     #[serde(default = "default_cache_entries")]
     pub max_entries: usize,
     /// Answer matching names from `/etc/hosts` before forwarding.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub load_etc_hosts: bool,
+    /// Include dynamically learned nameservers in the fallback group.
+    #[serde(default = "default_true")]
+    pub fallback_auto_dns: bool,
+    /// Suppress AAAA queries to the fallback nameservers.
+    #[serde(default)]
+    pub fallback_disable_ipv6: bool,
     /// Write the cache listener into the managed resolver file.
     #[serde(default = "default_true")]
     pub bind_resolver: bool,
@@ -233,7 +239,9 @@ impl Default for DnsCacheDesired {
             udp_bind: DNS_DEFAULT_BIND,
             tcp_bind: None,
             max_entries: DNS_DEFAULT_CACHE_ENTRIES,
-            load_etc_hosts: false,
+            load_etc_hosts: true,
+            fallback_auto_dns: true,
+            fallback_disable_ipv6: false,
             bind_resolver: true,
             default_group: "default".to_owned(),
             groups: Vec::new(),
@@ -254,6 +262,12 @@ pub struct DnsGroupDesired {
     /// answer matching queries with `NXDOMAIN`.
     #[serde(default)]
     pub upstreams: Vec<DnsUpstreamDesired>,
+    /// Suppress AAAA queries to this group's upstreams.
+    #[serde(default)]
+    pub disable_ipv6: bool,
+    /// Include DNS nameservers learned from DHCP in this group.
+    #[serde(default)]
+    pub from_dhcp: bool,
 }
 
 impl DnsGroupDesired {

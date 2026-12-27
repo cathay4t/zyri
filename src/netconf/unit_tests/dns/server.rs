@@ -221,6 +221,8 @@ fn group(id: &str, domains: &[&str], upstream: SocketAddr) -> DnsGroupDesired {
             interface: None,
             mark: None,
         }],
+        disable_ipv6: false,
+        from_dhcp: false,
     }
 }
 

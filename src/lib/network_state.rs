@@ -4,7 +4,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
 
 use serde::{Deserialize, Serialize};
@@ -1485,14 +1485,21 @@ impl NetworkState {
                 return Err(invalid("duplicate static route rule"));
             }
         }
-        if let Some(resolver) = self.resolver() {
-            resolver.validate()?;
-        }
-        if let Some(cache) = self.cache()? {
-            cache.validate()?;
-            // Interface references are validated after merging with saved
-            // configuration, because a partial DNS document may reference a
-            // profile that is not repeated in the same document.
+        if let Some(dns) = self.dns_resolver.as_ref() {
+            if let Some(config) = dns.config.as_ref() {
+                validate_dns_resolver_client(config)?;
+            }
+            if let Some(cache_config) = dns.cache.as_ref() {
+                let desired_cache = desired_dns_cache(cache_config)?;
+                desired_cache.validate()?;
+            }
+            if let Some(cache) = self.cache()? {
+                validate_cache_resolver_bind(dns.config.as_ref(), &cache)?;
+                // Interface references are validated after merging with
+                // saved configuration, because a partial DNS document may
+                // reference a profile that is not repeated in the same
+                // document.
+            }
         }
         Ok(())
     }
@@ -1838,12 +1845,10 @@ pub struct DnsCacheConfig {
     pub enabled: bool,
     #[serde(default = "default_dns_bind")]
     pub bind: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "default_dns_cache_size")]
     pub max_cache_size: Option<u32>,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub load_etc_hosts: bool,
-    #[serde(default)]
-    pub auto_dns: bool,
     #[serde(default)]
     pub fallback: NipartDnsFallback,
     #[serde(default)]
@@ -1854,14 +1859,21 @@ fn default_dns_bind() -> String {
     crate::DNS_DEFAULT_BIND.to_string()
 }
 
+fn default_dns_cache_size() -> Option<u32> {
+    Some(crate::DNS_DEFAULT_CACHE_ENTRIES as u32)
+}
+
+const fn default_true() -> bool {
+    true
+}
+
 impl Default for DnsCacheConfig {
     fn default() -> Self {
         Self {
             enabled: false,
             bind: default_dns_bind(),
-            max_cache_size: None,
-            load_etc_hosts: false,
-            auto_dns: false,
+            max_cache_size: default_dns_cache_size(),
+            load_etc_hosts: true,
             fallback: NipartDnsFallback::default(),
             groups: Vec::new(),
         }
@@ -1869,11 +1881,25 @@ impl Default for DnsCacheConfig {
 }
 
 /// DNS fallback upstream group.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NipartDnsFallback {
+    #[serde(default = "default_true")]
+    pub auto_dns: bool,
     #[serde(default)]
     pub nameservers: Vec<String>,
+    #[serde(default)]
+    pub disable_ipv6: bool,
+}
+
+impl Default for NipartDnsFallback {
+    fn default() -> Self {
+        Self {
+            auto_dns: true,
+            nameservers: Vec::new(),
+            disable_ipv6: false,
+        }
+    }
 }
 
 /// Split-DNS group.
@@ -1917,10 +1943,20 @@ fn desired_resolver(client: &DnsResolverClient) -> ResolverDesired {
     }
 }
 
-fn desired_dns_cache(cache: &DnsCacheConfig) -> Result<DnsCacheDesired, Error> {
-    if !cache.enabled {
-        return Err(invalid("DNS cache section must set enabled: true"));
+fn validate_dns_resolver_client(
+    client: &DnsResolverClient,
+) -> Result<(), Error> {
+    if let Some(servers) = client.server.as_ref() {
+        for server in servers {
+            server.parse::<IpAddr>().map_err(|_| {
+                invalid(format!("invalid DNS resolver server {server:?}"))
+            })?;
+        }
     }
+    desired_resolver(client).validate()
+}
+
+fn desired_dns_cache(cache: &DnsCacheConfig) -> Result<DnsCacheDesired, Error> {
     let udp_bind = cache.bind.parse().map_err(|_| {
         invalid(format!("invalid DNS cache bind address {:?}", cache.bind))
     })?;
@@ -1933,7 +1969,6 @@ fn desired_dns_cache(cache: &DnsCacheConfig) -> Result<DnsCacheDesired, Error> {
     let mut groups = cache
         .groups
         .iter()
-        .filter(|group| !group.from_dhcp)
         .map(|group| {
             Ok(DnsGroupDesired {
                 id: group.name.clone(),
@@ -1943,14 +1978,11 @@ fn desired_dns_cache(cache: &DnsCacheConfig) -> Result<DnsCacheDesired, Error> {
                     .iter()
                     .map(|server| parse_dns_upstream(server))
                     .collect::<Result<Vec<_>, _>>()?,
+                disable_ipv6: group.disable_ipv6,
+                from_dhcp: group.from_dhcp,
             })
         })
         .collect::<Result<Vec<_>, Error>>()?;
-    if groups.is_empty() && fallback_upstreams.is_empty() {
-        return Err(invalid(
-            "DNS cache requires at least one group or fallback nameserver",
-        ));
-    }
     if let Some(default) = groups.iter_mut().find(|group| group.id == "default")
     {
         for upstream in fallback_upstreams {
@@ -1965,6 +1997,8 @@ fn desired_dns_cache(cache: &DnsCacheConfig) -> Result<DnsCacheDesired, Error> {
                 id: "default".to_owned(),
                 domains: Vec::new(),
                 upstreams: fallback_upstreams,
+                disable_ipv6: cache.fallback.disable_ipv6,
+                from_dhcp: false,
             },
         );
     }
@@ -1977,10 +2011,51 @@ fn desired_dns_cache(cache: &DnsCacheConfig) -> Result<DnsCacheDesired, Error> {
             .and_then(|value| usize::try_from(value).ok())
             .unwrap_or(crate::DNS_DEFAULT_CACHE_ENTRIES),
         load_etc_hosts: cache.load_etc_hosts,
+        fallback_auto_dns: cache.fallback.auto_dns,
+        fallback_disable_ipv6: cache.fallback.disable_ipv6,
         bind_resolver: true,
         default_group,
         groups,
     })
+}
+
+fn validate_cache_resolver_bind(
+    config: Option<&DnsResolverClient>,
+    cache: &DnsCacheDesired,
+) -> Result<(), Error> {
+    let Some(server) = config
+        .and_then(|config| config.server.as_ref())
+        .and_then(|servers| servers.first())
+    else {
+        return Err(invalid(
+            "DNS cache is enabled but dns-resolver.config.server is not \
+             defined",
+        ));
+    };
+    let first = server.parse::<IpAddr>().map_err(|_| {
+        invalid(format!("invalid DNS resolver server {server:?}"))
+    })?;
+    if !cache_bind_matches_server(cache.udp_bind, first) {
+        return Err(invalid(format!(
+            "DNS cache bind address {} must be the first entry of \
+             dns-resolver.config.server, but got {server}",
+            cache.udp_bind
+        )));
+    }
+    Ok(())
+}
+
+fn cache_bind_matches_server(bind: SocketAddr, server: IpAddr) -> bool {
+    if bind.ip() == server {
+        return true;
+    }
+    if bind.ip().is_unspecified() {
+        return match bind.ip() {
+            IpAddr::V4(_) => server == IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(_) => server == IpAddr::V6(Ipv6Addr::LOCALHOST),
+        };
+    }
+    false
 }
 
 fn parse_dns_upstream(value: &str) -> Result<DnsUpstreamDesired, Error> {
