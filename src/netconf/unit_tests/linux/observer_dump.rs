@@ -20,9 +20,17 @@ use rtnetlink::packet_route::link::{
 use zyri::HIDE_SECRET_STR;
 
 use super::{
-    find_sysfs_link_in, is_wifi_phy, link_inet6_ra_flags,
+    find_sysfs_link_in, is_wifi_phy, link_inet6_ra_flags, link_peer_ifindex,
     wireguard_observation_from_parsed,
 };
+
+#[test]
+fn link_peer_ifindex_reads_the_peer_attribute() {
+    let mut message = LinkMessage::default();
+    assert_eq!(link_peer_ifindex(&message), None);
+    message.attributes.push(LinkAttribute::Link(7));
+    assert_eq!(link_peer_ifindex(&message), Some(7));
+}
 
 #[test]
 fn inet6_iface_flags_expose_ra_managed_and_otherconf() {

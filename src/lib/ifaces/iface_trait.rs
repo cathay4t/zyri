@@ -90,13 +90,6 @@ impl NipartInterface for VethInterface {
         true
     }
 
-    fn dependencies(&self) -> Vec<&str> {
-        self.veth
-            .as_ref()
-            .map(|veth| vec![veth.peer.as_str()])
-            .unwrap_or_default()
-    }
-
     fn need_delete_before_change(&self, current: &Self) -> bool {
         self.veth != current.veth
     }
@@ -332,19 +325,14 @@ impl NipartInterface for Interface {
     }
 
     fn dependencies(&self) -> Vec<&str> {
-        match self {
-            Self::Veth(iface) => iface.dependencies(),
-            _ => {
-                let mut dependencies = Vec::new();
-                if let Some(parent) = self.parent() {
-                    dependencies.push(parent);
-                }
-                if let Some(ports) = self.ports() {
-                    dependencies.extend(ports);
-                }
-                dependencies
-            }
+        let mut dependencies = Vec::new();
+        if let Some(parent) = self.parent() {
+            dependencies.push(parent);
         }
+        if let Some(ports) = self.ports() {
+            dependencies.extend(ports);
+        }
+        dependencies
     }
 
     fn need_delete_before_change(&self, current: &Self) -> bool {

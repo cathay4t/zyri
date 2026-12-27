@@ -52,10 +52,11 @@ use zyri::{
     LinuxBridgePortVlan, LinuxBridgeStpOptions, LinuxBridgeVlanMode,
     LinuxBridgeVlanRange, LinuxBridgeVlanTrunkTag, LoopbackInterface,
     NetworkState, RouteEntry, RouteRuleAction, RouteRuleEntry, RouteRules,
-    Routes, UnknownInterface, VethInterface, VlanConfig, VlanInterface,
-    VlanProtocol, VlanQosMapping, VlanRegistrationProtocol, VrfInterface,
-    VxlanConfig, VxlanInterface, WifiPhyInterface, WireguardConfig,
-    WireguardInterface, WireguardIpAddress, WireguardPeerConfig,
+    Routes, UnknownInterface, VethConfig, VethInterface, VlanConfig,
+    VlanInterface, VlanProtocol, VlanQosMapping, VlanRegistrationProtocol,
+    VrfInterface, VxlanConfig, VxlanInterface, WifiPhyInterface,
+    WireguardConfig, WireguardInterface, WireguardIpAddress,
+    WireguardPeerConfig,
 };
 
 use super::{Shared, lifecycle::ObservationPhase, udev};
@@ -82,6 +83,7 @@ struct KernelLink {
     alternative_names: Vec<String>,
     kind: Option<String>,
     controller_index: Option<u32>,
+    peer_ifindex: Option<u32>,
     mtu: Option<u32>,
     hardware_address: Option<String>,
     permanent_mac: Option<String>,
@@ -309,6 +311,7 @@ async fn read_links(
             alternative_names: link_alternative_names(&message),
             kind,
             controller_index: link_controller(&message),
+            peer_ifindex: link_peer_ifindex(&message),
             mtu: link_mtu(&message),
             hardware_address,
             permanent_mac,
@@ -475,7 +478,15 @@ fn interface_from_link(
         }
         InterfaceType::Dummy => Interface::Dummy(zyri::DummyInterface { base }),
         InterfaceType::Veth => {
-            Interface::Veth(VethInterface { base, veth: None })
+            let veth = link.peer_ifindex.and_then(|ifindex| {
+                links
+                    .iter()
+                    .find(|item| item.ifindex == ifindex)
+                    .map(|item| VethConfig {
+                        peer: item.name.clone(),
+                    })
+            });
+            Interface::Veth(VethInterface { base, veth })
         }
         InterfaceType::LinuxBridge => {
             let bridge_options =
@@ -2222,6 +2233,16 @@ fn link_carrier(message: &LinkMessage) -> bool {
             .attributes
             .iter()
             .any(|attribute| matches!(attribute, LinkAttribute::Carrier(true)))
+}
+
+fn link_peer_ifindex(message: &LinkMessage) -> Option<u32> {
+    message.attributes.iter().find_map(|attribute| {
+        if let LinkAttribute::Link(index) = attribute {
+            Some(*index)
+        } else {
+            None
+        }
+    })
 }
 
 fn link_controller(message: &LinkMessage) -> Option<u32> {
