@@ -20,6 +20,7 @@
 - [MAC Address Identifier](features/mac-identifier.md)
 - [VLAN](features/vlan.md)
 - [VXLAN](features/vxlan.md)
+- [IP Tunnel](features/ip-tunnel.md)
 - [Bond](features/bond.md)
 - [HSR and PRP](features/hsr.md)
 - [Linux Bridge](features/bridge.md)

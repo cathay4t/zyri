@@ -824,3 +824,124 @@ fn route_rule_observation_preserves_actions_and_prefix_suppression() {
 
     assert!(super::rule_from_kernel(&kernel_rule("goto")).is_none());
 }
+
+#[test]
+fn ip_tunnel_observation_reads_mode_endpoints_and_options() {
+    use rtnetlink::packet_route::{
+        IpProtocol,
+        link::{
+            InfoData, InfoIpTunnel, InfoKind, Ip6TunnelFlags, LinkAttribute,
+            LinkInfo, LinkMessage,
+        },
+    };
+
+    let mut ipip_message = LinkMessage::default();
+    ipip_message.attributes.push(LinkAttribute::LinkInfo(vec![
+        LinkInfo::Kind(InfoKind::IpIp),
+        LinkInfo::Data(InfoData::IpTunnel(vec![
+            InfoIpTunnel::Link(7),
+            InfoIpTunnel::Local(Ipv4Addr::new(192, 0, 2, 1)),
+            InfoIpTunnel::Remote(Ipv4Addr::new(192, 0, 2, 2)),
+            InfoIpTunnel::Ttl(42),
+            InfoIpTunnel::Tos(22),
+            InfoIpTunnel::PmtuDisc(true),
+            InfoIpTunnel::FwMark(7),
+        ])),
+    ]));
+    let observed =
+        super::link_ip_tunnel_attributes(&ipip_message).expect("IPIP");
+    assert_eq!(observed.base_ifindex, Some(7));
+    let config = observed.config;
+    assert_eq!(config.mode, Some(zyri::IpTunnelMode::Ipip));
+    assert_eq!(
+        config.local,
+        Some("192.0.2.1".parse().expect("local address"))
+    );
+    assert_eq!(
+        config.remote,
+        Some("192.0.2.2".parse().expect("remote address"))
+    );
+    assert_eq!(config.ttl, Some(42));
+    assert_eq!(config.tos, Some(22));
+    assert_eq!(config.pmtu_disc, Some(true));
+    assert_eq!(config.fwmark, Some(7));
+
+    let mut sit_message = LinkMessage::default();
+    sit_message.attributes.push(LinkAttribute::LinkInfo(vec![
+        LinkInfo::Kind(InfoKind::SitTun),
+        LinkInfo::Data(InfoData::IpTunnel(vec![
+            InfoIpTunnel::Local(Ipv4Addr::new(192, 0, 2, 3)),
+            InfoIpTunnel::Remote(Ipv4Addr::new(192, 0, 2, 4)),
+            InfoIpTunnel::Ttl(12),
+            InfoIpTunnel::Tos(16),
+            InfoIpTunnel::PmtuDisc(false),
+        ])),
+    ]));
+    let observed = super::link_ip_tunnel_attributes(&sit_message).expect("SIT");
+    assert_eq!(observed.config.mode, Some(zyri::IpTunnelMode::Sit));
+    assert_eq!(observed.config.ttl, Some(12));
+    assert_eq!(observed.config.tos, Some(16));
+    assert_eq!(observed.config.pmtu_disc, Some(false));
+
+    let mut ip6_message = LinkMessage::default();
+    ip6_message.attributes.push(LinkAttribute::LinkInfo(vec![
+        LinkInfo::Kind(InfoKind::Ip6Tnl),
+        LinkInfo::Data(InfoData::IpTunnel(vec![
+            InfoIpTunnel::Link(8),
+            InfoIpTunnel::Local6("2001:db8::1".parse().expect("local")),
+            InfoIpTunnel::Remote6("2001:db8::2".parse().expect("remote")),
+            InfoIpTunnel::Ttl(42),
+            InfoIpTunnel::EncapLimit(4),
+            InfoIpTunnel::FlowInfo((22 << 20) | 4224),
+            InfoIpTunnel::Ipv6Flags(
+                Ip6TunnelFlags::IgnEncapLimit
+                    | Ip6TunnelFlags::CapXmit
+                    | Ip6TunnelFlags::CapRcv,
+            ),
+            InfoIpTunnel::Protocol(IpProtocol::Ipv6),
+            InfoIpTunnel::FwMark(9),
+        ])),
+    ]));
+    let observed =
+        super::link_ip_tunnel_attributes(&ip6_message).expect("IP6IP6");
+    assert_eq!(observed.base_ifindex, Some(8));
+    let config = observed.config;
+    assert_eq!(config.mode, Some(zyri::IpTunnelMode::Ip6ip6));
+    assert_eq!(
+        config.local,
+        Some("2001:db8::1".parse().expect("local address"))
+    );
+    assert_eq!(
+        config.remote,
+        Some("2001:db8::2".parse().expect("remote address"))
+    );
+    assert_eq!(config.ttl, Some(42));
+    assert_eq!(config.tos, Some(22));
+    assert_eq!(config.flow_label, Some(4224));
+    assert_eq!(config.encap_limit, Some(4));
+    assert_eq!(config.fwmark, Some(9));
+    assert_eq!(
+        config.ip6tun_flags,
+        Some(vec![
+            zyri::Ip6TunnelFlag::IgnEncapLimit,
+            zyri::Ip6TunnelFlag::CapXmit,
+            zyri::Ip6TunnelFlag::CapRcv,
+        ])
+    );
+
+    let mut ipip6_message = LinkMessage::default();
+    ipip6_message.attributes.push(LinkAttribute::LinkInfo(vec![
+        LinkInfo::Kind(InfoKind::Ip6Tnl),
+        LinkInfo::Data(InfoData::IpTunnel(vec![
+            InfoIpTunnel::Local6("2001:db8::3".parse().expect("local")),
+            InfoIpTunnel::Remote6("2001:db8::4".parse().expect("remote")),
+            InfoIpTunnel::FlowInfo(0),
+            InfoIpTunnel::Protocol(IpProtocol::Ipip),
+        ])),
+    ]));
+    let observed =
+        super::link_ip_tunnel_attributes(&ipip6_message).expect("IPIP6");
+    assert_eq!(observed.config.mode, Some(zyri::IpTunnelMode::Ipip6));
+    assert_eq!(observed.config.flow_label, Some(0));
+    assert_eq!(observed.config.tos, None);
+}

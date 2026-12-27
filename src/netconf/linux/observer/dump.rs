@@ -12,7 +12,7 @@ use futures_util::TryStreamExt;
 use rtnetlink::{
     Handle, new_connection,
     packet_route::{
-        AddressFamily as RtAddressFamily,
+        AddressFamily as RtAddressFamily, IpProtocol as RtIpProtocol,
         address::{AddressAttribute, AddressMessage},
         link::{
             AfSpecBridge, AfSpecInet6, AfSpecUnspec,
@@ -27,10 +27,10 @@ use rtnetlink::{
             BridgeMulticastRouterType as KernelBridgeRouter,
             BridgeStpState as KernelBridgeStpState, BridgeVlanInfoFlags,
             Inet6IfaceFlags, InfoBond, InfoBondPort, InfoBridge,
-            InfoBridgePort, InfoData, InfoHsr, InfoPortData, InfoVlan,
-            InfoVxlan, LinkAttribute, LinkExtMask, LinkFlags, LinkInfo,
-            LinkMessage, Prop, State, VlanFlags,
-            VlanProtocol as KernelVlanProtocol,
+            InfoBridgePort, InfoData, InfoHsr, InfoIpTunnel, InfoKind,
+            InfoPortData, InfoVlan, InfoVxlan, Ip6TunnelFlags, LinkAttribute,
+            LinkExtMask, LinkFlags, LinkInfo, LinkMessage, Prop, State,
+            VlanFlags, VlanProtocol as KernelVlanProtocol,
             VlanQosMapping as KernelVlanQosMapping,
         },
         route::{
@@ -48,17 +48,17 @@ use zyri::{
     BondXmitHashPolicy, Error, ErrorCause, ErrorCode, EthernetInterface,
     EthtoolConfig, HsrConfig, HsrInterface, HsrProtocol, Interface,
     InterfaceIpAddr, InterfaceIpv4, InterfaceIpv6, InterfaceLinkState,
-    InterfaceState, InterfaceType, Interfaces, IpFamily, IpPrefix,
-    IpVlanInterface, LinuxBridgeConfig, LinuxBridgeInterface,
-    LinuxBridgeMulticastRouterType, LinuxBridgeOptions, LinuxBridgePortConfig,
-    LinuxBridgePortVlan, LinuxBridgeStpOptions, LinuxBridgeVlanMode,
-    LinuxBridgeVlanRange, LinuxBridgeVlanTrunkTag, LoopbackInterface,
-    NetworkState, RouteEntry, RouteRuleAction, RouteRuleEntry, RouteRules,
-    Routes, UnknownInterface, VethConfig, VethInterface, VlanConfig,
-    VlanInterface, VlanProtocol, VlanQosMapping, VlanRegistrationProtocol,
-    VrfInterface, VxlanConfig, VxlanInterface, WifiPhyInterface,
-    WireguardConfig, WireguardInterface, WireguardIpAddress,
-    WireguardPeerConfig,
+    InterfaceState, InterfaceType, Interfaces, Ip6TunnelFlag, IpFamily,
+    IpPrefix, IpTunnelConfig, IpTunnelInterface, IpTunnelMode, IpVlanInterface,
+    LinuxBridgeConfig, LinuxBridgeInterface, LinuxBridgeMulticastRouterType,
+    LinuxBridgeOptions, LinuxBridgePortConfig, LinuxBridgePortVlan,
+    LinuxBridgeStpOptions, LinuxBridgeVlanMode, LinuxBridgeVlanRange,
+    LinuxBridgeVlanTrunkTag, LoopbackInterface, NetworkState, RouteEntry,
+    RouteRuleAction, RouteRuleEntry, RouteRules, Routes, UnknownInterface,
+    VethConfig, VethInterface, VlanConfig, VlanInterface, VlanProtocol,
+    VlanQosMapping, VlanRegistrationProtocol, VrfInterface, VxlanConfig,
+    VxlanInterface, WifiPhyInterface, WireguardConfig, WireguardInterface,
+    WireguardIpAddress, WireguardPeerConfig,
 };
 
 use super::{Shared, lifecycle::ObservationPhase, udev};
@@ -106,6 +106,7 @@ struct KernelLink {
     vlan: Option<KernelVlan>,
     vxlan: Option<KernelVxlan>,
     hsr: Option<KernelHsr>,
+    ip_tunnel: Option<KernelIpTunnel>,
     ethtool: Option<EthtoolConfig>,
 }
 
@@ -127,6 +128,12 @@ struct KernelHsr {
     port2_ifindex: Option<u32>,
     interlink_ifindex: Option<u32>,
     config: HsrConfig,
+}
+
+#[derive(Debug, Clone, Default)]
+struct KernelIpTunnel {
+    base_ifindex: Option<u32>,
+    config: IpTunnelConfig,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -313,6 +320,7 @@ async fn read_links(
         let vlan = link_vlan_attributes(&message);
         let vxlan = link_vxlan_attributes(&message);
         let hsr = link_hsr_attributes(&message);
+        let ip_tunnel = link_ip_tunnel_attributes(&message);
         let (ra_managed, ra_otherconf) = link_inet6_ra_flags(&message);
         let udev_ready = (wifi_phy
             || matches!(kind.as_deref(), Some("ethernet")))
@@ -344,6 +352,7 @@ async fn read_links(
             vlan,
             vxlan,
             hsr,
+            ip_tunnel,
             ethtool: None,
         });
         link_names.insert(index, name);
@@ -439,6 +448,9 @@ fn interface_from_link(
             Some("bridge") => InterfaceType::LinuxBridge,
             Some("dummy") => InterfaceType::Dummy,
             Some("hsr") => InterfaceType::Hsr,
+            Some("ipip") | Some("ip6tnl") | Some("sit") => {
+                InterfaceType::IpTunnel
+            }
             Some("ipvlan") => InterfaceType::IpVlan,
             Some("macsec") => InterfaceType::Macsec,
             Some("tun") => InterfaceType::Tun,
@@ -621,6 +633,19 @@ fn interface_from_link(
                 config
             });
             Interface::Vxlan(VxlanInterface { base, vxlan })
+        }
+        InterfaceType::IpTunnel => {
+            let ip_tunnel = link.ip_tunnel.as_ref().map(|observed| {
+                let mut config = observed.config.clone();
+                config.base_iface = observed.base_ifindex.and_then(|ifindex| {
+                    links
+                        .iter()
+                        .find(|item| item.ifindex == ifindex)
+                        .map(|item| item.name.clone())
+                });
+                config
+            });
+            Interface::IpTunnel(IpTunnelInterface { base, ip_tunnel })
         }
         InterfaceType::Wireguard => {
             let wireguard = link.wireguard.clone().map(|mut config| {
@@ -1941,6 +1966,132 @@ fn link_hsr_attributes(message: &LinkMessage) -> Option<KernelHsr> {
             protocol: Some(protocol),
         },
     })
+}
+
+fn link_ip_tunnel_attributes(message: &LinkMessage) -> Option<KernelIpTunnel> {
+    let mut info_kind = None;
+    let mut tunnel_nlas = None;
+    for attribute in &message.attributes {
+        let LinkAttribute::LinkInfo(infos) = attribute else {
+            continue;
+        };
+        for info in infos {
+            match info {
+                LinkInfo::Kind(kind) => info_kind = Some(kind.clone()),
+                LinkInfo::Data(InfoData::IpTunnel(nlas)) => {
+                    tunnel_nlas = Some(nlas);
+                }
+                _ => {}
+            }
+        }
+    }
+    let tunnel_nlas = tunnel_nlas?;
+    let mut base_ifindex = None;
+    let mut local = None;
+    let mut remote = None;
+    let mut ttl = None;
+    let mut tos = None;
+    let mut flow_info = None;
+    let mut ipv6_flags = None;
+    let mut protocol = None;
+    let mut pmtu_disc = None;
+    let mut encap_limit = None;
+    let mut fwmark = None;
+    for nla in tunnel_nlas {
+        match nla {
+            InfoIpTunnel::Link(value) => base_ifindex = Some(*value),
+            InfoIpTunnel::Local(value) => {
+                local = Some(std::net::IpAddr::V4(*value));
+            }
+            InfoIpTunnel::Local6(value) => {
+                local = Some(std::net::IpAddr::V6(*value));
+            }
+            InfoIpTunnel::Remote(value) => {
+                remote = Some(std::net::IpAddr::V4(*value));
+            }
+            InfoIpTunnel::Remote6(value) => {
+                remote = Some(std::net::IpAddr::V6(*value));
+            }
+            InfoIpTunnel::Ttl(value) => ttl = Some(*value),
+            InfoIpTunnel::Tos(value) => tos = Some(*value),
+            InfoIpTunnel::FlowInfo(value) => flow_info = Some(*value),
+            InfoIpTunnel::Ipv6Flags(value) => ipv6_flags = Some(*value),
+            InfoIpTunnel::Protocol(value) => protocol = Some(*value),
+            InfoIpTunnel::PmtuDisc(value) => pmtu_disc = Some(*value),
+            InfoIpTunnel::EncapLimit(value) => encap_limit = Some(*value),
+            InfoIpTunnel::FwMark(value) => fwmark = Some(*value),
+            _ => {}
+        }
+    }
+    let mode = match info_kind {
+        Some(InfoKind::IpIp) => IpTunnelMode::Ipip,
+        Some(InfoKind::SitTun) => IpTunnelMode::Sit,
+        Some(InfoKind::Ip6Tnl) => match protocol {
+            Some(RtIpProtocol::Ipip) => IpTunnelMode::Ipip6,
+            Some(RtIpProtocol::Ipv6) => IpTunnelMode::Ip6ip6,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let mut flow_label = None;
+    if mode.is_ipv6()
+        && let Some(flow_info) = flow_info
+    {
+        flow_label = Some(flow_info & 0x000f_ffff);
+        if tos.is_none() {
+            let tclass = ((flow_info >> 20) & 0xff) as u8;
+            if tclass != 0 {
+                tos = Some(tclass);
+            }
+        }
+    }
+    let ip6tun_flags = ipv6_flags.and_then(|bits| {
+        let flags = ip6_tunnel_flags_from_kernel(bits);
+        (!flags.is_empty()).then_some(flags)
+    });
+    Some(KernelIpTunnel {
+        base_ifindex,
+        config: IpTunnelConfig {
+            mode: Some(mode),
+            base_iface: None,
+            local,
+            remote,
+            ttl,
+            tos,
+            flow_label,
+            ip6tun_flags,
+            pmtu_disc,
+            encap_limit,
+            fwmark,
+        },
+    })
+}
+
+fn ip6_tunnel_flags_from_kernel(bits: Ip6TunnelFlags) -> Vec<Ip6TunnelFlag> {
+    let mut flags = Vec::new();
+    for (flag, bit) in [
+        (Ip6TunnelFlag::IgnEncapLimit, Ip6TunnelFlags::IgnEncapLimit),
+        (Ip6TunnelFlag::UseOrigTclass, Ip6TunnelFlags::UseOrigTclass),
+        (
+            Ip6TunnelFlag::UseOrigFlowlabel,
+            Ip6TunnelFlags::UseOrigFlowLabel,
+        ),
+        (Ip6TunnelFlag::Mip6Dev, Ip6TunnelFlags::Mip6Dev),
+        (Ip6TunnelFlag::RcvDscpCopy, Ip6TunnelFlags::RcvDscpCopy),
+        (Ip6TunnelFlag::UseOrigFwMark, Ip6TunnelFlags::UseOrigFwMark),
+        (
+            Ip6TunnelFlag::AllowLocalRemote,
+            Ip6TunnelFlags::AllowLocalRemote,
+        ),
+        (Ip6TunnelFlag::CapXmit, Ip6TunnelFlags::CapXmit),
+        (Ip6TunnelFlag::CapRcv, Ip6TunnelFlags::CapRcv),
+        (Ip6TunnelFlag::CapPerPacket, Ip6TunnelFlags::CapPerPacket),
+    ] {
+        if bits.contains(bit) {
+            flags.push(flag);
+        }
+    }
+    flags
 }
 
 fn link_bond_attributes(

@@ -11,6 +11,7 @@ pub(crate) mod hsr;
 pub(crate) mod iface_trait;
 pub(crate) mod interface;
 pub(crate) mod interfaces;
+pub(crate) mod ip_tunnel;
 pub(crate) mod ipsec;
 pub(crate) mod ipvlan;
 pub(crate) mod linux_bridge;
@@ -32,6 +33,7 @@ pub(crate) use self::{
     hsr::HsrInterface,
     interface::Interface,
     interfaces::Interfaces,
+    ip_tunnel::IpTunnelInterface,
     ipsec::IpsecInterface,
     ipvlan::IpVlanInterface,
     linux_bridge::LinuxBridgeInterface,

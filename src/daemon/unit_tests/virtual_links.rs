@@ -184,6 +184,75 @@ fn hsr_link_phase_creates_ports_before_hsr_and_copies_port_mac() {
 }
 
 #[test]
+fn ip_tunnel_link_phase_creates_base_before_tunnel() {
+    let desired = state(serde_json::json!({
+        "version": 1,
+        "interfaces": [
+            {"name": "base0", "type": "dummy", "state": "up"},
+            {
+                "name": "ip_tun0",
+                "type": "ip-tunnel",
+                "state": "up",
+                "ip-tunnel": {
+                    "mode": "ipip",
+                    "base-iface": "base0",
+                    "local": "192.0.2.1",
+                    "remote": "192.0.2.2"
+                }
+            }
+        ]
+    }));
+    let plan = plan_virtual_link_phase(&desired, None, &snapshot(Vec::new()))
+        .expect("plan IP tunnel create");
+    let operations = plan
+        .resources
+        .iter()
+        .flat_map(|resource| &resource.operations)
+        .map(|planned| &planned.operation)
+        .collect::<Vec<_>>();
+    assert_eq!(operations.len(), 2);
+    assert!(matches!(
+        operations[0],
+        NetworkOperation::CreateVirtualLink(link) if link.name == "base0"
+    ));
+    assert!(matches!(
+        operations[1],
+        NetworkOperation::CreateVirtualLink(link)
+            if link.name == "ip_tun0"
+                && link.parent.as_deref() == Some("base0")
+                && matches!(link.interface, Interface::IpTunnel(_))
+    ));
+
+    let no_parent = state(serde_json::json!({
+        "version": 1,
+        "interfaces": [{
+            "name": "ip_tun1",
+            "type": "ip-tunnel",
+            "state": "up",
+            "ip-tunnel": {
+                "mode": "ipip",
+                "local": "192.0.2.1",
+                "remote": "192.0.2.2"
+            }
+        }]
+    }));
+    let plan = plan_virtual_link_phase(&no_parent, None, &snapshot(Vec::new()))
+        .expect("plan IP tunnel without parent");
+    let operations = plan
+        .resources
+        .iter()
+        .flat_map(|resource| &resource.operations)
+        .map(|planned| &planned.operation)
+        .collect::<Vec<_>>();
+    assert_eq!(operations.len(), 1);
+    assert!(matches!(
+        operations[0],
+        NetworkOperation::CreateVirtualLink(link)
+            if link.name == "ip_tun1" && link.parent.is_none()
+    ));
+}
+
+#[test]
 fn link_phase_creates_missing_links_and_deletes_removed_links() {
     let state = minimal_bridge_state();
     let plan = plan_virtual_link_phase(&state, None, &snapshot(Vec::new()))

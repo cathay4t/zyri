@@ -151,6 +151,7 @@ The interface implementation. Supported values include:
 - `ipvlan`
 - `vrf`
 - `vxlan`
+- `ip-tunnel`
 - `wireguard`
 - `macsec`
 - `wifi-phy`

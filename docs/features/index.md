@@ -15,6 +15,7 @@
   MAC address.
 - [VLAN](vlan.md): 802.1Q and 802.1ad VLAN interfaces.
 - [VXLAN](vxlan.md): UDP tunnel endpoints, FDB learning, and checksums.
+- [IP Tunnel](ip-tunnel.md): IPIP, SIT, and IPv6 tunnel interfaces.
 - [Bond](bond.md): link aggregation and failover.
 - [HSR and PRP](hsr.md): redundant Ethernet links and supervision settings.
 - [Linux Bridge](bridge.md): bridge ports, STP, and VLAN filtering.

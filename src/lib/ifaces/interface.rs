@@ -5,10 +5,10 @@ use zyri_derive::JsonDisplayHideSecrets;
 
 use super::{
     BaseInterface, BondInterface, DummyInterface, EthernetInterface,
-    HsrInterface, IpVlanInterface, IpsecInterface, LinuxBridgeInterface,
-    LoopbackInterface, MacsecInterface, UnknownInterface, VethInterface,
-    VlanInterface, VrfInterface, VxlanInterface, WifiCfgInterface,
-    WifiPhyInterface, WireguardInterface, base::invalid,
+    HsrInterface, IpTunnelInterface, IpVlanInterface, IpsecInterface,
+    LinuxBridgeInterface, LoopbackInterface, MacsecInterface, UnknownInterface,
+    VethInterface, VlanInterface, VrfInterface, VxlanInterface,
+    WifiCfgInterface, WifiPhyInterface, WireguardInterface, base::invalid,
 };
 use crate::{Error, ErrorCode, InterfaceKind, LinkSelector, Retryability};
 
@@ -29,6 +29,7 @@ pub enum Interface {
     IpVlan(IpVlanInterface),
     Vrf(VrfInterface),
     Vxlan(VxlanInterface),
+    IpTunnel(IpTunnelInterface),
     Wireguard(WireguardInterface),
     #[serde(rename = "macsec")]
     Macsec(MacsecInterface),
@@ -79,6 +80,9 @@ impl Serialize for Interface {
                 serialize_interface(self.name(), iface_type, iface, serializer)
             }
             Self::Vxlan(iface) => {
+                serialize_interface(self.name(), iface_type, iface, serializer)
+            }
+            Self::IpTunnel(iface) => {
                 serialize_interface(self.name(), iface_type, iface, serializer)
             }
             Self::Wireguard(iface) => {
@@ -143,6 +147,7 @@ impl Interface {
             Self::IpVlan(iface) => &iface.base,
             Self::Vrf(iface) => &iface.base,
             Self::Vxlan(iface) => &iface.base,
+            Self::IpTunnel(iface) => &iface.base,
             Self::Wireguard(iface) => &iface.base,
             Self::Macsec(iface) => &iface.base,
             Self::Hsr(iface) => &iface.base,
@@ -166,6 +171,7 @@ impl Interface {
             Self::IpVlan(iface) => &mut iface.base,
             Self::Vrf(iface) => &mut iface.base,
             Self::Vxlan(iface) => &mut iface.base,
+            Self::IpTunnel(iface) => &mut iface.base,
             Self::Wireguard(iface) => &mut iface.base,
             Self::Macsec(iface) => &mut iface.base,
             Self::Hsr(iface) => &mut iface.base,
@@ -189,6 +195,7 @@ impl Interface {
             Self::IpVlan(_) => super::InterfaceType::IpVlan,
             Self::Vrf(_) => super::InterfaceType::Vrf,
             Self::Vxlan(_) => super::InterfaceType::Vxlan,
+            Self::IpTunnel(_) => super::InterfaceType::IpTunnel,
             Self::Wireguard(_) => super::InterfaceType::Wireguard,
             Self::Macsec(_) => super::InterfaceType::Macsec,
             Self::Hsr(_) => super::InterfaceType::Hsr,
@@ -212,6 +219,7 @@ impl Interface {
             super::InterfaceType::IpVlan => InterfaceKind::IpVlan,
             super::InterfaceType::Vrf => InterfaceKind::Vrf,
             super::InterfaceType::Vxlan => InterfaceKind::Vxlan,
+            super::InterfaceType::IpTunnel => InterfaceKind::IpTunnel,
             super::InterfaceType::Wireguard => InterfaceKind::WireGuard,
             super::InterfaceType::Macsec => InterfaceKind::Macsec,
             super::InterfaceType::Hsr => InterfaceKind::Hsr,
@@ -349,6 +357,7 @@ impl Interface {
             | Self::IpVlan(_)
             | Self::Vrf(_)
             | Self::Vxlan(_)
+            | Self::IpTunnel(_)
             | Self::Wireguard(_)
             | Self::Macsec(_)
             | Self::Hsr(_) => {
@@ -372,6 +381,7 @@ impl Interface {
             self.iface_type(),
             super::InterfaceType::Ethernet
                 | super::InterfaceType::WifiPhy
+                | super::InterfaceType::IpTunnel
                 | super::InterfaceType::Ipsec
         ) && self.dhcp4().is_some()
         {
@@ -384,6 +394,7 @@ impl Interface {
             self.iface_type(),
             super::InterfaceType::Ethernet
                 | super::InterfaceType::WifiPhy
+                | super::InterfaceType::IpTunnel
                 | super::InterfaceType::Ipsec
         ) && self.ipv6_config().is_some()
         {

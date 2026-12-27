@@ -40,6 +40,7 @@ pub enum InterfaceType {
     IpVlan,
     Vrf,
     Vxlan,
+    IpTunnel,
     Wireguard,
     #[serde(rename = "macsec")]
     Macsec,
@@ -65,6 +66,7 @@ impl InterfaceType {
             Self::IpVlan => "ipvlan",
             Self::Vrf => "vrf",
             Self::Vxlan => "vxlan",
+            Self::IpTunnel => "ip-tunnel",
             Self::Wireguard => "wireguard",
             Self::Macsec => "macsec",
             Self::Hsr => "hsr",
@@ -99,6 +101,7 @@ impl InterfaceType {
             Self::Tun => 450,
             Self::Vrf => 470,
             Self::Vxlan => 500,
+            Self::IpTunnel => 450,
             Self::Dummy => 550,
             Self::WifiPhy | Self::WifiCfg => 600,
             Self::Unknown => 10_000,

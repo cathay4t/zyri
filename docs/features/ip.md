@@ -145,8 +145,8 @@ routes remain kernel-managed.
 
 When omitted or set to `-1`, Zyri chooses a base metric from the interface type,
 matching NetworkManager's ordering: WireGuard/VPN `50`, Ethernet/veth `100`,
-MACsec `125`, bond `300`, HSR/PRP `350`, VLAN `400`, bridge `425`, VRF `470`,
-VXLAN `500`, dummy `550`, and Wi-Fi `600`. If that base metric is already
+MACsec `125`, bond `300`, HSR/PRP `350`, VLAN `400`, bridge `425`, IP tunnel
+`450`, VRF `470`, VXLAN `500`, dummy `550`, and Wi-Fi `600`. If that base metric is already
 occupied, Zyri selects the next available metric. Multiple default routes
 learned in the same
 DHCPv4 lease receive successive metrics above the base.

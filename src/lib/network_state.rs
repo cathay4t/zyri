@@ -1792,6 +1792,10 @@ fn remap_virtual_parent(
             .vxlan
             .as_mut()
             .and_then(|vxlan| vxlan.base_iface.as_mut()),
+        Interface::IpTunnel(iface) => iface
+            .ip_tunnel
+            .as_mut()
+            .and_then(|tunnel| tunnel.base_iface.as_mut()),
         Interface::Macsec(iface) => iface
             .macsec
             .as_mut()
@@ -2609,6 +2613,8 @@ fn merge_interface(
         bond.normalize();
     } else if let Interface::LinuxBridge(bridge) = &mut merged {
         bridge.sanitize_merged();
+    } else if let Interface::IpTunnel(tunnel) = &mut merged {
+        tunnel.normalize();
     }
     if let Some(ethtool) = merged.base_mut().ethtool.as_mut() {
         ethtool.canonicalize()?;

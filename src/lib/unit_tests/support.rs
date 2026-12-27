@@ -152,6 +152,12 @@ pub(crate) fn interface(
         InterfaceKind::Vxlan => {
             Interface::Vxlan(crate::VxlanInterface { base, vxlan: None })
         }
+        InterfaceKind::IpTunnel => {
+            Interface::IpTunnel(crate::IpTunnelInterface {
+                base,
+                ip_tunnel: None,
+            })
+        }
         InterfaceKind::WireGuard => {
             Interface::Wireguard(crate::WireguardInterface {
                 base,

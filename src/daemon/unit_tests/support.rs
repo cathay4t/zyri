@@ -209,6 +209,12 @@ pub(crate) fn interface(
         InterfaceKind::Vxlan => {
             Interface::Vxlan(zyri::VxlanInterface { base, vxlan: None })
         }
+        InterfaceKind::IpTunnel => {
+            Interface::IpTunnel(zyri::IpTunnelInterface {
+                base,
+                ip_tunnel: None,
+            })
+        }
         InterfaceKind::WireGuard => {
             Interface::Wireguard(zyri::WireguardInterface {
                 base,

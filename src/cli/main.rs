@@ -1299,6 +1299,27 @@ fn link_info(interface: &Interface) -> String {
                 )
             })
             .unwrap_or_default(),
+        Interface::IpTunnel(tunnel) => tunnel
+            .ip_tunnel
+            .as_ref()
+            .map(|config| {
+                format!(
+                    "mode {} local {} remote {}",
+                    config
+                        .mode
+                        .map(|mode| mode.to_string())
+                        .unwrap_or_default(),
+                    config
+                        .local
+                        .map(|local| local.to_string())
+                        .unwrap_or_default(),
+                    config
+                        .remote
+                        .map(|remote| remote.to_string())
+                        .unwrap_or_default(),
+                )
+            })
+            .unwrap_or_default(),
         Interface::Hsr(hsr) => hsr
             .hsr
             .as_ref()
@@ -1358,6 +1379,7 @@ fn iface_type_str(iface_type: InterfaceType) -> &'static str {
         InterfaceType::IpVlan => "ipvlan",
         InterfaceType::Vrf => "vrf",
         InterfaceType::Vxlan => "vxlan",
+        InterfaceType::IpTunnel => "ip-tunnel",
         InterfaceType::Wireguard => "wireguard",
         InterfaceType::Macsec => "macsec",
         InterfaceType::Hsr => "hsr",

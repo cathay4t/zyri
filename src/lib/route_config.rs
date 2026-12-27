@@ -52,6 +52,9 @@ pub enum InterfaceKind {
     Vrf,
     /// VXLAN tunnel interface.
     Vxlan,
+    /// IP tunnel interface.
+    #[serde(rename = "ip_tunnel")]
+    IpTunnel,
     /// WireGuard interface.
     #[serde(rename = "wireguard")]
     WireGuard,

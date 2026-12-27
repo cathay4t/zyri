@@ -73,6 +73,10 @@ name = "link_hsr_daemon"
 path = "link/hsr_daemon_test.rs"
 
 [[test]]
+name = "link_ip_tunnel_daemon"
+path = "link/ip_tunnel_daemon_test.rs"
+
+[[test]]
 name = "link_virtual_l2"
 path = "link/virtual_l2_test.rs"
 

@@ -973,3 +973,142 @@ fn vxlan_link_message_encodes_all_documented_options() {
             | InfoVxlan::TtlInheritRequest
     )));
 }
+
+#[test]
+fn ip_tunnel_link_message_encodes_every_documented_mode() {
+    use rtnetlink::packet_route::{
+        IpProtocol,
+        link::{InfoData, InfoIpTunnel, InfoKind, Ip6TunnelFlags, LinkInfo},
+    };
+    use zyri::{
+        Ip6TunnelFlag, IpTunnelConfig, IpTunnelInterface, IpTunnelMode,
+    };
+
+    let interface = |mode: IpTunnelMode| IpTunnelInterface {
+        base: zyri::BaseInterface {
+            name: "ip_tun0".to_owned(),
+            ..zyri::BaseInterface::default()
+        },
+        ip_tunnel: Some(IpTunnelConfig {
+            mode: Some(mode),
+            base_iface: Some("base0".to_owned()),
+            local: Some(if mode.is_ipv6() {
+                "2001:db8::1".parse().expect("local v6")
+            } else {
+                "192.0.2.1".parse().expect("local v4")
+            }),
+            remote: Some(if mode.is_ipv6() {
+                "2001:db8::2".parse().expect("remote v6")
+            } else {
+                "192.0.2.2".parse().expect("remote v4")
+            }),
+            ttl: Some(42),
+            tos: Some(22),
+            flow_label: Some(4224),
+            ip6tun_flags: Some(vec![
+                Ip6TunnelFlag::IgnEncapLimit,
+                Ip6TunnelFlag::UseOrigTclass,
+                Ip6TunnelFlag::Mip6Dev,
+                Ip6TunnelFlag::CapXmit,
+            ]),
+            pmtu_disc: Some(false),
+            encap_limit: Some(4),
+            fwmark: Some(9),
+        }),
+    };
+    let tunnel_attributes =
+        |message: &rtnetlink::packet_route::link::LinkMessage| {
+            let mut kind = None;
+            let mut nlas = None;
+            for attribute in &message.attributes {
+                let rtnetlink::packet_route::link::LinkAttribute::LinkInfo(
+                    infos,
+                ) = attribute
+                else {
+                    continue;
+                };
+                for info in infos {
+                    match info {
+                        LinkInfo::Kind(value) => kind = Some(value.clone()),
+                        LinkInfo::Data(InfoData::IpTunnel(value)) => {
+                            nlas = Some(value.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (kind, nlas.expect("IP tunnel attributes"))
+        };
+
+    let ipip = super::ip_tunnel_link_message(
+        &interface(IpTunnelMode::Ipip),
+        "ipip0",
+        Some(7),
+    )
+    .expect("IPIP message");
+    let (kind, nlas) = tunnel_attributes(&ipip);
+    assert!(matches!(kind, Some(InfoKind::IpIp)));
+    for expected in [
+        InfoIpTunnel::Link(7),
+        InfoIpTunnel::Local(Ipv4Addr::new(192, 0, 2, 1)),
+        InfoIpTunnel::Remote(Ipv4Addr::new(192, 0, 2, 2)),
+        InfoIpTunnel::Ttl(42),
+        InfoIpTunnel::Tos(22),
+        InfoIpTunnel::PmtuDisc(false),
+        InfoIpTunnel::FwMark(9),
+    ] {
+        assert!(nlas.contains(&expected), "missing {expected:?} in {nlas:?}");
+    }
+
+    let sit = super::ip_tunnel_link_message(
+        &interface(IpTunnelMode::Sit),
+        "sit0",
+        None,
+    )
+    .expect("SIT message");
+    let (kind, nlas) = tunnel_attributes(&sit);
+    assert!(matches!(kind, Some(InfoKind::SitTun)));
+    assert!(nlas.contains(&InfoIpTunnel::Ttl(42)));
+    assert!(nlas.contains(&InfoIpTunnel::Tos(22)));
+    assert!(nlas.contains(&InfoIpTunnel::PmtuDisc(false)));
+    assert!(
+        !nlas.iter().any(|nla| matches!(nla, InfoIpTunnel::Link(_))),
+        "unset base-iface must not send a dev attribute"
+    );
+
+    let ip6ip6 = super::ip_tunnel_link_message(
+        &interface(IpTunnelMode::Ip6ip6),
+        "ip6ip60",
+        Some(8),
+    )
+    .expect("IP6IP6 message");
+    let (kind, nlas) = tunnel_attributes(&ip6ip6);
+    assert!(matches!(kind, Some(InfoKind::Ip6Tnl)));
+    assert!(nlas.contains(&InfoIpTunnel::Link(8)));
+    assert!(nlas.contains(&InfoIpTunnel::Local6(
+        "2001:db8::1".parse().expect("local")
+    )));
+    assert!(nlas.contains(&InfoIpTunnel::Remote6(
+        "2001:db8::2".parse().expect("remote")
+    )));
+    assert!(nlas.contains(&InfoIpTunnel::Ttl(42)));
+    assert!(nlas.contains(&InfoIpTunnel::EncapLimit(4)));
+    assert!(nlas.contains(&InfoIpTunnel::FlowInfo((22 << 20) | 4224)));
+    assert!(nlas.contains(&InfoIpTunnel::Ipv6Flags(
+        Ip6TunnelFlags::IgnEncapLimit
+            | Ip6TunnelFlags::UseOrigTclass
+            | Ip6TunnelFlags::Mip6Dev
+    )));
+    assert!(nlas.contains(&InfoIpTunnel::Protocol(IpProtocol::Ipv6)));
+    assert!(nlas.contains(&InfoIpTunnel::FwMark(9)));
+
+    let ipip6 = super::ip_tunnel_link_message(
+        &interface(IpTunnelMode::Ipip6),
+        "ipip60",
+        Some(8),
+    )
+    .expect("IPIP6 message");
+    let (kind, nlas) = tunnel_attributes(&ipip6);
+    assert!(matches!(kind, Some(InfoKind::Ip6Tnl)));
+    assert!(nlas.contains(&InfoIpTunnel::Protocol(IpProtocol::Ipip)));
+}

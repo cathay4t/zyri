@@ -62,6 +62,9 @@ pub use self::{
         iface_trait::NipartInterface,
         interface::Interface,
         interfaces::Interfaces,
+        ip_tunnel::{
+            Ip6TunnelFlag, IpTunnelConfig, IpTunnelInterface, IpTunnelMode,
+        },
         ipsec::{IpsecConfig, IpsecInterface},
         ipvlan::{IpVlanConfig, IpVlanInterface, IpVlanMode},
         linux_bridge::{

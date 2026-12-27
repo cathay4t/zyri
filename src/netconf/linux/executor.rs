@@ -8,9 +8,9 @@ use std::{
 use futures_util::TryStreamExt;
 use rtnetlink::{
     AddressMessageBuilder, LinkBond, LinkBondPort, LinkBridge, LinkBridgePort,
-    LinkDummy, LinkHsr, LinkIpVlan, LinkUnspec, LinkVeth, LinkVlan, LinkVrf,
-    LinkVxlan, LinkWireguard, RouteMessageBuilder, RouteNextHopBuilder,
-    new_connection,
+    LinkDummy, LinkHsr, LinkIp6Tnl, LinkIpIp, LinkIpVlan, LinkSit, LinkUnspec,
+    LinkVeth, LinkVlan, LinkVrf, LinkVxlan, LinkWireguard, RouteMessageBuilder,
+    RouteNextHopBuilder, new_connection,
     packet_route::{
         AddressFamily,
         address::{AddressAttribute, AddressCacheInfo, AddressMessage},
@@ -373,6 +373,14 @@ async fn virtual_link_message(
             let parent = parent_index(handle, link).await?;
             vxlan_link_message(iface, &link.name, parent)?
         }
+        Interface::IpTunnel(iface) => {
+            let parent = if link.parent.is_some() {
+                Some(parent_index(handle, link).await?)
+            } else {
+                None
+            };
+            ip_tunnel_link_message(iface, &link.name, parent)?
+        }
         Interface::Wireguard(_) => LinkWireguard::new(&link.name).build(),
         Interface::Hsr(iface) => {
             hsr_link_message(handle, iface, &link.name).await?
@@ -589,6 +597,190 @@ fn vxlan_link_message(
         builder = builder.ttl_inherit();
     }
     Ok(builder.build())
+}
+
+fn ip_tunnel_link_message(
+    iface: &zyri::IpTunnelInterface,
+    name: &str,
+    parent: Option<u32>,
+) -> Result<rtnetlink::packet_route::link::LinkMessage, Error> {
+    use rtnetlink::packet_route::{IpProtocol, link::Ip6TunnelFlags};
+    use zyri::IpTunnelMode;
+
+    let config = iface.ip_tunnel.as_ref().ok_or_else(|| {
+        Error::new(
+            ErrorCode::InvalidRequest,
+            format!("IP tunnel link {name:?} has no ip-tunnel section"),
+            Retryability::Never,
+        )
+    })?;
+    let mode = config.mode.ok_or_else(|| {
+        Error::new(
+            ErrorCode::InvalidRequest,
+            format!("IP tunnel link {name:?} has no mode"),
+            Retryability::Never,
+        )
+    })?;
+    let message = match mode {
+        IpTunnelMode::Ipip | IpTunnelMode::Sit => {
+            let local = optional_ipv4_address(config.local, "local", name)?;
+            let remote = optional_ipv4_address(config.remote, "remote", name)?;
+            match mode {
+                IpTunnelMode::Ipip => {
+                    let mut builder = LinkIpIp::new(name);
+                    if let Some(local) = local {
+                        builder = builder.local(local);
+                    }
+                    if let Some(remote) = remote {
+                        builder = builder.remote(remote);
+                    }
+                    if let Some(ttl) = config.ttl {
+                        builder = builder.ttl(ttl);
+                    }
+                    if let Some(tos) = config.tos {
+                        builder = builder.tos(tos);
+                    }
+                    if let Some(pmtu_disc) = config.pmtu_disc {
+                        builder = builder.pmtudisc(pmtu_disc);
+                    }
+                    if let Some(parent) = parent {
+                        builder = builder.dev(parent);
+                    }
+                    if let Some(fwmark) = config.fwmark {
+                        builder = builder.fwmark(fwmark);
+                    }
+                    builder.build()
+                }
+                IpTunnelMode::Sit => {
+                    let mut builder = LinkSit::new(name);
+                    if let Some(local) = local {
+                        builder = builder.local(local);
+                    }
+                    if let Some(remote) = remote {
+                        builder = builder.remote(remote);
+                    }
+                    if let Some(ttl) = config.ttl {
+                        builder = builder.ttl(ttl);
+                    }
+                    if let Some(tos) = config.tos {
+                        builder = builder.tos(tos);
+                    }
+                    if let Some(pmtu_disc) = config.pmtu_disc {
+                        builder = builder.pmtudisc(pmtu_disc);
+                    }
+                    if let Some(parent) = parent {
+                        builder = builder.dev(parent);
+                    }
+                    if let Some(fwmark) = config.fwmark {
+                        builder = builder.fwmark(fwmark);
+                    }
+                    builder.build()
+                }
+                _ => unreachable!(),
+            }
+        }
+        IpTunnelMode::Ip6ip6 | IpTunnelMode::Ipip6 => {
+            let local = optional_ipv6_address(config.local, "local", name)?;
+            let remote = optional_ipv6_address(config.remote, "remote", name)?;
+            let mut builder = LinkIp6Tnl::new(name);
+            if let Some(local) = local {
+                builder = builder.local(local);
+            }
+            if let Some(remote) = remote {
+                builder = builder.remote(remote);
+            }
+            if let Some(ttl) = config.ttl {
+                builder = builder.ttl(ttl);
+            }
+            if let Some(encap_limit) = config.encap_limit {
+                builder = builder.encap_limit(encap_limit);
+            }
+            if let Some(tos) = config.tos {
+                builder = builder.tclass(Some(tos));
+            }
+            if let Some(flow_label) = config.flow_label {
+                builder = builder.flowlabel(Some(flow_label));
+            }
+            if let Some(flags) = config.ip6tun_flags.as_deref() {
+                let mut bits = Ip6TunnelFlags::empty();
+                for flag in flags {
+                    match flag {
+                        zyri::Ip6TunnelFlag::IgnEncapLimit => {
+                            bits |= Ip6TunnelFlags::IgnEncapLimit;
+                        }
+                        zyri::Ip6TunnelFlag::UseOrigTclass => {
+                            bits |= Ip6TunnelFlags::UseOrigTclass;
+                        }
+                        zyri::Ip6TunnelFlag::UseOrigFlowlabel => {
+                            bits |= Ip6TunnelFlags::UseOrigFlowLabel;
+                        }
+                        zyri::Ip6TunnelFlag::Mip6Dev => {
+                            bits |= Ip6TunnelFlags::Mip6Dev;
+                        }
+                        zyri::Ip6TunnelFlag::RcvDscpCopy => {
+                            bits |= Ip6TunnelFlags::RcvDscpCopy;
+                        }
+                        zyri::Ip6TunnelFlag::UseOrigFwMark => {
+                            bits |= Ip6TunnelFlags::UseOrigFwMark;
+                        }
+                        zyri::Ip6TunnelFlag::AllowLocalRemote => {
+                            bits |= Ip6TunnelFlags::AllowLocalRemote;
+                        }
+                        zyri::Ip6TunnelFlag::CapXmit
+                        | zyri::Ip6TunnelFlag::CapRcv
+                        | zyri::Ip6TunnelFlag::CapPerPacket => {}
+                    }
+                }
+                if !bits.is_empty() {
+                    builder = builder.ipv6_flags(bits);
+                }
+            }
+            if let Some(pmtu_disc) = config.pmtu_disc {
+                builder = builder.pmtudisc(pmtu_disc);
+            }
+            if let Some(parent) = parent {
+                builder = builder.dev(parent);
+            }
+            if let Some(fwmark) = config.fwmark {
+                builder = builder.fwmark(fwmark);
+            }
+            let protocol = match mode {
+                IpTunnelMode::Ip6ip6 => IpProtocol::Ipv6,
+                IpTunnelMode::Ipip6 => IpProtocol::Ipip,
+                _ => unreachable!(),
+            };
+            builder.protocol(protocol).build()
+        }
+    };
+    Ok(message)
+}
+
+fn optional_ipv4_address(
+    address: Option<std::net::IpAddr>,
+    field: &str,
+    name: &str,
+) -> Result<Option<std::net::Ipv4Addr>, Error> {
+    match address {
+        Some(std::net::IpAddr::V4(address)) => Ok(Some(address)),
+        Some(address) => Err(invalid(format!(
+            "IP tunnel link {name:?} {field} address {address} is not IPv4"
+        ))),
+        None => Ok(None),
+    }
+}
+
+fn optional_ipv6_address(
+    address: Option<std::net::IpAddr>,
+    field: &str,
+    name: &str,
+) -> Result<Option<std::net::Ipv6Addr>, Error> {
+    match address {
+        Some(std::net::IpAddr::V6(address)) => Ok(Some(address)),
+        Some(address) => Err(invalid(format!(
+            "IP tunnel link {name:?} {field} address {address} is not IPv6"
+        ))),
+        None => Ok(None),
+    }
 }
 
 async fn hsr_link_message(

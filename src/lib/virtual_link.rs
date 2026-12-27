@@ -367,6 +367,9 @@ pub(crate) fn validate_virtual_link(link: &Interface) -> Result<(), Error> {
         Interface::Hsr(iface) => {
             validate_hsr_config(iface)?;
         }
+        Interface::IpTunnel(iface) => {
+            iface.validate_ip_tunnel()?;
+        }
         Interface::Loopback(_)
         | Interface::Ethernet(_)
         | Interface::WifiPhy(_)
@@ -459,7 +462,7 @@ fn validate_ports(ports: &[&str]) -> Result<(), Error> {
     Ok(())
 }
 
-fn validate_parent(parent: &str) -> Result<(), Error> {
+pub(crate) fn validate_parent(parent: &str) -> Result<(), Error> {
     if parent.is_empty() || parent.chars().any(char::is_control) {
         return Err(invalid(
             "virtual link parent profile ID must not be empty or contain \

@@ -73,6 +73,10 @@ pub fn interface_capabilities(features: &[String]) -> Vec<InterfaceCapability> {
                 feature: "virtual-l3",
             },
             InterfaceCapability {
+                name: "ip-tunnel",
+                feature: "virtual-l3",
+            },
+            InterfaceCapability {
                 name: "wireguard",
                 feature: "virtual-l3",
             },
@@ -205,6 +209,7 @@ pub fn validate_configuration(
             | InterfaceKind::IpVlan
             | InterfaceKind::Vrf
             | InterfaceKind::Vxlan
+            | InterfaceKind::IpTunnel
             | InterfaceKind::WireGuard => {
                 require(
                     "virtual-l3",

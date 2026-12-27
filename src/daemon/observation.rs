@@ -356,6 +356,7 @@ fn link_interest(desired: Option<&NetworkState>) -> Option<Vec<LinkSelector>> {
             Interface::Vlan(_)
                 | Interface::IpVlan(_)
                 | Interface::Vxlan(_)
+                | Interface::IpTunnel(_)
                 | Interface::Macsec(_)
         ) && let Some(parent) = link.parent()
         {

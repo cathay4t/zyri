@@ -635,6 +635,8 @@ fn sanitize_merged_interface(interface: &mut Interface) -> Result<(), Error> {
         config.normalize();
     } else if let Interface::Hsr(hsr) = interface {
         hsr.sanitize();
+    } else if let Interface::IpTunnel(tunnel) = interface {
+        tunnel.normalize();
     }
     if let Some(ethtool) = interface.base_mut().ethtool.as_mut() {
         ethtool.canonicalize()?;
@@ -1027,7 +1029,12 @@ fn diff_interface(
         // sections are omitted when unchanged; auxiliary planners consume the
         // full desired state for context and `ApplyDelta` for change triggers.
         let always_include = matches!(key.as_str(), "ipv4" | "ipv6");
-        let matches_current = if key == "bridge"
+        let matches_current = if key == "ip-tunnel"
+            && let (Interface::IpTunnel(desired), Interface::IpTunnel(current)) =
+                (for_save, current)
+        {
+            !desired.config_differs_from(current)
+        } else if key == "bridge"
             && let (
                 Interface::LinuxBridge(desired),
                 Interface::LinuxBridge(current),

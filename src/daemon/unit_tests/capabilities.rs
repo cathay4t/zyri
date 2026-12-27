@@ -245,6 +245,43 @@ fn macsec_configuration_requires_the_macsec_capability_group() {
 }
 
 #[test]
+fn ip_tunnel_configuration_requires_the_virtual_l3_capability_group() {
+    let desired = state(json!({
+        "version": 1,
+        "interfaces": [{
+            "name": "ipip0",
+            "type": "ip-tunnel",
+            "state": "up",
+            "ip-tunnel": {
+                "mode": "ipip",
+                "local": "192.0.2.1",
+                "remote": "192.0.2.2"
+            }
+        }]
+    }));
+    let error = validate_configuration(
+        &desired,
+        &features(&["core-network", "virtual-l2"]),
+    )
+    .expect_err("IP tunnel needs the virtual-l3 capability");
+    assert_eq!(error.code(), ErrorCode::UnsupportedCapability);
+
+    validate_configuration(
+        &desired,
+        &features(&["core-network", "virtual-l2", "virtual-l3"]),
+    )
+    .expect("IP tunnel is supported with virtual-l3");
+
+    let capabilities =
+        interface_capabilities(&features(&["core-network", "virtual-l3"]));
+    assert!(
+        capabilities.iter().any(
+            |item| item.name == "ip-tunnel" && item.feature == "virtual-l3"
+        )
+    );
+}
+
+#[test]
 fn ipsec_configuration_requires_the_ipsec_capability_group() {
     let desired = state(json!({
         "version": 1,

@@ -2,10 +2,10 @@
 
 use super::{
     BaseInterface, BondInterface, DummyInterface, EthernetInterface,
-    HsrInterface, Interface, IpVlanInterface, IpsecInterface,
-    LinuxBridgeInterface, LoopbackInterface, MacsecInterface, UnknownInterface,
-    VethInterface, VlanInterface, VrfInterface, VxlanInterface,
-    WifiCfgInterface, WifiPhyInterface, WireguardInterface,
+    HsrInterface, Interface, IpTunnelInterface, IpVlanInterface,
+    IpsecInterface, LinuxBridgeInterface, LoopbackInterface, MacsecInterface,
+    UnknownInterface, VethInterface, VlanInterface, VrfInterface,
+    VxlanInterface, WifiCfgInterface, WifiPhyInterface, WireguardInterface,
 };
 
 /// Trait implemented by every concrete interface type.
@@ -220,6 +220,22 @@ impl NipartInterface for VxlanInterface {
     }
 }
 
+impl NipartInterface for IpTunnelInterface {
+    impl_base_iface!();
+
+    fn is_virtual(&self) -> bool {
+        true
+    }
+
+    fn parent(&self) -> Option<&str> {
+        self.ip_tunnel.as_ref().and_then(|config| config.parent())
+    }
+
+    fn need_delete_before_change(&self, current: &Self) -> bool {
+        self.need_delete_before_change(current)
+    }
+}
+
 impl NipartInterface for WireguardInterface {
     impl_base_iface!();
 
@@ -309,6 +325,7 @@ impl NipartInterface for Interface {
             Self::IpVlan(iface) => iface.is_virtual(),
             Self::Vrf(iface) => iface.is_virtual(),
             Self::Vxlan(iface) => iface.is_virtual(),
+            Self::IpTunnel(iface) => iface.is_virtual(),
             Self::Wireguard(iface) => iface.is_virtual(),
             Self::Macsec(iface) => iface.is_virtual(),
             Self::Hsr(iface) => iface.is_virtual(),
@@ -346,6 +363,7 @@ impl NipartInterface for Interface {
             Self::Vlan(iface) => iface.parent(),
             Self::IpVlan(iface) => iface.parent(),
             Self::Vxlan(iface) => iface.parent(),
+            Self::IpTunnel(iface) => iface.parent(),
             Self::Macsec(iface) => iface.parent(),
             _ => None,
         }
@@ -389,6 +407,9 @@ impl NipartInterface for Interface {
                 desired.need_delete_before_change(current)
             }
             (Self::Vxlan(desired), Self::Vxlan(current)) => {
+                desired.need_delete_before_change(current)
+            }
+            (Self::IpTunnel(desired), Self::IpTunnel(current)) => {
                 desired.need_delete_before_change(current)
             }
             (Self::Wireguard(desired), Self::Wireguard(current)) => {
