@@ -268,6 +268,14 @@ impl Interface {
 
     /// Returns the durable link selector.
     pub fn selector(&self) -> Result<LinkSelector, Error> {
+        if let Self::Macsec(iface) = self
+            && let Some(name) = iface
+                .macsec
+                .as_ref()
+                .and_then(|config| config.macsec_iface.as_deref())
+        {
+            return Ok(LinkSelector::Name(name.to_owned()));
+        }
         self.base().selector()
     }
 
