@@ -495,7 +495,7 @@ fn mudz_config(
             .iter()
             .map(|binding| binding.nameserver.clone())
             .collect(),
-        false,
+        desired.fallback_disable_ipv6,
     );
     let mut groups = HashMap::new();
     for (index, group) in desired.groups.iter().enumerate() {
@@ -510,7 +510,7 @@ fn mudz_config(
                     .map(|binding| binding.nameserver.clone())
                     .collect(),
                 group.domains.clone(),
-                false,
+                group.disable_ipv6,
             ),
         );
     }

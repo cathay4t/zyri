@@ -279,8 +279,11 @@ fn start_server(
 }
 
 fn query(name: &str, id: u16) -> Vec<u8> {
-    let mut packet =
-        DnsPacket::new_query(name, DnsType::A).expect("build DNS query");
+    query_type(name, id, DnsType::A)
+}
+
+fn query_type(name: &str, id: u16, kind: DnsType) -> Vec<u8> {
+    let mut packet = DnsPacket::new_query(name, kind).expect("build DNS query");
     packet.header.id = id;
     packet.to_bytes()
 }
@@ -610,4 +613,92 @@ fn upstream_mark_is_rejected() {
     )
     .expect_err("unsupported mark");
     assert_eq!(error.code(), ErrorCode::UnsupportedCapability);
+}
+
+#[test]
+fn disable_ipv6_blocks_aaaa_queries_for_fallback_and_groups() {
+    let default = TestUpstream::start(answer_handler(300));
+    let corp = TestUpstream::start_on(
+        Ipv4Addr::new(127, 0, 0, 2),
+        answer_handler(300),
+    );
+    let mut corp_group = group("corp", &["example.test"], corp.address);
+    corp_group.disable_ipv6 = true;
+    let mut config = desired(
+        "default",
+        vec![group("default", &[], default.address), corp_group],
+        64,
+    );
+    config.fallback_disable_ipv6 = true;
+    let server = start_server(&config, Arc::new(FakeEnvironment::new()));
+    let (udp, _tcp) = server.bound_addresses();
+
+    let response = udp_query(udp, &query("host.example.test", 1));
+    assert_eq!(rcode(&response), DnsResponseCode::NoError);
+    assert_eq!(corp.queries(), 1);
+
+    let response =
+        udp_query(udp, &query_type("host.example.test", 2, DnsType::AAAA));
+    assert_eq!(rcode(&response), DnsResponseCode::NoError);
+    assert_eq!(
+        corp.queries(),
+        1,
+        "AAAA query must not reach a disable-ipv6 group upstream"
+    );
+
+    let response = udp_query(udp, &query("other.test", 3));
+    assert_eq!(rcode(&response), DnsResponseCode::NoError);
+    assert_eq!(default.queries(), 1);
+
+    let response = udp_query(udp, &query_type("other.test", 4, DnsType::AAAA));
+    assert_eq!(rcode(&response), DnsResponseCode::NoError);
+    assert_eq!(
+        default.queries(),
+        1,
+        "AAAA query must not reach a disable-ipv6 fallback upstream"
+    );
+}
+
+#[test]
+fn empty_group_nameservers_block_matching_domains() {
+    let default = TestUpstream::start(answer_handler(300));
+    let mut blocked = group("blocked", &["ads.example"], default.address);
+    blocked.upstreams.clear();
+    let server = start_server(
+        &desired(
+            "default",
+            vec![group("default", &[], default.address), blocked],
+            64,
+        ),
+        Arc::new(FakeEnvironment::new()),
+    );
+    let (udp, _tcp) = server.bound_addresses();
+
+    let response = udp_query(udp, &query("tracker.ads.example", 1));
+    assert_eq!(rcode(&response), DnsResponseCode::NxDomain);
+    assert_eq!(default.queries(), 0);
+
+    let response = udp_query(udp, &query("other.test", 2));
+    assert_eq!(rcode(&response), DnsResponseCode::NoError);
+    assert_eq!(default.queries(), 1);
+}
+
+#[test]
+fn load_etc_hosts_answers_local_names_before_upstream() {
+    let upstream = TestUpstream::start(answer_handler(300));
+    let mut config =
+        desired("default", vec![group("default", &[], upstream.address)], 64);
+    config.load_etc_hosts = true;
+    let server = start_server(&config, Arc::new(FakeEnvironment::new()));
+    let (udp, _tcp) = server.bound_addresses();
+    let response = udp_query(udp, &query("localhost", 1));
+    assert_eq!(rcode(&response), DnsResponseCode::NoError);
+    assert_eq!(upstream.queries(), 0);
+
+    config.load_etc_hosts = false;
+    let server = start_server(&config, Arc::new(FakeEnvironment::new()));
+    let (udp, _tcp) = server.bound_addresses();
+    let response = udp_query(udp, &query("localhost", 2));
+    assert_eq!(rcode(&response), DnsResponseCode::NoError);
+    assert_eq!(upstream.queries(), 1);
 }
