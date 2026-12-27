@@ -45,7 +45,7 @@ use zyri::{
     BondArpAllTargets, BondArpValidate, BondConfig, BondFailOverMac,
     BondLacpRate, BondMode, BondOptions, BondPortConfig, BondPrimaryReselect,
     BondXmitHashPolicy, Error, ErrorCause, ErrorCode, EthernetInterface,
-    Interface, InterfaceIpAddr, InterfaceIpv4, InterfaceIpv6,
+    EthtoolConfig, Interface, InterfaceIpAddr, InterfaceIpv4, InterfaceIpv6,
     InterfaceLinkState, InterfaceState, InterfaceType, Interfaces, IpFamily,
     IpPrefix, IpVlanInterface, LinuxBridgeConfig, LinuxBridgeInterface,
     LinuxBridgeMulticastRouterType, LinuxBridgeOptions, LinuxBridgePortConfig,
@@ -101,6 +101,7 @@ struct KernelLink {
     bridge_vlans: Vec<KernelBridgeVlan>,
     vlan: Option<KernelVlan>,
     vxlan: Option<KernelVxlan>,
+    ethtool: Option<EthtoolConfig>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -215,6 +216,16 @@ async fn read_with_handle(
     shared.set_observation_phase(ObservationPhase::Links);
     let (mut links, link_names) =
         read_links(&handle, udev_available, &mut warnings).await?;
+    let ethtool_targets = links
+        .iter()
+        .map(|link| (link.ifindex, link.name.clone()))
+        .collect::<Vec<_>>();
+    let ethtool_configs =
+        crate::linux::ethtool::read_configs(&ethtool_targets, &mut warnings)
+            .await;
+    for link in &mut links {
+        link.ethtool = ethtool_configs.get(&link.ifindex).cloned();
+    }
     shared.set_observation_phase(ObservationPhase::Wireguard);
     read_wireguard_configs(&mut links, &mut warnings).await;
     shared.set_observation_phase(ObservationPhase::Addresses);
@@ -317,6 +328,7 @@ async fn read_links(
             bridge_vlans: Vec::new(),
             vlan,
             vxlan,
+            ethtool: None,
         });
         link_names.insert(index, name);
         if message
@@ -436,6 +448,7 @@ fn interface_from_link(
         mtu: link.mtu.map(u64::from),
         mac_address: link.hardware_address.as_deref().map(uppercase_mac),
         permanent_mac_address: link.permanent_mac.as_deref().map(uppercase_mac),
+        ethtool: link.ethtool.clone(),
         ipv4: Some(ipv4_from_kernel(&link_addresses)),
         ipv6: Some(ipv6_from_kernel(&link_addresses)),
         ipv6_ra_managed: link.ra_managed,

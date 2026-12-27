@@ -5,6 +5,7 @@
 
 pub(crate) mod dhcp;
 pub(crate) mod dns_probe;
+pub(crate) mod ethtool;
 pub(crate) mod executor;
 pub(crate) mod ipv6;
 pub(crate) mod observer;

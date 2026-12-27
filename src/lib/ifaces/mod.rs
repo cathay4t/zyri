@@ -6,6 +6,7 @@ pub(crate) mod base;
 pub(crate) mod bond;
 pub(crate) mod dummy;
 pub(crate) mod ethernet;
+pub(crate) mod ethtool;
 pub(crate) mod iface_trait;
 pub(crate) mod interface;
 pub(crate) mod interfaces;

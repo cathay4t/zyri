@@ -1,0 +1,69 @@
+# Ethtool
+
+## Contents
+
+- [Common YAML configurations](#common-yaml-configurations)
+  - [Feature toggles](#feature-toggles)
+- [Properties](#properties)
+  - [feature: Device features](#feature-device-features)
+- [Behavior notes](#behavior-notes)
+
+Zyri configures NIC driver parameters through the Linux ethtool generic
+netlink interface. The `ethtool` section is attached to an interface and can
+be applied as part of a partial document.
+
+## Common YAML configurations
+
+The examples below focus on this feature. They can be applied as a partial
+document; resources and properties omitted from it keep their saved
+configuration.
+
+### Feature toggles
+
+```yaml
+version: 1
+interfaces:
+- name: eth1
+  type: ethernet
+  state: up
+  ethtool:
+    feature:
+      rx-gro: true
+      tx-generic-segmentation: false
+```
+
+## Properties
+
+### `feature`: Device features
+
+A map of changeable device feature names to booleans. Query output contains
+the changeable features reported by the kernel and their current active
+values.
+
+Feature names use kernel names such as `rx-gro`, `rx-lro`,
+`tx-tcp-segmentation`, and `hw-tc-offload`. The common ethtool CLI aliases
+are accepted on apply and normalized to kernel names:
+
+- `rx` and `rx-checksumming` map to `rx-checksum`.
+- `gro` and `generic-receive-offload` map to `rx-gro`.
+- `lro` and `large-receive-offload` map to `rx-lro`.
+- `gso` and `generic-segmentation-offload` map to
+  `tx-generic-segmentation`.
+- `tso` and `tcp-segmentation-offload` map to `tx-tcp-segmentation`.
+- `rxvlan` and `rx-vlan-offload` map to `rx-vlan-hw-parse`.
+- `txvlan` and `tx-vlan-offload` map to `tx-vlan-hw-insert`.
+- `ntuple` and `ntuple-filters` map to `rx-ntuple-filter`.
+- `rxhash` and `receive-hashing` map to `rx-hashing`.
+
+Only listed features are changed; other changeable features keep their
+current value. A feature that the link does not report as changeable is
+rejected before any kernel change.
+
+## Behavior notes
+
+- Feature changes are applied as one masked bitset request for each
+  interface.
+- The previous feature values are captured so a failed transaction rolls
+  back the changed features.
+- Post-apply verification checks every requested feature against a fresh
+  observation.

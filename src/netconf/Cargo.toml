@@ -12,6 +12,7 @@ name = "zyri_netconf"
 path = "lib.rs"
 
 [dependencies]
+ethtool.workspace = true
 futures-channel.workspace = true
 futures-util.workspace = true
 libc.workspace = true

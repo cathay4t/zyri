@@ -29,10 +29,13 @@ impl MergedInterface {
         current: Option<Interface>,
         saved: Option<Interface>,
     ) -> Result<Self, Error> {
-        let desired = desired.map(|mut interface| {
-            sanitize_merged_interface(&mut interface);
-            interface
-        });
+        let desired = match desired {
+            Some(mut interface) => {
+                sanitize_merged_interface(&mut interface)?;
+                Some(interface)
+            }
+            None => None,
+        };
         let for_save = match (saved.as_ref(), desired.as_ref()) {
             (Some(saved), Some(desired)) => {
                 Some(merge_interface(saved, desired)?)
@@ -604,11 +607,11 @@ fn merge_interface(
         desired,
         &mut merged,
     );
-    sanitize_merged_interface(&mut merged);
+    sanitize_merged_interface(&mut merged)?;
     Ok(merged)
 }
 
-fn sanitize_merged_interface(interface: &mut Interface) {
+fn sanitize_merged_interface(interface: &mut Interface) -> Result<(), Error> {
     if let Interface::Ipsec(ipsec) = interface {
         ipsec.sanitize(true);
     } else if let Interface::Bond(bond) = interface {
@@ -620,6 +623,10 @@ fn sanitize_merged_interface(interface: &mut Interface) {
     {
         config.normalize();
     }
+    if let Some(ethtool) = interface.base_mut().ethtool.as_mut() {
+        ethtool.canonicalize()?;
+    }
+    Ok(())
 }
 
 fn preserve_ipsec_required_fields(

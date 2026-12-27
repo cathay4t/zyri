@@ -5,9 +5,9 @@ use std::net::IpAddr;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Dhcp4Config, Dhcp6Mode, Error, ErrorCode, IPV6_RA_DEFAULT_ROUTE_METRIC,
-    IpPrefix, Ipv6Config, LinkSelector, Retryability, format_mac_address,
-    parse_mac_address,
+    Dhcp4Config, Dhcp6Mode, Error, ErrorCode, EthtoolConfig,
+    IPV6_RA_DEFAULT_ROUTE_METRIC, IpPrefix, Ipv6Config, LinkSelector,
+    Retryability, format_mac_address, parse_mac_address,
 };
 
 /// Kernel-independent interface kind.
@@ -480,6 +480,8 @@ pub struct BaseInterface {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permanent_mac_address: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ethtool: Option<EthtoolConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipv4: Option<InterfaceIpv4>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipv6: Option<InterfaceIpv6>,
@@ -669,6 +671,9 @@ impl BaseInterface {
         }
         if let Some(address) = &self.mac_address {
             parse_mac_address(address)?;
+        }
+        if let Some(ethtool) = &self.ethtool {
+            ethtool.validate()?;
         }
         if let Some(ipv4) = &self.ipv4 {
             ipv4.validate()?;

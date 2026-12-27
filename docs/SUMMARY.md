@@ -9,6 +9,7 @@
 
 - [Features](features/index.md)
 - [Base Interface](features/base.md)
+- [Ethtool](features/ethtool.md)
 - [IP Address](features/ip.md)
 - [Route](features/route.md)
 - [Route Rules](features/route-rules.md)

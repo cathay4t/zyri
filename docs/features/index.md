@@ -2,6 +2,7 @@
 
 - [Base Interface](base.md): common interface identity, state, MTU, and
   controller fields.
+- [Ethtool](ethtool.md): driver feature toggles.
 - [IP Address](ip.md): static IPv4 and IPv6, DHCPv4, SLAAC, and DHCPv6.
 - [Route](route.md): static routes, default gateways, ECMP, and policy tables.
 - [Route Rules](route-rules.md): policy-routing rules and rule actions.

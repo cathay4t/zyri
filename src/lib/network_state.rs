@@ -2468,7 +2468,10 @@ pub fn merge_network_states(
         base.wait_online = next.wait_online;
     }
     base.radio = merge_radio_config(base.radio.as_ref(), next.radio.as_ref());
-    for interface in next.interfaces {
+    for mut interface in next.interfaces {
+        if let Some(ethtool) = interface.base_mut().ethtool.as_mut() {
+            ethtool.canonicalize()?;
+        }
         if let Some(existing) = base
             .interfaces
             .as_mut_slice()
@@ -2589,6 +2592,9 @@ fn merge_interface(
         bond.normalize();
     } else if let Interface::LinuxBridge(bridge) = &mut merged {
         bridge.sanitize_merged();
+    }
+    if let Some(ethtool) = merged.base_mut().ethtool.as_mut() {
+        ethtool.canonicalize()?;
     }
     Ok(merged)
 }

@@ -1013,6 +1013,10 @@ pub enum NetworkOperation {
         link: LinkId,
         interface: Interface,
     },
+    SetEthtoolFeatures {
+        link: LinkId,
+        features: crate::EthtoolFeatureConfig,
+    },
 }
 
 impl NetworkOperation {
@@ -1032,7 +1036,8 @@ impl NetworkOperation {
             Self::SetController { port, .. }
             | Self::SetBondPort { port, .. }
             | Self::SetBridgePort { port, .. }
-            | Self::SetWireguard { link: port, .. } => Some(*port),
+            | Self::SetWireguard { link: port, .. }
+            | Self::SetEthtoolFeatures { link: port, .. } => Some(*port),
             Self::SetBridgeVlan { link, .. } => Some(*link),
             Self::AddRule(_)
             | Self::RemoveRule(_)
@@ -1088,6 +1093,9 @@ impl NetworkOperation {
             }
             Self::SetWireguard { link, .. } => {
                 format!("WireGuard configuration on {link}")
+            }
+            Self::SetEthtoolFeatures { link, .. } => {
+                format!("ethtool feature configuration on {link}")
             }
         }
     }
@@ -1168,6 +1176,10 @@ pub enum NetworkExpectation {
         link: LinkId,
         self_entry: bool,
         vlan: Option<LinuxBridgePortVlan>,
+    },
+    EthtoolFeatures {
+        link: LinkId,
+        features: crate::EthtoolFeatureConfig,
     },
 }
 
@@ -2150,6 +2162,93 @@ fn plan_link(
             address: address.to_owned(),
         });
     }
+    plan_ethtool(profile, link, group)?;
+    Ok(())
+}
+
+fn plan_ethtool(
+    profile: &Interface,
+    link: LiveLink<'_>,
+    group: &mut ResourcePlan,
+) -> Result<(), Error> {
+    let Some(ethtool) = profile.base().ethtool.as_ref() else {
+        return Ok(());
+    };
+    if let Some(features) = ethtool.feature.as_ref() {
+        plan_ethtool_features(features, link, group)?;
+    }
+    Ok(())
+}
+
+fn plan_ethtool_features(
+    desired: &crate::EthtoolFeatureConfig,
+    link: LiveLink<'_>,
+    group: &mut ResourcePlan,
+) -> Result<(), Error> {
+    let desired = desired.canonicalized()?;
+    if desired.is_empty() {
+        return Ok(());
+    }
+    let observed_ethtool = link.interface.base().ethtool.as_ref();
+    let observed_features = observed_ethtool
+        .and_then(|config| config.feature.as_ref())
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::DependencyUnavailable,
+                format!(
+                    "cannot read current ethtool features on link {:?}",
+                    link.name
+                ),
+                Retryability::AfterDelay,
+            )
+            .with_context(
+                ErrorContext::default()
+                    .with_operation("plan_ethtool")
+                    .with_interface(link.name),
+            )
+        })?;
+    let mut changed = crate::EthtoolFeatureConfig::new();
+    let mut previous = crate::EthtoolFeatureConfig::new();
+    for (name, desired_value) in desired.iter() {
+        let observed_value = observed_features.get(name).ok_or_else(|| {
+            Error::new(
+                ErrorCode::UnsupportedCapability,
+                format!(
+                    "interface {:?} does not support changeable ethtool \
+                     feature {name:?}",
+                    link.name
+                ),
+                Retryability::Never,
+            )
+            .with_context(
+                ErrorContext::default()
+                    .with_operation("plan_ethtool")
+                    .with_interface(link.name),
+            )
+        })?;
+        if observed_value != desired_value {
+            changed.insert(name.clone(), *desired_value);
+            previous.insert(name.clone(), *observed_value);
+        }
+    }
+    if !changed.is_empty() {
+        group.operations.push(PlannedOperation::new(
+            NetworkOperation::SetEthtoolFeatures {
+                link: link.id,
+                features: changed,
+            },
+            NetworkOperation::SetEthtoolFeatures {
+                link: link.id,
+                features: previous,
+            },
+        ));
+    }
+    group
+        .expectations
+        .push(NetworkExpectation::EthtoolFeatures {
+            link: link.id,
+            features: desired,
+        });
     Ok(())
 }
 
@@ -3005,7 +3104,32 @@ fn expectation_matches(
                 .any(|item| rule.matches(item))
                 == *present
         }
+        NetworkExpectation::EthtoolFeatures { link, features } => {
+            ethtool_features_match(observed, *link, features)
+        }
     }
+}
+
+fn ethtool_features_match(
+    observed: &NetworkState,
+    link: LinkId,
+    expected: &crate::EthtoolFeatureConfig,
+) -> bool {
+    let Some(link) = link_by_id(observed, link) else {
+        return false;
+    };
+    let Some(actual) = link
+        .interface
+        .base()
+        .ethtool
+        .as_ref()
+        .and_then(|config| config.feature.as_ref())
+    else {
+        return false;
+    };
+    expected
+        .iter()
+        .all(|(name, value)| actual.get(name) == Some(value))
 }
 
 /// Returns whether one operation's target state is present in an observation.
@@ -3086,6 +3210,9 @@ pub fn operation_is_satisfied(
             vlan,
         } => bridge_vlan_matches(observed, *link, *self_entry, vlan.as_ref()),
         NetworkOperation::SetWireguard { .. } => true,
+        NetworkOperation::SetEthtoolFeatures { link, features } => {
+            ethtool_features_match(observed, *link, features)
+        }
     }
 }
 
@@ -3673,6 +3800,7 @@ fn planning_context_profile(
     base.auto_connect = None;
     base.mtu = None;
     base.mac_address = None;
+    base.ethtool = None;
     base.ipv4 = None;
     base.ipv6 = None;
     base.state = match resolve_profile(profile, observed) {

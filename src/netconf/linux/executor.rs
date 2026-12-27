@@ -43,6 +43,9 @@ impl NetworkExecutor {
         operation: &NetworkOperation,
         deadline: Instant,
     ) -> Result<(), Error> {
+        if super::ethtool::is_ethtool_operation(operation) {
+            return super::ethtool::execute(operation, deadline);
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(timeout_error());
@@ -296,6 +299,11 @@ async fn execute_with_handle(
                 .map_err(netlink_error)
                 .or_else(ignore_missing)
         }
+        NetworkOperation::SetEthtoolFeatures { .. } => Err(Error::new(
+            ErrorCode::Internal,
+            "ethtool operation reached rtnetlink executor",
+            Retryability::Never,
+        )),
     }
 }
 
