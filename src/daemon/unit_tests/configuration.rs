@@ -2593,3 +2593,60 @@ async fn dns_cache_uses_dynamic_dhcp_servers_for_fallback_and_groups() {
 
     fs::remove_dir_all(path).expect("remove state directory");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resolver_facts_omit_dhcp_dns_when_interface_auto_dns_disabled() {
+    let observation =
+        Arc::new(ObservationService::start().await.expect("observer"));
+    let (persistence, path) = persistence();
+    let service = configuration(observation, persistence);
+    let desired = crate::test_support::state(serde_json::json!({
+        "version": 1,
+        "interfaces": [{
+            "name": "lan",
+            "type": "ethernet",
+            "state": "up",
+            "ipv4": {
+                "enabled": true,
+                "dhcp": true,
+                "auto-dns": false
+            }
+        }]
+    }));
+    service
+        .commit_apply(0, &desired, None, true, None)
+        .expect("commit desired state");
+    let lease = DhcpLease4 {
+        profile: "lan".to_owned(),
+        link: LinkId::new(3),
+        network_key: "wired:mac:020000000001".to_owned(),
+        profile_generation: 1,
+        address: IpPrefix::new("192.0.2.10".parse().expect("address"), 24)
+            .expect("prefix"),
+        server: "192.0.2.1".parse().expect("server"),
+        routes: Vec::new(),
+        dns_servers: vec!["198.51.100.53".parse().expect("DNS server")],
+        search_domains: Vec::new(),
+        mtu: None,
+        original_mtu: None,
+        route_metric: 100,
+        lease_duration_seconds: 3600,
+        renewed_at_unix_ms: 1_000,
+        renew_at_unix_ms: 1_800_000,
+        rebind_at_unix_ms: 3_000_000,
+        expires_at_unix_ms: 4_000_000_000_000,
+    };
+    service
+        .dhcp
+        .lock()
+        .expect("DHCP runtime")
+        .persisted
+        .insert("lan".to_owned(), lease);
+
+    let facts = service.resolver_facts(None);
+    assert!(
+        facts.profiles.is_empty(),
+        "auto-dns disabled interface leaked DHCP DNS: {facts:?}"
+    );
+    fs::remove_dir_all(path).expect("remove state directory");
+}

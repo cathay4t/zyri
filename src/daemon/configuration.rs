@@ -5157,9 +5157,15 @@ impl ConfigurationService {
             .values()
             .filter(|lease| {
                 desired.as_ref().is_none_or(|desired| {
-                    desired
-                        .profile(&lease.profile)
-                        .is_some_and(|profile| profile.dhcp4().is_some())
+                    desired.profile(&lease.profile).is_some_and(|profile| {
+                        profile.dhcp4().is_some()
+                            && profile
+                                .base()
+                                .ipv4
+                                .as_ref()
+                                .and_then(|ipv4| ipv4.auto_dns)
+                                != Some(false)
+                    })
                 })
             })
             .cloned()
