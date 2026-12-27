@@ -133,6 +133,8 @@ fn static_ipv4_ipv6_links_addresses_routes_and_rules(netns: NetworkNamespace) {
             oifname: None,
             fwmark: None,
             fwmask: None,
+            action: None,
+            suppress_prefix_length: None,
         };
         executor
             .execute(&NetworkOperation::AddRule(rule.clone()), deadline())

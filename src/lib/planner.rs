@@ -9,8 +9,8 @@ use crate::{
     AddressId, Dhcp4Route, DhcpLease4, Error, ErrorCode, ErrorContext,
     Interface, InterfaceKind, InterfaceType, IpFamily, IpPrefix, LinkId,
     LinuxBridgePortVlan, NetworkState, NipartInterface, Retryability,
-    RouteEntry, RouteRuleEntry, RouteType, Routes, StaticRoute, StaticRule,
-    dhcp4_route_table,
+    RouteEntry, RouteRuleAction, RouteRuleEntry, RouteType, Routes,
+    StaticRoute, StaticRule, dhcp4_route_table,
 };
 
 /// Resource identity guarded by an in-memory operation lease.
@@ -892,6 +892,8 @@ pub struct ManagedRule {
     pub oifname: Option<String>,
     pub fwmark: Option<u32>,
     pub fwmask: Option<u32>,
+    pub action: Option<RouteRuleAction>,
+    pub suppress_prefix_length: Option<u8>,
 }
 
 impl ManagedRule {
@@ -906,19 +908,23 @@ impl ManagedRule {
             oifname: rule.oifname.clone(),
             fwmark: rule.fwmark,
             fwmask: rule.fwmask,
+            action: rule.action,
+            suppress_prefix_length: rule.suppress_prefix_length,
         }
     }
 
     fn matches(&self, observed: &RouteRuleEntry) -> bool {
         observed.family == Some(network_family(self.family))
             && observed.priority == self.priority.map(i64::from)
-            && observed.table_id == Some(self.table)
+            && (self.action.is_some() || observed.table_id == Some(self.table))
             && observed.source == self.source.map(|value| value.to_string())
             && observed.destination
                 == self.destination.map(|value| value.to_string())
             && observed.iif == self.iifname
             && observed.fwmark == self.fwmark
             && observed.fwmask == self.fwmask
+            && observed.action == self.action
+            && observed.suppress_prefix_length == self.suppress_prefix_length
     }
 }
 
@@ -1047,10 +1053,16 @@ impl NetworkOperation {
                     route.link, route.family, route.table
                 )
             }
-            Self::AddRule(rule) | Self::RemoveRule(rule) => format!(
-                "family {:?} priority {:?} table {}",
-                rule.family, rule.priority, rule.table
-            ),
+            Self::AddRule(rule) | Self::RemoveRule(rule) => match rule.action {
+                Some(action) => format!(
+                    "family {:?} priority {:?} action {:?}",
+                    rule.family, rule.priority, action
+                ),
+                None => format!(
+                    "family {:?} priority {:?} table {}",
+                    rule.family, rule.priority, rule.table
+                ),
+            },
             Self::CreateVirtualLink(link) | Self::DeleteVirtualLink(link) => {
                 format!("virtual link {}/{}", link.profile, link.name)
             }
@@ -2758,14 +2770,24 @@ fn plan_rule_changes(
             if running_rules(observed).iter().any(|item| {
                 item.family == Some(network_family(managed.family))
                     && item.priority == managed.priority.map(i64::from)
-                    && item.table_id == Some(managed.table)
+                    && match managed.action {
+                        Some(action) => item.action == Some(action),
+                        None => {
+                            item.action.is_none()
+                                && item.table_id == Some(managed.table)
+                        }
+                    }
             }) {
+                let target = match managed.action {
+                    Some(action) => format!("action {action:?}"),
+                    None => format!("table {}", managed.table),
+                };
                 return Err(Error::new(
                     ErrorCode::Conflict,
                     format!(
                         "static rule conflicts with a pre-existing rule at \
-                         priority {:?} in table {}",
-                        managed.priority, managed.table
+                         priority {:?} for {target}",
+                        managed.priority
                     ),
                     Retryability::AfterExternalChange,
                 )

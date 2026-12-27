@@ -314,12 +314,12 @@ impl NetworkState {
                     .destination
                     .map(|destination| destination.to_string()),
                 priority: rule.priority.map(i64::from),
-                table_id: Some(rule.table),
+                table_id: rule.action.is_none().then_some(rule.table),
                 fwmark: rule.fwmark,
                 fwmask: rule.fwmask,
-                action: None,
+                action: rule.action,
                 iif: rule.iifname,
-                suppress_prefix_length: None,
+                suppress_prefix_length: rule.suppress_prefix_length,
             })
             .collect::<Vec<_>>();
         self.route_rules = (!rules.is_empty()).then_some(RouteRules {
@@ -1015,21 +1015,6 @@ impl NetworkState {
             .iter()
             .filter(|rule| !matches!(rule.state, Some(RouteRuleState::Absent)))
             .map(|rule| {
-                if rule.action.is_some() {
-                    return Err(Error::new(
-                        ErrorCode::UnsupportedCapability,
-                        "route-rule actions are not supported by Zyri",
-                        Retryability::Never,
-                    ));
-                }
-                if rule.suppress_prefix_length.is_some() {
-                    return Err(Error::new(
-                        ErrorCode::UnsupportedCapability,
-                        "route-rule suppress-prefix-length is not supported \
-                         by Zyri",
-                        Retryability::Never,
-                    ));
-                }
                 let source =
                     rule.source.as_deref().map(parse_prefix).transpose()?;
                 let destination = rule
@@ -1061,10 +1046,8 @@ impl NetworkState {
                     .table_id
                     .filter(|table| *table != 0)
                     .unwrap_or(crate::MAIN_ROUTE_TABLE);
-                if rule.fwmark.is_some() != rule.fwmask.is_some() {
-                    return Err(invalid(
-                        "route-rule must set fwmark and fwmask together",
-                    ));
+                if rule.fwmask.is_some() && rule.fwmark.is_none() {
+                    return Err(invalid("route-rule fwmask requires fwmark"));
                 }
                 Ok(StaticRule {
                     family,
@@ -1078,6 +1061,8 @@ impl NetworkState {
                     oifname: None,
                     fwmark: rule.fwmark,
                     fwmask: rule.fwmask,
+                    action: rule.action,
+                    suppress_prefix_length: rule.suppress_prefix_length,
                 })
             })
             .collect()
@@ -2828,7 +2813,16 @@ pub enum AddressFamily {
 
 /// Route-rule action.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
 )]
 #[serde(rename_all = "kebab-case")]
 pub enum RouteRuleAction {

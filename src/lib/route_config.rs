@@ -4,7 +4,10 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, ErrorCode, IpFamily, IpPrefix, Retryability, RouteType};
+use crate::{
+    Error, ErrorCode, IpFamily, IpPrefix, Retryability, RouteRuleAction,
+    RouteType,
+};
 
 /// Linux route table used when a configuration omits an explicit table.
 pub const MAIN_ROUTE_TABLE: u32 = 254;
@@ -290,6 +293,10 @@ pub struct StaticRule {
     pub fwmark: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fwmask: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<RouteRuleAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppress_prefix_length: Option<u8>,
 }
 
 impl StaticRule {
@@ -347,10 +354,20 @@ impl StaticRule {
                 )));
             }
         }
-        if self.fwmark.is_some() != self.fwmask.is_some() {
-            return Err(invalid(
-                "static rule must set both firewall mark and mask together",
-            ));
+        if self.fwmask.is_some() && self.fwmark.is_none() {
+            return Err(invalid("static rule fwmask requires a firewall mark"));
+        }
+        if let Some(length) = self.suppress_prefix_length {
+            let maximum = match self.family {
+                IpFamily::Ipv4 => 32,
+                IpFamily::Ipv6 => 128,
+            };
+            if u32::from(length) > maximum {
+                return Err(invalid(format!(
+                    "static rule suppress-prefix-length {length} exceeds \
+                     IPv{maximum} maximum {maximum}"
+                )));
+            }
         }
         Ok(())
     }

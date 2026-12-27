@@ -87,6 +87,8 @@ fn saved_with_resources() -> NetworkState {
         oifname: None,
         fwmark: None,
         fwmask: None,
+        action: None,
+        suppress_prefix_length: None,
     }]);
     saved.dns_resolver = Some(DnsResolver {
         running: None,
@@ -398,8 +400,8 @@ fn absent_rule_removes_running_kernel_rule_not_in_saved() {
         running: Some(vec![observed_rule("192.0.2.10/32")]),
         config: None,
     });
-    let merged = MergedNetworkState::new(desired, observed, None)
-        .expect("merged");
+    let merged =
+        MergedNetworkState::new(desired, observed, None).expect("merged");
     assert!(merged.route_rules.is_changed());
     assert!(
         merged
@@ -451,8 +453,7 @@ fn ignored_rule_is_unmanaged_without_kernel_removal() {
         resource.operations.iter().all(|operation| {
             !matches!(
                 operation.operation,
-                NetworkOperation::AddRule(_)
-                    | NetworkOperation::RemoveRule(_)
+                NetworkOperation::AddRule(_) | NetworkOperation::RemoveRule(_)
             )
         })
     }));

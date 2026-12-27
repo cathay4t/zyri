@@ -737,6 +737,8 @@ fn route_rules_are_global_and_not_carrier_gated() {
         oifname: Some("eth0".to_owned()),
         fwmark: None,
         fwmask: None,
+        action: None,
+        suppress_prefix_length: None,
     });
     desired.set_configured_rules(rules);
     let deferred = plan_apply(&desired, None, &snapshot(false))

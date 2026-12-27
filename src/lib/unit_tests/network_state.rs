@@ -956,3 +956,104 @@ fn conflicting_special_routes_and_empty_absent_destination_are_rejected() {
         .validate()
         .expect("non-unicast zero network must be allowed");
 }
+
+#[test]
+fn route_rule_documented_properties_convert_and_validate() {
+    let state: NetworkState = NetworkState::from_yaml(
+        br#"version: 1
+route-rules:
+  config:
+  - ip-from: 192.0.2.10/32
+    ip-to: 198.51.100.0/24
+    priority: 100
+    route-table: 100
+  - family: ipv4
+    fwmark: 16
+    priority: 101
+    route-table: 100
+    iif: eth0
+    suppress-prefix-length: 24
+  - family: ipv6
+    ip-from: 2001:db8:1::/64
+    priority: 102
+    action: blackhole
+  - family: ipv6
+    priority: 103
+    action: unreachable
+    suppress-prefix-length: 64
+  - family: ipv4
+    priority: 104
+    action: prohibit
+"#,
+    )
+    .expect("parse route rules");
+    state.validate().expect("valid route rules");
+    let rules = state.configured_rules().expect("convert rules");
+    assert_eq!(rules.len(), 5);
+    assert_eq!(rules[0].family, crate::IpFamily::Ipv4);
+    assert_eq!(rules[0].table, 100);
+    assert_eq!(rules[0].action, None);
+    assert_eq!(rules[1].fwmark, Some(16));
+    assert_eq!(rules[1].fwmask, None);
+    assert_eq!(rules[1].iifname.as_deref(), Some("eth0"));
+    assert_eq!(rules[1].suppress_prefix_length, Some(24));
+    assert_eq!(rules[2].action, Some(crate::RouteRuleAction::Blackhole));
+    assert_eq!(rules[2].table, 254);
+    assert_eq!(rules[3].action, Some(crate::RouteRuleAction::Unreachable));
+    assert_eq!(rules[3].suppress_prefix_length, Some(64));
+    assert_eq!(rules[4].action, Some(crate::RouteRuleAction::Prohibit));
+
+    let mut round_trip = state.clone();
+    round_trip.set_configured_rules(rules);
+    let saved = round_trip
+        .route_rules
+        .as_ref()
+        .and_then(|rules| rules.config.as_deref())
+        .expect("saved rules");
+    assert!(saved[2].table_id.is_none());
+    assert_eq!(saved[2].action, Some(crate::RouteRuleAction::Blackhole));
+    assert_eq!(saved[1].suppress_prefix_length, Some(24));
+
+    for invalid in [
+        br#"version: 1
+route-rules:
+  config:
+  - family: ipv4
+    fwmask: 255
+    priority: 100
+    route-table: 100
+"#
+        .as_slice(),
+        br#"version: 1
+route-rules:
+  config:
+  - family: ipv4
+    ip-from: 192.0.2.0/24
+    priority: 100
+    route-table: 100
+    suppress-prefix-length: 33
+"#
+        .as_slice(),
+        br#"version: 1
+route-rules:
+  config:
+  - fwmark: 16
+    priority: 100
+    route-table: 100
+"#
+        .as_slice(),
+        br#"version: 1
+route-rules:
+  config:
+  - family: ipv6
+    ip-from: 192.0.2.0/24
+    priority: 100
+    route-table: 100
+"#
+        .as_slice(),
+    ] {
+        let state =
+            NetworkState::from_yaml(invalid).expect("parse invalid route rule");
+        assert!(state.validate().is_err());
+    }
+}

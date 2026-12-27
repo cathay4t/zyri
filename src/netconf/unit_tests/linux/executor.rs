@@ -223,6 +223,8 @@ fn rule_message_contains_firewall_mask() {
         oifname: Some("eth0".to_owned()),
         fwmark: Some(7),
         fwmask: Some(7),
+        action: None,
+        suppress_prefix_length: None,
     };
     let message = rule_message(&rule);
     assert!(message.attributes.iter().any(|attribute| {
@@ -230,6 +232,88 @@ fn rule_message_contains_firewall_mask() {
             attribute,
             rtnetlink::packet_route::rule::RuleAttribute::FwMask(7)
         )
+    }));
+}
+
+#[test]
+fn rule_message_accepts_firewall_mark_without_mask() {
+    let rule = ManagedRule {
+        family: IpFamily::Ipv4,
+        priority: Some(1000),
+        table: 100,
+        source: None,
+        destination: None,
+        iifname: None,
+        oifname: None,
+        fwmark: Some(16),
+        fwmask: None,
+        action: None,
+        suppress_prefix_length: None,
+    };
+    let message = rule_message(&rule);
+    assert!(message.attributes.iter().any(|attribute| {
+        matches!(
+            attribute,
+            rtnetlink::packet_route::rule::RuleAttribute::FwMark(16)
+        )
+    }));
+    assert!(!message.attributes.iter().any(|attribute| {
+        matches!(
+            attribute,
+            rtnetlink::packet_route::rule::RuleAttribute::FwMask(_)
+        )
+    }));
+}
+
+#[test]
+fn rule_message_encodes_actions_and_suppression() {
+    use rtnetlink::packet_route::rule::{RuleAction, RuleAttribute};
+
+    for (action, expected) in [
+        (zyri::RouteRuleAction::Blackhole, RuleAction::BlackHole),
+        (zyri::RouteRuleAction::Unreachable, RuleAction::Unreachable),
+        (zyri::RouteRuleAction::Prohibit, RuleAction::Prohibit),
+    ] {
+        let rule = ManagedRule {
+            family: IpFamily::Ipv6,
+            priority: Some(1000),
+            table: 254,
+            source: None,
+            destination: None,
+            iifname: None,
+            oifname: None,
+            fwmark: None,
+            fwmask: None,
+            action: Some(action),
+            suppress_prefix_length: None,
+        };
+        let message = rule_message(&rule);
+        assert_eq!(message.header.action, expected);
+        assert_eq!(message.header.table, 0);
+        assert!(
+            !message.attributes.iter().any(|attribute| {
+                matches!(attribute, RuleAttribute::Table(_))
+            })
+        );
+    }
+
+    let rule = ManagedRule {
+        family: IpFamily::Ipv4,
+        priority: Some(1000),
+        table: 100,
+        source: None,
+        destination: None,
+        iifname: None,
+        oifname: None,
+        fwmark: Some(16),
+        fwmask: None,
+        action: None,
+        suppress_prefix_length: Some(24),
+    };
+    let message = rule_message(&rule);
+    assert_eq!(message.header.action, RuleAction::ToTable);
+    assert!(message.attributes.iter().any(|attribute| {
+        matches!(attribute, RuleAttribute::SuppressPrefixLen(24))
     }));
 }
 

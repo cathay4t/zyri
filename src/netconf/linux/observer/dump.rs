@@ -51,11 +51,11 @@ use zyri::{
     LinuxBridgeMulticastRouterType, LinuxBridgeOptions, LinuxBridgePortConfig,
     LinuxBridgePortVlan, LinuxBridgeStpOptions, LinuxBridgeVlanMode,
     LinuxBridgeVlanRange, LinuxBridgeVlanTrunkTag, LoopbackInterface,
-    NetworkState, RouteEntry, RouteRuleEntry, RouteRules, Routes,
-    UnknownInterface, VethInterface, VlanConfig, VlanInterface, VlanProtocol,
-    VlanQosMapping, VlanRegistrationProtocol, VrfInterface, VxlanConfig,
-    VxlanInterface, WifiPhyInterface, WireguardConfig, WireguardInterface,
-    WireguardIpAddress, WireguardPeerConfig,
+    NetworkState, RouteEntry, RouteRuleAction, RouteRuleEntry, RouteRules,
+    Routes, UnknownInterface, VethInterface, VlanConfig, VlanInterface,
+    VlanProtocol, VlanQosMapping, VlanRegistrationProtocol, VrfInterface,
+    VxlanConfig, VxlanInterface, WifiPhyInterface, WireguardConfig,
+    WireguardInterface, WireguardIpAddress, WireguardPeerConfig,
 };
 
 use super::{Shared, lifecycle::ObservationPhase, udev};
@@ -189,6 +189,7 @@ struct KernelRule {
     iifname: Option<String>,
     fwmark: Option<u32>,
     fwmask: Option<u32>,
+    suppress_prefix_length: Option<u8>,
     action: String,
 }
 
@@ -752,9 +753,13 @@ fn route_from_kernel(
 }
 
 fn rule_from_kernel(rule: &KernelRule) -> Option<RouteRuleEntry> {
-    if rule.action != "to_table" {
-        return None;
-    }
+    let action = match rule.action.as_str() {
+        "to_table" => None,
+        "blackhole" => Some(RouteRuleAction::Blackhole),
+        "unreachable" => Some(RouteRuleAction::Unreachable),
+        "prohibit" => Some(RouteRuleAction::Prohibit),
+        _ => return None,
+    };
     Some(RouteRuleEntry {
         state: None,
         family: Some(match rule.family {
@@ -766,12 +771,12 @@ fn rule_from_kernel(rule: &KernelRule) -> Option<RouteRuleEntry> {
             .destination
             .map(|destination| destination.to_string()),
         priority: rule.priority.map(i64::from),
-        table_id: Some(rule.table),
+        table_id: action.is_none().then_some(rule.table),
         fwmark: rule.fwmark,
         fwmask: rule.fwmask,
-        action: None,
+        action,
         iif: rule.iifname.clone(),
-        suppress_prefix_length: None,
+        suppress_prefix_length: rule.suppress_prefix_length,
     })
 }
 
@@ -1200,6 +1205,7 @@ async fn read_rules(
             let mut iifname = None;
             let mut fwmark = None;
             let mut fwmask = None;
+            let mut suppress_prefix_length = None;
             for attribute in &message.attributes {
                 match attribute {
                     RuleAttribute::Table(value) => table = *value,
@@ -1209,6 +1215,11 @@ async fn read_rules(
                     }
                     RuleAttribute::FwMark(value) => fwmark = Some(*value),
                     RuleAttribute::FwMask(value) => fwmask = Some(*value),
+                    RuleAttribute::SuppressPrefixLen(value)
+                        if *value != u32::MAX =>
+                    {
+                        suppress_prefix_length = u8::try_from(*value).ok();
+                    }
                     _ => {}
                 }
             }
@@ -1221,6 +1232,7 @@ async fn read_rules(
                 iifname,
                 fwmark,
                 fwmask,
+                suppress_prefix_length,
                 action: rule_action_name(message.header.action),
             };
             if message

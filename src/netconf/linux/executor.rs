@@ -23,7 +23,8 @@ use rtnetlink::{
 use zyri::{
     AddressId, Error, ErrorCause, ErrorCode, IpFamily, ManagedRoute,
     ManagedRouteProtocol, ManagedRule, ManagedVirtualLink, NetworkOperation,
-    Retryability, RouteType as ZyriRouteType, parse_mac_address,
+    Retryability, RouteRuleAction as ZyriRouteRuleAction,
+    RouteType as ZyriRouteType, parse_mac_address,
 };
 
 /// Direct rtnetlink executor for host network mutations.
@@ -1630,11 +1631,18 @@ fn rule_message(rule: &ManagedRule) -> RuleMessage {
         IpFamily::Ipv4 => AddressFamily::Inet,
         IpFamily::Ipv6 => AddressFamily::Inet6,
     };
-    message.header.action = RuleAction::ToTable;
-    if rule.table <= u32::from(u8::MAX) {
-        message.header.table = rule.table as u8;
-    } else {
-        message.attributes.push(RuleAttribute::Table(rule.table));
+    message.header.action = match rule.action {
+        Some(ZyriRouteRuleAction::Blackhole) => RuleAction::BlackHole,
+        Some(ZyriRouteRuleAction::Unreachable) => RuleAction::Unreachable,
+        Some(ZyriRouteRuleAction::Prohibit) => RuleAction::Prohibit,
+        None => RuleAction::ToTable,
+    };
+    if rule.action.is_none() {
+        if rule.table <= u32::from(u8::MAX) {
+            message.header.table = rule.table as u8;
+        } else {
+            message.attributes.push(RuleAttribute::Table(rule.table));
+        }
     }
     if let Some(priority) = rule.priority {
         message.attributes.push(RuleAttribute::Priority(priority));
@@ -1666,6 +1674,11 @@ fn rule_message(rule: &ManagedRule) -> RuleMessage {
     }
     if let Some(mask) = rule.fwmask {
         message.attributes.push(RuleAttribute::FwMask(mask));
+    }
+    if let Some(length) = rule.suppress_prefix_length {
+        message
+            .attributes
+            .push(RuleAttribute::SuppressPrefixLen(u32::from(length)));
     }
     message
 }

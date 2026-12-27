@@ -258,10 +258,13 @@ impl MergedRouteRules {
         saved: Option<&NetworkState>,
     ) -> Self {
         let saved_rules = saved.and_then(|state| state.route_rules.clone());
-        let saved_config = saved_rules
+        let mut saved_config = saved_rules
             .as_ref()
             .and_then(|rules| rules.config.clone())
             .unwrap_or_default();
+        for rule in &mut saved_config {
+            normalize_rule_entry(rule);
+        }
         let current_config = collect_current_rules(current);
         let mut effective = saved_config.clone();
         let mut for_apply = Vec::new();
@@ -271,6 +274,9 @@ impl MergedRouteRules {
             desired.as_ref().and_then(|rules| rules.config.as_deref())
         {
             for desired_rule in desired_config {
+                let mut desired_rule = desired_rule.clone();
+                normalize_rule_entry(&mut desired_rule);
+                let desired_rule = &desired_rule;
                 if is_ignored_rule(desired_rule) {
                     effective.retain(|saved| {
                         !rule_filter_matches(desired_rule, saved)
@@ -343,7 +349,11 @@ impl MergedRouteRules {
                 rules
                     .iter()
                     .filter(|rule| !is_ignored_rule(rule))
-                    .cloned()
+                    .map(|rule| {
+                        let mut rule = rule.clone();
+                        normalize_rule_entry(&mut rule);
+                        rule
+                    })
                     .collect::<Vec<_>>()
             })
             .filter(|rules| !rules.is_empty());
@@ -521,9 +531,18 @@ fn collect_current_rules(current: &NetworkState) -> Vec<RouteRuleEntry> {
                 .unwrap_or_default(),
         )
         .collect::<Vec<_>>();
+    for rule in &mut rules {
+        normalize_rule_entry(rule);
+    }
     sort_rules(&mut rules);
     rules.dedup_by(|left, right| rule_equivalent(left, right));
     rules
+}
+
+fn normalize_rule_entry(rule: &mut RouteRuleEntry) {
+    if rule.action.is_some() {
+        rule.table_id = None;
+    }
 }
 
 fn is_absent_route(route: &RouteEntry) -> bool {
@@ -913,6 +932,7 @@ fn inherit_rule_fields(rule: &mut RouteRuleEntry, saved: &RouteRuleEntry) {
     if rule.suppress_prefix_length.is_none() {
         rule.suppress_prefix_length = saved.suppress_prefix_length;
     }
+    normalize_rule_entry(rule);
 }
 
 fn rule_equivalent(left: &RouteRuleEntry, right: &RouteRuleEntry) -> bool {

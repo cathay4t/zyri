@@ -711,3 +711,41 @@ fn vxlan_observation_covers_documented_options() {
     assert_eq!(config.ttl, None);
     assert_eq!(config.tos, None);
 }
+
+#[test]
+fn route_rule_observation_preserves_actions_and_prefix_suppression() {
+    let kernel_rule = |action: &str| super::KernelRule {
+        family: zyri::IpFamily::Ipv4,
+        source: Some(
+            zyri::IpPrefix::new("192.0.2.0".parse().expect("source"), 24)
+                .expect("prefix"),
+        ),
+        destination: None,
+        priority: Some(100),
+        table: 254,
+        iifname: None,
+        fwmark: None,
+        fwmask: None,
+        suppress_prefix_length: Some(24),
+        action: action.to_owned(),
+    };
+    let table =
+        super::rule_from_kernel(&kernel_rule("to_table")).expect("table rule");
+    assert_eq!(table.action, None);
+    assert_eq!(table.table_id, Some(254));
+    assert_eq!(table.suppress_prefix_length, Some(24));
+    assert_eq!(table.source.as_deref(), Some("192.0.2.0/24"));
+
+    for (name, expected) in [
+        ("blackhole", zyri::RouteRuleAction::Blackhole),
+        ("unreachable", zyri::RouteRuleAction::Unreachable),
+        ("prohibit", zyri::RouteRuleAction::Prohibit),
+    ] {
+        let observed =
+            super::rule_from_kernel(&kernel_rule(name)).expect("action rule");
+        assert_eq!(observed.action, Some(expected));
+        assert_eq!(observed.table_id, None);
+    }
+
+    assert!(super::rule_from_kernel(&kernel_rule("goto")).is_none());
+}
