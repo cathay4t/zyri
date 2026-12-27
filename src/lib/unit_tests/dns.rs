@@ -11,6 +11,9 @@ use super::{
     DNS_DEFAULT_BIND, DnsCacheDesired, DnsGroupDesired, DnsUpstreamDesired,
     ResolverDesired, canonical_dns_name,
 };
+use crate::{
+    ResolverFacts, ResolverProfileFacts, ResolverServer, ResolverSource,
+};
 
 fn group(id: &str, domains: &[&str]) -> DnsGroupDesired {
     DnsGroupDesired {
@@ -130,4 +133,137 @@ fn cache_wire_shape_defaults_optional_fields() {
     assert_eq!(decoded.groups[0].upstreams[0].port, 53);
     assert!(!decoded.groups[0].disable_ipv6);
     assert!(!decoded.groups[0].from_dhcp);
+}
+
+fn learned_server(
+    profile: &str,
+    address: IpAddr,
+    source: ResolverSource,
+    expires_at_unix_ms: u64,
+) -> ResolverProfileFacts {
+    ResolverProfileFacts {
+        profile: profile.to_owned(),
+        link: None,
+        servers: vec![ResolverServer {
+            address,
+            source,
+            expires_at_unix_ms,
+        }],
+        search_domains: Vec::new(),
+    }
+}
+
+fn dynamic_facts() -> ResolverFacts {
+    let mut lan = learned_server(
+        "lan",
+        "198.51.100.53".parse().expect("DHCPv4 server"),
+        ResolverSource::Dhcp4,
+        10_000,
+    );
+    lan.servers.extend([
+        ResolverServer {
+            address: "2001:db8::53".parse().expect("DHCPv6 server"),
+            source: ResolverSource::Dhcp6,
+            expires_at_unix_ms: 10_000,
+        },
+        ResolverServer {
+            address: "2001:db8::54".parse().expect("RA server"),
+            source: ResolverSource::RouterAdvertisement,
+            expires_at_unix_ms: 10_000,
+        },
+        ResolverServer {
+            address: "203.0.113.53".parse().expect("expired server"),
+            source: ResolverSource::Dhcp4,
+            expires_at_unix_ms: 1_000,
+        },
+    ]);
+    let mut wifi = learned_server(
+        "wlan0",
+        "198.51.100.54".parse().expect("DHCPv4 server"),
+        ResolverSource::Dhcp4,
+        10_000,
+    );
+    wifi.servers.push(ResolverServer {
+        address: "198.51.100.53".parse().expect("duplicate DHCPv4"),
+        source: ResolverSource::Dhcp4,
+        expires_at_unix_ms: 10_000,
+    });
+    ResolverFacts {
+        generated_at_unix_ms: 1_000,
+        profiles: vec![lan, wifi],
+    }
+}
+
+fn addresses(upstreams: &[DnsUpstreamDesired]) -> Vec<String> {
+    upstreams
+        .iter()
+        .map(|upstream| upstream.address.to_string())
+        .collect()
+}
+
+#[test]
+fn dynamic_servers_populate_fallback_and_from_dhcp_groups() {
+    let mut cache = cache();
+    cache.groups[1].from_dhcp = true;
+    let mut static_group = group("static", &["static.example"]);
+    static_group.upstreams[0].address =
+        "192.0.2.55".parse().expect("static server");
+    cache.groups.push(static_group);
+    let facts = dynamic_facts();
+    let effective = cache.with_dynamic_servers(&facts);
+    let default = effective
+        .groups
+        .iter()
+        .find(|group| group.id == "default")
+        .expect("fallback group");
+    assert_eq!(
+        addresses(&default.upstreams),
+        [
+            "198.51.100.53",
+            "2001:db8::53",
+            "2001:db8::54",
+            "198.51.100.54",
+            "192.0.2.53",
+        ]
+    );
+    let corp = effective
+        .groups
+        .iter()
+        .find(|group| group.id == "corp")
+        .expect("corp group");
+    assert_eq!(
+        addresses(&corp.upstreams),
+        [
+            "192.0.2.53",
+            "198.51.100.53",
+            "2001:db8::53",
+            "198.51.100.54"
+        ]
+    );
+    let static_group = effective
+        .groups
+        .iter()
+        .find(|group| group.id == "static")
+        .expect("static group");
+    assert_eq!(addresses(&static_group.upstreams), ["192.0.2.55"]);
+}
+
+#[test]
+fn dynamic_servers_respect_auto_dns_and_from_dhcp_opt_out() {
+    let mut cache = cache();
+    cache.fallback_auto_dns = false;
+    cache.groups[1].from_dhcp = false;
+    let effective = cache.with_dynamic_servers(&dynamic_facts());
+    let default = effective
+        .groups
+        .iter()
+        .find(|group| group.id == "default")
+        .expect("fallback group");
+    assert_eq!(addresses(&default.upstreams), ["192.0.2.53"]);
+    let corp = effective
+        .groups
+        .iter()
+        .find(|group| group.id == "corp")
+        .expect("corp group");
+    assert_eq!(addresses(&corp.upstreams), ["192.0.2.53"]);
 }

@@ -2487,3 +2487,109 @@ fn dhcp_route_metrics_prefer_vpn_over_ethernet_over_wifi() {
     assert!(metrics[2] < metrics[0]);
     assert!(metrics[0] < metrics[1]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dns_cache_uses_dynamic_dhcp_servers_for_fallback_and_groups() {
+    let observation =
+        Arc::new(ObservationService::start().await.expect("observer"));
+    let (persistence, path) = persistence();
+    let service = configuration(observation, persistence);
+    let port = {
+        let udp = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("pick UDP port");
+        let port = udp.local_addr().expect("UDP address").port();
+        let tcp =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+                .expect("pick TCP port");
+        drop((udp, tcp));
+        port
+    };
+    let desired = crate::test_support::state(serde_json::json!({
+        "version": 1,
+        "interfaces": [{
+            "name": "lan",
+            "type": "ethernet",
+            "state": "up",
+            "ipv4": {"enabled": true, "dhcp": true}
+        }],
+        "dns-resolver": {
+            "config": {"server": ["127.0.0.1"]},
+            "cache": {
+                "enabled": true,
+                "bind": format!("127.0.0.1:{port}"),
+                "fallback": {
+                    "auto-dns": true,
+                    "nameservers": ["192.0.2.53"]
+                },
+                "groups": [{
+                    "name": "corp",
+                    "domains": ["corp.example"],
+                    "from-dhcp": true,
+                    "nameservers": ["192.0.2.54"]
+                }]
+            }
+        }
+    }));
+    let lease = DhcpLease4 {
+        profile: "lan".to_owned(),
+        link: LinkId::new(3),
+        network_key: "wired:mac:020000000001".to_owned(),
+        profile_generation: 1,
+        address: IpPrefix::new("192.0.2.10".parse().expect("address"), 24)
+            .expect("prefix"),
+        server: "192.0.2.1".parse().expect("server"),
+        routes: Vec::new(),
+        dns_servers: vec!["198.51.100.53".parse().expect("DNS server")],
+        search_domains: Vec::new(),
+        mtu: None,
+        original_mtu: None,
+        route_metric: 100,
+        lease_duration_seconds: 3600,
+        renewed_at_unix_ms: 1_000,
+        renew_at_unix_ms: 1_800_000,
+        rebind_at_unix_ms: 3_000_000,
+        expires_at_unix_ms: 4_000_000_000_000,
+    };
+    service
+        .dhcp
+        .lock()
+        .expect("DHCP runtime")
+        .persisted
+        .insert("lan".to_owned(), lease);
+
+    let blocking_service = Arc::clone(&service);
+    tokio::task::spawn_blocking(move || {
+        blocking_service
+            .prepare_dns(Some(&desired), None)
+            .expect("start DNS cache with dynamic servers");
+        let status = blocking_service.dns_status();
+        assert!(status.enabled);
+        let default = status
+            .groups
+            .iter()
+            .find(|group| group.id == "default")
+            .expect("fallback group");
+        let default_addresses = default
+            .upstreams
+            .iter()
+            .map(|upstream| upstream.address.to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(default_addresses, ["198.51.100.53", "192.0.2.53"]);
+        let corp = status
+            .groups
+            .iter()
+            .find(|group| group.id == "corp")
+            .expect("corp group");
+        let corp_addresses = corp
+            .upstreams
+            .iter()
+            .map(|upstream| upstream.address.to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(corp_addresses, ["192.0.2.54", "198.51.100.53"]);
+        blocking_service.shutdown_dns();
+    })
+    .await
+    .expect("DNS cache task");
+
+    fs::remove_dir_all(path).expect("remove state directory");
+}

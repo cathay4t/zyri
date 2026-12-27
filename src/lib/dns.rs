@@ -7,7 +7,10 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, ErrorCode, IpFamily, LinkId, Retryability};
+use crate::{
+    Error, ErrorCode, IpFamily, LinkId, ResolverFacts, ResolverSource,
+    Retryability,
+};
 
 /// Maximum DNS groups accepted in one desired-state document.
 pub(crate) const DNS_MAX_GROUPS: usize = 32;
@@ -230,6 +233,83 @@ impl DnsCacheDesired {
     /// Returns the effective TCP listener address.
     pub fn effective_tcp_bind(&self) -> SocketAddr {
         self.tcp_bind.unwrap_or(self.udp_bind)
+    }
+
+    /// Returns a copy with dynamically learned upstream nameservers added.
+    ///
+    /// When `fallback_auto_dns` is enabled, all active learned nameservers
+    /// are prepended to the fallback group. Groups with `from_dhcp` set
+    /// append active DHCPv4 and DHCPv6 learned nameservers after their
+    /// explicit upstreams.
+    pub fn with_dynamic_servers(&self, facts: &ResolverFacts) -> Self {
+        let mut all = Vec::new();
+        let mut dhcp = Vec::new();
+        for profile in &facts.profiles {
+            for server in &profile.servers {
+                if server.expires_at_unix_ms <= facts.generated_at_unix_ms {
+                    continue;
+                }
+                push_unique_address(&mut all, server.address);
+                if matches!(
+                    server.source,
+                    ResolverSource::Dhcp4 | ResolverSource::Dhcp6
+                ) {
+                    push_unique_address(&mut dhcp, server.address);
+                }
+            }
+        }
+        let default_group = self.default_group.clone();
+        let mut effective = self.clone();
+        for group in &mut effective.groups {
+            if group.id == default_group && self.fallback_auto_dns {
+                let mut upstreams = Vec::new();
+                for address in &all {
+                    push_unique_upstream(
+                        &mut upstreams,
+                        dynamic_upstream(*address),
+                    );
+                }
+                for upstream in group.upstreams.drain(..) {
+                    push_unique_upstream(&mut upstreams, upstream);
+                }
+                group.upstreams = upstreams;
+            }
+            if group.from_dhcp {
+                for address in &dhcp {
+                    push_unique_upstream(
+                        &mut group.upstreams,
+                        dynamic_upstream(*address),
+                    );
+                }
+            }
+        }
+        effective
+    }
+}
+
+fn dynamic_upstream(address: IpAddr) -> DnsUpstreamDesired {
+    DnsUpstreamDesired {
+        address,
+        port: DNS_DEFAULT_PORT,
+        interface: None,
+        mark: None,
+    }
+}
+
+fn push_unique_address(addresses: &mut Vec<IpAddr>, address: IpAddr) {
+    if !addresses.contains(&address) {
+        addresses.push(address);
+    }
+}
+
+fn push_unique_upstream(
+    upstreams: &mut Vec<DnsUpstreamDesired>,
+    upstream: DnsUpstreamDesired,
+) {
+    if !upstreams.iter().any(|existing| {
+        existing.address == upstream.address && existing.port == upstream.port
+    }) {
+        upstreams.push(upstream);
     }
 }
 

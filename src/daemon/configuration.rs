@@ -725,8 +725,12 @@ impl ConfigurationService {
         desired: Option<&NetworkState>,
         observed: Option<&NetworkState>,
     ) -> Result<DnsRollback, Error> {
-        let new_config =
-            desired.and_then(|desired| desired.cache().ok().flatten());
+        let new_config = desired
+            .and_then(|desired| desired.cache().ok().flatten())
+            .map(|cache| {
+                let facts = self.resolver_facts_for(desired, observed);
+                cache.with_dynamic_servers(&facts)
+            });
         let old_profiles = self.dns_environment.profiles_snapshot();
         let profiles_changed = match desired {
             Some(desired) => self.dns_environment.set_profiles(desired),
@@ -829,8 +833,15 @@ impl ConfigurationService {
         }
     }
 
-    /// Reconciles DNS group paths against a new observed snapshot.
+    /// Reconciles DNS cache configuration and paths against a snapshot.
     pub(crate) fn reconcile_dns(&self, snapshot: &NetworkState) {
+        let (_, desired) = self.reconciler_desired(snapshot);
+        if let Err(error) = self.prepare_dns(desired.as_ref(), Some(snapshot)) {
+            log::warn!(
+                target: "zyrid",
+                "DNS cache refresh failed: {error}"
+            );
+        }
         let mut dns = self
             .dns
             .lock()
