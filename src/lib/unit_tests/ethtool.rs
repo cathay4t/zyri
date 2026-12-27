@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::{
-    ErrorCode, EthtoolConfig, EthtoolFeatureConfig, InterfaceKind,
-    LinkSelector, MergedNetworkState, NetworkOperation, NetworkState,
+    ErrorCode, EthtoolCoalesceConfig, EthtoolConfig, EthtoolFeatureConfig,
+    InterfaceKind, LinkSelector, MergedNetworkState, NetworkOperation,
+    NetworkState,
     tests::support::{interface, live_interface, running_state},
     verify_plan_details,
 };
@@ -19,10 +20,11 @@ fn features<const N: usize>(
 fn ethtool_feature(feature: EthtoolFeatureConfig) -> EthtoolConfig {
     EthtoolConfig {
         feature: Some(feature),
+        ..Default::default()
     }
 }
 
-fn desired_with_features(feature: EthtoolFeatureConfig) -> NetworkState {
+fn desired_with_ethtool(ethtool: EthtoolConfig) -> NetworkState {
     let mut interface = interface(
         "lan",
         LinkSelector::Name("eth0".to_owned()),
@@ -35,16 +37,24 @@ fn desired_with_features(feature: EthtoolFeatureConfig) -> NetworkState {
         None,
         None,
     );
-    interface.base_mut().ethtool = Some(ethtool_feature(feature));
+    interface.base_mut().ethtool = Some(ethtool);
     NetworkState::from_interfaces(vec![interface])
+}
+
+fn desired_with_features(feature: EthtoolFeatureConfig) -> NetworkState {
+    desired_with_ethtool(ethtool_feature(feature))
+}
+
+fn observed_with_ethtool(ethtool: Option<EthtoolConfig>) -> NetworkState {
+    let mut link = live_interface(7, "eth0", InterfaceKind::Ethernet, true);
+    link.base_mut().ethtool = ethtool;
+    running_state(vec![link])
 }
 
 fn observed_with_features(
     feature: Option<EthtoolFeatureConfig>,
 ) -> NetworkState {
-    let mut link = live_interface(7, "eth0", InterfaceKind::Ethernet, true);
-    link.base_mut().ethtool = feature.map(ethtool_feature);
-    running_state(vec![link])
+    observed_with_ethtool(feature.map(ethtool_feature))
 }
 
 #[test]
@@ -350,4 +360,193 @@ fn ethtool_feature_config_validation_rejects_bad_names() {
     )]));
     let error = state.validate().expect_err("too long feature name");
     assert_eq!(error.code(), ErrorCode::InvalidRequest);
+}
+
+fn ethtool_coalesce(coalesce: EthtoolCoalesceConfig) -> EthtoolConfig {
+    EthtoolConfig {
+        coalesce: Some(coalesce),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn ethtool_coalesce_parses_documented_fields() {
+    let state: NetworkState = NetworkState::from_yaml(
+        br#"version: 1
+interfaces:
+- name: eth0
+  type: ethernet
+  state: up
+  ethtool:
+    coalesce:
+      adaptive-rx: "0"
+      adaptive-tx: "1"
+      pkt-rate-high: "101"
+      pkt-rate-low: "102"
+      rx-frames: "103"
+      rx-frames-high: "104"
+      rx-frames-irq: "105"
+      rx-frames-low: "106"
+      rx-usecs: "107"
+      rx-usecs-high: "108"
+      rx-usecs-irq: "109"
+      rx-usecs-low: "110"
+      sample-interval: "111"
+      stats-block-usecs: "112"
+      tx-frames: "113"
+      tx-frames-high: "114"
+      tx-frames-irq: "115"
+      tx-frames-low: "116"
+      tx-usecs: "117"
+      tx-usecs-high: "118"
+      tx-usecs-irq: "119"
+      tx-usecs-low: "120"
+"#,
+    )
+    .expect("parse coalesce state");
+    let coalesce = state
+        .interface_by_name("eth0")
+        .expect("eth0")
+        .base()
+        .ethtool
+        .as_ref()
+        .and_then(|config| config.coalesce.as_ref())
+        .expect("coalesce config");
+    assert_eq!(coalesce.adaptive_rx, Some(false));
+    assert_eq!(coalesce.adaptive_tx, Some(true));
+    assert_eq!(coalesce.pkt_rate_high, Some(101));
+    assert_eq!(coalesce.pkt_rate_low, Some(102));
+    assert_eq!(coalesce.rx_frames, Some(103));
+    assert_eq!(coalesce.rx_frames_high, Some(104));
+    assert_eq!(coalesce.rx_frames_irq, Some(105));
+    assert_eq!(coalesce.rx_frames_low, Some(106));
+    assert_eq!(coalesce.rx_usecs, Some(107));
+    assert_eq!(coalesce.rx_usecs_high, Some(108));
+    assert_eq!(coalesce.rx_usecs_irq, Some(109));
+    assert_eq!(coalesce.rx_usecs_low, Some(110));
+    assert_eq!(coalesce.sample_interval, Some(111));
+    assert_eq!(coalesce.stats_block_usecs, Some(112));
+    assert_eq!(coalesce.tx_frames, Some(113));
+    assert_eq!(coalesce.tx_frames_high, Some(114));
+    assert_eq!(coalesce.tx_frames_irq, Some(115));
+    assert_eq!(coalesce.tx_frames_low, Some(116));
+    assert_eq!(coalesce.tx_usecs, Some(117));
+    assert_eq!(coalesce.tx_usecs_high, Some(118));
+    assert_eq!(coalesce.tx_usecs_irq, Some(119));
+    assert_eq!(coalesce.tx_usecs_low, Some(120));
+}
+
+#[test]
+fn ethtool_coalesce_partial_merge_preserves_saved_fields() {
+    let base = desired_with_ethtool(ethtool_coalesce(EthtoolCoalesceConfig {
+        rx_usecs: Some(10),
+        rx_frames: Some(20),
+        ..Default::default()
+    }));
+    let fragment =
+        desired_with_ethtool(ethtool_coalesce(EthtoolCoalesceConfig {
+            rx_usecs: Some(30),
+            ..Default::default()
+        }));
+    let merged = crate::merge_network_states(base, fragment)
+        .expect("merge coalesce fragment");
+    let coalesce = merged
+        .interface_by_name("eth0")
+        .expect("eth0")
+        .base()
+        .ethtool
+        .as_ref()
+        .and_then(|config| config.coalesce.as_ref())
+        .expect("merged coalesce");
+    assert_eq!(coalesce.rx_usecs, Some(30));
+    assert_eq!(coalesce.rx_frames, Some(20));
+}
+
+#[test]
+fn ethtool_coalesce_plans_only_changed_fields_and_verifies() {
+    let desired =
+        desired_with_ethtool(ethtool_coalesce(EthtoolCoalesceConfig {
+            rx_usecs: Some(30),
+            adaptive_rx: Some(true),
+            ..Default::default()
+        }));
+    let observed =
+        observed_with_ethtool(Some(ethtool_coalesce(EthtoolCoalesceConfig {
+            rx_usecs: Some(10),
+            rx_frames: Some(20),
+            adaptive_rx: Some(false),
+            ..Default::default()
+        })));
+    let merged =
+        MergedNetworkState::from_observed(desired, None, observed.clone())
+            .expect("merged state");
+    let plan = merged.plan().expect("plan");
+    let operation = plan
+        .resources
+        .iter()
+        .flat_map(|resource| resource.operations.iter())
+        .find(|planned| {
+            matches!(
+                planned.operation,
+                NetworkOperation::SetEthtoolCoalesce { .. }
+            )
+        })
+        .expect("coalesce operation");
+    match &operation.operation {
+        NetworkOperation::SetEthtoolCoalesce { config, .. } => {
+            assert_eq!(config.rx_usecs, Some(30));
+            assert_eq!(config.adaptive_rx, Some(true));
+            assert_eq!(config.rx_frames, None);
+            assert_eq!(config.adaptive_tx, None);
+        }
+        _ => unreachable!(),
+    }
+    match operation.inverse() {
+        NetworkOperation::SetEthtoolCoalesce { config, .. } => {
+            assert_eq!(config.rx_usecs, Some(10));
+            assert_eq!(config.adaptive_rx, Some(false));
+            assert_eq!(config.rx_frames, None);
+        }
+        _ => unreachable!(),
+    }
+    assert_ne!(verify_plan_details(&plan, &observed), Vec::new());
+    let updated =
+        observed_with_ethtool(Some(ethtool_coalesce(EthtoolCoalesceConfig {
+            rx_usecs: Some(30),
+            rx_frames: Some(20),
+            adaptive_rx: Some(true),
+            ..Default::default()
+        })));
+    assert!(verify_plan_details(&plan, &updated).is_empty());
+}
+
+#[test]
+fn ethtool_coalesce_requires_readable_fields() {
+    let desired =
+        desired_with_ethtool(ethtool_coalesce(EthtoolCoalesceConfig {
+            rx_usecs: Some(30),
+            ..Default::default()
+        }));
+    let error = MergedNetworkState::from_observed(
+        desired.clone(),
+        None,
+        observed_with_ethtool(None),
+    )
+    .expect("merged state")
+    .plan()
+    .expect_err("missing coalesce state must fail");
+    assert_eq!(error.code(), ErrorCode::DependencyUnavailable);
+
+    let error = MergedNetworkState::from_observed(
+        desired,
+        None,
+        observed_with_ethtool(Some(ethtool_coalesce(EthtoolCoalesceConfig {
+            rx_frames: Some(20),
+            ..Default::default()
+        }))),
+    )
+    .expect("merged state")
+    .plan()
+    .expect_err("missing coalesce field must fail");
+    assert_eq!(error.code(), ErrorCode::DependencyUnavailable);
 }

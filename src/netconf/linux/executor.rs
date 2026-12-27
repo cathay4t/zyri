@@ -299,7 +299,8 @@ async fn execute_with_handle(
                 .map_err(netlink_error)
                 .or_else(ignore_missing)
         }
-        NetworkOperation::SetEthtoolFeatures { .. } => Err(Error::new(
+        NetworkOperation::SetEthtoolFeatures { .. }
+        | NetworkOperation::SetEthtoolCoalesce { .. } => Err(Error::new(
             ErrorCode::Internal,
             "ethtool operation reached rtnetlink executor",
             Retryability::Never,

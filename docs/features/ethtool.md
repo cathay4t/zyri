@@ -4,8 +4,10 @@
 
 - [Common YAML configurations](#common-yaml-configurations)
   - [Feature toggles](#feature-toggles)
+  - [Interrupt coalescing](#interrupt-coalescing)
 - [Properties](#properties)
   - [feature: Device features](#feature-device-features)
+  - [coalesce: Interrupt coalescing](#coalesce-interrupt-coalescing)
 - [Behavior notes](#behavior-notes)
 
 Zyri configures NIC driver parameters through the Linux ethtool generic
@@ -30,6 +32,23 @@ interfaces:
     feature:
       rx-gro: true
       tx-generic-segmentation: false
+```
+
+### Interrupt coalescing
+
+```yaml
+version: 1
+interfaces:
+- name: eth1
+  type: ethernet
+  state: up
+  ethtool:
+    coalesce:
+      adaptive-rx: false
+      rx-usecs: 10
+      rx-frames: 32
+      tx-usecs: 10
+      tx-frames: 32
 ```
 
 ## Properties
@@ -59,10 +78,34 @@ Only listed features are changed; other changeable features keep their
 current value. A feature that the link does not report as changeable is
 rejected before any kernel change.
 
+### `coalesce`: Interrupt coalescing
+
+The `coalesce` section sets interrupt coalescing parameters. Only listed
+fields are changed; omitted fields preserve the current kernel value.
+
+- `adaptive-rx` and `adaptive-tx`: boolean adaptive moderation switches.
+- `rx-frames`, `rx-frames-high`, `rx-frames-irq`, `rx-frames-low`: RX frame
+  counts for normal, high-rate, IRQ, and low-rate moderation.
+- `rx-usecs`, `rx-usecs-high`, `rx-usecs-irq`, `rx-usecs-low`: RX timers in
+  microseconds.
+- `tx-frames`, `tx-frames-high`, `tx-frames-irq`, `tx-frames-low`: TX frame
+  counts.
+- `tx-usecs`, `tx-usecs-high`, `tx-usecs-irq`, `tx-usecs-low`: TX timers in
+  microseconds.
+- `pkt-rate-high` and `pkt-rate-low`: packet-rate thresholds.
+- `sample-interval`: rate sampling interval.
+- `stats-block-usecs`: statistics update delay.
+
+Numeric values accept native integers or decimal strings. A field that the
+driver does not report cannot be changed safely and is rejected before any
+kernel change.
+
 ## Behavior notes
 
 - Feature changes are applied as one masked bitset request for each
   interface.
+- Coalesce changes are sent as one request containing only the changed
+  fields.
 - The previous feature values are captured so a failed transaction rolls
   back the changed features.
 - Post-apply verification checks every requested feature against a fresh

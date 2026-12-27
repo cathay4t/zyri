@@ -338,7 +338,8 @@ fn apply_operation(snapshot: &mut NetworkState, operation: &NetworkOperation) {
         | NetworkOperation::SetBridgePort { .. }
         | NetworkOperation::SetBridgeVlan { .. }
         | NetworkOperation::SetWireguard { .. }
-        | NetworkOperation::SetEthtoolFeatures { .. } => {}
+        | NetworkOperation::SetEthtoolFeatures { .. }
+        | NetworkOperation::SetEthtoolCoalesce { .. } => {}
     }
 }
 

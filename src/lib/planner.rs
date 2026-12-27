@@ -1017,6 +1017,10 @@ pub enum NetworkOperation {
         link: LinkId,
         features: crate::EthtoolFeatureConfig,
     },
+    SetEthtoolCoalesce {
+        link: LinkId,
+        config: crate::EthtoolCoalesceConfig,
+    },
 }
 
 impl NetworkOperation {
@@ -1037,7 +1041,8 @@ impl NetworkOperation {
             | Self::SetBondPort { port, .. }
             | Self::SetBridgePort { port, .. }
             | Self::SetWireguard { link: port, .. }
-            | Self::SetEthtoolFeatures { link: port, .. } => Some(*port),
+            | Self::SetEthtoolFeatures { link: port, .. }
+            | Self::SetEthtoolCoalesce { link: port, .. } => Some(*port),
             Self::SetBridgeVlan { link, .. } => Some(*link),
             Self::AddRule(_)
             | Self::RemoveRule(_)
@@ -1096,6 +1101,9 @@ impl NetworkOperation {
             }
             Self::SetEthtoolFeatures { link, .. } => {
                 format!("ethtool feature configuration on {link}")
+            }
+            Self::SetEthtoolCoalesce { link, .. } => {
+                format!("ethtool coalesce configuration on {link}")
             }
         }
     }
@@ -1180,6 +1188,10 @@ pub enum NetworkExpectation {
     EthtoolFeatures {
         link: LinkId,
         features: crate::EthtoolFeatureConfig,
+    },
+    EthtoolCoalesce {
+        link: LinkId,
+        config: crate::EthtoolCoalesceConfig,
     },
 }
 
@@ -2177,6 +2189,9 @@ fn plan_ethtool(
     if let Some(features) = ethtool.feature.as_ref() {
         plan_ethtool_features(features, link, group)?;
     }
+    if let Some(coalesce) = ethtool.coalesce.as_ref() {
+        plan_ethtool_coalesce(coalesce, link, group)?;
+    }
     Ok(())
 }
 
@@ -2250,6 +2265,168 @@ fn plan_ethtool_features(
             features: desired,
         });
     Ok(())
+}
+
+fn plan_ethtool_coalesce(
+    desired: &crate::EthtoolCoalesceConfig,
+    link: LiveLink<'_>,
+    group: &mut ResourcePlan,
+) -> Result<(), Error> {
+    if desired.is_empty() {
+        return Ok(());
+    }
+    let observed = link
+        .interface
+        .base()
+        .ethtool
+        .as_ref()
+        .and_then(|config| config.coalesce.as_ref())
+        .ok_or_else(|| ethtool_dependency_error("coalesce", link.name))?;
+    let mut changed = crate::EthtoolCoalesceConfig::default();
+    let mut previous = crate::EthtoolCoalesceConfig::default();
+    macro_rules! plan_field {
+        ($field:ident, $name:literal) => {
+            if let Some(value) = desired.$field {
+                let old = observed.$field.ok_or_else(|| {
+                    ethtool_field_unavailable_error(
+                        "coalesce", $name, link.name,
+                    )
+                })?;
+                if old != value {
+                    changed.$field = Some(value);
+                    previous.$field = Some(old);
+                }
+            }
+        };
+    }
+    plan_field!(adaptive_rx, "adaptive-rx");
+    plan_field!(adaptive_tx, "adaptive-tx");
+    plan_field!(pkt_rate_high, "pkt-rate-high");
+    plan_field!(pkt_rate_low, "pkt-rate-low");
+    plan_field!(rx_frames, "rx-frames");
+    plan_field!(rx_frames_high, "rx-frames-high");
+    plan_field!(rx_frames_irq, "rx-frames-irq");
+    plan_field!(rx_frames_low, "rx-frames-low");
+    plan_field!(rx_usecs, "rx-usecs");
+    plan_field!(rx_usecs_high, "rx-usecs-high");
+    plan_field!(rx_usecs_irq, "rx-usecs-irq");
+    plan_field!(rx_usecs_low, "rx-usecs-low");
+    plan_field!(sample_interval, "sample-interval");
+    plan_field!(stats_block_usecs, "stats-block-usecs");
+    plan_field!(tx_frames, "tx-frames");
+    plan_field!(tx_frames_high, "tx-frames-high");
+    plan_field!(tx_frames_irq, "tx-frames-irq");
+    plan_field!(tx_frames_low, "tx-frames-low");
+    plan_field!(tx_usecs, "tx-usecs");
+    plan_field!(tx_usecs_high, "tx-usecs-high");
+    plan_field!(tx_usecs_irq, "tx-usecs-irq");
+    plan_field!(tx_usecs_low, "tx-usecs-low");
+    if !changed.is_empty() {
+        group.operations.push(PlannedOperation::new(
+            NetworkOperation::SetEthtoolCoalesce {
+                link: link.id,
+                config: changed,
+            },
+            NetworkOperation::SetEthtoolCoalesce {
+                link: link.id,
+                config: previous,
+            },
+        ));
+    }
+    group
+        .expectations
+        .push(NetworkExpectation::EthtoolCoalesce {
+            link: link.id,
+            config: desired.clone(),
+        });
+    Ok(())
+}
+
+fn ethtool_dependency_error(section: &str, name: &str) -> Error {
+    Error::new(
+        ErrorCode::DependencyUnavailable,
+        format!("cannot read current ethtool {section} on link {name:?}"),
+        Retryability::AfterDelay,
+    )
+    .with_context(
+        ErrorContext::default()
+            .with_operation("plan_ethtool")
+            .with_interface(name),
+    )
+}
+
+fn ethtool_field_unavailable_error(
+    section: &str,
+    field: &str,
+    name: &str,
+) -> Error {
+    Error::new(
+        ErrorCode::DependencyUnavailable,
+        format!(
+            "cannot read current ethtool {section} {field} on link {name:?}"
+        ),
+        Retryability::AfterDelay,
+    )
+    .with_context(
+        ErrorContext::default()
+            .with_operation("plan_ethtool")
+            .with_interface(name),
+    )
+}
+
+fn ethtool_coalesce_matches(
+    observed: &crate::EthtoolCoalesceConfig,
+    expected: &crate::EthtoolCoalesceConfig,
+) -> bool {
+    macro_rules! matches_field {
+        ($field:ident) => {
+            expected
+                .$field
+                .is_none_or(|value| observed.$field == Some(value))
+        };
+    }
+    matches_field!(adaptive_rx)
+        && matches_field!(adaptive_tx)
+        && matches_field!(pkt_rate_high)
+        && matches_field!(pkt_rate_low)
+        && matches_field!(rx_frames)
+        && matches_field!(rx_frames_high)
+        && matches_field!(rx_frames_irq)
+        && matches_field!(rx_frames_low)
+        && matches_field!(rx_usecs)
+        && matches_field!(rx_usecs_high)
+        && matches_field!(rx_usecs_irq)
+        && matches_field!(rx_usecs_low)
+        && matches_field!(sample_interval)
+        && matches_field!(stats_block_usecs)
+        && matches_field!(tx_frames)
+        && matches_field!(tx_frames_high)
+        && matches_field!(tx_frames_irq)
+        && matches_field!(tx_frames_low)
+        && matches_field!(tx_usecs)
+        && matches_field!(tx_usecs_high)
+        && matches_field!(tx_usecs_irq)
+        && matches_field!(tx_usecs_low)
+}
+
+fn ethtool_coalesce_match(
+    observed: &NetworkState,
+    link: LinkId,
+    expected: &crate::EthtoolCoalesceConfig,
+) -> bool {
+    let Some(link) = link_by_id(observed, link) else {
+        return false;
+    };
+    let Some(actual) = link
+        .interface
+        .base()
+        .ethtool
+        .as_ref()
+        .and_then(|config| config.coalesce.as_ref())
+    else {
+        return false;
+    };
+    ethtool_coalesce_matches(actual, expected)
 }
 
 fn requested_link_name(profile: &Interface) -> Option<&str> {
@@ -3107,6 +3284,9 @@ fn expectation_matches(
         NetworkExpectation::EthtoolFeatures { link, features } => {
             ethtool_features_match(observed, *link, features)
         }
+        NetworkExpectation::EthtoolCoalesce { link, config } => {
+            ethtool_coalesce_match(observed, *link, config)
+        }
     }
 }
 
@@ -3212,6 +3392,9 @@ pub fn operation_is_satisfied(
         NetworkOperation::SetWireguard { .. } => true,
         NetworkOperation::SetEthtoolFeatures { link, features } => {
             ethtool_features_match(observed, *link, features)
+        }
+        NetworkOperation::SetEthtoolCoalesce { link, config } => {
+            ethtool_coalesce_match(observed, *link, config)
         }
     }
 }

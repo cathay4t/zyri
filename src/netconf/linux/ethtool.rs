@@ -8,19 +8,24 @@ use std::{
 use ethtool as ethtool_lib;
 use ethtool_lib::{
     EthtoolAttr, EthtoolBit, EthtoolBitset, EthtoolBitsetValue, EthtoolCmd,
-    EthtoolError, EthtoolFeatureAttr, EthtoolFeatureGet, EthtoolHandle,
-    EthtoolHeaderAttr, EthtoolHeaderFlags, EthtoolMessage,
+    EthtoolCoalesceAttr, EthtoolCoalesceGet, EthtoolError, EthtoolFeatureAttr,
+    EthtoolFeatureGet, EthtoolHandle, EthtoolHeaderAttr, EthtoolHeaderFlags,
+    EthtoolMessage,
 };
 use futures_util::StreamExt;
 use zyri::{
-    Error, ErrorCause, ErrorCode, EthtoolConfig, EthtoolFeatureConfig, LinkId,
-    NetworkOperation, Retryability,
+    Error, ErrorCause, ErrorCode, EthtoolCoalesceConfig, EthtoolConfig,
+    EthtoolFeatureConfig, LinkId, NetworkOperation, Retryability,
 };
 
 const MAX_WARNINGS: usize = 64;
 
 pub(crate) fn is_ethtool_operation(operation: &NetworkOperation) -> bool {
-    matches!(operation, NetworkOperation::SetEthtoolFeatures { .. })
+    matches!(
+        operation,
+        NetworkOperation::SetEthtoolFeatures { .. }
+            | NetworkOperation::SetEthtoolCoalesce { .. }
+    )
 }
 
 /// Applies one ethtool mutation within the supplied deadline.
@@ -74,6 +79,10 @@ async fn execute_with_handle(
             let message = feature_set_message(*link, features)?;
             send_set_message(handle, message).await
         }
+        NetworkOperation::SetEthtoolCoalesce { link, config } => {
+            let message = coalesce_set_message(*link, config);
+            send_set_message(handle, message).await
+        }
         _ => Err(Error::new(
             ErrorCode::Internal,
             "non-ethtool operation passed to ethtool executor",
@@ -107,6 +116,124 @@ fn feature_set_message(
             EthtoolAttr::Feature(EthtoolFeatureAttr::Wanted(wanted)),
         ],
     ))
+}
+
+fn coalesce_set_message(
+    link: LinkId,
+    config: &EthtoolCoalesceConfig,
+) -> EthtoolMessage {
+    let mut attrs =
+        vec![EthtoolAttr::Coalesce(EthtoolCoalesceAttr::Header(vec![
+            EthtoolHeaderAttr::DevIndex(link.ifindex),
+            EthtoolHeaderAttr::Flags(EthtoolHeaderFlags::OmitReply),
+        ]))];
+    if let Some(value) = config.adaptive_rx {
+        attrs.push(EthtoolAttr::Coalesce(EthtoolCoalesceAttr::UseAdaptiveRx(
+            value,
+        )));
+    }
+    if let Some(value) = config.adaptive_tx {
+        attrs.push(EthtoolAttr::Coalesce(EthtoolCoalesceAttr::UseAdaptiveTx(
+            value,
+        )));
+    }
+    if let Some(value) = config.pkt_rate_high {
+        attrs.push(EthtoolAttr::Coalesce(EthtoolCoalesceAttr::PktRateHigh(
+            value,
+        )));
+    }
+    if let Some(value) = config.pkt_rate_low {
+        attrs.push(EthtoolAttr::Coalesce(EthtoolCoalesceAttr::PktRateLow(
+            value,
+        )));
+    }
+    if let Some(value) = config.rx_frames {
+        attrs.push(EthtoolAttr::Coalesce(EthtoolCoalesceAttr::RxMaxFrames(
+            value,
+        )));
+    }
+    if let Some(value) = config.rx_frames_high {
+        attrs.push(EthtoolAttr::Coalesce(
+            EthtoolCoalesceAttr::RxMaxFramesHigh(value),
+        ));
+    }
+    if let Some(value) = config.rx_frames_irq {
+        attrs.push(EthtoolAttr::Coalesce(EthtoolCoalesceAttr::RxMaxFramesIrq(
+            value,
+        )));
+    }
+    if let Some(value) = config.rx_frames_low {
+        attrs.push(EthtoolAttr::Coalesce(EthtoolCoalesceAttr::RxMaxFramesLow(
+            value,
+        )));
+    }
+    if let Some(value) = config.rx_usecs {
+        attrs.push(EthtoolAttr::Coalesce(EthtoolCoalesceAttr::RxUsecs(value)));
+    }
+    if let Some(value) = config.rx_usecs_high {
+        attrs.push(EthtoolAttr::Coalesce(EthtoolCoalesceAttr::RxUsecsHigh(
+            value,
+        )));
+    }
+    if let Some(value) = config.rx_usecs_irq {
+        attrs.push(EthtoolAttr::Coalesce(EthtoolCoalesceAttr::RxUsecsIrq(
+            value,
+        )));
+    }
+    if let Some(value) = config.rx_usecs_low {
+        attrs.push(EthtoolAttr::Coalesce(EthtoolCoalesceAttr::RxUsecsLow(
+            value,
+        )));
+    }
+    if let Some(value) = config.sample_interval {
+        attrs.push(EthtoolAttr::Coalesce(
+            EthtoolCoalesceAttr::RateSampleInterval(value),
+        ));
+    }
+    if let Some(value) = config.stats_block_usecs {
+        attrs.push(EthtoolAttr::Coalesce(
+            EthtoolCoalesceAttr::StatsBlockUsecs(value),
+        ));
+    }
+    if let Some(value) = config.tx_frames {
+        attrs.push(EthtoolAttr::Coalesce(EthtoolCoalesceAttr::TxMaxFrames(
+            value,
+        )));
+    }
+    if let Some(value) = config.tx_frames_high {
+        attrs.push(EthtoolAttr::Coalesce(
+            EthtoolCoalesceAttr::TxMaxFramesHigh(value),
+        ));
+    }
+    if let Some(value) = config.tx_frames_irq {
+        attrs.push(EthtoolAttr::Coalesce(EthtoolCoalesceAttr::TxMaxFramesIrq(
+            value,
+        )));
+    }
+    if let Some(value) = config.tx_frames_low {
+        attrs.push(EthtoolAttr::Coalesce(EthtoolCoalesceAttr::TxMaxFramesLow(
+            value,
+        )));
+    }
+    if let Some(value) = config.tx_usecs {
+        attrs.push(EthtoolAttr::Coalesce(EthtoolCoalesceAttr::TxUsecs(value)));
+    }
+    if let Some(value) = config.tx_usecs_high {
+        attrs.push(EthtoolAttr::Coalesce(EthtoolCoalesceAttr::TxUsecsHigh(
+            value,
+        )));
+    }
+    if let Some(value) = config.tx_usecs_irq {
+        attrs.push(EthtoolAttr::Coalesce(EthtoolCoalesceAttr::TxUsecsIrq(
+            value,
+        )));
+    }
+    if let Some(value) = config.tx_usecs_low {
+        attrs.push(EthtoolAttr::Coalesce(EthtoolCoalesceAttr::TxUsecsLow(
+            value,
+        )));
+    }
+    EthtoolMessage::new(EthtoolCmd::CoalesceSet, attrs)
 }
 
 async fn send_set_message(
@@ -276,6 +403,8 @@ pub(crate) async fn read_configs(
         .map(|(ifindex, name)| (name.clone(), *ifindex))
         .collect::<HashMap<_, _>>();
     read_feature_configs(&handle, &name_to_index, &mut configs, warnings).await;
+    read_coalesce_configs(&handle, &name_to_index, &mut configs, warnings)
+        .await;
     driver.abort();
     configs
 }
@@ -316,12 +445,51 @@ async fn read_feature_configs(
     }
 }
 
+async fn read_coalesce_configs(
+    handle: &EthtoolHandle,
+    name_to_index: &HashMap<String, u32>,
+    configs: &mut HashMap<u32, EthtoolConfig>,
+    warnings: &mut Vec<String>,
+) {
+    let message = EthtoolCoalesceGet::new().build();
+    let mut stream = handle.coalesce().get(message).execute();
+    while let Some(item) = stream.next().await {
+        let reply = match item {
+            Ok(reply) => reply,
+            Err(error) => {
+                if !is_skippable_query_error(&error) {
+                    push_warning(
+                        warnings,
+                        format!("query ethtool coalesce failed: {error}"),
+                    );
+                }
+                break;
+            }
+        };
+        let Some((ifindex, name)) = reply_target(&reply) else {
+            continue;
+        };
+        let Some(ifindex) = ifindex.or_else(|| {
+            name.and_then(|name| name_to_index.get(&name).copied())
+        }) else {
+            continue;
+        };
+        let Some(coalesce) = parse_coalesce_config(&reply) else {
+            continue;
+        };
+        configs.entry(ifindex).or_default().coalesce = Some(coalesce);
+    }
+}
+
 fn reply_target(
     message: &EthtoolMessage,
 ) -> Option<(Option<u32>, Option<String>)> {
     for attr in &message.attrs {
         let headers = match attr {
             EthtoolAttr::Feature(EthtoolFeatureAttr::Header(headers)) => {
+                headers
+            }
+            EthtoolAttr::Coalesce(EthtoolCoalesceAttr::Header(headers)) => {
                 headers
             }
             _ => continue,
@@ -388,6 +556,87 @@ fn parse_feature_config(
     } else {
         Some(EthtoolFeatureConfig::from(changeable))
     }
+}
+
+fn parse_coalesce_config(
+    message: &EthtoolMessage,
+) -> Option<EthtoolCoalesceConfig> {
+    let mut config = EthtoolCoalesceConfig::default();
+    for attr in &message.attrs {
+        let EthtoolAttr::Coalesce(attr) = attr else {
+            continue;
+        };
+        match attr {
+            EthtoolCoalesceAttr::RxUsecs(value) => {
+                config.rx_usecs = Some(*value)
+            }
+            EthtoolCoalesceAttr::RxMaxFrames(value) => {
+                config.rx_frames = Some(*value)
+            }
+            EthtoolCoalesceAttr::RxUsecsIrq(value) => {
+                config.rx_usecs_irq = Some(*value)
+            }
+            EthtoolCoalesceAttr::RxMaxFramesIrq(value) => {
+                config.rx_frames_irq = Some(*value)
+            }
+            EthtoolCoalesceAttr::TxUsecs(value) => {
+                config.tx_usecs = Some(*value)
+            }
+            EthtoolCoalesceAttr::TxMaxFrames(value) => {
+                config.tx_frames = Some(*value)
+            }
+            EthtoolCoalesceAttr::TxUsecsIrq(value) => {
+                config.tx_usecs_irq = Some(*value)
+            }
+            EthtoolCoalesceAttr::TxMaxFramesIrq(value) => {
+                config.tx_frames_irq = Some(*value)
+            }
+            EthtoolCoalesceAttr::StatsBlockUsecs(value) => {
+                config.stats_block_usecs = Some(*value)
+            }
+            EthtoolCoalesceAttr::UseAdaptiveRx(value) => {
+                config.adaptive_rx = Some(*value)
+            }
+            EthtoolCoalesceAttr::UseAdaptiveTx(value) => {
+                config.adaptive_tx = Some(*value)
+            }
+            EthtoolCoalesceAttr::PktRateLow(value) => {
+                config.pkt_rate_low = Some(*value)
+            }
+            EthtoolCoalesceAttr::RxUsecsLow(value) => {
+                config.rx_usecs_low = Some(*value)
+            }
+            EthtoolCoalesceAttr::RxMaxFramesLow(value) => {
+                config.rx_frames_low = Some(*value)
+            }
+            EthtoolCoalesceAttr::TxUsecsLow(value) => {
+                config.tx_usecs_low = Some(*value)
+            }
+            EthtoolCoalesceAttr::TxMaxFramesLow(value) => {
+                config.tx_frames_low = Some(*value)
+            }
+            EthtoolCoalesceAttr::PktRateHigh(value) => {
+                config.pkt_rate_high = Some(*value)
+            }
+            EthtoolCoalesceAttr::RxUsecsHigh(value) => {
+                config.rx_usecs_high = Some(*value)
+            }
+            EthtoolCoalesceAttr::RxMaxFramesHigh(value) => {
+                config.rx_frames_high = Some(*value)
+            }
+            EthtoolCoalesceAttr::TxUsecsHigh(value) => {
+                config.tx_usecs_high = Some(*value)
+            }
+            EthtoolCoalesceAttr::TxMaxFramesHigh(value) => {
+                config.tx_frames_high = Some(*value)
+            }
+            EthtoolCoalesceAttr::RateSampleInterval(value) => {
+                config.sample_interval = Some(*value)
+            }
+            _ => {}
+        }
+    }
+    (!config.is_empty()).then_some(config)
 }
 
 fn is_skippable_query_error(error: &EthtoolError) -> bool {

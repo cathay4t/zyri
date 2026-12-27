@@ -2,11 +2,15 @@
 
 use ethtool::{
     EthtoolAttr, EthtoolBit, EthtoolBitset, EthtoolBitsetValue, EthtoolCmd,
-    EthtoolFeatureAttr, EthtoolHeaderAttr, EthtoolHeaderFlags, EthtoolMessage,
+    EthtoolCoalesceAttr, EthtoolFeatureAttr, EthtoolHeaderAttr,
+    EthtoolHeaderFlags, EthtoolMessage,
 };
-use zyri::{EthtoolFeatureConfig, LinkId};
+use zyri::{EthtoolCoalesceConfig, EthtoolFeatureConfig, LinkId};
 
-use super::{feature_set_message, parse_feature_config, reply_target};
+use super::{
+    coalesce_set_message, feature_set_message, parse_coalesce_config,
+    parse_feature_config, reply_target,
+};
 
 fn feature_message() -> EthtoolMessage {
     EthtoolMessage::new(
@@ -110,4 +114,76 @@ fn feature_set_message_targets_ifindex_and_requests_changes() {
     assert!(bits[0].value);
     assert_eq!(bits[1].name.as_deref(), Some("rx-lro"));
     assert!(!bits[1].value);
+}
+
+#[test]
+fn coalesce_reply_parses_kernel_attributes() {
+    let message = EthtoolMessage::new(
+        EthtoolCmd::CoalesceGetReply,
+        vec![
+            EthtoolAttr::Coalesce(EthtoolCoalesceAttr::Header(vec![
+                EthtoolHeaderAttr::DevIndex(7),
+                EthtoolHeaderAttr::DevName("eth0".to_owned()),
+            ])),
+            EthtoolAttr::Coalesce(EthtoolCoalesceAttr::RxUsecs(10)),
+            EthtoolAttr::Coalesce(EthtoolCoalesceAttr::RxMaxFrames(20)),
+            EthtoolAttr::Coalesce(EthtoolCoalesceAttr::UseAdaptiveRx(true)),
+            EthtoolAttr::Coalesce(EthtoolCoalesceAttr::UseAdaptiveTx(false)),
+            EthtoolAttr::Coalesce(EthtoolCoalesceAttr::PktRateHigh(100)),
+            EthtoolAttr::Coalesce(EthtoolCoalesceAttr::PktRateLow(50)),
+            EthtoolAttr::Coalesce(EthtoolCoalesceAttr::RateSampleInterval(5)),
+            EthtoolAttr::Coalesce(EthtoolCoalesceAttr::StatsBlockUsecs(7)),
+            EthtoolAttr::Coalesce(EthtoolCoalesceAttr::TxUsecs(30)),
+            EthtoolAttr::Coalesce(EthtoolCoalesceAttr::TxMaxFrames(40)),
+        ],
+    );
+    assert_eq!(
+        reply_target(&message),
+        Some((Some(7), Some("eth0".to_owned())))
+    );
+    let coalesce = parse_coalesce_config(&message).expect("coalesce config");
+    assert_eq!(coalesce.rx_usecs, Some(10));
+    assert_eq!(coalesce.rx_frames, Some(20));
+    assert_eq!(coalesce.adaptive_rx, Some(true));
+    assert_eq!(coalesce.adaptive_tx, Some(false));
+    assert_eq!(coalesce.pkt_rate_high, Some(100));
+    assert_eq!(coalesce.pkt_rate_low, Some(50));
+    assert_eq!(coalesce.sample_interval, Some(5));
+    assert_eq!(coalesce.stats_block_usecs, Some(7));
+    assert_eq!(coalesce.tx_usecs, Some(30));
+    assert_eq!(coalesce.tx_frames, Some(40));
+}
+
+#[test]
+fn coalesce_set_message_emits_only_configured_fields() {
+    let config = EthtoolCoalesceConfig {
+        rx_usecs: Some(10),
+        adaptive_rx: Some(true),
+        tx_frames_irq: Some(20),
+        ..Default::default()
+    };
+    let message = coalesce_set_message(LinkId::new(7), &config);
+    assert_eq!(message.cmd, EthtoolCmd::CoalesceSet);
+    assert_eq!(message.attrs.len(), 4);
+    match &message.attrs[0] {
+        EthtoolAttr::Coalesce(EthtoolCoalesceAttr::Header(headers)) => {
+            assert_eq!(headers[0], EthtoolHeaderAttr::DevIndex(7));
+            assert_eq!(
+                headers[1],
+                EthtoolHeaderAttr::Flags(EthtoolHeaderFlags::OmitReply)
+            );
+        }
+        other => panic!("unexpected header attr {other:?}"),
+    }
+    assert!(
+        message
+            .attrs
+            .contains(&EthtoolAttr::Coalesce(EthtoolCoalesceAttr::RxUsecs(10)))
+    );
+    assert!(message.attrs.contains(&EthtoolAttr::Coalesce(
+        EthtoolCoalesceAttr::UseAdaptiveRx(true)
+    )));
+    assert!(message.attrs.contains(&EthtoolAttr::Coalesce(
+        EthtoolCoalesceAttr::TxMaxFramesIrq(20)
+    )));
 }
