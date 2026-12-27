@@ -145,7 +145,7 @@ fn render_revalidates_directly_constructed_snapshots() {
 }
 
 #[test]
-fn cache_bind_replaces_upstream_servers() {
+fn cache_bind_is_prepended_to_upstream_servers() {
     let desired = ResolverDesired {
         servers: vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53))],
         search_domains: Vec::new(),
@@ -156,7 +156,22 @@ fn cache_bind_replaces_upstream_servers() {
         &zyri::ResolverFacts::default(),
         &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
     );
-    assert_eq!(snapshot.servers, [IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+    assert_eq!(
+        snapshot.servers,
+        [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53)),
+        ]
+    );
+    assert_eq!(
+        snapshot
+            .servers
+            .iter()
+            .filter(|server| **server == IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .count(),
+        1,
+        "duplicate cache bind address must be removed"
+    );
 }
 
 #[test]

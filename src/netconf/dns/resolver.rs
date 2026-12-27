@@ -39,25 +39,22 @@ pub struct ResolverSnapshot {
 impl ResolverSnapshot {
     /// Merges static resolver policy, dynamic facts, and local cache binds.
     ///
-    /// When `cache_bind` is non-empty it replaces upstream servers so that
-    /// clients use the local cache. Search domains and options still merge
-    /// static and dynamic sources.
+    /// When `cache_bind` is non-empty it is placed first so that clients
+    /// query the local cache before the configured fallback servers. Search
+    /// domains and options still merge static and dynamic sources.
     pub fn build(
         desired: &ResolverDesired,
         facts: &ResolverFacts,
         cache_bind: &[IpAddr],
     ) -> Self {
         let mut servers = Vec::new();
-        if cache_bind.is_empty() {
-            push_unique(&mut servers, desired.servers.iter().copied());
-            for profile in &facts.profiles {
-                push_unique(
-                    &mut servers,
-                    profile.servers.iter().map(|server| server.address),
-                );
-            }
-        } else {
-            push_unique(&mut servers, cache_bind.iter().copied());
+        push_unique(&mut servers, cache_bind.iter().copied());
+        push_unique(&mut servers, desired.servers.iter().copied());
+        for profile in &facts.profiles {
+            push_unique(
+                &mut servers,
+                profile.servers.iter().map(|server| server.address),
+            );
         }
 
         let mut search_domains = Vec::new();
