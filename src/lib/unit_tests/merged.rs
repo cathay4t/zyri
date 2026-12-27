@@ -562,6 +562,37 @@ fn dns_fields_merge_partially_and_empty_object_disables_ownership() {
     assert!(merged.gen_state_for_save().dns_resolver.is_none());
 }
 
+#[test]
+fn dns_running_only_does_not_disable_saved_ownership() {
+    let mut saved = saved_with_resources();
+    let resolver = saved.dns_resolver.as_mut().expect("saved resolver");
+    resolver.config.as_mut().expect("saved config").server =
+        Some(vec!["127.0.0.1".to_owned()]);
+    resolver.cache = Some(crate::DnsCacheConfig {
+        enabled: true,
+        bind: "127.0.0.1:53".to_owned(),
+        ..crate::DnsCacheConfig::default()
+    });
+    let mut desired = NetworkState::empty();
+    desired.dns_resolver = Some(DnsResolver {
+        running: Some(DnsResolverClient {
+            server: Some(vec!["198.51.100.53".to_owned()]),
+            search: None,
+            options: None,
+        }),
+        config: None,
+        cache: None,
+    });
+    let merged = MergedNetworkState::new(desired, snapshot(), Some(saved))
+        .expect("merged");
+    let durable = merged.gen_state_for_save();
+    let dns = durable.dns_resolver.as_ref().expect("saved DNS remains");
+    assert!(dns.config.is_some());
+    let cache = dns.cache.as_ref().expect("saved cache remains");
+    assert!(cache.enabled);
+    assert!(!merged.dns_resolver.is_changed());
+}
+
 fn observed_rule(source: &str) -> RouteRuleEntry {
     RouteRuleEntry {
         state: None,

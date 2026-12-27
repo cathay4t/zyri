@@ -236,6 +236,27 @@ dns-resolver:
 }
 
 #[test]
+fn empty_dns_resolver_fragment_disables_merged_ownership() {
+    let base: NetworkState = NetworkState::from_yaml(
+        br#"version: 1
+dns-resolver:
+  config:
+    server:
+    - 127.0.0.1
+  cache:
+    enabled: true
+    bind: 127.0.0.1:53
+"#,
+    )
+    .expect("base DNS");
+    let empty: NetworkState =
+        NetworkState::from_yaml(b"version: 1\ndns-resolver: {}\n")
+            .expect("empty DNS");
+    let merged = merge_network_states(base, empty).expect("merge");
+    assert_eq!(merged.dns_resolver, Some(crate::DnsResolver::default()));
+}
+
+#[test]
 fn extracted_secrets_round_trip_through_public_yaml() {
     let yaml = r#"
 version: 1

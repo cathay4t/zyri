@@ -441,7 +441,11 @@ impl MergedDnsResolver {
 
         // `dns-resolver: {}` is an explicit request to stop owning the
         // resolver file and the cache. An omitted section preserves both.
-        if desired.config.is_none() && desired.cache.is_none() {
+        // `running` is query-only and must not disable saved ownership.
+        if desired.config.is_none()
+            && desired.cache.is_none()
+            && desired.running.is_none()
+        {
             return Self {
                 desired: Some(desired.clone()),
                 saved,

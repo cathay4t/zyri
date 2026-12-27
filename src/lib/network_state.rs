@@ -2492,34 +2492,41 @@ pub fn merge_network_states(
         (Some(_), None) => {}
     }
     if let Some(next_dns) = next.dns_resolver {
-        let mut dns = base.dns_resolver.take().unwrap_or_default();
-        if next_dns.running.is_some() {
-            dns.running = next_dns.running;
-        }
-        if let Some(next_config) = next_dns.config {
-            if next_config.server.is_none()
-                && next_config.search.is_none()
-                && next_config.options.is_none()
-            {
-                dns.config = Some(DnsResolverClient::default());
-            } else {
-                let mut config = dns.config.take().unwrap_or_default();
-                if next_config.server.is_some() {
-                    config.server = next_config.server;
-                }
-                if next_config.search.is_some() {
-                    config.search = next_config.search;
-                }
-                if next_config.options.is_some() {
-                    config.options = next_config.options;
-                }
-                dns.config = Some(config);
+        if next_dns.running.is_none()
+            && next_dns.config.is_none()
+            && next_dns.cache.is_none()
+        {
+            base.dns_resolver = Some(DnsResolver::default());
+        } else {
+            let mut dns = base.dns_resolver.take().unwrap_or_default();
+            if next_dns.running.is_some() {
+                dns.running = next_dns.running;
             }
+            if let Some(next_config) = next_dns.config {
+                if next_config.server.is_none()
+                    && next_config.search.is_none()
+                    && next_config.options.is_none()
+                {
+                    dns.config = Some(DnsResolverClient::default());
+                } else {
+                    let mut config = dns.config.take().unwrap_or_default();
+                    if next_config.server.is_some() {
+                        config.server = next_config.server;
+                    }
+                    if next_config.search.is_some() {
+                        config.search = next_config.search;
+                    }
+                    if next_config.options.is_some() {
+                        config.options = next_config.options;
+                    }
+                    dns.config = Some(config);
+                }
+            }
+            if next_dns.cache.is_some() {
+                dns.cache = next_dns.cache;
+            }
+            base.dns_resolver = Some(dns);
         }
-        if next_dns.cache.is_some() {
-            dns.cache = next_dns.cache;
-        }
-        base.dns_resolver = Some(dns);
     }
     Ok(base)
 }
