@@ -453,11 +453,11 @@ route-rules:
   - family: ipv4
     iif: eth0
     priority: 100
-    table-id: 100
+    route-table: 100
   - family: ipv4
     iif: eth1
     priority: 200
-    table-id: 200
+    route-table: 200
 "#,
     )
     .expect("parse state");

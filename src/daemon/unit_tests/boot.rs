@@ -55,9 +55,9 @@ fn boot_state_removes_manual_profiles_dependents_routes_and_rules() {
         },
         "route-rules": {
             "config": [
-                {"source": "203.0.113.0/24", "table-id": 500, "iif": "eth0"},
-                {"source": "198.51.100.0/24", "table-id": 500, "iif": "eth1"},
-                {"source": "192.0.2.0/24", "table-id": 500}
+                {"ip-from": "203.0.113.0/24", "route-table": 500, "iif": "eth0"},
+                {"ip-from": "198.51.100.0/24", "route-table": 500, "iif": "eth1"},
+                {"ip-from": "192.0.2.0/24", "route-table": 500}
             ]
         }
     }));
@@ -136,10 +136,10 @@ fn non_nic_selection_creates_ready_virtuals_and_defers_missing_parents() {
         },
         "route-rules": {
             "config": [
-                {"source": "10.1.0.0/24", "table-id": 500, "iif": "vlan100"},
-                {"source": "10.2.0.0/24", "table-id": 500, "iif": "vlan200"},
-                {"source": "10.3.0.0/24", "table-id": 500, "iif": "cn"},
-                {"source": "192.0.2.0/24", "table-id": 500}
+                {"ip-from": "10.1.0.0/24", "route-table": 500, "iif": "vlan100"},
+                {"ip-from": "10.2.0.0/24", "route-table": 500, "iif": "vlan200"},
+                {"ip-from": "10.3.0.0/24", "route-table": 500, "iif": "cn"},
+                {"ip-from": "192.0.2.0/24", "route-table": 500}
             ]
         }
     }));

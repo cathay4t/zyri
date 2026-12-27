@@ -2767,9 +2767,17 @@ pub struct RouteRuleEntry {
     pub state: Option<RouteRuleState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub family: Option<AddressFamily>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "ip-from",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub source: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "ip-to",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub destination: Option<String>,
     #[serde(
         default,
@@ -2779,6 +2787,7 @@ pub struct RouteRuleEntry {
     pub priority: Option<i64>,
     #[serde(
         default,
+        rename = "route-table",
         skip_serializing_if = "Option::is_none",
         deserialize_with = "crate::deserializer::option_u32_or_string"
     )]

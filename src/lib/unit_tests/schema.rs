@@ -331,6 +331,61 @@ interfaces:
 }
 
 #[test]
+fn route_rules_use_nipart_yaml_names_and_infer_family() {
+    let yaml = r#"
+version: 1
+route-rules:
+  config:
+  - ip-from: 198.51.100.10/32
+    ip-to: 203.0.113.0/24
+    priority: 100
+    route-table: 100
+  - family: ipv4
+    fwmark: 16
+    fwmask: 255
+    priority: 101
+    route-table: 101
+    iif: eth0
+  - family: ipv4
+    priority: 102
+    action: blackhole
+  - family: ipv4
+    ip-from: 192.0.2.0/24
+    priority: 103
+    route-table: 102
+    suppress-prefix-length: 24
+"#;
+    let state: NetworkState =
+        NetworkState::from_yaml(yaml.as_bytes()).expect("parse route rules");
+    let rules = state
+        .route_rules
+        .as_ref()
+        .and_then(|rules| rules.config.as_deref())
+        .expect("route-rules.config");
+    assert_eq!(rules.len(), 4);
+    assert_eq!(rules[0].family, None);
+    assert_eq!(rules[0].source.as_deref(), Some("198.51.100.10/32"));
+    assert_eq!(rules[0].destination.as_deref(), Some("203.0.113.0/24"));
+    assert_eq!(rules[0].table_id, Some(100));
+    assert_eq!(rules[1].fwmark, Some(16));
+    assert_eq!(rules[1].fwmask, Some(255));
+    assert_eq!(rules[1].iif.as_deref(), Some("eth0"));
+    assert_eq!(rules[2].action, Some(crate::RouteRuleAction::Blackhole));
+    assert_eq!(rules[2].table_id, None);
+    assert_eq!(rules[3].suppress_prefix_length, Some(24));
+
+    let encoded = state.to_yaml().expect("serialize route rules");
+    assert!(encoded.contains("ip-from: 198.51.100.10/32\n"), "{encoded}");
+    assert!(encoded.contains("ip-to: 203.0.113.0/24\n"), "{encoded}");
+    assert!(encoded.contains("route-table: 100\n"), "{encoded}");
+    assert!(encoded.contains("action: blackhole\n"), "{encoded}");
+    assert!(
+        encoded.contains("suppress-prefix-length: 24\n"),
+        "{encoded}"
+    );
+}
+
+#[test]
 fn stringified_yaml_scalars_follow_nipart_deserializers() {
     let yaml = r#"
 version: 1
@@ -345,8 +400,10 @@ routes:
 route-rules:
   config:
   - family: ipv4
+    ip-from: 192.0.2.10/32
+    ip-to: 198.51.100.0/24
     priority: "100"
-    table-id: "0x64"
+    route-table: "0x64"
     fwmark: "0x10"
     fwmask: "0xff"
     suppress-prefix-length: "24"
@@ -468,10 +525,16 @@ interfaces:
         .as_ref()
         .expect("rule config")[0];
     assert_eq!(rule.priority, Some(100));
+    assert_eq!(rule.source.as_deref(), Some("192.0.2.10/32"));
+    assert_eq!(rule.destination.as_deref(), Some("198.51.100.0/24"));
     assert_eq!(rule.table_id, Some(0x64));
     assert_eq!(rule.fwmark, Some(0x10));
     assert_eq!(rule.fwmask, Some(0xff));
     assert_eq!(rule.suppress_prefix_length, Some(24));
+    let encoded = state.to_yaml().expect("serialize state");
+    assert!(encoded.contains("ip-from: 192.0.2.10/32\n"), "{encoded}");
+    assert!(encoded.contains("ip-to: 198.51.100.0/24\n"), "{encoded}");
+    assert!(encoded.contains("route-table: 100\n"), "{encoded}");
 
     let eth0 = state.interfaces.get("eth0").expect("eth0");
     assert_eq!(eth0.base().mtu, Some(1500));

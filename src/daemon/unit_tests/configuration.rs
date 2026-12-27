@@ -595,7 +595,7 @@ fn up_state_marks_the_saved_profile_up_with_its_routes_and_rules() {
                 "family": "ipv4",
                 "iif": "eth0",
                 "priority": 100,
-                "table-id": 100
+                "route-table": 100
             }]
         }
     }));
@@ -858,7 +858,7 @@ fn down_state_downs_a_physical_profile_and_purges_l3() {
                 "family": "ipv4",
                 "iif": "eth0",
                 "priority": 100,
-                "table-id": 100
+                "route-table": 100
             }]
         }
     }));
