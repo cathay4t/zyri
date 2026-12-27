@@ -27,6 +27,10 @@ interfaces:
   state: absent
 "#;
 const PRESHARED_KEY: &str = "TqIkTsTSxWJ1vSnhUW2oXFAtB5l9hRFWdgn2BrKX3ik=";
+const SECOND_PRIVATE_KEY: &str = "ECM0RVZneImaq7zN3u8AESIzRFVmd4iZqrvM3e7/EGE=";
+const SECOND_PEER_KEY: &str = "JKossUAjywXuJ2YVcaeD6PaHs+afPmIthDuqEVlspwA=";
+const SECOND_PRESHARED_KEY: &str =
+    "FCU2R1hpeoucrb7P4PECEyQ1RldoeYqbrL3O3/ABEiM=";
 
 const WIREGUARD_DOC: &str = include_str!("../../docs/features/wireguard.md");
 
@@ -409,6 +413,146 @@ interfaces:
             daemon_thread.join().expect("daemon lifecycle");
         },
     );
+}
+
+#[rstest]
+fn wireguard_properties_apply_update_and_remove(
+    netns: NetworkNamespace,
+    test_directory: TestDirectory,
+) {
+    netns.run("wireguard_properties_apply_update_and_remove", || {
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let (stop, daemon_thread) = start_daemon(&socket, &state_directory);
+        wait_for_socket(&socket);
+        let mut client = Client::connect(&socket).expect("connect");
+
+        let initial = format!(
+            r#"
+version: 1
+interfaces:
+- name: wg0
+  type: wireguard
+  state: up
+  mtu: 1400
+  wireguard:
+    private-key: {PRIVATE_KEY}
+    listen-port: 51820
+    fwmark: 42
+    peers:
+    - public-key: {PEER_KEY}
+      preshared-key: {PRESHARED_KEY}
+      endpoint: 192.0.2.1:51820
+      persistent-keepalive: 25
+      allowed-ips:
+      - ip: 10.200.0.0
+        prefix-length: 24
+      - ip: 10.201.0.0
+        prefix-length: 24
+"#
+        );
+        apply_yaml(&mut client, &initial).expect("create WireGuard");
+        assert!(ip_show("wg0"), "WireGuard link was not created");
+        assert!(
+            command_output("ip", &["link", "show", "dev", "wg0"])
+                .contains("mtu 1400")
+        );
+        let config = query_wireguard("wg0");
+        assert_eq!(config.private_key.as_deref(), Some(PRIVATE_KEY));
+        assert!(config.public_key.is_some());
+        let initial_public_key = config.public_key.clone();
+        assert_eq!(config.listen_port, Some(51820));
+        assert_eq!(config.fwmark, Some(42));
+        let peers = config.peers.as_ref().expect("initial peers");
+        assert_eq!(peers.len(), 1);
+        let peer = &peers[0];
+        assert_eq!(peer.public_key.as_deref(), Some(PEER_KEY));
+        assert_eq!(peer.preshared_key.as_deref(), Some(PRESHARED_KEY));
+        assert_eq!(
+            peer.endpoint,
+            Some("192.0.2.1:51820".parse().expect("endpoint"))
+        );
+        assert_eq!(peer.persistent_keepalive, Some(25));
+        let allowed = peer.allowed_ips.as_ref().expect("initial allowed IPs");
+        assert_eq!(allowed.len(), 2);
+        assert!(allowed.iter().any(|prefix| {
+            prefix.ip_addr.to_string() == "10.200.0.0"
+                && prefix.prefix_length == 24
+        }));
+        assert!(allowed.iter().any(|prefix| {
+            prefix.ip_addr.to_string() == "10.201.0.0"
+                && prefix.prefix_length == 24
+        }));
+
+        let updated = format!(
+            r#"
+version: 1
+interfaces:
+- name: wg0
+  type: wireguard
+  state: up
+  mtu: 1500
+  wireguard:
+    private-key: {SECOND_PRIVATE_KEY}
+    listen-port: 51821
+    fwmark: 43
+    peers:
+    - public-key: {SECOND_PEER_KEY}
+      preshared-key: {SECOND_PRESHARED_KEY}
+      endpoint: 198.51.100.20:51821
+      persistent-keepalive: 15
+      allowed-ips:
+      - ip: 10.202.0.0
+        prefix-length: 24
+"#
+        );
+        apply_yaml(&mut client, &updated)
+            .expect("update all WireGuard properties");
+        assert!(ip_show("wg0"), "WireGuard link disappeared after update");
+        assert!(
+            command_output("ip", &["link", "show", "dev", "wg0"])
+                .contains("mtu 1500")
+        );
+        let config = query_wireguard("wg0");
+        assert_eq!(config.private_key.as_deref(), Some(SECOND_PRIVATE_KEY));
+        assert!(config.public_key.is_some());
+        assert_ne!(config.public_key, initial_public_key);
+        assert_eq!(config.listen_port, Some(51821));
+        assert_eq!(config.fwmark, Some(43));
+        let peers = config.peers.as_ref().expect("updated peers");
+        assert_eq!(peers.len(), 1);
+        let peer = &peers[0];
+        assert_eq!(peer.public_key.as_deref(), Some(SECOND_PEER_KEY));
+        assert_eq!(peer.preshared_key.as_deref(), Some(SECOND_PRESHARED_KEY));
+        assert_eq!(
+            peer.endpoint,
+            Some("198.51.100.20:51821".parse().expect("endpoint"))
+        );
+        assert_eq!(peer.persistent_keepalive, Some(15));
+        let allowed = peer.allowed_ips.as_ref().expect("updated allowed IPs");
+        assert_eq!(allowed.len(), 1);
+        assert_eq!(allowed[0].ip_addr.to_string(), "10.202.0.0");
+        assert_eq!(allowed[0].prefix_length, 24);
+
+        apply_yaml(&mut client, CLEANUP_YAML).expect("remove WireGuard");
+        assert!(!ip_show("wg0"), "WireGuard link survived removal");
+        stop.store(true, Ordering::Release);
+        daemon_thread.join().expect("daemon lifecycle");
+    });
+}
+
+fn query_wireguard(name: &str) -> nl_wireguard::WireguardParsed {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let (connection, handle, _) =
+            nl_wireguard::new_connection().expect("WireGuard connection");
+        tokio::spawn(connection);
+        handle.get_by_name(name).await.expect("WireGuard query")
+    })
 }
 
 #[rstest]
