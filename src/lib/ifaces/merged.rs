@@ -333,7 +333,12 @@ impl MergedNetworkState {
             }
         }
         let changed_profiles = self.aux_changed_profiles();
-        let mut desired_profiles = changed_profiles.clone();
+        let mut previous_profiles = changed_profiles.clone();
+        if let Some(saved) = self.saved.as_ref() {
+            extend_aux_dependencies(saved, &mut previous_profiles);
+        }
+        let mut desired_profiles = previous_profiles.clone();
+        desired_profiles.extend(changed_profiles);
         extend_aux_dependencies(&resolution, &mut desired_profiles);
 
         let mut desired = NetworkState::empty();
@@ -360,11 +365,10 @@ impl MergedNetworkState {
             }
         }
 
-        let previous = self.saved.as_ref().map(|saved| {
-            let mut previous_profiles = changed_profiles;
-            extend_aux_dependencies(saved, &mut previous_profiles);
-            scope_interfaces(saved, &previous_profiles)
-        });
+        let previous = self
+            .saved
+            .as_ref()
+            .map(|saved| scope_interfaces(saved, &previous_profiles));
 
         AuxiliaryApplyState {
             desired,
