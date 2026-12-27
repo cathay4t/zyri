@@ -398,3 +398,80 @@ fn question_end(packet: &[u8]) -> usize {
     }
     offset + 4
 }
+
+#[rstest]
+fn cache_bind_mismatch_is_rejected_and_preserves_resolver(
+    netns: NetworkNamespace,
+    test_directory: TestDirectory,
+) {
+    netns.run(
+        "cache_bind_mismatch_is_rejected_and_preserves_resolver",
+        || {
+            let directory = test_directory.path();
+            let socket = directory.join("control.sock");
+            let state_directory = directory.join("state");
+            let resolver = directory.join("resolv.conf");
+            fs::write(&resolver, "nameserver 203.0.113.53\n")
+                .expect("write original resolver");
+
+            let daemon = Daemon::bind(
+                DaemonConfig {
+                    socket_path: socket.clone(),
+                    config_directory: Some(
+                        state_directory.with_file_name("config"),
+                    ),
+                    state_directory,
+                    resolver_path: resolver.clone(),
+                    restore_policy: zyri_ipc::RestorePolicy::Degraded,
+                    ..DaemonConfig::default()
+                },
+                zyrid::enabled_features(),
+            )
+            .expect("bind daemon");
+            let stop = daemon.stop_handle();
+            let daemon_thread =
+                thread::spawn(move || daemon.run().expect("daemon"));
+            wait_for_socket(&socket);
+            let mut client = Client::connect(&socket).expect("connect client");
+
+            let mut desired =
+                NetworkState::from_interfaces(vec![loopback_profile()]);
+            desired.dns_resolver = Some(DnsResolver {
+                running: None,
+                config: Some(DnsResolverClient {
+                    server: Some(vec!["192.0.2.53".to_owned()]),
+                    search: Some(vec!["example.test".to_owned()]),
+                    options: None,
+                }),
+                cache: None,
+            });
+            apply(&mut client, desired.clone());
+            let previous =
+                fs::read_to_string(&resolver).expect("read resolver");
+
+            let mut invalid = desired.clone();
+            invalid.dns_resolver.as_mut().expect("dns resolver").cache = Some(
+                cache_config("127.0.0.1:53".parse().expect("cache address")),
+            );
+            let error = apply_configuration(&mut client, &invalid)
+                .expect_err("cache bind not first server must be rejected");
+            assert_eq!(error.code(), zyri::ErrorCode::InvalidRequest);
+            assert_eq!(
+                fs::read_to_string(&resolver).expect("read resolver"),
+                previous,
+                "failed apply must preserve the resolver file"
+            );
+            let status = status_of(&mut client);
+            assert!(status.resolver_file.managed);
+            assert!(!status.dns_cache.enabled);
+
+            drop(client);
+            stop.store(true, Ordering::Release);
+            daemon_thread.join().expect("daemon lifecycle");
+            assert_eq!(
+                fs::read_to_string(&resolver).expect("read restored resolver"),
+                "nameserver 203.0.113.53\n"
+            );
+        },
+    );
+}
