@@ -262,11 +262,7 @@ impl MergedRouteRules {
             .as_ref()
             .and_then(|rules| rules.config.clone())
             .unwrap_or_default();
-        let current_config = current
-            .route_rules
-            .as_ref()
-            .and_then(|rules| rules.config.clone())
-            .unwrap_or_default();
+        let current_config = collect_current_rules(current);
         let mut effective = saved_config.clone();
         let mut for_apply = Vec::new();
         let mut removed_current = Vec::new();
@@ -276,6 +272,9 @@ impl MergedRouteRules {
         {
             for desired_rule in desired_config {
                 if is_ignored_rule(desired_rule) {
+                    effective.retain(|saved| {
+                        !rule_filter_matches(desired_rule, saved)
+                    });
                     continue;
                 }
                 if is_absent_rule(desired_rule) {
@@ -505,6 +504,26 @@ fn collect_current_routes(current: &NetworkState) -> Vec<RouteEntry> {
     sort_routes(&mut routes);
     routes.dedup_by(|left, right| route_equivalent(left, right));
     routes
+}
+
+fn collect_current_rules(current: &NetworkState) -> Vec<RouteRuleEntry> {
+    let mut rules = current
+        .route_rules
+        .as_ref()
+        .and_then(|rules| rules.config.clone())
+        .unwrap_or_default()
+        .into_iter()
+        .chain(
+            current
+                .route_rules
+                .as_ref()
+                .and_then(|rules| rules.running.clone())
+                .unwrap_or_default(),
+        )
+        .collect::<Vec<_>>();
+    sort_rules(&mut rules);
+    rules.dedup_by(|left, right| rule_equivalent(left, right));
+    rules
 }
 
 fn is_absent_route(route: &RouteEntry) -> bool {

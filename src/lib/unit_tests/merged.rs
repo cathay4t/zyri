@@ -360,6 +360,104 @@ fn route_rule_changes_are_additive_and_remove_by_filter() {
     );
 }
 
+fn rule_entry(
+    state: Option<crate::RouteRuleState>,
+    source: Option<&str>,
+    priority: Option<i64>,
+    table: Option<u32>,
+) -> RouteRuleEntry {
+    RouteRuleEntry {
+        state,
+        family: Some(crate::AddressFamily::Ipv4),
+        source: source.map(str::to_owned),
+        destination: None,
+        priority,
+        table_id: table,
+        fwmark: None,
+        fwmask: None,
+        action: None,
+        iif: None,
+        suppress_prefix_length: None,
+    }
+}
+
+#[test]
+fn absent_rule_removes_running_kernel_rule_not_in_saved() {
+    let mut desired = NetworkState::empty();
+    desired.route_rules = Some(RouteRules {
+        running: None,
+        config: Some(vec![rule_entry(
+            Some(crate::RouteRuleState::Absent),
+            Some("192.0.2.10/32"),
+            None,
+            Some(100),
+        )]),
+    });
+    let mut observed = snapshot();
+    observed.route_rules = Some(RouteRules {
+        running: Some(vec![observed_rule("192.0.2.10/32")]),
+        config: None,
+    });
+    let merged = MergedNetworkState::new(desired, observed, None)
+        .expect("merged");
+    assert!(merged.route_rules.is_changed());
+    assert!(
+        merged
+            .gen_state_for_save()
+            .configured_rules()
+            .expect("rules")
+            .is_empty()
+    );
+    let plan = merged.plan().expect("plan");
+    assert!(plan.resources.iter().any(|resource| {
+        resource.operations.iter().any(|operation| {
+            matches!(operation.operation, NetworkOperation::RemoveRule(_))
+        })
+    }));
+}
+
+#[test]
+fn ignored_rule_is_unmanaged_without_kernel_removal() {
+    let mut desired = NetworkState::empty();
+    desired.route_rules = Some(RouteRules {
+        running: None,
+        config: Some(vec![rule_entry(
+            Some(crate::RouteRuleState::Ignore),
+            Some("192.0.2.10/32"),
+            Some(200),
+            Some(100),
+        )]),
+    });
+    let mut observed = snapshot();
+    observed.route_rules = Some(RouteRules {
+        running: Some(vec![observed_rule("192.0.2.10/32")]),
+        config: None,
+    });
+    let merged = MergedNetworkState::new(
+        desired,
+        observed,
+        Some(saved_with_resources()),
+    )
+    .expect("merged");
+    assert!(
+        merged
+            .gen_state_for_save()
+            .configured_rules()
+            .expect("rules")
+            .is_empty()
+    );
+    let plan = merged.plan().expect("plan");
+    assert!(plan.resources.iter().all(|resource| {
+        resource.operations.iter().all(|operation| {
+            !matches!(
+                operation.operation,
+                NetworkOperation::AddRule(_)
+                    | NetworkOperation::RemoveRule(_)
+            )
+        })
+    }));
+}
+
 #[test]
 fn dns_fields_merge_partially_and_empty_object_disables_ownership() {
     let saved = saved_with_resources();
