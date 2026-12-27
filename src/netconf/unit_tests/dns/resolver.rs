@@ -291,3 +291,36 @@ fn read_original_state_rejects_directories() {
     fs::create_dir(&subdirectory).expect("subdirectory");
     read_original_state(&subdirectory).expect_err("directory must be rejected");
 }
+
+#[test]
+fn checkpoint_restores_previous_resolver_states() {
+    let directory = TestDirectory::new();
+    let path = directory.path();
+    let resolver = ResolverFile::new(path.clone(), &directory.state());
+
+    let checkpoint = resolver.checkpoint().expect("absent checkpoint");
+    resolver.apply(&snapshot()).expect("apply resolver");
+    resolver
+        .restore_checkpoint(checkpoint)
+        .expect("restore absent checkpoint");
+    assert!(!path.exists());
+    assert!(!resolver.has_saved_original());
+
+    let original = snapshot();
+    resolver.apply(&original).expect("apply original snapshot");
+    let checkpoint = resolver.checkpoint().expect("managed checkpoint");
+    let mut changed = snapshot();
+    changed.options = vec!["rotate".to_owned()];
+    resolver.apply(&changed).expect("apply changed snapshot");
+    resolver
+        .restore_checkpoint(checkpoint)
+        .expect("restore managed checkpoint");
+    assert_eq!(
+        fs::read_to_string(&path).expect("read resolver"),
+        original.render()
+    );
+    assert!(resolver.is_managed());
+    assert!(resolver.has_saved_original());
+    resolver.restore().expect("restore pre-takeover state");
+    assert!(!path.exists());
+}

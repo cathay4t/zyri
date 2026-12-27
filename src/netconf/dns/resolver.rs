@@ -176,6 +176,15 @@ struct ResolverState {
     managed: bool,
 }
 
+/// Snapshot used to restore the resolver file after a failed apply.
+#[derive(Debug, Clone)]
+pub struct ResolverFileCheckpoint {
+    path_state: OriginalResolver,
+    managed: bool,
+    last_content: Option<String>,
+    backup: Option<Vec<u8>>,
+}
+
 /// Atomic resolver-file owner with original-state rollback.
 pub struct ResolverFile {
     path: PathBuf,
@@ -218,6 +227,65 @@ impl ResolverFile {
     /// Returns whether a pre-takeover resolver state has been saved.
     pub fn has_saved_original(&self) -> bool {
         self.backup_path.exists()
+    }
+
+    /// Captures the current resolver file and ownership state.
+    pub fn checkpoint(&self) -> Result<ResolverFileCheckpoint, Error> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let path_state = read_original_state(&self.path)?;
+        let backup = match fs::read(&self.backup_path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(Error::from_io(
+                    format!(
+                        "read saved resolver state {}",
+                        self.backup_path.display()
+                    ),
+                    &error,
+                ));
+            }
+        };
+        Ok(ResolverFileCheckpoint {
+            path_state,
+            managed: state.managed,
+            last_content: state.last_content.clone(),
+            backup,
+        })
+    }
+
+    /// Restores a snapshot captured by [`Self::checkpoint`].
+    pub fn restore_checkpoint(
+        &self,
+        checkpoint: ResolverFileCheckpoint,
+    ) -> Result<(), Error> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &checkpoint.path_state {
+            OriginalResolver::File { mode, content } => {
+                atomic_replace_file(&self.path, content, *mode)?;
+            }
+            OriginalResolver::Symlink { target } => {
+                atomic_replace_symlink(&self.path, target)?;
+            }
+            OriginalResolver::Absent => {
+                remove_path_if_present(&self.path)?;
+            }
+        }
+        match checkpoint.backup {
+            Some(bytes) => {
+                atomic_replace_file(&self.backup_path, &bytes, 0o600)?;
+            }
+            None => remove_path_if_present(&self.backup_path)?,
+        }
+        state.managed = checkpoint.managed;
+        state.last_content = checkpoint.last_content;
+        Ok(())
     }
 
     /// Replaces the resolver file with exactly the selected state.
@@ -467,6 +535,37 @@ fn ensure_owned_before_restore(path: &Path) -> Result<(), Error> {
         ),
         Retryability::AfterExternalChange,
     ))
+}
+
+fn remove_path_if_present(path: &Path) -> Result<(), Error> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if !metadata.file_type().is_file()
+                && !metadata.file_type().is_symlink()
+            {
+                return Err(Error::new(
+                    ErrorCode::PermissionDenied,
+                    format!(
+                        "refusing to remove non-file resolver path {}",
+                        path.display()
+                    ),
+                    Retryability::Never,
+                ));
+            }
+            fs::remove_file(path).map_err(|error| {
+                Error::from_io(
+                    format!("remove resolver path {}", path.display()),
+                    &error,
+                )
+            })?;
+            fsync_parent(path)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(Error::from_io(
+            format!("inspect resolver path {}", path.display()),
+            &error,
+        )),
+    }
 }
 
 fn remove_owned_file(path: &Path) -> Result<(), Error> {

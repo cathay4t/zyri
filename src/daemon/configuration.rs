@@ -2271,66 +2271,82 @@ impl ConfigurationService {
             .resolver_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.write_resolver_file(desired, observed)?;
-        let mut state = self
-            .state
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.revision != base_revision {
-            return Err(Error::new(
-                ErrorCode::Conflict,
-                format!(
-                    "configuration changed from revision {base_revision} to \
-                     {} while apply was running",
-                    state.revision
-                ),
-                Retryability::AfterExternalChange,
-            ));
+        let checkpoint = self.resolver.checkpoint()?;
+        let mut resolver_touched = false;
+        let result = (|| -> Result<(), Error> {
+            resolver_touched = true;
+            self.write_resolver_file(desired, observed)?;
+            let mut state = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.revision != base_revision {
+                return Err(Error::new(
+                    ErrorCode::Conflict,
+                    format!(
+                        "configuration changed from revision {base_revision} \
+                         to {} while apply was running",
+                        state.revision
+                    ),
+                    Retryability::AfterExternalChange,
+                ));
+            }
+            if state.desired.as_ref() == Some(desired)
+                && (!persist || state.saved.as_ref() == Some(desired))
+            {
+                return Ok(());
+            }
+            let revision = state.revision.checked_add(1).ok_or_else(|| {
+                Error::new(
+                    ErrorCode::StateCorrupt,
+                    "configuration revision space is exhausted",
+                    Retryability::Never,
+                )
+            })?;
+            if persist {
+                let current =
+                    LoadedConfiguration::new(revision, desired.clone());
+                self.persistence.commit(&current)?;
+                state.saved_revision = revision;
+                state.saved = Some(desired.clone());
+            }
+            state.revision = revision;
+            state.desired = Some(desired.clone());
+            drop(state);
+            self.observation.set_link_interest(Some(desired));
+            self.dns_environment.set_profiles(desired);
+            if let Some(transaction_id) = transaction_id {
+                warn_on_error(
+                    "finish apply transaction",
+                    self.persistence.finish_transaction(transaction_id),
+                );
+            }
+            let mut boot = self
+                .boot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            boot.statuses.clear();
+            boot.attempted.retain(|(_, attempted_revision, _)| {
+                *attempted_revision == revision
+            });
+            boot.retries.retain(|(_, attempted_revision, _), _| {
+                *attempted_revision == revision
+            });
+            boot.completed_states.clear();
+            boot.errors.clear();
+            boot.pending_virtuals.clear();
+            boot.explicitly_applied_revision = Some(revision);
+            Ok(())
+        })();
+        if let Err(error) = result {
+            if resolver_touched {
+                warn_on_error(
+                    "restore resolver file after failed apply",
+                    self.resolver.restore_checkpoint(checkpoint),
+                );
+            }
+            return Err(error);
         }
-        if state.desired.as_ref() == Some(desired)
-            && (!persist || state.saved.as_ref() == Some(desired))
-        {
-            return Ok(());
-        }
-        let revision = state.revision.checked_add(1).ok_or_else(|| {
-            Error::new(
-                ErrorCode::StateCorrupt,
-                "configuration revision space is exhausted",
-                Retryability::Never,
-            )
-        })?;
-        if persist {
-            let current = LoadedConfiguration::new(revision, desired.clone());
-            self.persistence.commit(&current)?;
-            state.saved_revision = revision;
-            state.saved = Some(desired.clone());
-        }
-        state.revision = revision;
-        state.desired = Some(desired.clone());
-        drop(state);
-        self.observation.set_link_interest(Some(desired));
-        self.dns_environment.set_profiles(desired);
-        if let Some(transaction_id) = transaction_id {
-            warn_on_error(
-                "finish apply transaction",
-                self.persistence.finish_transaction(transaction_id),
-            );
-        }
-        let mut boot = self
-            .boot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        boot.statuses.clear();
-        boot.attempted.retain(|(_, attempted_revision, _)| {
-            *attempted_revision == revision
-        });
-        boot.retries.retain(|(_, attempted_revision, _), _| {
-            *attempted_revision == revision
-        });
-        boot.completed_states.clear();
-        boot.errors.clear();
-        boot.pending_virtuals.clear();
-        boot.explicitly_applied_revision = Some(revision);
         Ok(())
     }
 

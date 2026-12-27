@@ -12,7 +12,10 @@ mod wifi;
 
 pub use self::{
     dns::{
-        resolver::{RESOLVER_MARKER, ResolverFile, ResolverSnapshot},
+        resolver::{
+            RESOLVER_MARKER, ResolverFile, ResolverFileCheckpoint,
+            ResolverSnapshot,
+        },
         route::{DnsEnvironment, RoutePath},
         server::{DnsServer, DnsServerOptions},
     },
