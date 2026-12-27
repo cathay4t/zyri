@@ -145,6 +145,7 @@ The interface implementation. Supported values include:
 - `dummy`
 - `veth`
 - `bond`
+- `hsr`
 - `linux-bridge`
 - `vlan`
 - `ipvlan`

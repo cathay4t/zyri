@@ -218,6 +218,9 @@ pub(crate) fn interface(
         InterfaceKind::Macsec => {
             Interface::Macsec(zyri::MacsecInterface { base, macsec: None })
         }
+        InterfaceKind::Hsr => {
+            Interface::Hsr(zyri::HsrInterface { base, hsr: None })
+        }
         InterfaceKind::Ipsec => {
             Interface::Ipsec(Box::new(zyri::IpsecInterface {
                 base,

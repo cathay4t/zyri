@@ -15,7 +15,8 @@ use rtnetlink::packet_route::link::{
     BondLacpRate as KernelBondLacpRate, BondMode as KernelBondMode,
     BondPrimaryReselect as KernelBondPrimaryReselect,
     BondXmitHashPolicy as KernelBondXmitHashPolicy, Inet6IfaceFlags, InfoBond,
-    InfoBondPort, InfoData, InfoPortData, LinkAttribute, LinkInfo, LinkMessage,
+    InfoBondPort, InfoData, InfoHsr, InfoPortData, LinkAttribute, LinkInfo,
+    LinkMessage,
 };
 use zyri::HIDE_SECRET_STR;
 
@@ -718,6 +719,70 @@ fn vxlan_observation_covers_documented_options() {
     assert_eq!(config.ttl_inherit, Some(false));
     assert_eq!(config.ttl, None);
     assert_eq!(config.tos, None);
+}
+
+#[test]
+fn hsr_observation_reads_ports_protocol_version_and_supervision() {
+    use rtnetlink::packet_route::link::{
+        HsrProtocol as KernelHsrProtocol, HsrVersion as KernelHsrVersion,
+    };
+
+    let mut message = LinkMessage::default();
+    message
+        .attributes
+        .push(LinkAttribute::LinkInfo(vec![LinkInfo::Data(
+            InfoData::Hsr(vec![
+                InfoHsr::Port1(11),
+                InfoHsr::Port2(12),
+                InfoHsr::Interlink(13),
+                InfoHsr::SupervisionAddr([1, 0x15, 0x4e, 0, 1, 0x28]),
+                InfoHsr::Version(KernelHsrVersion::V1),
+                InfoHsr::Protocol(KernelHsrProtocol::Hsr),
+            ]),
+        )]));
+    let observed =
+        super::link_hsr_attributes(&message).expect("HSR observation");
+    assert_eq!(observed.port1_ifindex, Some(11));
+    assert_eq!(observed.port2_ifindex, Some(12));
+    assert_eq!(observed.interlink_ifindex, Some(13));
+    assert_eq!(
+        observed.config.supervision_address.as_deref(),
+        Some("01:15:4E:00:01:28")
+    );
+    assert_eq!(observed.config.multicast_spec, Some(0x28));
+    assert_eq!(observed.config.protocol, Some(zyri::HsrProtocol::Hsr2012));
+
+    let mut prp_message = LinkMessage::default();
+    prp_message
+        .attributes
+        .push(LinkAttribute::LinkInfo(vec![LinkInfo::Data(
+            InfoData::Hsr(vec![
+                InfoHsr::Port1(21),
+                InfoHsr::Port2(22),
+                InfoHsr::Protocol(KernelHsrProtocol::Prp),
+                InfoHsr::MulticastSpec(40),
+            ]),
+        )]));
+    let prp =
+        super::link_hsr_attributes(&prp_message).expect("PRP observation");
+    assert_eq!(prp.config.protocol, Some(zyri::HsrProtocol::Prp));
+    assert_eq!(prp.config.multicast_spec, Some(40));
+    assert_eq!(prp.config.supervision_address, None);
+
+    let mut hsr_2010_message = LinkMessage::default();
+    hsr_2010_message
+        .attributes
+        .push(LinkAttribute::LinkInfo(vec![LinkInfo::Data(
+            InfoData::Hsr(vec![
+                InfoHsr::Port1(31),
+                InfoHsr::Port2(32),
+                InfoHsr::Protocol(KernelHsrProtocol::Hsr),
+                InfoHsr::Version(KernelHsrVersion::V0),
+            ]),
+        )]));
+    let hsr_2010 = super::link_hsr_attributes(&hsr_2010_message)
+        .expect("HSR 2010 observation");
+    assert_eq!(hsr_2010.config.protocol, Some(zyri::HsrProtocol::Hsr));
 }
 
 #[test]

@@ -1796,6 +1796,23 @@ fn remap_virtual_parent(
             .macsec
             .as_mut()
             .and_then(|macsec| macsec.base_iface.as_mut()),
+        Interface::Hsr(iface) => {
+            if let Some(config) = iface.hsr.as_mut() {
+                for name in [
+                    config.port1.as_mut(),
+                    config.port2.as_mut(),
+                    config.interlink.as_mut(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if let Some(profile) = aliases.get(name.as_str()) {
+                        *name = profile.clone();
+                    }
+                }
+            }
+            None
+        }
         _ => None,
     };
     if let Some(parent) = parent

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{
-    BaseInterface, BondInterface, DummyInterface, EthernetInterface, Interface,
-    IpVlanInterface, IpsecInterface, LinuxBridgeInterface, LoopbackInterface,
-    MacsecInterface, UnknownInterface, VethInterface, VlanInterface,
-    VrfInterface, VxlanInterface, WifiCfgInterface, WifiPhyInterface,
-    WireguardInterface,
+    BaseInterface, BondInterface, DummyInterface, EthernetInterface,
+    HsrInterface, Interface, IpVlanInterface, IpsecInterface,
+    LinuxBridgeInterface, LoopbackInterface, MacsecInterface, UnknownInterface,
+    VethInterface, VlanInterface, VrfInterface, VxlanInterface,
+    WifiCfgInterface, WifiPhyInterface, WireguardInterface,
 };
 
 /// Trait implemented by every concrete interface type.
@@ -246,6 +246,30 @@ impl NipartInterface for MacsecInterface {
     }
 }
 
+impl NipartInterface for HsrInterface {
+    impl_base_iface!();
+
+    fn is_virtual(&self) -> bool {
+        true
+    }
+
+    fn is_controller(&self) -> bool {
+        true
+    }
+
+    fn ports(&self) -> Option<Vec<&str>> {
+        HsrInterface::ports(self)
+    }
+
+    fn dependencies(&self) -> Vec<&str> {
+        HsrInterface::dependencies(self)
+    }
+
+    fn need_delete_before_change(&self, current: &Self) -> bool {
+        HsrInterface::need_delete_before_change(self, current)
+    }
+}
+
 impl NipartInterface for IpsecInterface {
     impl_base_iface!();
 
@@ -287,6 +311,7 @@ impl NipartInterface for Interface {
             Self::Vxlan(iface) => iface.is_virtual(),
             Self::Wireguard(iface) => iface.is_virtual(),
             Self::Macsec(iface) => iface.is_virtual(),
+            Self::Hsr(iface) => iface.is_virtual(),
             Self::Ipsec(iface) => iface.is_virtual(),
             Self::Loopback(_)
             | Self::Ethernet(_)
@@ -302,6 +327,7 @@ impl NipartInterface for Interface {
             Self::LinuxBridge(iface) => iface.is_controller(),
             Self::Bond(iface) => iface.is_controller(),
             Self::Vrf(iface) => iface.is_controller(),
+            Self::Hsr(iface) => iface.is_controller(),
             _ => false,
         }
     }
@@ -310,6 +336,7 @@ impl NipartInterface for Interface {
         match self {
             Self::LinuxBridge(iface) => iface.ports(),
             Self::Bond(iface) => iface.ports(),
+            Self::Hsr(iface) => iface.ports(),
             _ => None,
         }
     }
@@ -325,6 +352,9 @@ impl NipartInterface for Interface {
     }
 
     fn dependencies(&self) -> Vec<&str> {
+        if let Self::Hsr(iface) = self {
+            return iface.dependencies();
+        }
         let mut dependencies = Vec::new();
         if let Some(parent) = self.parent() {
             dependencies.push(parent);
@@ -365,6 +395,9 @@ impl NipartInterface for Interface {
                 desired.need_delete_before_change(current)
             }
             (Self::Macsec(desired), Self::Macsec(current)) => {
+                desired.need_delete_before_change(current)
+            }
+            (Self::Hsr(desired), Self::Hsr(current)) => {
                 desired.need_delete_before_change(current)
             }
             _ => true,

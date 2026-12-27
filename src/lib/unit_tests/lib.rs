@@ -3,6 +3,7 @@
 mod bond;
 mod bridge;
 mod deserializer;
+mod hsr;
 mod ipsec;
 mod schema;
 mod vlan;

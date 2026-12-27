@@ -16,6 +16,7 @@
 - [VLAN](vlan.md): 802.1Q and 802.1ad VLAN interfaces.
 - [VXLAN](vxlan.md): UDP tunnel endpoints, FDB learning, and checksums.
 - [Bond](bond.md): link aggregation and failover.
+- [HSR and PRP](hsr.md): redundant Ethernet links and supervision settings.
 - [Linux Bridge](bridge.md): bridge ports, STP, and VLAN filtering.
 - [WireGuard](wireguard.md): encrypted VPN interfaces and peers.
 - [IPsec](ipsec.md): IKEv2 tunnels with local/remote connection fields and

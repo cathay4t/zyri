@@ -87,7 +87,7 @@ where
                 profile: link.profile_id().to_owned(),
                 name: observed_link.name.to_owned(),
                 parent: parent_name(previous, &link)?,
-                interface: link.clone(),
+                interface: resolve_managed_interface(previous, &link)?,
             };
             operations.push(PlannedOperation::new(
                 NetworkOperation::DeleteVirtualLink(managed.clone()),
@@ -152,7 +152,7 @@ where
             profile: link.profile_id().to_owned(),
             name: name.clone(),
             parent: parent_name(desired, &link)?,
-            interface: link.clone(),
+            interface: resolve_managed_interface(desired, &link)?,
         };
         operations.push(PlannedOperation::new(
             NetworkOperation::CreateVirtualLink(managed.clone()),
@@ -717,6 +717,52 @@ fn profile_name(profile: &Interface) -> Result<Option<String>, Error> {
         LinkSelector::Name(name) => Some(name),
         _ => None,
     })
+}
+
+fn resolve_managed_interface(
+    state: &NetworkState,
+    interface: &Interface,
+) -> Result<Interface, Error> {
+    let Interface::Hsr(hsr) = interface else {
+        return Ok(interface.clone());
+    };
+    let mut hsr = hsr.clone();
+    if let Some(config) = hsr.hsr.as_ref()
+        && hsr.base.mac_address.is_none()
+    {
+        for port in [config.port1.as_deref(), config.port2.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(mac) = state
+                .profile(port)
+                .and_then(|profile| profile.base().mac_address.clone())
+            {
+                hsr.base.mac_address = Some(mac);
+                break;
+            }
+        }
+    }
+    if let Some(config) = hsr.hsr.as_mut() {
+        for port in [
+            config.port1.as_mut(),
+            config.port2.as_mut(),
+            config.interlink.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(profile) = state.profile(port.as_str()) {
+                let kernel_name = profile_name(profile)?.ok_or_else(|| {
+                    invalid(format!(
+                        "HSR port profile {port:?} must use a name selector"
+                    ))
+                })?;
+                *port = kernel_name;
+            }
+        }
+    }
+    Ok(Interface::Hsr(hsr))
 }
 
 fn observed_kind_matches(link: LiveLink<'_>, kind: InterfaceKind) -> bool {

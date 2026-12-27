@@ -27,9 +27,10 @@ use rtnetlink::{
             BridgeMulticastRouterType as KernelBridgeRouter,
             BridgeStpState as KernelBridgeStpState, BridgeVlanInfoFlags,
             Inet6IfaceFlags, InfoBond, InfoBondPort, InfoBridge,
-            InfoBridgePort, InfoData, InfoPortData, InfoVlan, InfoVxlan,
-            LinkAttribute, LinkExtMask, LinkFlags, LinkInfo, LinkMessage, Prop,
-            State, VlanFlags, VlanProtocol as KernelVlanProtocol,
+            InfoBridgePort, InfoData, InfoHsr, InfoPortData, InfoVlan,
+            InfoVxlan, LinkAttribute, LinkExtMask, LinkFlags, LinkInfo,
+            LinkMessage, Prop, State, VlanFlags,
+            VlanProtocol as KernelVlanProtocol,
             VlanQosMapping as KernelVlanQosMapping,
         },
         route::{
@@ -45,9 +46,10 @@ use zyri::{
     BondArpAllTargets, BondArpValidate, BondConfig, BondFailOverMac,
     BondLacpRate, BondMode, BondOptions, BondPortConfig, BondPrimaryReselect,
     BondXmitHashPolicy, Error, ErrorCause, ErrorCode, EthernetInterface,
-    EthtoolConfig, Interface, InterfaceIpAddr, InterfaceIpv4, InterfaceIpv6,
-    InterfaceLinkState, InterfaceState, InterfaceType, Interfaces, IpFamily,
-    IpPrefix, IpVlanInterface, LinuxBridgeConfig, LinuxBridgeInterface,
+    EthtoolConfig, HsrConfig, HsrInterface, HsrProtocol, Interface,
+    InterfaceIpAddr, InterfaceIpv4, InterfaceIpv6, InterfaceLinkState,
+    InterfaceState, InterfaceType, Interfaces, IpFamily, IpPrefix,
+    IpVlanInterface, LinuxBridgeConfig, LinuxBridgeInterface,
     LinuxBridgeMulticastRouterType, LinuxBridgeOptions, LinuxBridgePortConfig,
     LinuxBridgePortVlan, LinuxBridgeStpOptions, LinuxBridgeVlanMode,
     LinuxBridgeVlanRange, LinuxBridgeVlanTrunkTag, LoopbackInterface,
@@ -103,6 +105,7 @@ struct KernelLink {
     bridge_vlans: Vec<KernelBridgeVlan>,
     vlan: Option<KernelVlan>,
     vxlan: Option<KernelVxlan>,
+    hsr: Option<KernelHsr>,
     ethtool: Option<EthtoolConfig>,
 }
 
@@ -116,6 +119,14 @@ struct KernelVlan {
 struct KernelVxlan {
     base_ifindex: Option<u32>,
     config: VxlanConfig,
+}
+
+#[derive(Debug, Clone, Default)]
+struct KernelHsr {
+    port1_ifindex: Option<u32>,
+    port2_ifindex: Option<u32>,
+    interlink_ifindex: Option<u32>,
+    config: HsrConfig,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -301,6 +312,7 @@ async fn read_links(
             link_bridge_attributes(&message, kernel_user_hz);
         let vlan = link_vlan_attributes(&message);
         let vxlan = link_vxlan_attributes(&message);
+        let hsr = link_hsr_attributes(&message);
         let (ra_managed, ra_otherconf) = link_inet6_ra_flags(&message);
         let udev_ready = (wifi_phy
             || matches!(kind.as_deref(), Some("ethernet")))
@@ -331,6 +343,7 @@ async fn read_links(
             bridge_vlans: Vec::new(),
             vlan,
             vxlan,
+            hsr,
             ethtool: None,
         });
         link_names.insert(index, name);
@@ -425,6 +438,7 @@ fn interface_from_link(
             Some("bond") => InterfaceType::Bond,
             Some("bridge") => InterfaceType::LinuxBridge,
             Some("dummy") => InterfaceType::Dummy,
+            Some("hsr") => InterfaceType::Hsr,
             Some("ipvlan") => InterfaceType::IpVlan,
             Some("macsec") => InterfaceType::Macsec,
             Some("tun") => InterfaceType::Tun,
@@ -617,6 +631,32 @@ fn interface_from_link(
         }
         InterfaceType::Macsec => {
             Interface::Macsec(zyri::MacsecInterface { base, macsec: None })
+        }
+        InterfaceType::Hsr => {
+            let hsr = link.hsr.as_ref().map(|observed| {
+                let mut config = observed.config.clone();
+                config.port1 = observed.port1_ifindex.and_then(|ifindex| {
+                    links
+                        .iter()
+                        .find(|item| item.ifindex == ifindex)
+                        .map(|item| item.name.clone())
+                });
+                config.port2 = observed.port2_ifindex.and_then(|ifindex| {
+                    links
+                        .iter()
+                        .find(|item| item.ifindex == ifindex)
+                        .map(|item| item.name.clone())
+                });
+                config.interlink =
+                    observed.interlink_ifindex.and_then(|ifindex| {
+                        links
+                            .iter()
+                            .find(|item| item.ifindex == ifindex)
+                            .map(|item| item.name.clone())
+                    });
+                config
+            });
+            Interface::Hsr(HsrInterface { base, hsr })
         }
         InterfaceType::Ipsec => {
             Interface::Ipsec(Box::new(zyri::IpsecInterface {
@@ -1835,6 +1875,71 @@ fn link_vxlan_attributes(message: &LinkMessage) -> Option<KernelVxlan> {
     Some(KernelVxlan {
         base_ifindex,
         config,
+    })
+}
+
+fn link_hsr_attributes(message: &LinkMessage) -> Option<KernelHsr> {
+    let mut hsr_nlas = None;
+    for attribute in &message.attributes {
+        let LinkAttribute::LinkInfo(infos) = attribute else {
+            continue;
+        };
+        for info in infos {
+            if let LinkInfo::Data(InfoData::Hsr(nlas)) = info {
+                hsr_nlas = Some(nlas);
+            }
+        }
+    }
+    let hsr_nlas = hsr_nlas?;
+    let mut port1_ifindex = None;
+    let mut port2_ifindex = None;
+    let mut interlink_ifindex = None;
+    let mut multicast_spec = None;
+    let mut supervision_address = None;
+    let mut protocol = None;
+    let mut version = None;
+    for nla in hsr_nlas {
+        match nla {
+            InfoHsr::Port1(value) => port1_ifindex = Some(*value),
+            InfoHsr::Port2(value) => port2_ifindex = Some(*value),
+            InfoHsr::Interlink(value) => interlink_ifindex = Some(*value),
+            InfoHsr::MulticastSpec(value) => multicast_spec = Some(*value),
+            InfoHsr::SupervisionAddr(bytes) => {
+                supervision_address =
+                    format_mac(bytes).map(|value| value.to_ascii_uppercase());
+                multicast_spec = bytes.last().copied();
+            }
+            InfoHsr::Protocol(value) => {
+                protocol = match u8::from(*value) {
+                    0 => Some(HsrProtocol::Hsr),
+                    1 => Some(HsrProtocol::Prp),
+                    other => {
+                        log::warn!("unknown HSR protocol {other}");
+                        None
+                    }
+                };
+            }
+            InfoHsr::Version(value) => version = Some(u8::from(*value)),
+            InfoHsr::SeqNr(_) | InfoHsr::Other(_) => {}
+            _ => {}
+        }
+    }
+    let protocol = match protocol.unwrap_or(HsrProtocol::Hsr) {
+        HsrProtocol::Hsr if version == Some(1) => HsrProtocol::Hsr2012,
+        other => other,
+    };
+    Some(KernelHsr {
+        port1_ifindex,
+        port2_ifindex,
+        interlink_ifindex,
+        config: HsrConfig {
+            port1: None,
+            port2: None,
+            interlink: None,
+            supervision_address,
+            multicast_spec: Some(multicast_spec.unwrap_or(0)),
+            protocol: Some(protocol),
+        },
     })
 }
 

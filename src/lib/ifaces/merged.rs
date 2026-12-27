@@ -265,7 +265,14 @@ impl MergedNetworkState {
         current: NetworkState,
         saved: Option<NetworkState>,
     ) -> Result<Self, Error> {
-        let ifaces = MergedInterfaces::new(&desired, &current, saved.as_ref())?;
+        let mut desired = desired;
+        let mut saved_for_ifaces = saved.clone();
+        prepare_hsr_ports(&mut desired, &current, saved_for_ifaces.as_mut())?;
+        let ifaces = MergedInterfaces::new(
+            &desired,
+            &current,
+            saved_for_ifaces.as_ref(),
+        )?;
         let routes =
             MergedRoutes::new(&desired.routes, &current, saved.as_ref());
         let route_rules = MergedRouteRules::new(
@@ -626,6 +633,8 @@ fn sanitize_merged_interface(interface: &mut Interface) -> Result<(), Error> {
         && let Some(config) = vlan.vlan.as_mut()
     {
         config.normalize();
+    } else if let Interface::Hsr(hsr) = interface {
+        hsr.sanitize();
     }
     if let Some(ethtool) = interface.base_mut().ethtool.as_mut() {
         ethtool.canonicalize()?;
@@ -777,6 +786,182 @@ fn preserve_wireguard_secrets(
             merged_peer.preshared_key = saved_peer.preshared_key.clone();
         }
     }
+}
+
+fn prepare_hsr_ports(
+    desired: &mut NetworkState,
+    current: &NetworkState,
+    mut saved: Option<&mut NetworkState>,
+) -> Result<(), Error> {
+    let mut aliases = std::collections::BTreeMap::new();
+    for profile in desired.interfaces.profiles() {
+        record_profile_aliases(&mut aliases, profile);
+    }
+    if let Some(saved) = saved.as_deref() {
+        for profile in saved.interfaces.profiles() {
+            record_profile_aliases(&mut aliases, profile);
+        }
+    }
+    for profile in current.interfaces.profiles() {
+        record_profile_aliases(&mut aliases, profile);
+    }
+
+    let mut port_owners = std::collections::BTreeMap::<String, String>::new();
+    for profile in desired.interfaces.profiles() {
+        if profile.base().state.is_absent() {
+            continue;
+        }
+        let Interface::Hsr(hsr) = profile else {
+            continue;
+        };
+        let saved_hsr = saved.as_deref().and_then(|saved| {
+            let saved_profile = saved.profile(profile.profile_id())?;
+            let Interface::Hsr(saved_hsr) = saved_profile else {
+                return None;
+            };
+            saved_hsr.hsr.as_ref()
+        });
+        let desired_hsr = hsr.hsr.as_ref();
+        for port in [
+            desired_hsr
+                .and_then(|config| config.port1.as_deref())
+                .or(saved_hsr.and_then(|config| config.port1.as_deref())),
+            desired_hsr
+                .and_then(|config| config.port2.as_deref())
+                .or(saved_hsr.and_then(|config| config.port2.as_deref())),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let port_id = aliases
+                .get(port)
+                .cloned()
+                .unwrap_or_else(|| port.to_owned());
+            port_owners
+                .entry(port_id)
+                .or_insert_with(|| profile.profile_id().to_owned());
+        }
+    }
+    if port_owners.is_empty() {
+        return Ok(());
+    }
+
+    for (port_id, hsr_id) in &port_owners {
+        let Some(port_profile) = desired.profile(port_id) else {
+            continue;
+        };
+        if requests_ip(port_profile) {
+            return Err(Error::new(
+                crate::ErrorCode::InvalidRequest,
+                format!(
+                    "interface {port_id:?} cannot have IP enabled because it \
+                     is an HSR port of {hsr_id:?}"
+                ),
+                crate::Retryability::Never,
+            ));
+        }
+    }
+
+    let mut disable_ports = std::collections::BTreeSet::new();
+    for port_id in port_owners.keys() {
+        let has_ip = desired.profile(port_id).is_some_and(profile_has_ip)
+            || saved
+                .as_deref()
+                .and_then(|saved| saved.profile(port_id))
+                .is_some_and(profile_has_ip)
+            || current.profile(port_id).is_some_and(profile_has_ip);
+        if has_ip {
+            disable_ports.insert(port_id.clone());
+        }
+    }
+    for port_id in disable_ports {
+        if let Some(profile) = desired.interfaces.get_mut(&port_id) {
+            disable_profile_l3(profile);
+        } else {
+            let source = saved
+                .as_deref()
+                .and_then(|saved| saved.profile(&port_id))
+                .or_else(|| current.profile(&port_id))
+                .cloned();
+            if let Some(mut profile) = source {
+                disable_profile_l3(&mut profile);
+                desired.interfaces.push(profile);
+            }
+        }
+        if let Some(saved) = saved.as_deref_mut()
+            && let Some(profile) = saved.interfaces.get_mut(&port_id)
+        {
+            disable_profile_l3(profile);
+        }
+    }
+    Ok(())
+}
+
+fn record_profile_aliases(
+    aliases: &mut std::collections::BTreeMap<String, String>,
+    profile: &Interface,
+) {
+    let profile_id = profile.profile_id().to_owned();
+    let mut names = vec![profile.name().to_owned(), profile_id.clone()];
+    if !profile.base().kernel_iface_name.is_empty() {
+        names.push(profile.base().kernel_iface_name.clone());
+    }
+    if let Some(profile_name) = profile.base().profile_name.as_ref() {
+        names.push(profile_name.clone());
+    }
+    for name in names {
+        aliases.entry(name).or_insert_with(|| profile_id.clone());
+    }
+}
+
+fn requests_ip(profile: &Interface) -> bool {
+    let base = profile.base();
+    let ipv4_requested = base.ipv4.as_ref().is_some_and(|ipv4| {
+        ipv4.enabled == Some(true)
+            || ipv4.dhcp == Some(true)
+            || ipv4
+                .addresses
+                .as_ref()
+                .is_some_and(|items| !items.is_empty())
+    });
+    let ipv6_requested = base.ipv6.as_ref().is_some_and(|ipv6| {
+        ipv6.enabled == Some(true)
+            || ipv6.dhcp == Some(true)
+            || ipv6.autoconf == Some(true)
+            || ipv6
+                .addresses
+                .as_ref()
+                .is_some_and(|items| !items.is_empty())
+    });
+    ipv4_requested || ipv6_requested
+}
+
+fn profile_has_ip(profile: &Interface) -> bool {
+    if !profile.addresses().is_empty() {
+        return true;
+    }
+    let base = profile.base();
+    if base.ipv4.as_ref().is_some_and(|ipv4| {
+        ipv4.enabled != Some(false) && ipv4.dhcp == Some(true)
+    }) {
+        return true;
+    }
+    base.ipv6.as_ref().is_some_and(|ipv6| {
+        ipv6.enabled != Some(false)
+            && (ipv6.dhcp == Some(true) || ipv6.autoconf == Some(true))
+    })
+}
+
+fn disable_profile_l3(profile: &mut Interface) {
+    let base = profile.base_mut();
+    base.ipv4 = Some(crate::InterfaceIpv4 {
+        enabled: Some(false),
+        ..Default::default()
+    });
+    base.ipv6 = Some(crate::InterfaceIpv6 {
+        enabled: Some(false),
+        ..Default::default()
+    });
 }
 
 fn merge_json(old: Value, new: Value) -> Value {

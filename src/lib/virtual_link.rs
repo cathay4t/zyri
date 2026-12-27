@@ -61,6 +61,22 @@ pub(crate) fn validate_virtual_links(
                 }
             }
         }
+        if let Interface::Hsr(iface) = link
+            && let Some(interlink) = iface
+                .hsr
+                .as_ref()
+                .and_then(|config| config.interlink.as_deref())
+            && !profiles.contains_key(interlink)
+        {
+            return Err(invalid(format!(
+                "virtual link profile {:?} references missing interlink \
+                 profile {interlink:?}",
+                link.profile_id()
+            )));
+        }
+        if let Interface::Hsr(iface) = link {
+            validate_hsr_mac_consistency(link, iface, &profiles)?;
+        }
     }
     for profile in state.profiles() {
         if profile.is_virtual()
@@ -348,6 +364,9 @@ pub(crate) fn validate_virtual_link(link: &Interface) -> Result<(), Error> {
                 validate_link_name(name, "MACsec interface name")?;
             }
         }
+        Interface::Hsr(iface) => {
+            validate_hsr_config(iface)?;
+        }
         Interface::Loopback(_)
         | Interface::Ethernet(_)
         | Interface::WifiPhy(_)
@@ -367,7 +386,10 @@ pub(crate) fn validate_virtual_link(link: &Interface) -> Result<(), Error> {
 fn validate_graph(virtual_links: &[Interface]) -> Result<(), Error> {
     let mut parent = BTreeMap::new();
     for link in virtual_links {
-        if !matches!(link, Interface::LinuxBridge(_) | Interface::Bond(_)) {
+        if !matches!(
+            link,
+            Interface::LinuxBridge(_) | Interface::Bond(_) | Interface::Hsr(_)
+        ) {
             continue;
         }
         for port in link.ports().into_iter().flatten() {
@@ -445,6 +467,148 @@ fn validate_parent(parent: &str) -> Result<(), Error> {
         ));
     }
     Ok(())
+}
+
+fn validate_hsr_config(iface: &crate::HsrInterface) -> Result<(), Error> {
+    let config = iface.hsr.as_ref().ok_or_else(|| {
+        invalid(format!(
+            "HSR interface {:?} has no hsr section",
+            iface.base.name
+        ))
+    })?;
+    let port1 = config.port1.as_deref().ok_or_else(|| {
+        invalid(format!("HSR interface {:?} has no port1", iface.base.name))
+    })?;
+    validate_link_name(port1, "HSR port1")?;
+    let port2 = config.port2.as_deref().ok_or_else(|| {
+        invalid(format!("HSR interface {:?} has no port2", iface.base.name))
+    })?;
+    validate_link_name(port2, "HSR port2")?;
+    if port1 == port2 {
+        return Err(invalid(format!(
+            "HSR interface {:?} cannot use {port1:?} for both port1 and port2",
+            iface.base.name
+        )));
+    }
+    let protocol = config.protocol.ok_or_else(|| {
+        invalid(format!(
+            "HSR interface {:?} has no protocol",
+            iface.base.name
+        ))
+    })?;
+    if config.multicast_spec.is_none() {
+        return Err(invalid(format!(
+            "HSR interface {:?} has no multicast-spec",
+            iface.base.name
+        )));
+    }
+    if let Some(interlink) = config.interlink.as_deref() {
+        validate_link_name(interlink, "HSR interlink")?;
+        if interlink == port1 || interlink == port2 {
+            return Err(invalid(format!(
+                "HSR interface {:?} interlink {interlink:?} must be distinct \
+                 from port1 and port2",
+                iface.base.name
+            )));
+        }
+        if protocol == crate::HsrProtocol::Prp {
+            return Err(invalid(format!(
+                "The interlink property is not supported on PRP interface {}",
+                iface.base.name
+            )));
+        }
+    }
+    if let Some(address) = config.supervision_address.as_deref() {
+        crate::HsrInterface::normalize_supervision_address(address)?;
+    }
+    Ok(())
+}
+
+fn validate_hsr_mac_consistency(
+    link: &Interface,
+    iface: &crate::HsrInterface,
+    profiles: &BTreeMap<&str, &Interface>,
+) -> Result<(), Error> {
+    let Some(config) = iface.hsr.as_ref() else {
+        return Ok(());
+    };
+    for port in [config.port1.as_deref(), config.port2.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if profiles
+            .get(port)
+            .is_some_and(|profile| profile_requests_ip(profile))
+        {
+            return Err(invalid(format!(
+                "interface {port:?} cannot have IP enabled because it is an \
+                 HSR port of {:?}",
+                link.profile_id()
+            )));
+        }
+    }
+    let mut macs = Vec::new();
+    if let Some(mac) = iface.base.mac_address.as_deref() {
+        macs.push(mac);
+    }
+    for port in [config.port1.as_deref(), config.port2.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(mac) = profiles
+            .get(port)
+            .and_then(|profile| profile.base().mac_address.as_deref())
+        {
+            macs.push(mac);
+        }
+    }
+    let mut normalized = Vec::new();
+    for mac in macs {
+        let normalized_mac = normalize_mac_string(mac)?;
+        if normalized
+            .iter()
+            .any(|existing| existing != &normalized_mac)
+        {
+            return Err(invalid(format!(
+                "HSR ports on interface {} cannot have different MAC addresses",
+                link.name()
+            )));
+        }
+        normalized.push(normalized_mac);
+    }
+    Ok(())
+}
+
+fn profile_requests_ip(profile: &Interface) -> bool {
+    let base = profile.base();
+    let ipv4_requested = base.ipv4.as_ref().is_some_and(|ipv4| {
+        ipv4.enabled == Some(true)
+            || ipv4.dhcp == Some(true)
+            || ipv4
+                .addresses
+                .as_ref()
+                .is_some_and(|items| !items.is_empty())
+    });
+    let ipv6_requested = base.ipv6.as_ref().is_some_and(|ipv6| {
+        ipv6.enabled == Some(true)
+            || ipv6.dhcp == Some(true)
+            || ipv6.autoconf == Some(true)
+            || ipv6
+                .addresses
+                .as_ref()
+                .is_some_and(|items| !items.is_empty())
+    });
+    ipv4_requested || ipv6_requested
+}
+
+fn normalize_mac_string(value: &str) -> Result<String, Error> {
+    crate::parse_mac_address(value)
+        .map(crate::format_mac_address)
+        .map_err(|error| {
+            invalid(format!(
+                "HSR port MAC address {value:?} is invalid: {error}"
+            ))
+        })
 }
 
 fn validate_bridge_options(

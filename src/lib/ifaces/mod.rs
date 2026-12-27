@@ -7,6 +7,7 @@ pub(crate) mod bond;
 pub(crate) mod dummy;
 pub(crate) mod ethernet;
 pub(crate) mod ethtool;
+pub(crate) mod hsr;
 pub(crate) mod iface_trait;
 pub(crate) mod interface;
 pub(crate) mod interfaces;
@@ -28,6 +29,7 @@ pub(crate) use self::{
     bond::BondInterface,
     dummy::DummyInterface,
     ethernet::{EthernetInterface, VethInterface},
+    hsr::HsrInterface,
     interface::Interface,
     interfaces::Interfaces,
     ipsec::IpsecInterface,

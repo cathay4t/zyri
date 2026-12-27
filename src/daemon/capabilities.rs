@@ -48,6 +48,10 @@ pub fn interface_capabilities(features: &[String]) -> Vec<InterfaceCapability> {
                 name: "bond",
                 feature: "virtual-l2",
             },
+            InterfaceCapability {
+                name: "hsr",
+                feature: "virtual-l2",
+            },
         ]);
     }
     if features.iter().any(|feature| feature == "virtual-l3") {
@@ -189,7 +193,8 @@ pub fn validate_configuration(
             InterfaceKind::Dummy
             | InterfaceKind::Veth
             | InterfaceKind::Bridge
-            | InterfaceKind::Bond => {
+            | InterfaceKind::Bond
+            | InterfaceKind::Hsr => {
                 require(
                     "virtual-l2",
                     "virtual L2 interfaces require the virtual-l2 capability",

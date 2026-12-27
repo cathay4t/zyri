@@ -62,7 +62,9 @@ fn interface_and_command_capabilities_follow_capability_groups() {
         interface_capabilities(&features(&["core-network", "virtual-l2"]));
     assert_eq!(
         virtual_l2.iter().map(|item| item.name).collect::<Vec<_>>(),
-        vec!["loopback", "ethernet", "dummy", "veth", "bridge", "bond",]
+        vec![
+            "loopback", "ethernet", "dummy", "veth", "bridge", "bond", "hsr",
+        ]
     );
 
     let wifi = interface_capabilities(&features(&[
@@ -73,7 +75,8 @@ fn interface_and_command_capabilities_follow_capability_groups() {
     assert_eq!(
         wifi.iter().map(|item| item.name).collect::<Vec<_>>(),
         vec![
-            "loopback", "ethernet", "dummy", "veth", "bridge", "bond", "wifi"
+            "loopback", "ethernet", "dummy", "veth", "bridge", "bond", "hsr",
+            "wifi"
         ]
     );
     let commands =

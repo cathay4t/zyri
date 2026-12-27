@@ -57,6 +57,8 @@ pub enum InterfaceKind {
     WireGuard,
     /// MACsec secured Ethernet interface.
     Macsec,
+    /// HSR or PRP redundant Ethernet interface.
+    Hsr,
     /// Userspace IPsec connection.
     Ipsec,
 }

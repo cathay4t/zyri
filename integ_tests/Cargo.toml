@@ -69,6 +69,10 @@ name = "ip_static"
 path = "ip/static_test.rs"
 
 [[test]]
+name = "link_hsr_daemon"
+path = "link/hsr_daemon_test.rs"
+
+[[test]]
 name = "link_virtual_l2"
 path = "link/virtual_l2_test.rs"
 

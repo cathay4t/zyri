@@ -43,6 +43,7 @@ pub enum InterfaceType {
     Wireguard,
     #[serde(rename = "macsec")]
     Macsec,
+    Hsr,
     Ipsec,
     Tun,
     Unknown,
@@ -66,6 +67,7 @@ impl InterfaceType {
             Self::Vxlan => "vxlan",
             Self::Wireguard => "wireguard",
             Self::Macsec => "macsec",
+            Self::Hsr => "hsr",
             Self::Ipsec => "ipsec",
             Self::Tun => "tun",
             Self::Unknown => "unknown",
@@ -90,6 +92,7 @@ impl InterfaceType {
             Self::Ethernet | Self::Veth => 100,
             Self::Macsec => 125,
             Self::Bond => 300,
+            Self::Hsr => 350,
             Self::Vlan => 400,
             Self::IpVlan => 420,
             Self::LinuxBridge => 425,

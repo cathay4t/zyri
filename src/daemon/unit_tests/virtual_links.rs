@@ -133,6 +133,57 @@ fn dependency_order_creates_ports_before_controllers() {
 }
 
 #[test]
+fn hsr_link_phase_creates_ports_before_hsr_and_copies_port_mac() {
+    let desired = state(serde_json::json!({
+        "version": 1,
+        "interfaces": [
+            {
+                "name": "port1",
+                "type": "dummy",
+                "state": "up",
+                "mac-address": "02:00:00:00:00:01"
+            },
+            {"name": "port2", "type": "dummy", "state": "up"},
+            {
+                "name": "hsr0",
+                "type": "hsr",
+                "state": "up",
+                "hsr": {
+                    "port1": "port1",
+                    "port2": "port2",
+                    "multicast-spec": 40,
+                    "protocol": "prp"
+                }
+            }
+        ]
+    }));
+    let plan = plan_virtual_link_phase(&desired, None, &snapshot(Vec::new()))
+        .expect("plan HSR create");
+    let operations = plan
+        .resources
+        .iter()
+        .flat_map(|resource| &resource.operations)
+        .map(|planned| &planned.operation)
+        .collect::<Vec<_>>();
+    assert_eq!(operations.len(), 3);
+    assert!(matches!(
+        operations[0],
+        NetworkOperation::CreateVirtualLink(link) if link.name == "port1"
+    ));
+    assert!(matches!(
+        operations[1],
+        NetworkOperation::CreateVirtualLink(link) if link.name == "port2"
+    ));
+    assert!(matches!(
+        operations[2],
+        NetworkOperation::CreateVirtualLink(link)
+            if link.name == "hsr0"
+                && link.interface.base().mac_address.as_deref()
+                    == Some("02:00:00:00:00:01")
+    ));
+}
+
+#[test]
 fn link_phase_creates_missing_links_and_deletes_removed_links() {
     let state = minimal_bridge_state();
     let plan = plan_virtual_link_phase(&state, None, &snapshot(Vec::new()))

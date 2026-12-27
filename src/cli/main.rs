@@ -1299,6 +1299,22 @@ fn link_info(interface: &Interface) -> String {
                 )
             })
             .unwrap_or_default(),
+        Interface::Hsr(hsr) => hsr
+            .hsr
+            .as_ref()
+            .map(|config| {
+                format!(
+                    "port1 {} port2 {} interlink {} protocol {}",
+                    config.port1.as_deref().unwrap_or_default(),
+                    config.port2.as_deref().unwrap_or_default(),
+                    config.interlink.as_deref().unwrap_or_default(),
+                    config
+                        .protocol
+                        .map(|protocol| protocol.to_string())
+                        .unwrap_or_default(),
+                )
+            })
+            .unwrap_or_default(),
         Interface::WifiPhy(phy) => {
             let Some(wifi) = phy.wifi.as_ref() else {
                 return String::new();
@@ -1344,6 +1360,7 @@ fn iface_type_str(iface_type: InterfaceType) -> &'static str {
         InterfaceType::Vxlan => "vxlan",
         InterfaceType::Wireguard => "wireguard",
         InterfaceType::Macsec => "macsec",
+        InterfaceType::Hsr => "hsr",
         InterfaceType::Ipsec => "ipsec",
         InterfaceType::Tun => "tun",
         InterfaceType::Unknown => "unknown",

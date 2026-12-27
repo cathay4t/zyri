@@ -7845,6 +7845,7 @@ fn is_virtual_profile(profile: &Interface) -> bool {
             | InterfaceType::Vxlan
             | InterfaceType::Wireguard
             | InterfaceType::Macsec
+            | InterfaceType::Hsr
     )
 }
 

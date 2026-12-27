@@ -361,9 +361,17 @@ fn link_interest(desired: Option<&NetworkState>) -> Option<Vec<LinkSelector>> {
         {
             push_name(&mut selectors, parent);
         }
-        if matches!(link, Interface::LinuxBridge(_) | Interface::Bond(_)) {
+        if matches!(
+            link,
+            Interface::LinuxBridge(_) | Interface::Bond(_) | Interface::Hsr(_)
+        ) {
             for port in link.ports().into_iter().flatten() {
                 push_name(&mut selectors, port);
+            }
+        }
+        if matches!(link, Interface::Hsr(_)) {
+            for dependency in link.dependencies() {
+                push_name(&mut selectors, dependency);
             }
         }
     }

@@ -8,8 +8,9 @@ use std::{
 use futures_util::TryStreamExt;
 use rtnetlink::{
     AddressMessageBuilder, LinkBond, LinkBondPort, LinkBridge, LinkBridgePort,
-    LinkDummy, LinkIpVlan, LinkUnspec, LinkVeth, LinkVlan, LinkVrf, LinkVxlan,
-    LinkWireguard, RouteMessageBuilder, RouteNextHopBuilder, new_connection,
+    LinkDummy, LinkHsr, LinkIpVlan, LinkUnspec, LinkVeth, LinkVlan, LinkVrf,
+    LinkVxlan, LinkWireguard, RouteMessageBuilder, RouteNextHopBuilder,
+    new_connection,
     packet_route::{
         AddressFamily,
         address::{AddressAttribute, AddressCacheInfo, AddressMessage},
@@ -373,6 +374,9 @@ async fn virtual_link_message(
             vxlan_link_message(iface, &link.name, parent)?
         }
         Interface::Wireguard(_) => LinkWireguard::new(&link.name).build(),
+        Interface::Hsr(iface) => {
+            hsr_link_message(handle, iface, &link.name).await?
+        }
         Interface::Macsec(_) => {
             return Err(Error::new(
                 ErrorCode::Internal,
@@ -584,6 +588,88 @@ fn vxlan_link_message(
     if vxlan.ttl_inherit == Some(true) {
         builder = builder.ttl_inherit();
     }
+    Ok(builder.build())
+}
+
+async fn hsr_link_message(
+    handle: &rtnetlink::Handle,
+    iface: &zyri::HsrInterface,
+    name: &str,
+) -> Result<rtnetlink::packet_route::link::LinkMessage, Error> {
+    use rtnetlink::packet_route::link::{
+        HsrProtocol as KernelHsrProtocol, HsrVersion as KernelHsrVersion,
+    };
+
+    let config = iface.hsr.as_ref().ok_or_else(|| {
+        Error::new(
+            ErrorCode::InvalidRequest,
+            format!("HSR link {name:?} has no hsr section"),
+            Retryability::Never,
+        )
+    })?;
+    let port1_name = config.port1.as_deref().ok_or_else(|| {
+        Error::new(
+            ErrorCode::InvalidRequest,
+            format!("HSR link {name:?} has no port1"),
+            Retryability::Never,
+        )
+    })?;
+    let port2_name = config.port2.as_deref().ok_or_else(|| {
+        Error::new(
+            ErrorCode::InvalidRequest,
+            format!("HSR link {name:?} has no port2"),
+            Retryability::Never,
+        )
+    })?;
+    let port1 = link_index_by_name(handle, port1_name).await?;
+    let port2 = link_index_by_name(handle, port2_name).await?;
+    if let Some(address) = iface.base.mac_address.as_deref() {
+        let octets = zyri::parse_mac_address(address)?;
+        let message = LinkUnspec::new_with_ifindex(port1)
+            .address(octets.to_vec())
+            .build();
+        handle
+            .link()
+            .set(message)
+            .execute()
+            .await
+            .map_err(netlink_error)?;
+    }
+    let protocol = config.protocol.ok_or_else(|| {
+        Error::new(
+            ErrorCode::InvalidRequest,
+            format!("HSR link {name:?} has no protocol"),
+            Retryability::Never,
+        )
+    })?;
+    let mut builder = LinkHsr::new(name).port1(port1).port2(port2);
+    builder = match protocol {
+        zyri::HsrProtocol::Hsr => builder
+            .protocol(KernelHsrProtocol::Hsr)
+            .version(KernelHsrVersion::V0),
+        zyri::HsrProtocol::Hsr2012 => builder
+            .protocol(KernelHsrProtocol::Hsr)
+            .version(KernelHsrVersion::V1),
+        zyri::HsrProtocol::Prp => builder.protocol(KernelHsrProtocol::Prp),
+    };
+    if let Some(interlink) = config
+        .interlink
+        .as_deref()
+        .filter(|interlink| !interlink.is_empty())
+    {
+        if protocol == zyri::HsrProtocol::Prp {
+            return Err(Error::new(
+                ErrorCode::InvalidRequest,
+                format!(
+                    "HSR link {name:?} cannot use interlink with PRP protocol"
+                ),
+                Retryability::Never,
+            ));
+        }
+        let interlink = link_index_by_name(handle, interlink).await?;
+        builder = builder.interlink(interlink);
+    }
+    builder = builder.supervision(config.multicast_spec.unwrap_or(0));
     Ok(builder.build())
 }
 

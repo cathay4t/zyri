@@ -161,6 +161,9 @@ pub(crate) fn interface(
         InterfaceKind::Macsec => {
             Interface::Macsec(crate::MacsecInterface { base, macsec: None })
         }
+        InterfaceKind::Hsr => {
+            Interface::Hsr(crate::HsrInterface { base, hsr: None })
+        }
         InterfaceKind::Ipsec => {
             Interface::Ipsec(Box::new(crate::IpsecInterface {
                 base,

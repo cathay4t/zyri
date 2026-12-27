@@ -58,6 +58,7 @@ pub use self::{
             EthtoolCoalesceConfig, EthtoolConfig, EthtoolFeatureConfig,
             EthtoolFecConfig, EthtoolFecMode, EthtoolRingConfig,
         },
+        hsr::{HsrConfig, HsrInterface, HsrProtocol},
         iface_trait::NipartInterface,
         interface::Interface,
         interfaces::Interfaces,

@@ -21,6 +21,7 @@
 - [VLAN](features/vlan.md)
 - [VXLAN](features/vxlan.md)
 - [Bond](features/bond.md)
+- [HSR and PRP](features/hsr.md)
 - [Linux Bridge](features/bridge.md)
 - [WireGuard](features/wireguard.md)
 - [IPsec](features/ipsec.md)
