@@ -4483,19 +4483,24 @@ impl ConfigurationService {
             .apply_gate
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A stale boot selection must not mutate the kernel after a newer
+        // explicit apply has committed.
+        self.commit_activation(revision)?;
         let mut compensation = Vec::new();
-        let result = self.apply_boot_non_nic_phases(
-            hooks,
-            revision,
-            selection,
-            observed,
-            &mut compensation,
-        );
-        match result {
-            Ok(observed) => {
+        let result = self
+            .apply_boot_non_nic_phases(
+                hooks,
+                revision,
+                selection,
+                observed,
+                &mut compensation,
+            )
+            .and_then(|observed| {
                 self.commit_activation(revision)?;
                 Ok(observed)
-            }
+            });
+        match result {
+            Ok(observed) => Ok(observed),
             Err(error) => {
                 if let Err(compensation_error) =
                     self.compensate_boot_plans(hooks, &compensation)
