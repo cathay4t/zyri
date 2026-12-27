@@ -352,6 +352,7 @@ pub(crate) fn validate_virtual_link(link: &Interface) -> Result<(), Error> {
         | Interface::Ethernet(_)
         | Interface::WifiPhy(_)
         | Interface::WifiCfg(_)
+        | Interface::Ipsec(_)
         | Interface::Tun(_)
         | Interface::Unknown(_) => {
             return Err(invalid(format!(

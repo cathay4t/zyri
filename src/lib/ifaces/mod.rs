@@ -9,6 +9,7 @@ pub(crate) mod ethernet;
 pub(crate) mod iface_trait;
 pub(crate) mod interface;
 pub(crate) mod interfaces;
+pub(crate) mod ipsec;
 pub(crate) mod ipvlan;
 pub(crate) mod linux_bridge;
 pub(crate) mod loopback;
@@ -28,6 +29,7 @@ pub(crate) use self::{
     ethernet::{EthernetInterface, VethInterface},
     interface::Interface,
     interfaces::Interfaces,
+    ipsec::IpsecInterface,
     ipvlan::IpVlanInterface,
     linux_bridge::LinuxBridgeInterface,
     loopback::LoopbackInterface,

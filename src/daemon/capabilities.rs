@@ -80,6 +80,12 @@ pub fn interface_capabilities(features: &[String]) -> Vec<InterfaceCapability> {
             feature: "macsec",
         });
     }
+    if features.iter().any(|feature| feature == "ipsec") {
+        capabilities.push(InterfaceCapability {
+            name: "ipsec",
+            feature: "ipsec",
+        });
+    }
     if features.iter().any(|feature| feature == "wifi") {
         capabilities.push(InterfaceCapability {
             name: "wifi",
@@ -206,6 +212,13 @@ pub fn validate_configuration(
                 require(
                     "macsec",
                     "MACsec interfaces require the macsec capability",
+                    Some(profile.profile_id()),
+                )?;
+            }
+            InterfaceKind::Ipsec => {
+                require(
+                    "ipsec",
+                    "IPsec connections require the ipsec capability",
                     Some(profile.profile_id()),
                 )?;
             }

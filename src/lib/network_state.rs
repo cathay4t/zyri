@@ -217,7 +217,11 @@ impl NetworkState {
             .interfaces
             .iter()
             .filter(|interface| {
-                interface.up() && matches!(interface, Interface::Wireguard(_))
+                interface.up()
+                    && matches!(
+                        interface,
+                        Interface::Wireguard(_) | Interface::Ipsec(_)
+                    )
             })
             .map(|interface| interface.profile_id().to_owned())
             .collect::<BTreeSet<_>>();
@@ -2112,6 +2116,19 @@ fn merge_interface_secrets(
             }
             Ok(())
         }
+        (Interface::Ipsec(target), Interface::Ipsec(source)) => {
+            let (Some(target), Some(source)) =
+                (target.ipsec.as_mut(), source.ipsec.as_ref())
+            else {
+                return Ok(());
+            };
+            if let Some(psk) = source.psk.as_ref()
+                && !psk.is_empty()
+            {
+                target.psk = Some(psk.clone());
+            }
+            Ok(())
+        }
         (Interface::Macsec(target), Interface::Macsec(source)) => {
             let (Some(target), Some(source)) =
                 (target.macsec.as_mut(), source.macsec.as_ref())
@@ -2177,6 +2194,17 @@ fn extract_interface_secrets(interface: &mut Interface) -> Option<Interface> {
             for peer in config.peers.as_mut().into_iter().flatten() {
                 peer.preshared_key = None;
             }
+            Some(secret)
+        }
+        Interface::Ipsec(target) => {
+            let config = target.ipsec.as_mut()?;
+            let psk = config.psk.take()?;
+            let Interface::Ipsec(secret_target) = &mut secret else {
+                unreachable!()
+            };
+            let mut secret_config = config.clone();
+            secret_config.psk = Some(psk);
+            secret_target.ipsec = Some(secret_config);
             Some(secret)
         }
         Interface::Macsec(target) => {
@@ -2274,6 +2302,12 @@ fn secret_identity(interface: &Interface) -> Interface {
         }
         Interface::Macsec(_) => {
             Interface::Macsec(crate::MacsecInterface { base, macsec: None })
+        }
+        Interface::Ipsec(_) => {
+            Interface::Ipsec(Box::new(crate::IpsecInterface {
+                base,
+                ipsec: None,
+            }))
         }
         _ => Interface::Unknown(UnknownInterface { base }),
     }
@@ -2475,18 +2509,46 @@ fn merge_interface(
         .map_err(|error| {
             invalid(format!("merge interface configuration: {error}"))
         })?;
+    preserve_ipsec_required_fields(existing, next, &mut merged);
     reset_bond_on_mode_change(existing, next, &mut merged);
     crate::ifaces::linux_bridge::merge_linux_bridge_values(
         existing,
         next,
         &mut merged,
     );
-    if let Interface::Bond(bond) = &mut merged {
+    if let Interface::Ipsec(ipsec) = &mut merged {
+        ipsec.sanitize(true);
+    } else if let Interface::Bond(bond) = &mut merged {
         bond.normalize();
     } else if let Interface::LinuxBridge(bridge) = &mut merged {
         bridge.sanitize_merged();
     }
     Ok(merged)
+}
+
+fn preserve_ipsec_required_fields(
+    saved: &Interface,
+    desired: &Interface,
+    merged: &mut Interface,
+) {
+    let (
+        Interface::Ipsec(saved),
+        Interface::Ipsec(desired),
+        Interface::Ipsec(merged),
+    ) = (saved, desired, merged)
+    else {
+        return;
+    };
+    let (Some(saved), Some(desired), Some(merged)) = (
+        saved.ipsec.as_ref(),
+        desired.ipsec.as_ref(),
+        merged.ipsec.as_mut(),
+    ) else {
+        return;
+    };
+    if desired.remote.is_empty() && !saved.remote.is_empty() {
+        merged.remote.clone_from(&saved.remote);
+    }
 }
 
 fn reset_bond_on_mode_change(

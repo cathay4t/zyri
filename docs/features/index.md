@@ -17,4 +17,6 @@
 - [Bond](bond.md): link aggregation and failover.
 - [Linux Bridge](bridge.md): bridge ports, STP, and VLAN filtering.
 - [WireGuard](wireguard.md): encrypted VPN interfaces and peers.
+- [IPsec](ipsec.md): IKEv2 tunnels with local/remote connection fields and
+  named XFRM interfaces.
 - [MACsec](macsec.md): protected Ethernet links and MKA key material.

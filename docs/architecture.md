@@ -56,7 +56,9 @@ The kernel and userspace state includes:
 - DHCPv4, IPv6 router advertisements, SLAAC, and DHCPv6;
 - Wi-Fi association and rfkill state;
 - resolver files and the DNS cache;
-- MACsec state where its capability group is enabled.
+- MACsec state where its capability group is enabled;
+- IPsec connections and named XFRM interfaces when the `ipsec` group is
+  enabled.
 
 ## Transaction model
 
@@ -111,8 +113,9 @@ CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
 `CAP_NET_ADMIN` is needed for links, addresses, routes, rules, XFRM, and
 virtual interfaces. `CAP_NET_RAW` is needed for DHCP and DNS packet I/O.
 `CAP_NET_BIND_SERVICE` is needed when the DNS cache listens on port 53.
-Resolver-file replacement also requires write access to `/etc`; the package
-service grants it with `ReadWritePaths=/etc`.
+Resolver-file replacement requires write access to `/etc`, and an owned
+strongSwan `charon` writes its PID and control sockets under `/run`; the
+package service grants both with `ReadWritePaths=/etc /run`.
 
 Missing privileges produce a typed `permission_denied` error. They never
 produce a silent best-effort change.

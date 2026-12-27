@@ -240,3 +240,38 @@ fn macsec_configuration_requires_the_macsec_capability_group() {
             .any(|item| item.name == "macsec" && item.feature == "macsec")
     );
 }
+
+#[test]
+fn ipsec_configuration_requires_the_ipsec_capability_group() {
+    let desired = state(json!({
+        "version": 1,
+        "interfaces": [{
+            "name": "site-a",
+            "profile-name": "site-a",
+            "type": "ipsec",
+            "state": "up",
+            "ipsec": {
+                "remote": "192.0.2.2",
+                "local": "192.0.2.1",
+                "psk": "secret"
+            }
+        }]
+    }));
+    let error = validate_configuration(
+        &desired,
+        &features(&["core-network", "virtual-l2"]),
+    )
+    .expect_err("IPsec needs the ipsec capability");
+    assert_eq!(error.code(), ErrorCode::UnsupportedCapability);
+
+    validate_configuration(&desired, &features(&["core-network", "ipsec"]))
+        .expect("IPsec is supported");
+
+    let capabilities =
+        interface_capabilities(&features(&["core-network", "ipsec"]));
+    assert!(
+        capabilities
+            .iter()
+            .any(|item| item.name == "ipsec" && item.feature == "ipsec")
+    );
+}

@@ -5,8 +5,8 @@
 The event-switch transport, API task routing, link waits, DHCPv4/DHCPv6
 endpoints, Wi-Fi commands and association notifications, MACsec supervision,
 the apply executor, boot activation and commander-routed live observation are
-implemented. Client-visible log relay is part of the IPC contract. Only IPsec
-supervision remains; the IPsec module is still an empty product boundary.
+implemented, including client-visible log relay and IPsec connection
+supervision through the event switch.
 
 ## Goals
 
@@ -369,6 +369,8 @@ Implemented:
   switch endpoint;
 - MACsec workers supervised by a switch endpoint with generation-fenced
   synchronization results;
+- IPsec connections supervised by a switch endpoint with generation-fenced
+  synchronization results;
 - event-driven commander without a periodic reconciliation timer or the
   legacy activation-monitor registry;
 - one boot virtual transaction with a single commit and compensation
@@ -376,7 +378,3 @@ Implemented:
 - deterministic event-injection coverage for ordering, stale generations, link
   flaps, timeouts and shutdown.
 
-Remaining:
-
-- IPsec/XFRM worker design and supervision (the current module is a
-  placeholder).

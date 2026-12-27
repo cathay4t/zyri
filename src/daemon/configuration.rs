@@ -34,7 +34,8 @@ use zyri_ipc::{
     Dhcp6SessionState, PersistenceStatus,
 };
 use zyri_netconf::{
-    DnsServer, MacsecInterfaceConfig, ResolverFile, ResolverSnapshot,
+    DnsServer, IpsecInterfaceConfig, MacsecInterfaceConfig, ResolverFile,
+    ResolverSnapshot,
 };
 
 use crate::{
@@ -62,8 +63,8 @@ use crate::{
     },
     persistence::{LoadedConfiguration, PendingTransaction, PersistenceStore},
     switch::{
-        ApiEvent, Endpoint, Event, EventPayload, LinkEvent, LogEvent,
-        MacsecEvent, ObservationSnapshot, ObserveEvent, ObserveMode,
+        ApiEvent, Endpoint, Event, EventPayload, IpsecEvent, LinkEvent,
+        LogEvent, MacsecEvent, ObservationSnapshot, ObserveEvent, ObserveMode,
         OperationEvent, TaskId, WifiEvent,
     },
     transaction::{
@@ -374,6 +375,54 @@ impl zyri_netconf::DnsEnvironment for CacheEnvironment {
     }
 }
 
+/// Event-switch client used by the commander and apply workers to supervise
+/// IPsec without owning the service directly.
+#[derive(Clone)]
+struct IpsecClient {
+    to_switch: EventSender,
+    queries: Arc<PendingQueries>,
+}
+
+impl IpsecClient {
+    fn send(&self, generation: u64, timeout: Duration, event: IpsecEvent) {
+        self.to_switch.send_ipsec_command(
+            TaskId::new(),
+            generation,
+            timeout,
+            event,
+        );
+    }
+
+    fn request(
+        &self,
+        generation: u64,
+        timeout: Duration,
+        event: IpsecEvent,
+    ) -> Result<IpsecEvent, Error> {
+        let deadline = Instant::now() + timeout;
+        let task_id = TaskId::new();
+        let waiter = self.queries.register(task_id);
+        self.to_switch
+            .send_ipsec_command(task_id, generation, timeout, event);
+        match waiter.wait(deadline) {
+            Ok(QueryReply::Ipsec(result)) => result,
+            Ok(_) => Err(Error::new(
+                ErrorCode::Internal,
+                "IPsec endpoint returned the wrong query reply",
+                Retryability::Never,
+            )),
+            Err(()) => {
+                self.queries.remove(task_id);
+                Err(Error::new(
+                    ErrorCode::Timeout,
+                    "IPsec endpoint did not reply before the deadline",
+                    Retryability::AfterDelay,
+                ))
+            }
+        }
+    }
+}
+
 /// Durable committed desired state and network transaction coordinator.
 pub(crate) struct ConfigurationService {
     state: RwLock<CommittedState>,
@@ -395,6 +444,7 @@ pub(crate) struct ConfigurationService {
     wifi_l3: Mutex<BTreeMap<LinkId, WifiL3Attempt>>,
     wifi_links: Mutex<BTreeMap<LinkId, WifiLinkRuntime>>,
     macsec: RwLock<Option<MacsecClient>>,
+    ipsec: RwLock<Option<IpsecClient>>,
     resolver: ResolverFile,
     resolver_lock: Mutex<()>,
     resolver_error: Mutex<Option<Error>>,
@@ -458,6 +508,7 @@ impl ConfigurationService {
             wifi_l3: Mutex::new(BTreeMap::new()),
             wifi_links: Mutex::new(BTreeMap::new()),
             macsec: RwLock::new(None),
+            ipsec: RwLock::new(None),
             resolver: ResolverFile::new(resolver_path, runtime_directory),
             resolver_lock: Mutex::new(()),
             resolver_error: Mutex::new(None),
@@ -1161,6 +1212,7 @@ impl ConfigurationService {
                             Endpoint::Dhcp6,
                             Endpoint::Wifi,
                             Endpoint::Macsec,
+                            Endpoint::Ipsec,
                             Endpoint::Apply,
                         ] {
                             to_switch.shutdown_to(endpoint);
@@ -1308,6 +1360,12 @@ impl ConfigurationService {
                 log::warn!(
                     target: "zyrid",
                     "MACsec reconciliation failed: {error}"
+                );
+            }
+            if let Err(error) = self.reconcile_ipsec() {
+                log::warn!(
+                    target: "zyrid",
+                    "IPsec reconciliation failed: {error}"
                 );
             }
             self.overlay_wifi(snapshot);
@@ -1852,6 +1910,33 @@ impl ConfigurationService {
                 }
             }
         }
+        if preliminary_merged.aux_touches_ipsec() {
+            let ipsec_generation = base_revision.saturating_add(1);
+            let ipsec_configs = ipsec_configs(committed_desired)
+                .map_err(|error| with_operation(error, context.id()))?;
+            let synced = self
+                .sync_ipsec(
+                    ipsec_configs,
+                    ipsec_generation,
+                    context
+                        .deadline()
+                        .saturating_duration_since(Instant::now()),
+                )
+                .map_err(|error| with_operation(error, context.id()));
+            if let Err(error) = synced {
+                warn_on_error(
+                    "apply compensation",
+                    self.compensate_plans(context, &compensation),
+                );
+                if journal_transaction {
+                    warn_on_error(
+                        "finish apply transaction",
+                        self.persistence.finish_transaction(transaction_id),
+                    );
+                }
+                return Err(error);
+            }
+        }
         let merged = match MergedNetworkState::from_observed(
             runtime_desired,
             previous.clone(),
@@ -2250,6 +2335,132 @@ impl ConfigurationService {
         let (mut snapshot, _) = self.observation.fresh(remaining)?;
         self.overlay_wifi(&mut snapshot);
         Ok(snapshot)
+    }
+
+    /// Adds the current IPsec connection state to a running snapshot.
+    pub(crate) fn overlay_ipsec(&self, snapshot: &mut NetworkState) {
+        let (_, desired) = self.show();
+        let Some(desired) = desired else {
+            return;
+        };
+        let status = self.ipsec_status();
+        let states = status
+            .links
+            .into_iter()
+            .map(|link| (link.profile, link.state))
+            .collect::<BTreeMap<_, _>>();
+        for profile in desired.profiles() {
+            if !matches!(profile, Interface::Ipsec(_)) {
+                continue;
+            }
+            let mut running = profile.clone();
+            let connected = states
+                .get(profile.profile_id())
+                .is_some_and(|state| state == "connected");
+            running.base_mut().state = if connected {
+                InterfaceState::Up
+            } else {
+                InterfaceState::Down
+            };
+            if let Interface::Ipsec(ipsec) = &mut running {
+                ipsec.hide_secrets();
+            }
+            snapshot.interfaces.retain(|interface| {
+                !(interface.iface_type() == InterfaceType::Ipsec
+                    && interface.profile_id() == profile.profile_id())
+            });
+            snapshot.interfaces.push(running);
+        }
+    }
+
+    /// Reconciles IPsec connections with the committed desired state.
+    pub(crate) fn reconcile_ipsec(&self) -> Result<(), Error> {
+        let Ok(_apply_gate) = self.apply_gate.try_lock() else {
+            return Ok(());
+        };
+        let (revision, desired) = self.show();
+        let configs = desired.as_ref().map_or(Ok(Vec::new()), ipsec_configs)?;
+        if let Some(client) = self.ipsec_client() {
+            let generation = revision.saturating_add(1);
+            client.send(
+                generation,
+                Duration::from_secs(5),
+                IpsecEvent::Sync {
+                    generation,
+                    configs,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Installs the event-switch client used to supervise IPsec connections.
+    pub(crate) fn set_ipsec_client(
+        &self,
+        to_switch: EventSender,
+        queries: Arc<PendingQueries>,
+    ) {
+        *self
+            .ipsec
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(IpsecClient { to_switch, queries });
+    }
+
+    fn sync_ipsec(
+        &self,
+        configs: Vec<IpsecInterfaceConfig>,
+        generation: u64,
+        timeout: Duration,
+    ) -> Result<(), Error> {
+        let Some(client) = self.ipsec_client() else {
+            return Ok(());
+        };
+        match client.request(
+            generation,
+            timeout,
+            IpsecEvent::Sync {
+                generation,
+                configs,
+            },
+        )? {
+            IpsecEvent::SyncResult { result, .. } => result,
+            _ => Err(Error::new(
+                ErrorCode::Internal,
+                "IPsec endpoint returned the wrong sync reply",
+                Retryability::Never,
+            )),
+        }
+    }
+
+    /// Returns non-secret IPsec endpoint status.
+    pub(crate) fn ipsec_status(&self) -> zyri_ipc::IpsecStatus {
+        let Some(client) = self.ipsec_client() else {
+            return zyri_ipc::IpsecStatus::default();
+        };
+        let generation = self.show().0.saturating_add(1);
+        match client.request(
+            generation,
+            Duration::from_secs(2),
+            IpsecEvent::Status,
+        ) {
+            Ok(IpsecEvent::StatusResult(status)) => *status,
+            Ok(_) => zyri_ipc::IpsecStatus::default(),
+            Err(error) => {
+                log::warn!(
+                    target: "zyrid",
+                    "failed to query IPsec endpoint status: {error}"
+                );
+                zyri_ipc::IpsecStatus::default()
+            }
+        }
+    }
+
+    fn ipsec_client(&self) -> Option<IpsecClient> {
+        self.ipsec
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Reconciles MACsec workers with the committed desired state.
@@ -6688,6 +6899,39 @@ fn boot_retry_due(retry: &BootRetry, now: Instant) -> bool {
     retry.retry_at.is_some_and(|deadline| now >= deadline)
 }
 
+fn ipsec_configs(
+    desired: &NetworkState,
+) -> Result<Vec<IpsecInterfaceConfig>, Error> {
+    let mut configs = Vec::new();
+    for profile in desired.profiles() {
+        let Interface::Ipsec(iface) = profile else {
+            continue;
+        };
+        if iface.base.state == InterfaceState::Absent {
+            continue;
+        }
+        let ipsec = iface.ipsec.clone().ok_or_else(|| {
+            Error::new(
+                ErrorCode::InvalidRequest,
+                format!(
+                    "IPsec profile {:?} has no ipsec section",
+                    profile.profile_id()
+                ),
+                Retryability::Never,
+            )
+        })?;
+        configs.push(IpsecInterfaceConfig {
+            profile: profile.profile_id().to_owned(),
+            up: profile.up(),
+            ipsec,
+            ipv4: iface.base.ipv4.clone(),
+            ipv6: iface.base.ipv6.clone(),
+        });
+    }
+    configs.sort_by(|left, right| left.profile.cmp(&right.profile));
+    Ok(configs)
+}
+
 fn macsec_configs(
     desired: &NetworkState,
     snapshot: &NetworkState,
@@ -7965,6 +8209,20 @@ async fn dispatch_commander_event(
                 );
             }
             queries.complete(task_id, QueryReply::Macsec(Ok(event)));
+        }
+        EventPayload::Ipsec(event) => {
+            if let IpsecEvent::SyncResult {
+                generation,
+                result: Err(error),
+            } = &event
+            {
+                log::warn!(
+                    target: "zyrid",
+                    "IPsec generation {generation} synchronization failed: \
+                     {error}"
+                );
+            }
+            queries.complete(task_id, QueryReply::Ipsec(Ok(event)));
         }
         EventPayload::Observe(event) => {
             dispatch_observe_event(

@@ -81,6 +81,7 @@ impl MacsecEndpoint {
                 | EventPayload::Dhcp4(_)
                 | EventPayload::Dhcp6(_)
                 | EventPayload::Wifi(_)
+                | EventPayload::Ipsec(_)
                 | EventPayload::Operation(_)
                 | EventPayload::Apply(_)
                 | EventPayload::Log(_)

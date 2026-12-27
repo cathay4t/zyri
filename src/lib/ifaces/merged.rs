@@ -51,7 +51,10 @@ impl MergedInterface {
         let comparison = current.as_ref().or_else(|| {
             desired
                 .as_ref()
-                .filter(|interface| interface.is_userspace())
+                .filter(|interface| {
+                    interface.is_userspace()
+                        || interface.iface_type() == crate::InterfaceType::Ipsec
+                })
                 .and(saved.as_ref())
         });
         let for_apply = if save_only {
@@ -375,6 +378,25 @@ impl MergedNetworkState {
             .any(|profile| profile.iface_type() == crate::InterfaceType::Macsec)
     }
 
+    /// Returns whether an affected interface uses IPsec, including removal
+    /// updates where the committed profile set no longer contains it.
+    pub fn aux_touches_ipsec(&self) -> bool {
+        self.ifaces
+            .iter()
+            .filter(|entry| entry.is_changed())
+            .any(|entry| {
+                entry
+                    .for_apply
+                    .as_ref()
+                    .or(entry.desired.as_ref())
+                    .or(entry.for_save.as_ref())
+                    .or(entry.current.as_ref())
+                    .is_some_and(|profile| {
+                        profile.iface_type() == crate::InterfaceType::Ipsec
+                    })
+            })
+    }
+
     fn aux_changed_profiles(&self) -> std::collections::BTreeSet<String> {
         self.ifaces
             .iter()
@@ -573,6 +595,7 @@ fn merge_interface(
                 crate::Retryability::Never,
             )
         })?;
+    preserve_ipsec_required_fields(saved, desired, &mut merged);
     clear_cross_ssid_wifi_facts(saved, desired, &mut merged);
     preserve_wireguard_secrets(saved, desired, &mut merged);
     reset_bond_on_mode_change(saved, desired, &mut merged);
@@ -586,7 +609,9 @@ fn merge_interface(
 }
 
 fn sanitize_merged_interface(interface: &mut Interface) {
-    if let Interface::Bond(bond) = interface {
+    if let Interface::Ipsec(ipsec) = interface {
+        ipsec.sanitize(true);
+    } else if let Interface::Bond(bond) = interface {
         bond.normalize();
     } else if let Interface::LinuxBridge(bridge) = interface {
         bridge.sanitize_merged();
@@ -594,6 +619,31 @@ fn sanitize_merged_interface(interface: &mut Interface) {
         && let Some(config) = vlan.vlan.as_mut()
     {
         config.normalize();
+    }
+}
+
+fn preserve_ipsec_required_fields(
+    saved: &Interface,
+    desired: &Interface,
+    merged: &mut Interface,
+) {
+    let (
+        Interface::Ipsec(saved),
+        Interface::Ipsec(desired),
+        Interface::Ipsec(merged),
+    ) = (saved, desired, merged)
+    else {
+        return;
+    };
+    let (Some(saved), Some(desired), Some(merged)) = (
+        saved.ipsec.as_ref(),
+        desired.ipsec.as_ref(),
+        merged.ipsec.as_mut(),
+    ) else {
+        return;
+    };
+    if desired.remote.is_empty() && !saved.remote.is_empty() {
+        merged.remote.clone_from(&saved.remote);
     }
 }
 

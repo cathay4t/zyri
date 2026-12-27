@@ -15,6 +15,7 @@ mod dhcp6_endpoint;
 mod dhcp_session;
 mod event;
 mod features;
+mod ipsec_endpoint;
 mod ipv6;
 mod ipv6_plan;
 mod leases;

@@ -1270,6 +1270,9 @@ pub fn plan_apply(
     let mut resolved_links = BTreeMap::new();
     let mut active_profiles = BTreeSet::new();
     for profile in desired.profiles() {
+        if profile.iface_type() == InterfaceType::Ipsec {
+            continue;
+        }
         let link = match resolve_profile(profile, observed) {
             Ok(link) => link,
             Err(error)

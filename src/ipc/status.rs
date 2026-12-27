@@ -278,6 +278,21 @@ pub struct MacsecStatus {
     pub links: Vec<MacsecLinkStatus>,
 }
 
+/// Non-secret IPsec connection status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpsecLinkStatus {
+    pub profile: String,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<Error>,
+}
+
+/// Aggregate IPsec runtime health.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpsecStatus {
+    pub links: Vec<IpsecLinkStatus>,
+}
+
 /// Aggregate Wi-Fi runtime health.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WifiStatus {
@@ -318,6 +333,8 @@ pub struct Status {
     pub radio: RadioStatus,
     #[serde(default)]
     pub macsec: MacsecStatus,
+    #[serde(default)]
+    pub ipsec: IpsecStatus,
     pub resolver: ResolverFacts,
     pub resolver_file: ResolverStatus,
     pub dns_cache: DnsCacheStatus,

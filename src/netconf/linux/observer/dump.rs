@@ -593,6 +593,12 @@ fn interface_from_link(
         InterfaceType::Macsec => {
             Interface::Macsec(zyri::MacsecInterface { base, macsec: None })
         }
+        InterfaceType::Ipsec => {
+            Interface::Ipsec(Box::new(zyri::IpsecInterface {
+                base,
+                ipsec: None,
+            }))
+        }
         InterfaceType::Ethernet => {
             Interface::Ethernet(EthernetInterface { base })
         }

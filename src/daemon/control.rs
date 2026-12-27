@@ -141,6 +141,7 @@ pub(crate) fn process_request(
             };
             if let Some(observed) = observed.as_mut() {
                 configuration.overlay_radio(observed);
+                configuration.overlay_ipsec(observed);
             }
             let radio = configuration.radio_status();
             let resolver = configuration.resolver_facts(observed.as_ref());
@@ -174,6 +175,7 @@ pub(crate) fn process_request(
                     wifi,
                     radio,
                     macsec: configuration.macsec_status(),
+                    ipsec: configuration.ipsec_status(),
                     resolver,
                     resolver_file: configuration.resolver_status(),
                     dns_cache: configuration.dns_status(),
@@ -337,6 +339,7 @@ pub(crate) fn process_request(
             };
             configuration.overlay_wifi(&mut observed);
             configuration.overlay_radio(&mut observed);
+            configuration.overlay_ipsec(&mut observed);
             let mut state = observed;
             state.dns_resolver =
                 configuration.running_dns_resolver().map(|running| {

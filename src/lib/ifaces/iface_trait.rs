@@ -2,9 +2,10 @@
 
 use super::{
     BaseInterface, BondInterface, DummyInterface, EthernetInterface, Interface,
-    IpVlanInterface, LinuxBridgeInterface, LoopbackInterface, MacsecInterface,
-    UnknownInterface, VethInterface, VlanInterface, VrfInterface,
-    VxlanInterface, WifiCfgInterface, WifiPhyInterface, WireguardInterface,
+    IpVlanInterface, IpsecInterface, LinuxBridgeInterface, LoopbackInterface,
+    MacsecInterface, UnknownInterface, VethInterface, VlanInterface,
+    VrfInterface, VxlanInterface, WifiCfgInterface, WifiPhyInterface,
+    WireguardInterface,
 };
 
 /// Trait implemented by every concrete interface type.
@@ -252,6 +253,14 @@ impl NipartInterface for MacsecInterface {
     }
 }
 
+impl NipartInterface for IpsecInterface {
+    impl_base_iface!();
+
+    fn need_delete_before_change(&self, current: &Self) -> bool {
+        self.ipsec != current.ipsec
+    }
+}
+
 impl NipartInterface for WifiPhyInterface {
     impl_base_iface!();
 }
@@ -285,6 +294,7 @@ impl NipartInterface for Interface {
             Self::Vxlan(iface) => iface.is_virtual(),
             Self::Wireguard(iface) => iface.is_virtual(),
             Self::Macsec(iface) => iface.is_virtual(),
+            Self::Ipsec(iface) => iface.is_virtual(),
             Self::Loopback(_)
             | Self::Ethernet(_)
             | Self::WifiPhy(_)

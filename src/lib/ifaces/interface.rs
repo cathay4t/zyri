@@ -5,10 +5,10 @@ use zyri_derive::JsonDisplayHideSecrets;
 
 use super::{
     BaseInterface, BondInterface, DummyInterface, EthernetInterface,
-    IpVlanInterface, LinuxBridgeInterface, LoopbackInterface, MacsecInterface,
-    UnknownInterface, VethInterface, VlanInterface, VrfInterface,
-    VxlanInterface, WifiCfgInterface, WifiPhyInterface, WireguardInterface,
-    base::invalid,
+    IpVlanInterface, IpsecInterface, LinuxBridgeInterface, LoopbackInterface,
+    MacsecInterface, UnknownInterface, VethInterface, VlanInterface,
+    VrfInterface, VxlanInterface, WifiCfgInterface, WifiPhyInterface,
+    WireguardInterface, base::invalid,
 };
 use crate::{Error, ErrorCode, InterfaceKind, LinkSelector, Retryability};
 
@@ -32,6 +32,7 @@ pub enum Interface {
     Wireguard(WireguardInterface),
     #[serde(rename = "macsec")]
     Macsec(MacsecInterface),
+    Ipsec(Box<IpsecInterface>),
     Tun(UnknownInterface),
     Unknown(UnknownInterface),
 }
@@ -83,6 +84,9 @@ impl Serialize for Interface {
                 serialize_interface(self.name(), iface_type, iface, serializer)
             }
             Self::Macsec(iface) => {
+                serialize_interface(self.name(), iface_type, iface, serializer)
+            }
+            Self::Ipsec(iface) => {
                 serialize_interface(self.name(), iface_type, iface, serializer)
             }
             Self::Tun(iface) | Self::Unknown(iface) => {
@@ -137,6 +141,7 @@ impl Interface {
             Self::Vxlan(iface) => &iface.base,
             Self::Wireguard(iface) => &iface.base,
             Self::Macsec(iface) => &iface.base,
+            Self::Ipsec(iface) => &iface.base,
             Self::Tun(iface) | Self::Unknown(iface) => &iface.base,
         }
     }
@@ -158,6 +163,7 @@ impl Interface {
             Self::Vxlan(iface) => &mut iface.base,
             Self::Wireguard(iface) => &mut iface.base,
             Self::Macsec(iface) => &mut iface.base,
+            Self::Ipsec(iface) => &mut iface.base,
             Self::Tun(iface) | Self::Unknown(iface) => &mut iface.base,
         }
     }
@@ -179,6 +185,7 @@ impl Interface {
             Self::Vxlan(_) => super::InterfaceType::Vxlan,
             Self::Wireguard(_) => super::InterfaceType::Wireguard,
             Self::Macsec(_) => super::InterfaceType::Macsec,
+            Self::Ipsec(_) => super::InterfaceType::Ipsec,
             Self::Tun(_) => super::InterfaceType::Tun,
             Self::Unknown(_) => super::InterfaceType::Unknown,
         }
@@ -200,6 +207,7 @@ impl Interface {
             super::InterfaceType::Vxlan => InterfaceKind::Vxlan,
             super::InterfaceType::Wireguard => InterfaceKind::WireGuard,
             super::InterfaceType::Macsec => InterfaceKind::Macsec,
+            super::InterfaceType::Ipsec => InterfaceKind::Ipsec,
             super::InterfaceType::WifiCfg
             | super::InterfaceType::Tun
             | super::InterfaceType::Unknown => {
@@ -299,7 +307,11 @@ impl Interface {
 
     /// Validates the interface and its type-specific configuration.
     pub(crate) fn validate(&self) -> Result<(), Error> {
-        self.base().validate()?;
+        if matches!(self, Self::Ipsec(_)) {
+            self.base().validate_userspace()?;
+        } else {
+            self.base().validate()?;
+        }
         if self.base().state.is_absent() {
             return Ok(());
         }
@@ -325,6 +337,9 @@ impl Interface {
             | Self::Macsec(_) => {
                 crate::virtual_link::validate_virtual_link(self)?;
             }
+            Self::Ipsec(iface) => {
+                crate::ifaces::ipsec::validate_ipsec_interface(iface)?;
+            }
             Self::Tun(_) | Self::Unknown(_) => {
                 return Err(Error::new(
                     ErrorCode::UnsupportedCapability,
@@ -338,7 +353,9 @@ impl Interface {
         }
         if !matches!(
             self.iface_type(),
-            super::InterfaceType::Ethernet | super::InterfaceType::WifiPhy
+            super::InterfaceType::Ethernet
+                | super::InterfaceType::WifiPhy
+                | super::InterfaceType::Ipsec
         ) && self.dhcp4().is_some()
         {
             return Err(invalid(format!(
@@ -348,7 +365,9 @@ impl Interface {
         }
         if !matches!(
             self.iface_type(),
-            super::InterfaceType::Ethernet | super::InterfaceType::WifiPhy
+            super::InterfaceType::Ethernet
+                | super::InterfaceType::WifiPhy
+                | super::InterfaceType::Ipsec
         ) && self.ipv6_config().is_some()
         {
             return Err(invalid(format!(
@@ -386,6 +405,7 @@ impl Interface {
                     config.ckn = crate::REDACTED_WIFI_SECRET.to_owned();
                 }
             }
+            Self::Ipsec(iface) => iface.hide_secrets(),
             _ => {}
         }
     }

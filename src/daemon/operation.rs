@@ -23,8 +23,8 @@ use zyri_ipc::{Dhcp4Status, Ipv6Status};
 use crate::{
     event::EventSender,
     switch::{
-        Endpoint, EventClass, MacsecEvent, ObservationSnapshot, OperationEvent,
-        TaskId, WifiReply,
+        Endpoint, EventClass, IpsecEvent, MacsecEvent, ObservationSnapshot,
+        OperationEvent, TaskId, WifiReply,
     },
 };
 
@@ -250,6 +250,7 @@ pub(crate) enum QueryReply {
     Dhcp6(Box<Ipv6Status>),
     Wifi(Result<WifiReply, Error>),
     Macsec(Result<MacsecEvent, Error>),
+    Ipsec(Result<IpsecEvent, Error>),
 }
 
 pub(crate) struct QueryWaiter {

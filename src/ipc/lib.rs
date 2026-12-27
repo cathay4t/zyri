@@ -44,10 +44,11 @@ pub use server_frame::{LogLevel, LogRecord, ServerFrame};
 pub use status::{
     AccessInfo, BootActivationState, BootActivationStatus, Capabilities,
     Dhcp4SessionState, Dhcp4SessionStatus, Dhcp4Status, Dhcp6SessionState,
-    Dhcp6SessionStatus, EventIngressStatus, Ipv6Status, MacsecLinkStatus,
-    MacsecStatus, PersistenceSource, PersistenceState, PersistenceStatus,
-    RaSessionState, RaSessionStatus, RadioStatus, RadioSubsystemStatus,
-    RadioSwitchStatus, RestorePolicy, Status, WifiLinkStatus, WifiStatus,
+    Dhcp6SessionStatus, EventIngressStatus, IpsecLinkStatus, IpsecStatus,
+    Ipv6Status, MacsecLinkStatus, MacsecStatus, PersistenceSource,
+    PersistenceState, PersistenceStatus, RaSessionState, RaSessionStatus,
+    RadioStatus, RadioSubsystemStatus, RadioSwitchStatus, RestorePolicy,
+    Status, WifiLinkStatus, WifiStatus,
 };
 pub use wifi_scan::{
     WifiAuthType, WifiAuthTypeDetailed, WifiScanResult, format_wifi_scan_table,

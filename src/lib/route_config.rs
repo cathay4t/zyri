@@ -54,6 +54,8 @@ pub enum InterfaceKind {
     WireGuard,
     /// MACsec secured Ethernet interface.
     Macsec,
+    /// Userspace IPsec connection.
+    Ipsec,
 }
 
 /// One statically configured route.

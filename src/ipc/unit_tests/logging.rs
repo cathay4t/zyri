@@ -114,6 +114,7 @@ fn status_reply_trace_redacts_revealed_secret_material() {
                 wifi: Default::default(),
                 radio: Default::default(),
                 macsec: Default::default(),
+                ipsec: Default::default(),
                 resolver: Default::default(),
                 resolver_file: Default::default(),
                 dns_cache: Default::default(),

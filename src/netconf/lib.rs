@@ -16,6 +16,7 @@ pub use self::{
         route::{DnsEnvironment, RoutePath},
         server::{DnsServer, DnsServerOptions},
     },
+    ipsec::{IpsecInterfaceConfig, IpsecRuntimeStatus, IpsecService},
     linux::{
         dhcp::{
             Dhcp4Client, Dhcp4ExchangeRequest, Dhcp4Session, Dhcp4SessionConfig,

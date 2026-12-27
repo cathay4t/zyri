@@ -23,8 +23,8 @@ ConfigurationDirectory=zyri
 StateDirectory=zyri
 StateDirectoryMode=0700
 
-# Atomic resolver-file replacement requires write access to /etc.
-ReadWritePaths=/etc
+# Resolver replacement writes /etc; owned strongSwan charon uses /run.
+ReadWritePaths=/etc /run
 UMask=0077
 NoNewPrivileges=yes
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE

@@ -1344,6 +1344,7 @@ fn iface_type_str(iface_type: InterfaceType) -> &'static str {
         InterfaceType::Vxlan => "vxlan",
         InterfaceType::Wireguard => "wireguard",
         InterfaceType::Macsec => "macsec",
+        InterfaceType::Ipsec => "ipsec",
         InterfaceType::Tun => "tun",
         InterfaceType::Unknown => "unknown",
     }

@@ -22,6 +22,7 @@
 - [Bond](features/bond.md)
 - [Linux Bridge](features/bridge.md)
 - [WireGuard](features/wireguard.md)
+- [IPsec](features/ipsec.md)
 - [MACsec](features/macsec.md)
 
 # Operations

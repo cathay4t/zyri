@@ -160,6 +160,7 @@ pub struct Daemon {
     dhcp6_events: Option<EventReceiver>,
     wifi_events: Option<EventReceiver>,
     macsec_events: Option<EventReceiver>,
+    ipsec_events: Option<EventReceiver>,
     event_bus: EventBus,
     observation: Option<Arc<ObservationService>>,
     configuration: Option<Arc<ConfigurationService>>,
@@ -196,6 +197,7 @@ impl Daemon {
         let dhcp6_events = Some(event_bus.take_receiver(Endpoint::Dhcp6));
         let wifi_events = Some(event_bus.take_receiver(Endpoint::Wifi));
         let macsec_events = Some(event_bus.take_receiver(Endpoint::Macsec));
+        let ipsec_events = Some(event_bus.take_receiver(Endpoint::Ipsec));
         prepare_parent(&config.socket_path)?;
         remove_stale_socket(&config.socket_path)?;
 
@@ -261,6 +263,7 @@ impl Daemon {
             dhcp6_events,
             wifi_events,
             macsec_events,
+            ipsec_events,
             event_bus,
             observation: None,
             configuration: None,
@@ -420,6 +423,19 @@ impl Daemon {
         let macsec_handle = crate::macsec_endpoint::start_macsec_endpoint(
             macsec_events,
             self.event_bus.sender(Endpoint::Macsec),
+        );
+        configuration.set_ipsec_client(
+            self.event_bus.sender(Endpoint::Ipsec),
+            Arc::clone(&protocol_queries),
+        );
+        let ipsec_events = self
+            .ipsec_events
+            .take()
+            .expect("IPsec event receiver is owned by the daemon");
+        let ipsec_handle = crate::ipsec_endpoint::start_ipsec_endpoint(
+            ipsec_events,
+            self.event_bus.sender(Endpoint::Ipsec),
+            self.config.state_directory.join("ipsec"),
         );
         let apply_events = self
             .apply_events
@@ -743,6 +759,20 @@ impl Daemon {
             Err(_) => log::warn!(
                 target: "zyrid",
                 "MACsec endpoint did not stop within \
+                 {OBSERVER_SHUTDOWN_TIMEOUT:?}; aborting"
+            ),
+        }
+        match tokio::time::timeout(OBSERVER_SHUTDOWN_TIMEOUT, ipsec_handle)
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => log::warn!(
+                target: "zyrid",
+                "IPsec endpoint task failed during shutdown: {error}"
+            ),
+            Err(_) => log::warn!(
+                target: "zyrid",
+                "IPsec endpoint did not stop within \
                  {OBSERVER_SHUTDOWN_TIMEOUT:?}; aborting"
             ),
         }

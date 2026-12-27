@@ -28,8 +28,9 @@ use crate::{
     switch::{
         self, ApplyEvent, Dhcp4Event, Dhcp4SessionSpec, Dhcp6Event,
         Dhcp6SessionSpec, Endpoint, Event, EventClass, EventId, EventPayload,
-        LinkEvent, LogEvent, MacsecEvent, ObservationSnapshot, ObserveEvent,
-        ObserveMode, OperationEvent, Switch, SwitchCounters, TaskId, WifiEvent,
+        IpsecEvent, LinkEvent, LogEvent, MacsecEvent, ObservationSnapshot,
+        ObserveEvent, ObserveMode, OperationEvent, Switch, SwitchCounters,
+        TaskId, WifiEvent,
     },
 };
 
@@ -580,6 +581,46 @@ impl EventSender {
         ));
     }
 
+    /// Sends one command to the supervised IPsec endpoint.
+    pub(crate) fn send_ipsec_command(
+        &self,
+        task_id: TaskId,
+        generation: u64,
+        timeout: Duration,
+        event: IpsecEvent,
+    ) {
+        self.send_event(Event::new(
+            EventId::new(),
+            task_id,
+            self.endpoint,
+            Endpoint::Ipsec,
+            Some(timeout),
+            generation,
+            EventClass::Request,
+            EventPayload::Ipsec(event),
+        ));
+    }
+
+    /// Replies with the result of one IPsec endpoint command.
+    pub(crate) fn reply_ipsec(
+        &self,
+        dst: Endpoint,
+        task_id: TaskId,
+        generation: u64,
+        event: IpsecEvent,
+    ) {
+        self.send_event(Event::new(
+            EventId::new(),
+            task_id,
+            self.endpoint,
+            dst,
+            None,
+            generation,
+            EventClass::Reply,
+            EventPayload::Ipsec(event),
+        ));
+    }
+
     /// Sends one diagnostic line. Internal lines use [`TaskId::nil`].
     pub(crate) fn log(
         &self,
@@ -855,6 +896,7 @@ fn reconcile_event(event: Event) -> Option<ReconcileEvent> {
         | EventPayload::Dhcp6(_)
         | EventPayload::Wifi(_)
         | EventPayload::Macsec(_)
+        | EventPayload::Ipsec(_)
         | EventPayload::Observe(_)
         | EventPayload::Log(_)
         | EventPayload::Operation(_)

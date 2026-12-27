@@ -85,6 +85,14 @@ name = "link_virtual_l3_daemon"
 path = "link/virtual_l3_daemon_test.rs"
 
 [[test]]
+name = "ipsec_daemon"
+path = "ipsec/daemon_test.rs"
+
+[[test]]
+name = "ipsec_document"
+path = "ipsec/document_test.rs"
+
+[[test]]
 name = "macsec_mka"
 path = "macsec/mka_test.rs"
 

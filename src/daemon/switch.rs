@@ -40,13 +40,14 @@ pub(crate) enum Endpoint {
     Dhcp6 = 4,
     Wifi = 5,
     Macsec = 6,
-    Apply = 7,
-    Log = 8,
-    Observe = 9,
+    Ipsec = 7,
+    Apply = 8,
+    Log = 9,
+    Observe = 10,
 }
 
 impl Endpoint {
-    pub(crate) const COUNT: usize = 10;
+    pub(crate) const COUNT: usize = 11;
     pub(crate) const ALL: [Self; Self::COUNT] = [
         Self::Api,
         Self::Commander,
@@ -55,6 +56,7 @@ impl Endpoint {
         Self::Dhcp6,
         Self::Wifi,
         Self::Macsec,
+        Self::Ipsec,
         Self::Apply,
         Self::Log,
         Self::Observe,
@@ -75,6 +77,7 @@ impl fmt::Display for Endpoint {
             Self::Dhcp6 => "dhcp6",
             Self::Wifi => "wifi",
             Self::Macsec => "macsec",
+            Self::Ipsec => "ipsec",
             Self::Apply => "apply",
             Self::Observe => "observe",
             Self::Log => "log",
@@ -458,6 +461,26 @@ pub(crate) enum MacsecEvent {
     StatusResult(Box<zyri_ipc::MacsecStatus>),
 }
 
+/// One command handled by the supervised IPsec endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum IpsecEvent {
+    /// Reconcile the complete connection set at one desired-state generation.
+    Sync {
+        generation: u64,
+        configs: Vec<zyri_netconf::IpsecInterfaceConfig>,
+    },
+    /// Query non-secret connection status.
+    Status,
+    /// Result of a generation-fenced synchronization.
+    SyncResult {
+        generation: u64,
+        result: Result<(), zyri::Error>,
+    },
+    /// Result of a status query.
+    StatusResult(Box<zyri_ipc::IpsecStatus>),
+}
+
 /// Progress or terminal result of one apply operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum OperationEvent {
@@ -512,6 +535,7 @@ pub(crate) enum EventPayload {
     Dhcp6(Dhcp6Event),
     Wifi(WifiEvent),
     Macsec(MacsecEvent),
+    Ipsec(IpsecEvent),
     Operation(OperationEvent),
     Apply(ApplyEvent),
     Log(LogEvent),
@@ -553,6 +577,7 @@ impl EventPayload {
             Self::Dhcp6(_) => "dhcp6",
             Self::Wifi(_) => "wifi",
             Self::Macsec(_) => "macsec",
+            Self::Ipsec(_) => "ipsec",
             Self::Operation(_) => "operation",
             Self::Apply(_) => "apply",
             Self::Log(_) => "log",

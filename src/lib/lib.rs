@@ -57,6 +57,7 @@ pub use self::{
         iface_trait::NipartInterface,
         interface::Interface,
         interfaces::Interfaces,
+        ipsec::{IpsecConfig, IpsecInterface},
         ipvlan::{IpVlanConfig, IpVlanInterface, IpVlanMode},
         linux_bridge::{
             BridgeVlanConfig, BridgeVlanMode, BridgeVlanRange,
@@ -134,7 +135,7 @@ pub use self::{
 /// Marker used in public output in place of secret material.
 pub const HIDE_SECRET_STR: &str = "<_hidden_>";
 
-pub(crate) fn is_hide_secret_str(value: &str) -> bool {
+pub fn is_hide_secret_str(value: &str) -> bool {
     value == HIDE_SECRET_STR || value == "[redacted]"
 }
 

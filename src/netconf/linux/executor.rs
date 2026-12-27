@@ -368,6 +368,13 @@ async fn virtual_link_message(
                 Retryability::Never,
             ));
         }
+        Interface::Ipsec(_) => {
+            return Err(Error::new(
+                ErrorCode::Internal,
+                "IPsec connections are managed by the IPsec worker",
+                Retryability::Never,
+            ));
+        }
         Interface::Loopback(_)
         | Interface::Ethernet(_)
         | Interface::WifiPhy(_)

@@ -228,6 +228,7 @@ impl MonitorEndpoint {
             | EventPayload::Dhcp6(_)
             | EventPayload::Wifi(_)
             | EventPayload::Macsec(_)
+            | EventPayload::Ipsec(_)
             | EventPayload::Observe(_)
             | EventPayload::Operation(_)
             | EventPayload::Apply(_)

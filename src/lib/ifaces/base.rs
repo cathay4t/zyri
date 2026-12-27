@@ -43,6 +43,7 @@ pub enum InterfaceType {
     Wireguard,
     #[serde(rename = "macsec")]
     Macsec,
+    Ipsec,
     Tun,
     Unknown,
 }
@@ -65,6 +66,7 @@ impl InterfaceType {
             Self::Vxlan => "vxlan",
             Self::Wireguard => "wireguard",
             Self::Macsec => "macsec",
+            Self::Ipsec => "ipsec",
             Self::Tun => "tun",
             Self::Unknown => "unknown",
         }
@@ -84,6 +86,7 @@ impl InterfaceType {
         match self {
             Self::Loopback => 30,
             Self::Wireguard => 50,
+            Self::Ipsec => 50,
             Self::Ethernet | Self::Veth => 100,
             Self::Macsec => 125,
             Self::Bond => 300,
@@ -625,13 +628,22 @@ impl BaseInterface {
 
     /// Validates common identity and address configuration.
     pub(crate) fn validate(&self) -> Result<(), Error> {
+        self.validate_with_name_limit(15)
+    }
+
+    /// Validates userspace connection identity and address configuration.
+    pub(crate) fn validate_userspace(&self) -> Result<(), Error> {
+        self.validate_with_name_limit(128)
+    }
+
+    fn validate_with_name_limit(&self, name_limit: usize) -> Result<(), Error> {
         if self.name.is_empty()
-            || self.name.len() > 15
+            || self.name.len() > name_limit
             || self.name.chars().any(char::is_control)
         {
-            return Err(invalid(
-                "interface name must contain 1 to 15 printable bytes",
-            ));
+            return Err(invalid(format!(
+                "interface name must contain 1 to {name_limit} printable bytes"
+            )));
         }
         if let Some(profile) = &self.profile_name
             && (profile.is_empty()
