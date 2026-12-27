@@ -58,6 +58,21 @@ impl TestUpstream {
                 }
             })
             .expect("find a shared upstream UDP/TCP port");
+        Self::start_with_sockets(udp, tcp, handler)
+    }
+
+    fn start_at(address: SocketAddr, handler: Handler) -> Self {
+        let udp = UdpSocket::bind(address).expect("bind upstream UDP address");
+        let tcp =
+            TcpListener::bind(address).expect("bind upstream TCP address");
+        Self::start_with_sockets(udp, tcp, handler)
+    }
+
+    fn start_with_sockets(
+        udp: UdpSocket,
+        tcp: TcpListener,
+        handler: Handler,
+    ) -> Self {
         udp.set_read_timeout(Some(Duration::from_millis(50)))
             .expect("set upstream UDP timeout");
         let address = udp.local_addr().expect("upstream address");
@@ -253,6 +268,18 @@ fn free_tcp_port() -> u16 {
         .local_addr()
         .expect("temporary TCP address")
         .port()
+}
+
+fn free_shared_address() -> SocketAddr {
+    for _ in 0..50 {
+        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .expect("bind temporary UDP socket");
+        let address = udp.local_addr().expect("temporary UDP address");
+        if TcpListener::bind(address).is_ok() {
+            return address;
+        }
+    }
+    panic!("could not find a free shared UDP/TCP address");
 }
 
 fn start_server(
@@ -700,5 +727,35 @@ fn load_etc_hosts_answers_local_names_before_upstream() {
     let (udp, _tcp) = server.bound_addresses();
     let response = udp_query(udp, &query("localhost", 2));
     assert_eq!(rcode(&response), DnsResponseCode::NoError);
+    assert_eq!(upstream.queries(), 1);
+}
+
+#[test]
+fn network_change_retries_previously_failed_upstream() {
+    let address = free_shared_address();
+    let environment = Arc::new(FakeEnvironment::new());
+    let mut server = start_server(
+        &desired("default", vec![group("default", &[], address)], 64),
+        Arc::clone(&environment),
+    );
+    let (udp, _tcp) = server.bound_addresses();
+
+    let failed = udp_query(udp, &query("retry.test", 1));
+    assert_eq!(rcode(&failed), DnsResponseCode::ServFail);
+
+    let upstream = TestUpstream::start_at(address, answer_handler(300));
+    environment.set_path(
+        address.ip(),
+        unicast_path(Some(Ipv4Addr::new(192, 0, 2, 1))),
+    );
+    server.reconcile(None);
+    std::thread::sleep(Duration::from_millis(50));
+
+    let response = udp_query(udp, &query("retry.test", 2));
+    assert_eq!(
+        rcode(&response),
+        DnsResponseCode::NoError,
+        "network change must clear the failed upstream state"
+    );
     assert_eq!(upstream.queries(), 1);
 }
