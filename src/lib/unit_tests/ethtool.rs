@@ -2,8 +2,8 @@
 
 use crate::{
     ErrorCode, EthtoolCoalesceConfig, EthtoolConfig, EthtoolFeatureConfig,
-    EthtoolRingConfig, InterfaceKind, LinkSelector, MergedNetworkState,
-    NetworkOperation, NetworkState,
+    EthtoolFecConfig, EthtoolFecMode, EthtoolRingConfig, InterfaceKind,
+    LinkSelector, MergedNetworkState, NetworkOperation, NetworkState,
     tests::support::{interface, live_interface, running_state},
     verify_plan_details,
 };
@@ -732,5 +732,226 @@ fn ethtool_ring_requires_readable_fields() {
     .expect("merged state")
     .plan()
     .expect_err("missing ring field must fail");
+    assert_eq!(error.code(), ErrorCode::DependencyUnavailable);
+}
+
+fn ethtool_fec(fec: EthtoolFecConfig) -> EthtoolConfig {
+    EthtoolConfig {
+        fec: Some(fec),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn ethtool_fec_parses_documented_fields() {
+    let state: NetworkState = NetworkState::from_yaml(
+        br#"version: 1
+interfaces:
+- name: eth0
+  type: ethernet
+  state: up
+  ethtool:
+    fec:
+      auto: "true"
+      mode: rs
+"#,
+    )
+    .expect("parse FEC state");
+    let fec = state
+        .interface_by_name("eth0")
+        .expect("eth0")
+        .base()
+        .ethtool
+        .as_ref()
+        .and_then(|config| config.fec.as_ref())
+        .expect("FEC config");
+    assert_eq!(fec.auto, Some(true));
+    assert_eq!(fec.mode, Some(EthtoolFecMode::Rs));
+
+    for (value, expected) in [
+        ("off", EthtoolFecMode::Off),
+        ("rs", EthtoolFecMode::Rs),
+        ("baser", EthtoolFecMode::Baser),
+        ("llrs", EthtoolFecMode::Llrs),
+    ] {
+        let yaml = format!(
+            "version: 1\ninterfaces:\n- name: eth0\n  type: ethernet\n  \
+             state: up\n  ethtool:\n    fec:\n      mode: {value}\n"
+        );
+        let state: NetworkState =
+            NetworkState::from_yaml(yaml.as_bytes()).expect("parse mode");
+        let fec = state
+            .interface_by_name("eth0")
+            .expect("eth0")
+            .base()
+            .ethtool
+            .as_ref()
+            .and_then(|config| config.fec.as_ref())
+            .expect("FEC config");
+        assert_eq!(fec.mode, Some(expected));
+    }
+    let invalid = NetworkState::from_yaml(
+        br#"version: 1
+interfaces:
+- name: eth0
+  type: ethernet
+  state: up
+  ethtool:
+    fec:
+      mode: invalid
+"#,
+    );
+    assert!(invalid.is_err());
+}
+
+#[test]
+fn ethtool_fec_auto_true_discards_mode_on_apply() {
+    let desired = desired_with_ethtool(ethtool_fec(EthtoolFecConfig {
+        auto: Some(true),
+        mode: Some(EthtoolFecMode::Off),
+    }));
+    let observed = observed_with_ethtool(Some(ethtool_fec(EthtoolFecConfig {
+        auto: Some(false),
+        mode: Some(EthtoolFecMode::Rs),
+    })));
+    let merged =
+        MergedNetworkState::from_observed(desired, None, observed.clone())
+            .expect("merged state");
+    let saved = merged.gen_state_for_save();
+    let fec = saved
+        .interface_by_name("eth0")
+        .expect("eth0")
+        .base()
+        .ethtool
+        .as_ref()
+        .and_then(|config| config.fec.as_ref())
+        .expect("saved FEC");
+    assert_eq!(fec.auto, Some(true));
+    assert_eq!(fec.mode, None);
+
+    let plan = merged.plan().expect("plan");
+    let operation = plan
+        .resources
+        .iter()
+        .flat_map(|resource| resource.operations.iter())
+        .find(|planned| {
+            matches!(planned.operation, NetworkOperation::SetEthtoolFec { .. })
+        })
+        .expect("FEC operation");
+    match &operation.operation {
+        NetworkOperation::SetEthtoolFec { config, .. } => {
+            assert_eq!(config.auto, Some(true));
+            assert_eq!(config.mode, None);
+        }
+        _ => unreachable!(),
+    }
+    let mut updated = observed;
+    updated
+        .interfaces
+        .get_mut("eth0")
+        .expect("eth0")
+        .base_mut()
+        .ethtool = Some(ethtool_fec(EthtoolFecConfig {
+        auto: Some(true),
+        mode: Some(EthtoolFecMode::Rs),
+    }));
+    assert!(verify_plan_details(&plan, &updated).is_empty());
+}
+
+#[test]
+fn ethtool_fec_partial_merge_preserves_saved_fields() {
+    let base = desired_with_ethtool(ethtool_fec(EthtoolFecConfig {
+        auto: Some(false),
+        mode: Some(EthtoolFecMode::Baser),
+    }));
+    let fragment = desired_with_ethtool(ethtool_fec(EthtoolFecConfig {
+        auto: Some(false),
+        ..Default::default()
+    }));
+    let merged = crate::merge_network_states(base, fragment)
+        .expect("merge FEC fragment");
+    let fec = merged
+        .interface_by_name("eth0")
+        .expect("eth0")
+        .base()
+        .ethtool
+        .as_ref()
+        .and_then(|config| config.fec.as_ref())
+        .expect("merged FEC");
+    assert_eq!(fec.auto, Some(false));
+    assert_eq!(fec.mode, Some(EthtoolFecMode::Baser));
+}
+
+#[test]
+fn ethtool_fec_plans_mode_changes_and_verifies() {
+    let desired = desired_with_ethtool(ethtool_fec(EthtoolFecConfig {
+        auto: Some(false),
+        mode: Some(EthtoolFecMode::Rs),
+    }));
+    let observed = observed_with_ethtool(Some(ethtool_fec(EthtoolFecConfig {
+        auto: Some(false),
+        mode: Some(EthtoolFecMode::Baser),
+    })));
+    let merged =
+        MergedNetworkState::from_observed(desired, None, observed.clone())
+            .expect("merged state");
+    let plan = merged.plan().expect("plan");
+    let operation = plan
+        .resources
+        .iter()
+        .flat_map(|resource| resource.operations.iter())
+        .find(|planned| {
+            matches!(planned.operation, NetworkOperation::SetEthtoolFec { .. })
+        })
+        .expect("FEC operation");
+    match &operation.operation {
+        NetworkOperation::SetEthtoolFec { config, .. } => {
+            assert_eq!(config.auto, None);
+            assert_eq!(config.mode, Some(EthtoolFecMode::Rs));
+        }
+        _ => unreachable!(),
+    }
+    match operation.inverse() {
+        NetworkOperation::SetEthtoolFec { config, .. } => {
+            assert_eq!(config.auto, None);
+            assert_eq!(config.mode, Some(EthtoolFecMode::Baser));
+        }
+        _ => unreachable!(),
+    }
+    assert_ne!(verify_plan_details(&plan, &observed), Vec::new());
+    let updated = observed_with_ethtool(Some(ethtool_fec(EthtoolFecConfig {
+        auto: Some(false),
+        mode: Some(EthtoolFecMode::Rs),
+    })));
+    assert!(verify_plan_details(&plan, &updated).is_empty());
+}
+
+#[test]
+fn ethtool_fec_requires_readable_fields() {
+    let desired = desired_with_ethtool(ethtool_fec(EthtoolFecConfig {
+        auto: Some(false),
+        mode: Some(EthtoolFecMode::Rs),
+    }));
+    let error = MergedNetworkState::from_observed(
+        desired.clone(),
+        None,
+        observed_with_ethtool(None),
+    )
+    .expect("merged state")
+    .plan()
+    .expect_err("missing FEC state must fail");
+    assert_eq!(error.code(), ErrorCode::DependencyUnavailable);
+
+    let error = MergedNetworkState::from_observed(
+        desired,
+        None,
+        observed_with_ethtool(Some(ethtool_fec(EthtoolFecConfig {
+            auto: Some(false),
+            mode: None,
+        }))),
+    )
+    .expect("merged state")
+    .plan()
+    .expect_err("missing FEC mode must fail");
     assert_eq!(error.code(), ErrorCode::DependencyUnavailable);
 }

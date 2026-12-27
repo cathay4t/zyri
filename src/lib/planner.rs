@@ -1025,6 +1025,10 @@ pub enum NetworkOperation {
         link: LinkId,
         config: crate::EthtoolRingConfig,
     },
+    SetEthtoolFec {
+        link: LinkId,
+        config: crate::EthtoolFecConfig,
+    },
 }
 
 impl NetworkOperation {
@@ -1047,7 +1051,8 @@ impl NetworkOperation {
             | Self::SetWireguard { link: port, .. }
             | Self::SetEthtoolFeatures { link: port, .. }
             | Self::SetEthtoolCoalesce { link: port, .. }
-            | Self::SetEthtoolRing { link: port, .. } => Some(*port),
+            | Self::SetEthtoolRing { link: port, .. }
+            | Self::SetEthtoolFec { link: port, .. } => Some(*port),
             Self::SetBridgeVlan { link, .. } => Some(*link),
             Self::AddRule(_)
             | Self::RemoveRule(_)
@@ -1112,6 +1117,9 @@ impl NetworkOperation {
             }
             Self::SetEthtoolRing { link, .. } => {
                 format!("ethtool ring configuration on {link}")
+            }
+            Self::SetEthtoolFec { link, .. } => {
+                format!("ethtool FEC configuration on {link}")
             }
         }
     }
@@ -1204,6 +1212,10 @@ pub enum NetworkExpectation {
     EthtoolRing {
         link: LinkId,
         config: crate::EthtoolRingConfig,
+    },
+    EthtoolFec {
+        link: LinkId,
+        config: crate::EthtoolFecConfig,
     },
 }
 
@@ -2207,6 +2219,9 @@ fn plan_ethtool(
     if let Some(ring) = ethtool.ring.as_ref() {
         plan_ethtool_ring(ring, link, group)?;
     }
+    if let Some(fec) = ethtool.fec.as_ref() {
+        plan_ethtool_fec(fec, link, group)?;
+    }
     Ok(())
 }
 
@@ -2412,6 +2427,65 @@ fn plan_ethtool_ring(
     Ok(())
 }
 
+fn plan_ethtool_fec(
+    desired: &crate::EthtoolFecConfig,
+    link: LiveLink<'_>,
+    group: &mut ResourcePlan,
+) -> Result<(), Error> {
+    let mut desired = desired.clone();
+    desired.canonicalize();
+    if desired.is_empty() {
+        return Ok(());
+    }
+    let observed = link
+        .interface
+        .base()
+        .ethtool
+        .as_ref()
+        .and_then(|config| config.fec.as_ref())
+        .ok_or_else(|| ethtool_dependency_error("fec", link.name))?;
+    let mut changed = crate::EthtoolFecConfig::default();
+    let mut previous = crate::EthtoolFecConfig::default();
+    if let Some(auto) = desired.auto {
+        let old = observed.auto.ok_or_else(|| {
+            ethtool_field_unavailable_error("fec", "auto", link.name)
+        })?;
+        if old != auto {
+            changed.auto = Some(auto);
+            previous.auto = Some(old);
+        }
+    }
+    if desired.auto != Some(true)
+        && let Some(mode) = desired.mode
+    {
+        let old = observed.mode.ok_or_else(|| {
+            ethtool_field_unavailable_error("fec", "mode", link.name)
+        })?;
+        if old != mode {
+            changed.mode = Some(mode);
+            previous.mode = Some(old);
+        }
+    }
+    if !changed.is_empty() {
+        previous.canonicalize();
+        group.operations.push(PlannedOperation::new(
+            NetworkOperation::SetEthtoolFec {
+                link: link.id,
+                config: changed,
+            },
+            NetworkOperation::SetEthtoolFec {
+                link: link.id,
+                config: previous,
+            },
+        ));
+    }
+    group.expectations.push(NetworkExpectation::EthtoolFec {
+        link: link.id,
+        config: desired,
+    });
+    Ok(())
+}
+
 fn ethtool_dependency_error(section: &str, name: &str) -> Error {
     Error::new(
         ErrorCode::DependencyUnavailable,
@@ -2531,6 +2605,43 @@ fn ethtool_ring_match(
         return false;
     };
     ethtool_ring_matches(actual, expected)
+}
+
+fn ethtool_fec_matches(
+    observed: &crate::EthtoolFecConfig,
+    expected: &crate::EthtoolFecConfig,
+) -> bool {
+    let auto_matches = expected
+        .auto
+        .is_none_or(|value| observed.auto == Some(value));
+    let mode_matches = if expected.auto == Some(true) {
+        true
+    } else {
+        expected
+            .mode
+            .is_none_or(|value| observed.mode == Some(value))
+    };
+    auto_matches && mode_matches
+}
+
+fn ethtool_fec_match(
+    observed: &NetworkState,
+    link: LinkId,
+    expected: &crate::EthtoolFecConfig,
+) -> bool {
+    let Some(link) = link_by_id(observed, link) else {
+        return false;
+    };
+    let Some(actual) = link
+        .interface
+        .base()
+        .ethtool
+        .as_ref()
+        .and_then(|config| config.fec.as_ref())
+    else {
+        return false;
+    };
+    ethtool_fec_matches(actual, expected)
 }
 
 fn requested_link_name(profile: &Interface) -> Option<&str> {
@@ -3394,6 +3505,9 @@ fn expectation_matches(
         NetworkExpectation::EthtoolRing { link, config } => {
             ethtool_ring_match(observed, *link, config)
         }
+        NetworkExpectation::EthtoolFec { link, config } => {
+            ethtool_fec_match(observed, *link, config)
+        }
     }
 }
 
@@ -3505,6 +3619,9 @@ pub fn operation_is_satisfied(
         }
         NetworkOperation::SetEthtoolRing { link, config } => {
             ethtool_ring_match(observed, *link, config)
+        }
+        NetworkOperation::SetEthtoolFec { link, config } => {
+            ethtool_fec_match(observed, *link, config)
         }
     }
 }

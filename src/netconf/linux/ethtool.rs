@@ -9,14 +9,15 @@ use ethtool as ethtool_lib;
 use ethtool_lib::{
     EthtoolAttr, EthtoolBit, EthtoolBitset, EthtoolBitsetValue, EthtoolCmd,
     EthtoolCoalesceAttr, EthtoolCoalesceGet, EthtoolError, EthtoolFeatureAttr,
-    EthtoolFeatureGet, EthtoolHandle, EthtoolHeaderAttr, EthtoolHeaderFlags,
-    EthtoolMessage, EthtoolRingAttr, EthtoolRingGet,
+    EthtoolFeatureGet, EthtoolFecAttr, EthtoolFecGet,
+    EthtoolFecMode as KernelFecMode, EthtoolHandle, EthtoolHeaderAttr,
+    EthtoolHeaderFlags, EthtoolMessage, EthtoolRingAttr, EthtoolRingGet,
 };
 use futures_util::StreamExt;
 use zyri::{
     Error, ErrorCause, ErrorCode, EthtoolCoalesceConfig, EthtoolConfig,
-    EthtoolFeatureConfig, EthtoolRingConfig, LinkId, NetworkOperation,
-    Retryability,
+    EthtoolFeatureConfig, EthtoolFecConfig, EthtoolFecMode, EthtoolRingConfig,
+    LinkId, NetworkOperation, Retryability,
 };
 
 const MAX_WARNINGS: usize = 64;
@@ -27,6 +28,7 @@ pub(crate) fn is_ethtool_operation(operation: &NetworkOperation) -> bool {
         NetworkOperation::SetEthtoolFeatures { .. }
             | NetworkOperation::SetEthtoolCoalesce { .. }
             | NetworkOperation::SetEthtoolRing { .. }
+            | NetworkOperation::SetEthtoolFec { .. }
     )
 }
 
@@ -87,6 +89,10 @@ async fn execute_with_handle(
         }
         NetworkOperation::SetEthtoolRing { link, config } => {
             let message = ring_set_message(*link, config);
+            send_set_message(handle, message).await
+        }
+        NetworkOperation::SetEthtoolFec { link, config } => {
+            let message = fec_set_message(*link, config);
             send_set_message(handle, message).await
         }
         _ => Err(Error::new(
@@ -265,6 +271,35 @@ fn ring_set_message(
     EthtoolMessage::new(EthtoolCmd::RingSet, attrs)
 }
 
+fn fec_set_message(link: LinkId, config: &EthtoolFecConfig) -> EthtoolMessage {
+    let mut attrs = vec![EthtoolAttr::Fec(EthtoolFecAttr::Header(vec![
+        EthtoolHeaderAttr::DevIndex(link.ifindex),
+        EthtoolHeaderAttr::Flags(EthtoolHeaderFlags::OmitReply),
+    ]))];
+    if config.auto != Some(true)
+        && let Some(mode) = config.mode
+    {
+        let bit = match mode {
+            EthtoolFecMode::Off => u32::from(KernelFecMode::None),
+            EthtoolFecMode::Rs => u32::from(KernelFecMode::Rs),
+            EthtoolFecMode::Baser => u32::from(KernelFecMode::Baser),
+            EthtoolFecMode::Llrs => u32::from(KernelFecMode::Llrs),
+        };
+        let modes = EthtoolBitset::new(
+            0,
+            EthtoolBitsetValue::Bits {
+                bits: vec![EthtoolBit::new(bit, None, true)],
+                no_mask: true,
+            },
+        );
+        attrs.push(EthtoolAttr::Fec(EthtoolFecAttr::Modes(modes)));
+    }
+    if let Some(auto) = config.auto {
+        attrs.push(EthtoolAttr::Fec(EthtoolFecAttr::Auto(auto)));
+    }
+    EthtoolMessage::new(EthtoolCmd::FecSet, attrs)
+}
+
 async fn send_set_message(
     handle: &EthtoolHandle,
     message: EthtoolMessage,
@@ -435,6 +470,7 @@ pub(crate) async fn read_configs(
     read_coalesce_configs(&handle, &name_to_index, &mut configs, warnings)
         .await;
     read_ring_configs(&handle, &name_to_index, &mut configs, warnings).await;
+    read_fec_configs(&handle, &name_to_index, &mut configs, warnings).await;
     driver.abort();
     configs
 }
@@ -547,6 +583,42 @@ async fn read_ring_configs(
     }
 }
 
+async fn read_fec_configs(
+    handle: &EthtoolHandle,
+    name_to_index: &HashMap<String, u32>,
+    configs: &mut HashMap<u32, EthtoolConfig>,
+    warnings: &mut Vec<String>,
+) {
+    let message = EthtoolFecGet::new().build();
+    let mut stream = handle.fec().get(message).execute();
+    while let Some(item) = stream.next().await {
+        let reply = match item {
+            Ok(reply) => reply,
+            Err(error) => {
+                if !is_skippable_query_error(&error) {
+                    push_warning(
+                        warnings,
+                        format!("query ethtool FEC failed: {error}"),
+                    );
+                }
+                break;
+            }
+        };
+        let Some((ifindex, name)) = reply_target(&reply) else {
+            continue;
+        };
+        let Some(ifindex) = ifindex.or_else(|| {
+            name.and_then(|name| name_to_index.get(&name).copied())
+        }) else {
+            continue;
+        };
+        let Some(fec) = parse_fec_config(&reply) else {
+            continue;
+        };
+        configs.entry(ifindex).or_default().fec = Some(fec);
+    }
+}
+
 fn reply_target(
     message: &EthtoolMessage,
 ) -> Option<(Option<u32>, Option<String>)> {
@@ -559,6 +631,7 @@ fn reply_target(
                 headers
             }
             EthtoolAttr::Ring(EthtoolRingAttr::Header(headers)) => headers,
+            EthtoolAttr::Fec(EthtoolFecAttr::Header(headers)) => headers,
             _ => continue,
         };
         let mut index = None;
@@ -725,6 +798,29 @@ fn parse_ring_config(message: &EthtoolMessage) -> Option<EthtoolRingConfig> {
             }
             EthtoolRingAttr::Tx(value) => config.tx = Some(*value),
             EthtoolRingAttr::TxMax(value) => config.tx_max = Some(*value),
+            _ => {}
+        }
+    }
+    (!config.is_empty()).then_some(config)
+}
+
+fn parse_fec_config(message: &EthtoolMessage) -> Option<EthtoolFecConfig> {
+    let mut config = EthtoolFecConfig::default();
+    for attr in &message.attrs {
+        let EthtoolAttr::Fec(attr) = attr else {
+            continue;
+        };
+        match attr {
+            EthtoolFecAttr::Auto(value) => config.auto = Some(*value),
+            EthtoolFecAttr::Active(mode) => {
+                config.mode = match mode {
+                    KernelFecMode::None => Some(EthtoolFecMode::Off),
+                    KernelFecMode::Rs => Some(EthtoolFecMode::Rs),
+                    KernelFecMode::Baser => Some(EthtoolFecMode::Baser),
+                    KernelFecMode::Llrs => Some(EthtoolFecMode::Llrs),
+                    _ => None,
+                };
+            }
             _ => {}
         }
     }

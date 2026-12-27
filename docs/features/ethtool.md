@@ -6,10 +6,12 @@
   - [Feature toggles](#feature-toggles)
   - [Interrupt coalescing](#interrupt-coalescing)
   - [Ring sizes](#ring-sizes)
+  - [Forward Error Correction](#forward-error-correction)
 - [Properties](#properties)
   - [feature: Device features](#feature-device-features)
   - [coalesce: Interrupt coalescing](#coalesce-interrupt-coalescing)
   - [ring: Ring sizes](#ring-ring-sizes)
+  - [fec: Forward Error Correction](#fec-forward-error-correction)
 - [Behavior notes](#behavior-notes)
 
 Zyri configures NIC driver parameters through the Linux ethtool generic
@@ -67,6 +69,20 @@ interfaces:
       rx-mini: 0
       rx-jumbo: 0
       tx: 512
+```
+
+### Forward Error Correction
+
+```yaml
+version: 1
+interfaces:
+- name: eth1
+  type: ethernet
+  state: up
+  ethtool:
+    fec:
+      auto: false
+      mode: rs
 ```
 
 ## Properties
@@ -130,6 +146,20 @@ Query-only maximum fields are reported in running state but ignored on
 apply and omitted from saved configuration. Numeric values accept native
 integers or decimal strings.
 
+### `fec`: Forward Error Correction
+
+The `fec` section controls Forward Error Correction:
+
+- `auto`: request the driver to choose the FEC mode automatically from SFP
+  module parameters. Boolean values accept native booleans or boolean-like
+  strings.
+- `mode`: set the desired FEC mode on apply, or report the active FEC mode
+  when queried. Valid values are `off`, `rs`, `baser`, and `llrs`.
+
+When applying with `auto: true`, `mode` is ignored and omitted from saved
+configuration. Post-apply verification checks the auto flag and only checks
+the active mode when auto selection is not enabled.
+
 ## Behavior notes
 
 - Feature changes are applied as one masked bitset request for each
@@ -138,6 +168,8 @@ integers or decimal strings.
   fields.
 - Ring changes are sent as one request containing only the changed settable
   fields.
+- FEC changes are sent as one request with the automatic flag and, when
+  automatic selection is disabled, the configured FEC mode.
 - The previous feature values are captured so a failed transaction rolls
   back the changed features.
 - Post-apply verification checks every requested feature against a fresh

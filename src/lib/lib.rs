@@ -56,7 +56,7 @@ pub use self::{
         ethernet::{EthernetInterface, VethConfig, VethInterface},
         ethtool::{
             EthtoolCoalesceConfig, EthtoolConfig, EthtoolFeatureConfig,
-            EthtoolRingConfig,
+            EthtoolFecConfig, EthtoolFecMode, EthtoolRingConfig,
         },
         iface_trait::NipartInterface,
         interface::Interface,

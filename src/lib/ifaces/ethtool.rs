@@ -53,12 +53,18 @@ pub struct EthtoolConfig {
     /// Receive and transmit ring configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ring: Option<EthtoolRingConfig>,
+    /// Forward Error Correction configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fec: Option<EthtoolFecConfig>,
 }
 
 impl EthtoolConfig {
     /// Returns whether no ethtool setting is configured.
     pub fn is_empty(&self) -> bool {
-        self.feature.is_none() && self.coalesce.is_none() && self.ring.is_none()
+        self.feature.is_none()
+            && self.coalesce.is_none()
+            && self.ring.is_none()
+            && self.fec.is_none()
     }
 
     /// Validates every configured ethtool subsection.
@@ -79,6 +85,13 @@ impl EthtoolConfig {
             ring.canonicalize();
             if !ring.is_empty() {
                 self.ring = Some(ring);
+            }
+        }
+        if let Some(fec) = self.fec.take() {
+            let mut fec = fec;
+            fec.canonicalize();
+            if !fec.is_empty() {
+                self.fec = Some(fec);
             }
         }
         Ok(())
@@ -297,6 +310,49 @@ impl EthtoolRingConfig {
         self.rx_mini_max = None;
         self.tx_max = None;
     }
+}
+
+/// Forward Error Correction configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct EthtoolFecConfig {
+    /// Request driver automatic FEC mode selection.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_bool_or_string"
+    )]
+    pub auto: Option<bool>,
+    /// Desired FEC mode on apply and active FEC mode when queried.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<EthtoolFecMode>,
+}
+
+impl EthtoolFecConfig {
+    /// Returns whether no FEC field is configured.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Drops `mode` when desired auto selection is enabled.
+    pub(crate) fn canonicalize(&mut self) {
+        if self.auto == Some(true) {
+            self.mode = None;
+        }
+    }
+}
+
+/// Forward Error Correction mode.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum EthtoolFecMode {
+    #[default]
+    Off,
+    Rs,
+    Baser,
+    Llrs,
 }
 
 /// Changeable ethtool feature map.

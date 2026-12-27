@@ -340,7 +340,8 @@ fn apply_operation(snapshot: &mut NetworkState, operation: &NetworkOperation) {
         | NetworkOperation::SetWireguard { .. }
         | NetworkOperation::SetEthtoolFeatures { .. }
         | NetworkOperation::SetEthtoolCoalesce { .. }
-        | NetworkOperation::SetEthtoolRing { .. } => {}
+        | NetworkOperation::SetEthtoolRing { .. }
+        | NetworkOperation::SetEthtoolFec { .. } => {}
     }
 }
 

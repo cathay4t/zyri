@@ -2,16 +2,18 @@
 
 use ethtool::{
     EthtoolAttr, EthtoolBit, EthtoolBitset, EthtoolBitsetValue, EthtoolCmd,
-    EthtoolCoalesceAttr, EthtoolFeatureAttr, EthtoolHeaderAttr,
-    EthtoolHeaderFlags, EthtoolMessage, EthtoolRingAttr,
+    EthtoolCoalesceAttr, EthtoolFeatureAttr, EthtoolFecAttr, EthtoolFecMode,
+    EthtoolHeaderAttr, EthtoolHeaderFlags, EthtoolMessage, EthtoolRingAttr,
 };
 use zyri::{
-    EthtoolCoalesceConfig, EthtoolFeatureConfig, EthtoolRingConfig, LinkId,
+    EthtoolCoalesceConfig, EthtoolFeatureConfig, EthtoolFecConfig,
+    EthtoolFecMode as ZyriFecMode, EthtoolRingConfig, LinkId,
 };
 
 use super::{
-    coalesce_set_message, feature_set_message, parse_coalesce_config,
-    parse_feature_config, parse_ring_config, reply_target, ring_set_message,
+    coalesce_set_message, feature_set_message, fec_set_message,
+    parse_coalesce_config, parse_feature_config, parse_fec_config,
+    parse_ring_config, reply_target, ring_set_message,
 };
 
 fn feature_message() -> EthtoolMessage {
@@ -262,5 +264,99 @@ fn ring_set_message_emits_only_settable_fields() {
         message
             .attrs
             .contains(&EthtoolAttr::Ring(EthtoolRingAttr::Tx(512)))
+    );
+}
+
+#[test]
+fn fec_reply_parses_auto_and_active_mode() {
+    let message = EthtoolMessage::new(
+        EthtoolCmd::FecGetReply,
+        vec![
+            EthtoolAttr::Fec(EthtoolFecAttr::Header(vec![
+                EthtoolHeaderAttr::DevIndex(7),
+                EthtoolHeaderAttr::DevName("eth0".to_owned()),
+            ])),
+            EthtoolAttr::Fec(EthtoolFecAttr::Auto(true)),
+            EthtoolAttr::Fec(EthtoolFecAttr::Active(EthtoolFecMode::Baser)),
+        ],
+    );
+    assert_eq!(
+        reply_target(&message),
+        Some((Some(7), Some("eth0".to_owned())))
+    );
+    let fec = parse_fec_config(&message).expect("FEC config");
+    assert_eq!(fec.auto, Some(true));
+    assert_eq!(fec.mode, Some(ZyriFecMode::Baser));
+
+    for (kernel, zyri) in [
+        (EthtoolFecMode::None, ZyriFecMode::Off),
+        (EthtoolFecMode::Rs, ZyriFecMode::Rs),
+        (EthtoolFecMode::Baser, ZyriFecMode::Baser),
+        (EthtoolFecMode::Llrs, ZyriFecMode::Llrs),
+    ] {
+        let message = EthtoolMessage::new(
+            EthtoolCmd::FecGetReply,
+            vec![
+                EthtoolAttr::Fec(EthtoolFecAttr::Header(vec![
+                    EthtoolHeaderAttr::DevIndex(7),
+                ])),
+                EthtoolAttr::Fec(EthtoolFecAttr::Active(kernel)),
+            ],
+        );
+        let fec = parse_fec_config(&message).expect("FEC config");
+        assert_eq!(fec.mode, Some(zyri));
+    }
+}
+
+#[test]
+fn fec_set_message_encodes_mode_and_auto() {
+    let config = EthtoolFecConfig {
+        auto: Some(false),
+        mode: Some(ZyriFecMode::Rs),
+    };
+    let message = fec_set_message(LinkId::new(7), &config);
+    assert_eq!(message.cmd, EthtoolCmd::FecSet);
+    assert_eq!(message.attrs.len(), 3);
+    assert!(
+        message
+            .attrs
+            .contains(&EthtoolAttr::Fec(EthtoolFecAttr::Header(vec![
+                EthtoolHeaderAttr::DevIndex(7),
+                EthtoolHeaderAttr::Flags(EthtoolHeaderFlags::OmitReply),
+            ])))
+    );
+    assert!(
+        message
+            .attrs
+            .contains(&EthtoolAttr::Fec(EthtoolFecAttr::Auto(false)))
+    );
+    let modes = message
+        .attrs
+        .iter()
+        .find_map(|attr| match attr {
+            EthtoolAttr::Fec(EthtoolFecAttr::Modes(bitset)) => Some(bitset),
+            _ => None,
+        })
+        .expect("modes bitset");
+    let EthtoolBitsetValue::Bits { bits, no_mask } = &modes.value else {
+        panic!("expected verbose bitset: {modes:?}");
+    };
+    assert!(*no_mask);
+    assert_eq!(bits.len(), 1);
+    assert_eq!(bits[0].index, Some(u32::from(EthtoolFecMode::Rs)));
+    assert!(bits[0].value);
+
+    let auto_message = fec_set_message(
+        LinkId::new(7),
+        &EthtoolFecConfig {
+            auto: Some(true),
+            mode: Some(ZyriFecMode::Llrs),
+        },
+    );
+    assert_eq!(auto_message.attrs.len(), 2);
+    assert!(
+        auto_message
+            .attrs
+            .contains(&EthtoolAttr::Fec(EthtoolFecAttr::Auto(true)))
     );
 }
