@@ -14,7 +14,8 @@ use zyri::{
     VlanRegistrationProtocol,
 };
 use zyri_integ_tests::support::{
-    NetworkNamespace, TestDirectory, apply_configuration, netns, test_directory,
+    NetworkNamespace, TestDirectory, apply_configuration, apply_yaml, netns,
+    test_directory,
 };
 use zyri_ipc::{Client, Command, ReplyPayload, RestorePolicy};
 use zyrid::{Daemon, DaemonConfig};
@@ -89,6 +90,373 @@ fn virtual_l3_apply_and_remove(
         ] {
             assert!(!ip_show(name), "leftover {name}");
         }
+        stop.store(true, Ordering::Release);
+        thread.join().expect("join daemon");
+    });
+}
+
+#[rstest]
+fn ipvlan_apply_updates_mode_and_base_iface(
+    netns: NetworkNamespace,
+    test_directory: TestDirectory,
+) {
+    netns.run("ipvlan_apply_updates_mode_and_base_iface", || {
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let (stop, thread) = start_daemon(&socket, &state_directory);
+        wait_for_socket(&socket);
+        let mut client = Client::connect(&socket).expect("connect");
+
+        apply_yaml(
+            &mut client,
+            r#"version: 1
+interfaces:
+- name: m07ivbase0
+  type: dummy
+  state: up
+- name: m07ivbase1
+  type: dummy
+  state: up
+- name: m07ipvlan
+  type: ipvlan
+  state: up
+  ipvlan:
+    base-iface: m07ivbase0
+    mode: l2
+"#,
+        )
+        .expect("create ipvlan");
+        assert!(ip_show("m07ipvlan"), "ipvlan was not created");
+        let link = ip_json("m07ipvlan");
+        assert_eq!(link["link"], "m07ivbase0");
+        assert_eq!(link["linkinfo"]["info_data"]["mode"], "l2");
+        assert_eq!(revision(&mut client), 1);
+
+        apply_yaml(
+            &mut client,
+            r#"version: 1
+interfaces:
+- name: m07ipvlan
+  type: ipvlan
+  state: up
+  ipvlan:
+    base-iface: m07ivbase0
+    mode: l3
+"#,
+        )
+        .expect("update ipvlan mode");
+        let link = ip_json("m07ipvlan");
+        assert_eq!(link["link"], "m07ivbase0");
+        assert_eq!(link["linkinfo"]["info_data"]["mode"], "l3");
+        assert_eq!(revision(&mut client), 2);
+
+        let final_doc = r#"version: 1
+interfaces:
+- name: m07ipvlan
+  type: ipvlan
+  state: up
+  ipvlan:
+    base-iface: m07ivbase1
+    mode: l3s
+"#;
+        apply_yaml(&mut client, final_doc)
+            .expect("update ipvlan parent and mode");
+        let link = ip_json("m07ipvlan");
+        assert_eq!(link["link"], "m07ivbase1");
+        assert_eq!(link["linkinfo"]["info_data"]["mode"], "l3s");
+        assert_eq!(revision(&mut client), 3);
+
+        apply_yaml(&mut client, final_doc).expect("reapply ipvlan");
+        assert_eq!(revision(&mut client), 3);
+
+        apply_yaml(
+            &mut client,
+            r#"version: 1
+interfaces:
+- name: m07ipvlan
+  type: ipvlan
+  state: absent
+- name: m07ivbase0
+  type: dummy
+  state: absent
+- name: m07ivbase1
+  type: dummy
+  state: absent
+"#,
+        )
+        .expect("remove ipvlan");
+        assert!(!ip_show("m07ipvlan"));
+        assert!(!ip_show("m07ivbase0"));
+        assert!(!ip_show("m07ivbase1"));
+
+        stop.store(true, Ordering::Release);
+        thread.join().expect("join daemon");
+    });
+}
+
+#[rstest]
+fn vrf_apply_updates_table_id_and_removes(
+    netns: NetworkNamespace,
+    test_directory: TestDirectory,
+) {
+    netns.run("vrf_apply_updates_table_id_and_removes", || {
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let (stop, thread) = start_daemon(&socket, &state_directory);
+        wait_for_socket(&socket);
+        let mut client = Client::connect(&socket).expect("connect");
+
+        apply_yaml(
+            &mut client,
+            r#"version: 1
+interfaces:
+- name: m07vrf
+  type: vrf
+  state: up
+  vrf:
+    table-id: 100
+"#,
+        )
+        .expect("create VRF");
+        assert!(ip_show("m07vrf"), "VRF was not created");
+        let link = ip_json("m07vrf");
+        assert_eq!(link["linkinfo"]["info_data"]["table"], 100);
+        assert_eq!(revision(&mut client), 1);
+
+        let update = r#"version: 1
+interfaces:
+- name: m07vrf
+  type: vrf
+  state: up
+  vrf:
+    table-id: 200
+"#;
+        apply_yaml(&mut client, update).expect("update VRF table");
+        let link = ip_json("m07vrf");
+        assert_eq!(link["linkinfo"]["info_data"]["table"], 200);
+        assert_eq!(revision(&mut client), 2);
+
+        apply_yaml(&mut client, update).expect("reapply VRF");
+        assert_eq!(revision(&mut client), 2);
+
+        apply_yaml(
+            &mut client,
+            r#"version: 1
+interfaces:
+- name: m07vrf
+  type: vrf
+  state: absent
+"#,
+        )
+        .expect("remove VRF");
+        assert!(!ip_show("m07vrf"));
+
+        stop.store(true, Ordering::Release);
+        thread.join().expect("join daemon");
+    });
+}
+
+#[rstest]
+fn vxlan_ipv6_label_and_gpe_properties_update(
+    netns: NetworkNamespace,
+    test_directory: TestDirectory,
+) {
+    netns.run("vxlan_ipv6_label_and_gpe_properties_update", || {
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let (stop, thread) = start_daemon(&socket, &state_directory);
+        wait_for_socket(&socket);
+        let mut client = Client::connect(&socket).expect("connect");
+
+        apply_yaml(
+            &mut client,
+            r#"version: 1
+interfaces:
+- name: m07v6base
+  type: dummy
+  state: up
+- name: m07vxlan6
+  type: vxlan
+  state: up
+  vxlan:
+    base-iface: m07v6base
+    id: 200
+    local: 2001:db8::2
+    remote: 2001:db8::1
+    destination-port: 4788
+    ttl: 16
+    tos: 24
+    label: 12345
+    learning: false
+- name: m07vxlangpe
+  type: vxlan
+  state: up
+  vxlan:
+    base-iface: m07v6base
+    id: 0
+    destination-port: 4787
+    learning: false
+    udp-check-sum: false
+    collect-metadata: true
+    gpe: true
+"#,
+        )
+        .expect("create IPv6 and GPE VXLANs");
+        assert!(ip_show("m07vxlan6"), "IPv6 VXLAN was not created");
+        assert!(ip_show("m07vxlangpe"), "GPE VXLAN was not created");
+        let state = running_state(&mut client);
+        let Interface::Vxlan(vxlan) = state
+            .interface_by_name("m07vxlan6")
+            .expect("observed IPv6 VXLAN")
+        else {
+            panic!("m07vxlan6 is not observed as a VXLAN");
+        };
+        let config = vxlan.vxlan.as_ref().expect("IPv6 VXLAN config");
+        assert_eq!(config.base_iface.as_deref(), Some("m07v6base"));
+        assert_eq!(config.id, Some(200));
+        assert_eq!(config.local, Some("2001:db8::2".parse().expect("local")));
+        assert_eq!(config.remote, Some("2001:db8::1".parse().expect("remote")));
+        assert_eq!(config.destination_port, Some(4788));
+        assert_eq!(config.ttl, Some(16));
+        assert_eq!(config.tos, Some(24));
+        assert_eq!(config.label, Some(12345));
+        assert_eq!(config.learning, Some(false));
+        let Interface::Vxlan(gpe) = state
+            .interface_by_name("m07vxlangpe")
+            .expect("observed GPE VXLAN")
+        else {
+            panic!("m07vxlangpe is not observed as a VXLAN");
+        };
+        let config = gpe.vxlan.as_ref().expect("GPE VXLAN config");
+        assert_eq!(config.id, Some(0));
+        assert_eq!(config.destination_port, Some(4787));
+        assert_eq!(config.learning, Some(false));
+        assert_eq!(config.udp_check_sum, Some(false));
+        assert_eq!(config.collect_metadata, Some(true));
+        assert_eq!(config.gpe, Some(true));
+        let details = &ip_json("m07vxlan6")["linkinfo"]["info_data"];
+        assert_eq!(details["id"], 200);
+        assert_eq!(details["local6"], "2001:db8::2");
+        assert_eq!(details["remote6"], "2001:db8::1");
+        assert_eq!(details["port"], 4788);
+        assert_eq!(details["ttl"], 16);
+        assert_eq!(details["tos"], "0x18");
+        assert_eq!(details["label"], "0x3039");
+        let gpe_details = &ip_json("m07vxlangpe")["linkinfo"]["info_data"];
+        assert_eq!(gpe_details["id"], 0);
+        assert_eq!(gpe_details["port"], 4787);
+        assert_eq!(gpe_details["udp_csum"], false);
+        assert_eq!(gpe_details["external"], true);
+        assert!(
+            gpe_details
+                .as_object()
+                .is_some_and(|data| data.contains_key("gpe")),
+            "missing GPE flag: {gpe_details}"
+        );
+        assert_eq!(revision(&mut client), 1);
+
+        apply_yaml(
+            &mut client,
+            r#"version: 1
+interfaces:
+- name: m07vxlan6
+  type: vxlan
+  state: up
+  vxlan:
+    id: 201
+    local: 2001:db8::4
+    remote: 2001:db8::3
+    destination-port: 4789
+    ttl: 32
+    tos: 32
+    label: 54321
+    learning: true
+- name: m07vxlangpe
+  type: vxlan
+  state: up
+  vxlan:
+    destination-port: 4788
+    learning: true
+    udp-check-sum: true
+    collect-metadata: false
+    gpe: false
+"#,
+        )
+        .expect("update IPv6 and GPE VXLAN properties");
+        let state = running_state(&mut client);
+        let Interface::Vxlan(vxlan) = state
+            .interface_by_name("m07vxlan6")
+            .expect("observed IPv6 VXLAN")
+        else {
+            panic!("m07vxlan6 is not observed as a VXLAN");
+        };
+        let config = vxlan.vxlan.as_ref().expect("IPv6 VXLAN config");
+        assert_eq!(config.base_iface.as_deref(), Some("m07v6base"));
+        assert_eq!(config.id, Some(201));
+        assert_eq!(config.local, Some("2001:db8::4".parse().expect("local")));
+        assert_eq!(config.remote, Some("2001:db8::3".parse().expect("remote")));
+        assert_eq!(config.destination_port, Some(4789));
+        assert_eq!(config.ttl, Some(32));
+        assert_eq!(config.tos, Some(32));
+        assert_eq!(config.label, Some(54321));
+        assert_eq!(config.learning, Some(true));
+        let Interface::Vxlan(gpe) = state
+            .interface_by_name("m07vxlangpe")
+            .expect("observed GPE VXLAN")
+        else {
+            panic!("m07vxlangpe is not observed as a VXLAN");
+        };
+        let config = gpe.vxlan.as_ref().expect("GPE VXLAN config");
+        assert_eq!(config.id, Some(0));
+        assert_eq!(config.destination_port, Some(4788));
+        assert_eq!(config.learning, Some(true));
+        assert_eq!(config.udp_check_sum, Some(true));
+        assert_eq!(config.collect_metadata, Some(false));
+        assert_eq!(config.gpe, Some(false));
+        let details = &ip_json("m07vxlan6")["linkinfo"]["info_data"];
+        assert_eq!(details["id"], 201);
+        assert_eq!(details["local6"], "2001:db8::4");
+        assert_eq!(details["remote6"], "2001:db8::3");
+        assert_eq!(details["port"], 4789);
+        assert_eq!(details["ttl"], 32);
+        assert_eq!(details["tos"], "0x20");
+        assert_eq!(details["label"], "0xd431");
+        let gpe_details = &ip_json("m07vxlangpe")["linkinfo"]["info_data"];
+        assert_eq!(gpe_details["id"], 0);
+        assert_eq!(gpe_details["port"], 4788);
+        assert_eq!(gpe_details["learning"], true);
+        assert_eq!(gpe_details["udp_csum"], true);
+        assert!(
+            !gpe_details
+                .as_object()
+                .is_some_and(|data| data.contains_key("gpe")),
+            "GPE flag survived disable: {gpe_details}"
+        );
+        assert_eq!(revision(&mut client), 2);
+
+        apply_yaml(
+            &mut client,
+            r#"version: 1
+interfaces:
+- name: m07vxlan6
+  type: vxlan
+  state: absent
+- name: m07vxlangpe
+  type: vxlan
+  state: absent
+- name: m07v6base
+  type: dummy
+  state: absent
+"#,
+        )
+        .expect("remove IPv6 and GPE VXLANs");
+        assert!(!ip_show("m07vxlan6"));
+        assert!(!ip_show("m07vxlangpe"));
+        assert!(!ip_show("m07v6base"));
+
         stop.store(true, Ordering::Release);
         thread.join().expect("join daemon");
     });
@@ -203,6 +571,64 @@ interfaces:
         .expect("reapply VLAN update");
         assert_eq!(revision(&mut client), 2);
 
+        let recreate_update = r#"version: 1
+interfaces:
+- name: m07vlan
+  type: vlan
+  state: up
+  vlan:
+    base-iface: m07vbase2
+    id: 200
+    protocol: 802.1q
+    bridge-binding: false
+"#;
+        apply_configuration(
+            &mut client,
+            &NetworkState::from_yaml(recreate_update.as_bytes())
+                .expect("parse recreate update"),
+        )
+        .expect("update VLAN id, protocol, parent and bridge binding");
+        assert!(ip_show("m07vlan"), "VLAN disappeared after recreate update");
+        let state = running_state(&mut client);
+        let Interface::Vlan(vlan) =
+            state.interface_by_name("m07vlan").expect("observed VLAN")
+        else {
+            panic!("m07vlan is not observed as a VLAN");
+        };
+        let config = vlan.vlan.as_ref().expect("VLAN config");
+        assert_eq!(config.base_iface.as_deref(), Some("m07vbase2"));
+        assert_eq!(config.id, Some(200));
+        assert_eq!(config.protocol, Some(VlanProtocol::Ieee8021Q));
+        assert_eq!(
+            config.registration_protocol,
+            Some(VlanRegistrationProtocol::Mvrp)
+        );
+        assert_eq!(config.reorder_headers, Some(true));
+        assert_eq!(config.loose_binding, Some(false));
+        assert_eq!(config.bridge_binding, Some(false));
+        assert_eq!(
+            config.ingress_qos_map.as_deref(),
+            Some([VlanQosMapping { from: 4, to: 6 }].as_slice())
+        );
+        assert_eq!(config.egress_qos_map, None);
+        let link = ip_json("m07vlan");
+        assert_eq!(link["link"], "m07vbase2");
+        assert_eq!(link["linkinfo"]["info_data"]["id"], 200);
+        assert!(
+            link["linkinfo"]["info_data"]["protocol"]
+                .as_str()
+                .is_some_and(|protocol| protocol.eq_ignore_ascii_case("802.1q"))
+        );
+        assert_eq!(revision(&mut client), 3);
+
+        apply_configuration(
+            &mut client,
+            &NetworkState::from_yaml(recreate_update.as_bytes())
+                .expect("parse recreate update"),
+        )
+        .expect("reapply VLAN recreate update");
+        assert_eq!(revision(&mut client), 3);
+
         apply_configuration(
             &mut client,
             &NetworkState::from_yaml(
@@ -214,6 +640,9 @@ interfaces:
 - name: m07vbase
   type: dummy
   state: absent
+- name: m07vbase2
+  type: dummy
+  state: absent
 "#,
             )
             .expect("parse cleanup"),
@@ -221,6 +650,7 @@ interfaces:
         .expect("remove VLAN");
         assert!(!ip_show("m07vlan"));
         assert!(!ip_show("m07vbase"));
+        assert!(!ip_show("m07vbase2"));
 
         stop.store(true, Ordering::Release);
         thread.join().expect("join daemon");
@@ -292,10 +722,22 @@ interfaces:
   vxlan:
     learning: true
     ttl: 64
+    tos: 32
     ageing: 600
     max-address: 1024
+    src-port-min: 1100
+    src-port-max: 2100
     proxy: false
     rsc: false
+    l2miss: false
+    l3miss: false
+    udp-check-sum: false
+    udp6-zero-check-sum-tx: false
+    udp6-zero-check-sum-rx: false
+    remote-check-sum-tx: false
+    remote-check-sum-rx: false
+    gbp: false
+    remote-check-sum-no-partial: false
     ttl-inherit: false
 "#;
         apply_configuration(
@@ -316,23 +758,45 @@ interfaces:
         assert_eq!(config.destination_port, Some(4789));
         assert_eq!(config.learning, Some(true));
         assert_eq!(config.ttl, Some(64));
-        assert_eq!(config.tos, Some(24));
+        assert_eq!(config.tos, Some(32));
         assert_eq!(config.ageing, Some(600));
         assert_eq!(config.max_address, Some(1024));
-        assert_eq!(config.src_port_min, Some(1000));
-        assert_eq!(config.src_port_max, Some(2000));
+        assert_eq!(config.src_port_min, Some(1100));
+        assert_eq!(config.src_port_max, Some(2100));
         assert_eq!(config.proxy, Some(false));
         assert_eq!(config.rsc, Some(false));
-        assert_eq!(config.l2miss, Some(true));
-        assert_eq!(config.l3miss, Some(true));
-        assert_eq!(config.udp_check_sum, Some(true));
-        assert_eq!(config.udp6_zero_check_sum_tx, Some(true));
-        assert_eq!(config.udp6_zero_check_sum_rx, Some(true));
-        assert_eq!(config.remote_check_sum_tx, Some(true));
-        assert_eq!(config.remote_check_sum_rx, Some(true));
-        assert_eq!(config.gbp, Some(true));
-        assert_eq!(config.remote_check_sum_no_partial, Some(true));
+        assert_eq!(config.l2miss, Some(false));
+        assert_eq!(config.l3miss, Some(false));
+        assert_eq!(config.udp_check_sum, Some(false));
+        assert_eq!(config.udp6_zero_check_sum_tx, Some(false));
+        assert_eq!(config.udp6_zero_check_sum_rx, Some(false));
+        assert_eq!(config.remote_check_sum_tx, Some(false));
+        assert_eq!(config.remote_check_sum_rx, Some(false));
+        assert_eq!(config.gbp, Some(false));
+        assert_eq!(config.remote_check_sum_no_partial, Some(false));
         assert_eq!(config.ttl_inherit, Some(false));
+        let details = &ip_json("m07vxlan")["linkinfo"]["info_data"];
+        assert_eq!(details["learning"], true);
+        assert_eq!(details["ttl"], 64);
+        assert_eq!(details["tos"], "0x20");
+        assert_eq!(details["ageing"], 600);
+        assert_eq!(details["limit"], 1024);
+        assert_eq!(details["port_range"]["low"], 1100);
+        assert_eq!(details["port_range"]["high"], 2100);
+        assert_eq!(details["proxy"], false);
+        assert_eq!(details["rsc"], false);
+        assert_eq!(details["l2miss"], false);
+        assert_eq!(details["l3miss"], false);
+        assert_eq!(details["udp_csum"], false);
+        assert_eq!(details["udp_zero_csum6_tx"], false);
+        assert_eq!(details["udp_zero_csum6_rx"], false);
+        assert_eq!(details["remcsum_tx"], false);
+        assert_eq!(details["remcsum_rx"], false);
+        assert!(
+            !details
+                .as_object()
+                .is_some_and(|data| data.contains_key("gbp"))
+        );
         assert_eq!(revision(&mut client), 2);
 
         apply_configuration(
@@ -341,6 +805,63 @@ interfaces:
         )
         .expect("reapply VXLAN update");
         assert_eq!(revision(&mut client), 2);
+
+        let endpoint_update = r#"version: 1
+interfaces:
+- name: m07vxlan
+  type: vxlan
+  state: up
+  vxlan:
+    base-iface: m07vbase2
+    id: 101
+    local: 192.0.2.20
+    remote: 198.51.100.20
+    destination-port: 4790
+"#;
+        apply_configuration(
+            &mut client,
+            &NetworkState::from_yaml(endpoint_update.as_bytes())
+                .expect("parse endpoint update"),
+        )
+        .expect("update VXLAN endpoint and identity");
+        assert!(
+            ip_show("m07vxlan"),
+            "VXLAN disappeared after endpoint update"
+        );
+        let state = running_state(&mut client);
+        let Interface::Vxlan(vxlan) =
+            state.interface_by_name("m07vxlan").expect("observed VXLAN")
+        else {
+            panic!("m07vxlan is not observed as a VXLAN");
+        };
+        let config = vxlan.vxlan.as_ref().expect("VXLAN config");
+        assert_eq!(config.base_iface.as_deref(), Some("m07vbase2"));
+        assert_eq!(config.id, Some(101));
+        assert_eq!(config.local, Some("192.0.2.20".parse().expect("local")));
+        assert_eq!(
+            config.remote,
+            Some("198.51.100.20".parse().expect("remote"))
+        );
+        assert_eq!(config.destination_port, Some(4790));
+        assert_eq!(config.tos, Some(32));
+        assert_eq!(config.src_port_min, Some(1100));
+        assert_eq!(config.collect_metadata, Some(false));
+        assert_eq!(config.gpe, Some(false));
+        let link = ip_json("m07vxlan");
+        let details = &link["linkinfo"]["info_data"];
+        assert_eq!(details["id"], 101);
+        assert_eq!(details["local"], "192.0.2.20");
+        assert_eq!(details["remote"], "198.51.100.20");
+        assert_eq!(details["port"], 4790);
+        assert_eq!(revision(&mut client), 3);
+
+        apply_configuration(
+            &mut client,
+            &NetworkState::from_yaml(endpoint_update.as_bytes())
+                .expect("parse endpoint update"),
+        )
+        .expect("reapply VXLAN endpoint update");
+        assert_eq!(revision(&mut client), 3);
 
         apply_configuration(
             &mut client,
@@ -353,6 +874,9 @@ interfaces:
 - name: m07vbase
   type: dummy
   state: absent
+- name: m07vbase2
+  type: dummy
+  state: absent
 "#,
             )
             .expect("parse cleanup"),
@@ -360,6 +884,7 @@ interfaces:
         .expect("remove VXLAN");
         assert!(!ip_show("m07vxlan"));
         assert!(!ip_show("m07vbase"));
+        assert!(!ip_show("m07vbase2"));
 
         stop.store(true, Ordering::Release);
         thread.join().expect("join daemon");
@@ -371,6 +896,9 @@ fn vxlan_document() -> NetworkState {
         br#"version: 1
 interfaces:
 - name: m07vbase
+  type: dummy
+  state: up
+- name: m07vbase2
   type: dummy
   state: up
 - name: m07vxlan
@@ -412,6 +940,9 @@ fn vlan_document() -> NetworkState {
         br#"version: 1
 interfaces:
 - name: m07vbase
+  type: dummy
+  state: up
+- name: m07vbase2
   type: dummy
   state: up
 - name: m07vlan
@@ -589,6 +1120,17 @@ fn ip_show(name: &str) -> bool {
         .status()
         .expect("run ip")
         .success()
+}
+
+fn ip_json(name: &str) -> serde_json::Value {
+    let output = ProcessCommand::new("ip")
+        .args(["-d", "-j", "link", "show", "dev", name])
+        .output()
+        .expect("ip show JSON");
+    assert!(output.status.success(), "ip show JSON failed for {name}");
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("parse ip JSON");
+    value[0].clone()
 }
 
 fn start_daemon(
