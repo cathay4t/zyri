@@ -27,6 +27,7 @@ fn config() -> IpsecInterfaceConfig {
             child_life_time: Some("12h".to_owned()),
             proposals: Some("aes256-sha256".to_owned()),
             esp_proposals: Some("aes256-sha256".to_owned()),
+            send_cert: Some("always".to_owned()),
             ..IpsecConfig::default()
         },
         ipv4: Some(InterfaceIpv4 {
@@ -75,6 +76,11 @@ fn render_maps_local_remote_fields_to_swanctl() {
     assert!(rendered.contains("close_action = restart"), "{rendered}");
     assert!(rendered.contains("life_time = 12h"), "{rendered}");
     assert!(rendered.contains("start_action = none"), "{rendered}");
+    assert!(
+        rendered.contains("\n    send_cert = always\n"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("      send_cert = always"), "{rendered}");
     assert!(rendered.contains("secrets {"), "{rendered}");
     assert!(rendered.contains("secret = top-secret"), "{rendered}");
 }

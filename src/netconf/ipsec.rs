@@ -782,6 +782,14 @@ fn render_swanctl_config(
                 config_value(proposals)
             ));
         }
+        if let Some(send_cert) = ipsec.send_cert.as_deref() {
+            let value = match send_cert.to_ascii_lowercase().as_str() {
+                "always" | "yes" => "always",
+                "never" | "no" => "never",
+                _ => "ifasked",
+            };
+            output.push_str(&format!("    send_cert = {value}\n"));
+        }
         output.push_str("    local {\n");
         output.push_str(&format!("      auth = {auth}\n"));
         if let Some(id) = local_identity(ipsec) {
@@ -795,14 +803,6 @@ fn render_swanctl_config(
         {
             output
                 .push_str(&format!("      pubkeys = {}\n", config_value(key)));
-        }
-        if let Some(send_cert) = ipsec.send_cert.as_deref() {
-            let value = match send_cert.to_ascii_lowercase().as_str() {
-                "always" | "yes" => "always",
-                "never" | "no" => "never",
-                _ => "ifasked",
-            };
-            output.push_str(&format!("      send_cert = {value}\n"));
         }
         output.push_str("    }\n");
         output.push_str("    remote {\n");
