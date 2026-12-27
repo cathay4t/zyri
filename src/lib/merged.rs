@@ -543,6 +543,9 @@ fn normalize_rule_entry(rule: &mut RouteRuleEntry) {
     if rule.action.is_some() {
         rule.table_id = None;
     }
+    if rule.fwmask == Some(u32::MAX) {
+        rule.fwmask = None;
+    }
 }
 
 fn is_absent_route(route: &RouteEntry) -> bool {

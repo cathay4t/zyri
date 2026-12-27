@@ -724,8 +724,8 @@ fn route_rule_observation_preserves_actions_and_prefix_suppression() {
         priority: Some(100),
         table: 254,
         iifname: None,
-        fwmark: None,
-        fwmask: None,
+        fwmark: Some(16),
+        fwmask: Some(u32::MAX),
         suppress_prefix_length: Some(24),
         action: action.to_owned(),
     };
@@ -733,6 +733,8 @@ fn route_rule_observation_preserves_actions_and_prefix_suppression() {
         super::rule_from_kernel(&kernel_rule("to_table")).expect("table rule");
     assert_eq!(table.action, None);
     assert_eq!(table.table_id, Some(254));
+    assert_eq!(table.fwmark, Some(16));
+    assert_eq!(table.fwmask, None);
     assert_eq!(table.suppress_prefix_length, Some(24));
     assert_eq!(table.source.as_deref(), Some("192.0.2.0/24"));
 

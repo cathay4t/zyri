@@ -316,7 +316,7 @@ impl NetworkState {
                 priority: rule.priority.map(i64::from),
                 table_id: rule.action.is_none().then_some(rule.table),
                 fwmark: rule.fwmark,
-                fwmask: rule.fwmask,
+                fwmask: rule.fwmask.filter(|mask| *mask != u32::MAX),
                 action: rule.action,
                 iif: rule.iifname,
                 suppress_prefix_length: rule.suppress_prefix_length,
@@ -1060,7 +1060,7 @@ impl NetworkState {
                     }),
                     oifname: None,
                     fwmark: rule.fwmark,
-                    fwmask: rule.fwmask,
+                    fwmask: rule.fwmask.filter(|mask| *mask != u32::MAX),
                     action: rule.action,
                     suppress_prefix_length: rule.suppress_prefix_length,
                 })

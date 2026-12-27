@@ -773,7 +773,7 @@ fn rule_from_kernel(rule: &KernelRule) -> Option<RouteRuleEntry> {
         priority: rule.priority.map(i64::from),
         table_id: action.is_none().then_some(rule.table),
         fwmark: rule.fwmark,
-        fwmask: rule.fwmask,
+        fwmask: rule.fwmask.filter(|mask| *mask != u32::MAX),
         action,
         iif: rule.iifname.clone(),
         suppress_prefix_length: rule.suppress_prefix_length,

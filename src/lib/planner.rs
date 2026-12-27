@@ -922,10 +922,15 @@ impl ManagedRule {
                 == self.destination.map(|value| value.to_string())
             && observed.iif == self.iifname
             && observed.fwmark == self.fwmark
-            && observed.fwmask == self.fwmask
+            && normalized_fwmask(observed.fwmask)
+                == normalized_fwmask(self.fwmask)
             && observed.action == self.action
             && observed.suppress_prefix_length == self.suppress_prefix_length
     }
+}
+
+fn normalized_fwmask(mask: Option<u32>) -> Option<u32> {
+    mask.filter(|mask| *mask != u32::MAX)
 }
 
 /// One address together with optional kernel lifetimes.

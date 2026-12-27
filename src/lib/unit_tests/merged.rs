@@ -384,6 +384,70 @@ fn rule_entry(
 }
 
 #[test]
+fn default_firewall_mask_is_equivalent_to_no_mask() {
+    let mut desired = NetworkState::empty();
+    desired.route_rules = Some(RouteRules {
+        running: None,
+        config: Some(vec![RouteRuleEntry {
+            state: None,
+            family: Some(crate::AddressFamily::Ipv4),
+            source: None,
+            destination: None,
+            priority: Some(102),
+            table_id: Some(100),
+            fwmark: Some(32),
+            fwmask: None,
+            action: None,
+            iif: None,
+            suppress_prefix_length: None,
+        }]),
+    });
+    let mut observed = snapshot();
+    let mut running = observed_rule("192.0.2.10/32");
+    running.source = None;
+    running.priority = Some(102);
+    running.table_id = Some(100);
+    running.fwmark = Some(32);
+    running.fwmask = Some(u32::MAX);
+    running.iif = None;
+    observed.route_rules = Some(RouteRules {
+        running: Some(vec![running]),
+        config: None,
+    });
+    let mut saved = NetworkState::empty();
+    saved.set_configured_rules(vec![crate::StaticRule {
+        family: IpFamily::Ipv4,
+        priority: Some(102),
+        table: 100,
+        source: None,
+        destination: None,
+        iifname: None,
+        oifname: None,
+        fwmark: Some(32),
+        fwmask: None,
+        action: None,
+        suppress_prefix_length: None,
+    }]);
+    let merged = MergedNetworkState::new(desired, observed, Some(saved))
+        .expect("merged");
+    assert!(
+        merged
+            .gen_state_for_save()
+            .route_rules
+            .as_ref()
+            .and_then(|rules| rules.config.as_ref())
+            .is_some_and(|rules| {
+                rules.iter().any(|rule| {
+                    rule.priority == Some(102)
+                        && rule.fwmark == Some(32)
+                        && rule.fwmask.is_none()
+                })
+            })
+    );
+    assert!(!merged.route_rules.is_changed());
+}
+
+#[test]
 fn absent_rule_removes_running_kernel_rule_not_in_saved() {
     let mut desired = NetworkState::empty();
     desired.route_rules = Some(RouteRules {
