@@ -491,6 +491,246 @@ routes:
     );
 }
 
+#[rstest]
+fn route_rules_documented_properties_apply_observe_and_remove(
+    netns: NetworkNamespace,
+    test_directory: TestDirectory,
+) {
+    netns.run(
+        "route_rules_documented_properties_apply_observe_and_remove",
+        || {
+            let directory = test_directory.path();
+            let socket = directory.join("control.sock");
+            let state_directory = directory.join("state");
+            let (stop, daemon_thread) = start_daemon(&socket, &state_directory);
+            wait_for_socket(&socket);
+            let mut client = Client::connect(&socket).expect("connect client");
+
+            let desired: NetworkState = NetworkState::from_yaml(
+                br#"
+version: 1
+interfaces:
+- name: rr0
+  type: dummy
+  state: up
+  ipv4:
+    enabled: true
+    dhcp: false
+    address:
+    - ip: 192.0.2.10
+      prefix-length: 24
+- name: rr1
+  type: dummy
+  state: up
+  ipv4:
+    enabled: true
+    dhcp: false
+    address:
+    - ip: 198.51.100.10
+      prefix-length: 24
+routes:
+  config:
+  - destination: 0.0.0.0/0
+    next-hop-interface: rr0
+    next-hop-address: 192.0.2.1
+    table-id: 254
+  - destination: 0.0.0.0/0
+    next-hop-interface: rr1
+    next-hop-address: 198.51.100.1
+    table-id: 100
+route-rules:
+  config:
+  - ip-from: 198.51.100.10/32
+    priority: 100
+    route-table: 100
+  - family: ipv4
+    fwmark: 16
+    fwmask: 255
+    priority: 101
+    route-table: 100
+  - family: ipv4
+    fwmark: 32
+    priority: 102
+    route-table: 100
+  - family: ipv4
+    iif: rr1
+    priority: 103
+    route-table: 100
+    suppress-prefix-length: 24
+  - family: ipv4
+    ip-from: 192.0.2.0/24
+    priority: 104
+    action: blackhole
+  - family: ipv4
+    priority: 105
+    action: unreachable
+  - family: ipv6
+    priority: 106
+    action: prohibit
+"#,
+            )
+            .expect("documented route-rule configuration");
+            apply_configuration(&mut client, &desired).expect("apply");
+
+            let observed = observe(&mut client);
+            assert!(has_route(&observed, 100, "0.0.0.0/0"));
+            let rules = observed
+                .route_rules
+                .as_ref()
+                .and_then(|rules| rules.running.as_deref())
+                .expect("running route rules");
+            let find = |priority: i64| {
+                rules
+                    .iter()
+                    .find(|rule| rule.priority == Some(priority))
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "missing route rule priority {priority}: {rules:?}"
+                        )
+                    })
+            };
+
+            let source = find(100);
+            assert_eq!(source.family, Some(AddressFamily::Ipv4));
+            assert_eq!(source.source.as_deref(), Some("198.51.100.10/32"));
+            assert_eq!(source.table_id, Some(100));
+
+            let marked = find(101);
+            assert_eq!(marked.fwmark, Some(16));
+            assert_eq!(marked.fwmask, Some(255));
+            assert_eq!(marked.table_id, Some(100));
+
+            let mark_only = find(102);
+            assert_eq!(mark_only.fwmark, Some(32));
+            assert_eq!(mark_only.fwmask, None);
+            assert_eq!(mark_only.table_id, Some(100));
+
+            let suppressed = find(103);
+            assert_eq!(suppressed.iif.as_deref(), Some("rr1"));
+            assert_eq!(suppressed.suppress_prefix_length, Some(24));
+            assert_eq!(suppressed.table_id, Some(100));
+
+            let blackhole = find(104);
+            assert_eq!(blackhole.source.as_deref(), Some("192.0.2.0/24"));
+            assert_eq!(
+                blackhole.action,
+                Some(zyri::RouteRuleAction::Blackhole)
+            );
+            assert_eq!(blackhole.table_id, None);
+
+            let unreachable = find(105);
+            assert_eq!(
+                unreachable.action,
+                Some(zyri::RouteRuleAction::Unreachable)
+            );
+            assert_eq!(unreachable.table_id, None);
+
+            let prohibit = find(106);
+            assert_eq!(prohibit.family, Some(AddressFamily::Ipv6));
+            assert_eq!(prohibit.action, Some(zyri::RouteRuleAction::Prohibit));
+            assert_eq!(prohibit.table_id, None);
+
+            let remove: NetworkState = NetworkState::from_yaml(
+                br#"
+version: 1
+route-rules:
+  config:
+  - family: ipv4
+    ip-from: 198.51.100.10/32
+    route-table: 100
+    state: absent
+  - family: ipv4
+    action: blackhole
+    priority: 104
+    state: absent
+"#,
+            )
+            .expect("route-rule removal configuration");
+            apply_configuration(&mut client, &remove).expect("remove rules");
+
+            let observed = observe(&mut client);
+            assert!(
+                has_route(&observed, 100, "0.0.0.0/0"),
+                "removing a rule must keep its target route"
+            );
+            let rules = observed
+                .route_rules
+                .as_ref()
+                .and_then(|rules| rules.running.as_deref())
+                .expect("running route rules");
+            assert!(
+                !rules.iter().any(|rule| {
+                    rule.priority == Some(100) || rule.priority == Some(104)
+                }),
+                "absent route rules were not removed: {rules:?}"
+            );
+            for priority in [101, 102, 103, 105, 106] {
+                assert!(
+                    rules.iter().any(|rule| rule.priority == Some(priority)),
+                    "unrelated rule priority {priority} was removed: {rules:?}"
+                );
+            }
+
+            let ignore: NetworkState = NetworkState::from_yaml(
+                br#"
+version: 1
+route-rules:
+  config:
+  - family: ipv4
+    action: unreachable
+    priority: 105
+    state: ignore
+"#,
+            )
+            .expect("route-rule ignore configuration");
+            apply_configuration(&mut client, &ignore).expect("ignore rule");
+            let observed = observe(&mut client);
+            assert!(
+                observed
+                    .route_rules
+                    .as_ref()
+                    .and_then(|rules| rules.running.as_deref())
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|rule| rule.priority == Some(105)),
+                "ignoring a rule must leave the kernel rule intact"
+            );
+            let ReplyPayload::DesiredConfiguration {
+                configuration_yaml: Some(saved_yaml),
+                ..
+            } = execute(
+                &mut client,
+                Command::ShowConfig {
+                    include_secrets: false,
+                },
+            )
+            else {
+                panic!("unexpected saved configuration reply");
+            };
+            let saved: NetworkState =
+                NetworkState::from_yaml(saved_yaml.as_bytes())
+                    .expect("parse saved configuration");
+            let saved_rules = saved
+                .route_rules
+                .as_ref()
+                .and_then(|rules| rules.config.as_deref())
+                .unwrap_or_default();
+            assert!(
+                !saved_rules.iter().any(|rule| rule.priority == Some(105)),
+                "ignored rule stayed in saved configuration: {saved_rules:?}"
+            );
+            assert!(
+                saved_rules.iter().any(|rule| rule.priority == Some(101)),
+                "ignoring one rule removed unrelated saved rules: \
+                 {saved_rules:?}"
+            );
+
+            stop.store(true, Ordering::Release);
+            daemon_thread.join().expect("daemon lifecycle");
+        },
+    );
+}
+
 fn has_address(state: &NetworkState, address: &str, prefix_len: u8) -> bool {
     let address = address.parse::<IpAddr>().expect("test address");
     state.interfaces.iter().any(|interface| {
