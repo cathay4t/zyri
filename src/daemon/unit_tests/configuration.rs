@@ -1151,6 +1151,152 @@ fn wifi_ssid_change_purges_previous_ip_before_reconfiguration() {
 }
 
 #[test]
+fn wifi_ssid_change_replaces_previous_projected_l3_and_routes() {
+    use super::clear_projected_wifi_phy_l3;
+
+    let saved = crate::test_support::state(serde_json::json!({
+        "version": 1,
+        "interfaces": [
+            {
+                "name": "wlan0",
+                "type": "wifi-phy",
+                "state": "up",
+                "auto-connect": true
+            },
+            {
+                "name": "SweatHome5G",
+                "type": "wifi-cfg",
+                "state": "up",
+                "ipv4": {
+                    "enabled": true,
+                    "dhcp": false,
+                    "address": [{
+                        "ip": "172.17.2.5",
+                        "prefix-length": 24
+                    }]
+                },
+                "wifi": {"ssid": "SweatHome5G", "base-iface": "wlan0"}
+            },
+            {
+                "name": "Gris-X9",
+                "type": "wifi-cfg",
+                "state": "up",
+                "ipv4": {"enabled": true, "dhcp": true},
+                "wifi": {"ssid": "Gris-X9", "base-iface": "wlan0"}
+            }
+        ],
+        "routes": {
+            "config": [{
+                "destination": "0.0.0.0/0",
+                "next-hop-interface": "SweatHome5G",
+                "next-hop-address": "172.17.2.1",
+                "metric": 100
+            }]
+        }
+    }));
+    let wifi_observed = |ssid: &str| {
+        let mut link = live_wifi("wlan0", 7);
+        if let Interface::WifiPhy(phy) = &mut link {
+            phy.wifi = Some(WifiConfig {
+                ssid: ssid.to_owned(),
+                state: Some(WifiState::Completed),
+                ..WifiConfig::default()
+            });
+        }
+        NetworkState::from_interfaces(vec![link])
+    };
+
+    // The runtime desired state carries the previous SSID's projected address
+    // on the PHY after it was associated.
+    let old_observed = wifi_observed("SweatHome5G");
+    let mut previous = saved.clone();
+    previous.bind_wifi_profiles(Some(&old_observed));
+    previous.project_connected_wifi_profiles(&old_observed);
+    assert_eq!(
+        previous
+            .profile("wlan0")
+            .expect("projected PHY")
+            .addresses()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        vec!["172.17.2.5/24".to_owned()]
+    );
+
+    // After re-association to a DHCP profile, the L3 state intentionally omits
+    // the address list and static routes belonging to SweatHome5G.
+    let observed = wifi_observed("Gris-X9");
+    let mut projected = saved.clone();
+    projected.bind_wifi_profiles(Some(&observed));
+    projected.project_connected_wifi_profiles(&observed);
+    let mut l3_state = NetworkState::empty();
+    l3_state.version = projected.version;
+    l3_state.interfaces.push(
+        projected
+            .interfaces
+            .wifi_cfg("Gris-X9")
+            .expect("new connected profile")
+            .clone(),
+    );
+    l3_state.interfaces.push(
+        projected
+            .profile("wlan0")
+            .expect("new projected PHY")
+            .clone(),
+    );
+
+    clear_projected_wifi_phy_l3(&mut previous, &l3_state);
+    let merged = zyri::MergedNetworkState::from_observed(
+        l3_state,
+        Some(previous),
+        observed,
+    )
+    .expect("merged Wi-Fi L3 state");
+    let committed = merged.gen_state_for_save();
+    let phy = committed.profile("wlan0").expect("committed PHY");
+    assert!(phy.addresses().is_empty(), "stale static address kept");
+    assert_eq!(
+        phy.base().ipv4.as_ref().and_then(|ipv4| ipv4.dhcp),
+        Some(true)
+    );
+
+    let operations = merged
+        .plan()
+        .expect("Wi-Fi L3 plan")
+        .resources
+        .into_iter()
+        .flat_map(|resource| resource.operations)
+        .map(|planned| planned.operation)
+        .collect::<Vec<_>>();
+    assert!(
+        !operations.iter().any(|operation| matches!(
+            operation,
+            NetworkOperation::AddAddress(id)
+                if id.address
+                    == "172.17.2.5"
+                        .parse::<std::net::IpAddr>()
+                        .expect("old address")
+        )),
+        "the old SSID address must not be re-applied: {operations:?}"
+    );
+    assert!(
+        !operations.iter().any(|operation| matches!(
+            operation,
+            NetworkOperation::AddRoute(route)
+                if route.destination
+                    == Some(
+                        zyri::IpPrefix::new(
+                            "0.0.0.0".parse().expect("destination"),
+                            0
+                        )
+                        .expect("default route")
+                    )
+        )),
+        "the old SSID static route must not be re-applied: {operations:?}"
+    );
+}
+
+#[test]
 fn wifi_purge_state_clears_ip_and_running_routes() {
     let managed = vec![managed_wifi(7, None, true)];
     let mut observed =

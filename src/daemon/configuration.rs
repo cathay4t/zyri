@@ -1488,7 +1488,7 @@ impl ConfigurationService {
         options: ApplyOptions,
     ) -> Result<(), Error> {
         self.apply_with_interface_order(
-            context, desired, options, false, true, None,
+            context, desired, options, false, true, None, false,
         )
     }
 
@@ -1508,6 +1508,7 @@ impl ConfigurationService {
             false,
             true,
             Some(explicit_wifi),
+            false,
         )
     }
 
@@ -1517,12 +1518,18 @@ impl ConfigurationService {
     /// Wi-Fi profile order is the generated priority order. Internal
     /// layer-3 projection must not move the connected profile ahead of
     /// the saved profiles in the committed desired state.
+    ///
+    /// When `replace_wifi_phy_l3` is set, layer-3 fields previously projected
+    /// onto the PHYs in `desired` are dropped from the merge baseline so the
+    /// new profile's projection replaces them instead of inheriting stale
+    /// state from the previous SSID.
     fn apply_preserving_interface_order(
         self: &Arc<Self>,
         context: &dyn OperationContext,
         desired: &NetworkState,
         options: ApplyOptions,
         commit_state: bool,
+        replace_wifi_phy_l3: bool,
     ) -> Result<(), Error> {
         self.apply_with_interface_order(
             context,
@@ -1531,6 +1538,7 @@ impl ConfigurationService {
             true,
             commit_state,
             None,
+            replace_wifi_phy_l3,
         )
     }
 
@@ -1543,6 +1551,7 @@ impl ConfigurationService {
         preserve_interface_order: bool,
         commit_state: bool,
         explicit_wifi: Option<&BTreeSet<String>>,
+        replace_wifi_phy_l3: bool,
     ) -> Result<(), Error> {
         let _apply_gate = self
             .apply_gate
@@ -1566,8 +1575,12 @@ impl ConfigurationService {
         // document. Memory-only edits merge against runtime state so an
         // internal reconciliation cannot discard an in-flight runtime change
         // such as an explicit Wi-Fi connect.
+        let mut merge_previous = previous.clone();
+        if replace_wifi_phy_l3 && let Some(base) = merge_previous.as_mut() {
+            clear_projected_wifi_phy_l3(base, &resolved_desired);
+        }
         let merge_base = if options.memory_only {
-            &previous
+            &merge_previous
         } else {
             &saved_previous
         };
@@ -1950,7 +1963,7 @@ impl ConfigurationService {
         }
         let merged = match MergedNetworkState::from_observed(
             runtime_desired,
-            previous.clone(),
+            merge_previous,
             observed.clone(),
         ) {
             Ok(merged) => merged,
@@ -3373,6 +3386,7 @@ impl ConfigurationService {
                                 ..ApplyOptions::default()
                             },
                             false,
+                            false,
                         )
                     {
                         cleanup_wifi_purge_failure(
@@ -3437,6 +3451,7 @@ impl ConfigurationService {
                             memory_only: true,
                             ..ApplyOptions::default()
                         },
+                        true,
                         true,
                     )
                 } else {
@@ -7557,6 +7572,39 @@ fn wifi_phy_purge_state(
     }
     state.routes.config = (!routes.is_empty()).then_some(routes);
     state
+}
+
+/// Drops the previously projected layer-3 fields of PHYs being reassigned.
+///
+/// A `wifi-cfg` profile owns the PHY layer-3 while its SSID is associated.
+/// The internal L3 state is a partial document, so merging it over the old
+/// projection would inherit omitted fields such as the static address or
+/// DHCP options of the previously connected SSID. The new projection must
+/// replace those fields instead of partially merging with them.
+fn clear_projected_wifi_phy_l3(
+    previous: &mut NetworkState,
+    desired: &NetworkState,
+) {
+    let targets = desired
+        .interfaces
+        .iter()
+        .filter(|interface| interface.iface_type() == InterfaceType::WifiPhy)
+        .collect::<Vec<_>>();
+    if targets.is_empty() {
+        return;
+    }
+    for interface in previous.interfaces.iter_mut() {
+        if interface.iface_type() != InterfaceType::WifiPhy
+            || !targets
+                .iter()
+                .any(|target| same_interface(interface, target))
+        {
+            continue;
+        }
+        let base = interface.base_mut();
+        base.ipv4 = None;
+        base.ipv6 = None;
+    }
 }
 
 fn wifi_l3_signature(
