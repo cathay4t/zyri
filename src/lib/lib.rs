@@ -54,7 +54,10 @@ pub use self::{
         },
         dummy::DummyInterface,
         ethernet::{EthernetInterface, VethConfig, VethInterface},
-        ethtool::{EthtoolCoalesceConfig, EthtoolConfig, EthtoolFeatureConfig},
+        ethtool::{
+            EthtoolCoalesceConfig, EthtoolConfig, EthtoolFeatureConfig,
+            EthtoolRingConfig,
+        },
         iface_trait::NipartInterface,
         interface::Interface,
         interfaces::Interfaces,

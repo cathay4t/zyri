@@ -1021,6 +1021,10 @@ pub enum NetworkOperation {
         link: LinkId,
         config: crate::EthtoolCoalesceConfig,
     },
+    SetEthtoolRing {
+        link: LinkId,
+        config: crate::EthtoolRingConfig,
+    },
 }
 
 impl NetworkOperation {
@@ -1042,7 +1046,8 @@ impl NetworkOperation {
             | Self::SetBridgePort { port, .. }
             | Self::SetWireguard { link: port, .. }
             | Self::SetEthtoolFeatures { link: port, .. }
-            | Self::SetEthtoolCoalesce { link: port, .. } => Some(*port),
+            | Self::SetEthtoolCoalesce { link: port, .. }
+            | Self::SetEthtoolRing { link: port, .. } => Some(*port),
             Self::SetBridgeVlan { link, .. } => Some(*link),
             Self::AddRule(_)
             | Self::RemoveRule(_)
@@ -1104,6 +1109,9 @@ impl NetworkOperation {
             }
             Self::SetEthtoolCoalesce { link, .. } => {
                 format!("ethtool coalesce configuration on {link}")
+            }
+            Self::SetEthtoolRing { link, .. } => {
+                format!("ethtool ring configuration on {link}")
             }
         }
     }
@@ -1192,6 +1200,10 @@ pub enum NetworkExpectation {
     EthtoolCoalesce {
         link: LinkId,
         config: crate::EthtoolCoalesceConfig,
+    },
+    EthtoolRing {
+        link: LinkId,
+        config: crate::EthtoolRingConfig,
     },
 }
 
@@ -2192,6 +2204,9 @@ fn plan_ethtool(
     if let Some(coalesce) = ethtool.coalesce.as_ref() {
         plan_ethtool_coalesce(coalesce, link, group)?;
     }
+    if let Some(ring) = ethtool.ring.as_ref() {
+        plan_ethtool_ring(ring, link, group)?;
+    }
     Ok(())
 }
 
@@ -2342,6 +2357,61 @@ fn plan_ethtool_coalesce(
     Ok(())
 }
 
+fn plan_ethtool_ring(
+    desired: &crate::EthtoolRingConfig,
+    link: LiveLink<'_>,
+    group: &mut ResourcePlan,
+) -> Result<(), Error> {
+    let mut desired = desired.clone();
+    desired.canonicalize();
+    if desired.is_empty() {
+        return Ok(());
+    }
+    let observed = link
+        .interface
+        .base()
+        .ethtool
+        .as_ref()
+        .and_then(|config| config.ring.as_ref())
+        .ok_or_else(|| ethtool_dependency_error("ring", link.name))?;
+    let mut changed = crate::EthtoolRingConfig::default();
+    let mut previous = crate::EthtoolRingConfig::default();
+    macro_rules! plan_field {
+        ($field:ident, $name:literal) => {
+            if let Some(value) = desired.$field {
+                let old = observed.$field.ok_or_else(|| {
+                    ethtool_field_unavailable_error("ring", $name, link.name)
+                })?;
+                if old != value {
+                    changed.$field = Some(value);
+                    previous.$field = Some(old);
+                }
+            }
+        };
+    }
+    plan_field!(rx, "rx");
+    plan_field!(rx_jumbo, "rx-jumbo");
+    plan_field!(rx_mini, "rx-mini");
+    plan_field!(tx, "tx");
+    if !changed.is_empty() {
+        group.operations.push(PlannedOperation::new(
+            NetworkOperation::SetEthtoolRing {
+                link: link.id,
+                config: changed,
+            },
+            NetworkOperation::SetEthtoolRing {
+                link: link.id,
+                config: previous,
+            },
+        ));
+    }
+    group.expectations.push(NetworkExpectation::EthtoolRing {
+        link: link.id,
+        config: desired,
+    });
+    Ok(())
+}
+
 fn ethtool_dependency_error(section: &str, name: &str) -> Error {
     Error::new(
         ErrorCode::DependencyUnavailable,
@@ -2427,6 +2497,40 @@ fn ethtool_coalesce_match(
         return false;
     };
     ethtool_coalesce_matches(actual, expected)
+}
+
+fn ethtool_ring_matches(
+    observed: &crate::EthtoolRingConfig,
+    expected: &crate::EthtoolRingConfig,
+) -> bool {
+    expected.rx.is_none_or(|value| observed.rx == Some(value))
+        && expected
+            .rx_jumbo
+            .is_none_or(|value| observed.rx_jumbo == Some(value))
+        && expected
+            .rx_mini
+            .is_none_or(|value| observed.rx_mini == Some(value))
+        && expected.tx.is_none_or(|value| observed.tx == Some(value))
+}
+
+fn ethtool_ring_match(
+    observed: &NetworkState,
+    link: LinkId,
+    expected: &crate::EthtoolRingConfig,
+) -> bool {
+    let Some(link) = link_by_id(observed, link) else {
+        return false;
+    };
+    let Some(actual) = link
+        .interface
+        .base()
+        .ethtool
+        .as_ref()
+        .and_then(|config| config.ring.as_ref())
+    else {
+        return false;
+    };
+    ethtool_ring_matches(actual, expected)
 }
 
 fn requested_link_name(profile: &Interface) -> Option<&str> {
@@ -3287,6 +3391,9 @@ fn expectation_matches(
         NetworkExpectation::EthtoolCoalesce { link, config } => {
             ethtool_coalesce_match(observed, *link, config)
         }
+        NetworkExpectation::EthtoolRing { link, config } => {
+            ethtool_ring_match(observed, *link, config)
+        }
     }
 }
 
@@ -3395,6 +3502,9 @@ pub fn operation_is_satisfied(
         }
         NetworkOperation::SetEthtoolCoalesce { link, config } => {
             ethtool_coalesce_match(observed, *link, config)
+        }
+        NetworkOperation::SetEthtoolRing { link, config } => {
+            ethtool_ring_match(observed, *link, config)
         }
     }
 }

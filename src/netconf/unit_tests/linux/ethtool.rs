@@ -3,13 +3,15 @@
 use ethtool::{
     EthtoolAttr, EthtoolBit, EthtoolBitset, EthtoolBitsetValue, EthtoolCmd,
     EthtoolCoalesceAttr, EthtoolFeatureAttr, EthtoolHeaderAttr,
-    EthtoolHeaderFlags, EthtoolMessage,
+    EthtoolHeaderFlags, EthtoolMessage, EthtoolRingAttr,
 };
-use zyri::{EthtoolCoalesceConfig, EthtoolFeatureConfig, LinkId};
+use zyri::{
+    EthtoolCoalesceConfig, EthtoolFeatureConfig, EthtoolRingConfig, LinkId,
+};
 
 use super::{
     coalesce_set_message, feature_set_message, parse_coalesce_config,
-    parse_feature_config, reply_target,
+    parse_feature_config, parse_ring_config, reply_target, ring_set_message,
 };
 
 fn feature_message() -> EthtoolMessage {
@@ -186,4 +188,79 @@ fn coalesce_set_message_emits_only_configured_fields() {
     assert!(message.attrs.contains(&EthtoolAttr::Coalesce(
         EthtoolCoalesceAttr::TxMaxFramesIrq(20)
     )));
+}
+
+#[test]
+fn ring_reply_parses_kernel_attributes() {
+    let message = EthtoolMessage::new(
+        EthtoolCmd::RingGetReply,
+        vec![
+            EthtoolAttr::Ring(EthtoolRingAttr::Header(vec![
+                EthtoolHeaderAttr::DevIndex(7),
+                EthtoolHeaderAttr::DevName("eth0".to_owned()),
+            ])),
+            EthtoolAttr::Ring(EthtoolRingAttr::Rx(256)),
+            EthtoolAttr::Ring(EthtoolRingAttr::RxMax(4096)),
+            EthtoolAttr::Ring(EthtoolRingAttr::RxJumbo(16)),
+            EthtoolAttr::Ring(EthtoolRingAttr::RxJumboMax(32)),
+            EthtoolAttr::Ring(EthtoolRingAttr::RxMini(8)),
+            EthtoolAttr::Ring(EthtoolRingAttr::RxMiniMax(16)),
+            EthtoolAttr::Ring(EthtoolRingAttr::Tx(512)),
+            EthtoolAttr::Ring(EthtoolRingAttr::TxMax(8192)),
+        ],
+    );
+    assert_eq!(
+        reply_target(&message),
+        Some((Some(7), Some("eth0".to_owned())))
+    );
+    let ring = parse_ring_config(&message).expect("ring config");
+    assert_eq!(ring.rx, Some(256));
+    assert_eq!(ring.rx_max, Some(4096));
+    assert_eq!(ring.rx_jumbo, Some(16));
+    assert_eq!(ring.rx_jumbo_max, Some(32));
+    assert_eq!(ring.rx_mini, Some(8));
+    assert_eq!(ring.rx_mini_max, Some(16));
+    assert_eq!(ring.tx, Some(512));
+    assert_eq!(ring.tx_max, Some(8192));
+}
+
+#[test]
+fn ring_set_message_emits_only_settable_fields() {
+    let config = EthtoolRingConfig {
+        rx: Some(256),
+        rx_max: Some(4096),
+        rx_jumbo: Some(16),
+        rx_mini: Some(8),
+        tx: Some(512),
+        ..Default::default()
+    };
+    let message = ring_set_message(LinkId::new(7), &config);
+    assert_eq!(message.cmd, EthtoolCmd::RingSet);
+    assert_eq!(message.attrs.len(), 5);
+    assert!(message.attrs.contains(&EthtoolAttr::Ring(
+        EthtoolRingAttr::Header(vec![
+            EthtoolHeaderAttr::DevIndex(7),
+            EthtoolHeaderAttr::Flags(EthtoolHeaderFlags::OmitReply),
+        ])
+    )));
+    assert!(
+        message
+            .attrs
+            .contains(&EthtoolAttr::Ring(EthtoolRingAttr::Rx(256)))
+    );
+    assert!(
+        message
+            .attrs
+            .contains(&EthtoolAttr::Ring(EthtoolRingAttr::RxJumbo(16)))
+    );
+    assert!(
+        message
+            .attrs
+            .contains(&EthtoolAttr::Ring(EthtoolRingAttr::RxMini(8)))
+    );
+    assert!(
+        message
+            .attrs
+            .contains(&EthtoolAttr::Ring(EthtoolRingAttr::Tx(512)))
+    );
 }

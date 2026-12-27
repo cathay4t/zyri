@@ -10,12 +10,13 @@ use ethtool_lib::{
     EthtoolAttr, EthtoolBit, EthtoolBitset, EthtoolBitsetValue, EthtoolCmd,
     EthtoolCoalesceAttr, EthtoolCoalesceGet, EthtoolError, EthtoolFeatureAttr,
     EthtoolFeatureGet, EthtoolHandle, EthtoolHeaderAttr, EthtoolHeaderFlags,
-    EthtoolMessage,
+    EthtoolMessage, EthtoolRingAttr, EthtoolRingGet,
 };
 use futures_util::StreamExt;
 use zyri::{
     Error, ErrorCause, ErrorCode, EthtoolCoalesceConfig, EthtoolConfig,
-    EthtoolFeatureConfig, LinkId, NetworkOperation, Retryability,
+    EthtoolFeatureConfig, EthtoolRingConfig, LinkId, NetworkOperation,
+    Retryability,
 };
 
 const MAX_WARNINGS: usize = 64;
@@ -25,6 +26,7 @@ pub(crate) fn is_ethtool_operation(operation: &NetworkOperation) -> bool {
         operation,
         NetworkOperation::SetEthtoolFeatures { .. }
             | NetworkOperation::SetEthtoolCoalesce { .. }
+            | NetworkOperation::SetEthtoolRing { .. }
     )
 }
 
@@ -81,6 +83,10 @@ async fn execute_with_handle(
         }
         NetworkOperation::SetEthtoolCoalesce { link, config } => {
             let message = coalesce_set_message(*link, config);
+            send_set_message(handle, message).await
+        }
+        NetworkOperation::SetEthtoolRing { link, config } => {
+            let message = ring_set_message(*link, config);
             send_set_message(handle, message).await
         }
         _ => Err(Error::new(
@@ -234,6 +240,29 @@ fn coalesce_set_message(
         )));
     }
     EthtoolMessage::new(EthtoolCmd::CoalesceSet, attrs)
+}
+
+fn ring_set_message(
+    link: LinkId,
+    config: &EthtoolRingConfig,
+) -> EthtoolMessage {
+    let mut attrs = vec![EthtoolAttr::Ring(EthtoolRingAttr::Header(vec![
+        EthtoolHeaderAttr::DevIndex(link.ifindex),
+        EthtoolHeaderAttr::Flags(EthtoolHeaderFlags::OmitReply),
+    ]))];
+    if let Some(value) = config.rx {
+        attrs.push(EthtoolAttr::Ring(EthtoolRingAttr::Rx(value)));
+    }
+    if let Some(value) = config.rx_jumbo {
+        attrs.push(EthtoolAttr::Ring(EthtoolRingAttr::RxJumbo(value)));
+    }
+    if let Some(value) = config.rx_mini {
+        attrs.push(EthtoolAttr::Ring(EthtoolRingAttr::RxMini(value)));
+    }
+    if let Some(value) = config.tx {
+        attrs.push(EthtoolAttr::Ring(EthtoolRingAttr::Tx(value)));
+    }
+    EthtoolMessage::new(EthtoolCmd::RingSet, attrs)
 }
 
 async fn send_set_message(
@@ -405,6 +434,7 @@ pub(crate) async fn read_configs(
     read_feature_configs(&handle, &name_to_index, &mut configs, warnings).await;
     read_coalesce_configs(&handle, &name_to_index, &mut configs, warnings)
         .await;
+    read_ring_configs(&handle, &name_to_index, &mut configs, warnings).await;
     driver.abort();
     configs
 }
@@ -481,6 +511,42 @@ async fn read_coalesce_configs(
     }
 }
 
+async fn read_ring_configs(
+    handle: &EthtoolHandle,
+    name_to_index: &HashMap<String, u32>,
+    configs: &mut HashMap<u32, EthtoolConfig>,
+    warnings: &mut Vec<String>,
+) {
+    let message = EthtoolRingGet::new().build();
+    let mut stream = handle.ring().get(message).execute();
+    while let Some(item) = stream.next().await {
+        let reply = match item {
+            Ok(reply) => reply,
+            Err(error) => {
+                if !is_skippable_query_error(&error) {
+                    push_warning(
+                        warnings,
+                        format!("query ethtool ring failed: {error}"),
+                    );
+                }
+                break;
+            }
+        };
+        let Some((ifindex, name)) = reply_target(&reply) else {
+            continue;
+        };
+        let Some(ifindex) = ifindex.or_else(|| {
+            name.and_then(|name| name_to_index.get(&name).copied())
+        }) else {
+            continue;
+        };
+        let Some(ring) = parse_ring_config(&reply) else {
+            continue;
+        };
+        configs.entry(ifindex).or_default().ring = Some(ring);
+    }
+}
+
 fn reply_target(
     message: &EthtoolMessage,
 ) -> Option<(Option<u32>, Option<String>)> {
@@ -492,6 +558,7 @@ fn reply_target(
             EthtoolAttr::Coalesce(EthtoolCoalesceAttr::Header(headers)) => {
                 headers
             }
+            EthtoolAttr::Ring(EthtoolRingAttr::Header(headers)) => headers,
             _ => continue,
         };
         let mut index = None;
@@ -633,6 +700,31 @@ fn parse_coalesce_config(
             EthtoolCoalesceAttr::RateSampleInterval(value) => {
                 config.sample_interval = Some(*value)
             }
+            _ => {}
+        }
+    }
+    (!config.is_empty()).then_some(config)
+}
+
+fn parse_ring_config(message: &EthtoolMessage) -> Option<EthtoolRingConfig> {
+    let mut config = EthtoolRingConfig::default();
+    for attr in &message.attrs {
+        let EthtoolAttr::Ring(attr) = attr else {
+            continue;
+        };
+        match attr {
+            EthtoolRingAttr::Rx(value) => config.rx = Some(*value),
+            EthtoolRingAttr::RxMax(value) => config.rx_max = Some(*value),
+            EthtoolRingAttr::RxJumbo(value) => config.rx_jumbo = Some(*value),
+            EthtoolRingAttr::RxJumboMax(value) => {
+                config.rx_jumbo_max = Some(*value)
+            }
+            EthtoolRingAttr::RxMini(value) => config.rx_mini = Some(*value),
+            EthtoolRingAttr::RxMiniMax(value) => {
+                config.rx_mini_max = Some(*value)
+            }
+            EthtoolRingAttr::Tx(value) => config.tx = Some(*value),
+            EthtoolRingAttr::TxMax(value) => config.tx_max = Some(*value),
             _ => {}
         }
     }

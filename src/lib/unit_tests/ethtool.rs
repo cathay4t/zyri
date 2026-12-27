@@ -2,8 +2,8 @@
 
 use crate::{
     ErrorCode, EthtoolCoalesceConfig, EthtoolConfig, EthtoolFeatureConfig,
-    InterfaceKind, LinkSelector, MergedNetworkState, NetworkOperation,
-    NetworkState,
+    EthtoolRingConfig, InterfaceKind, LinkSelector, MergedNetworkState,
+    NetworkOperation, NetworkState,
     tests::support::{interface, live_interface, running_state},
     verify_plan_details,
 };
@@ -548,5 +548,189 @@ fn ethtool_coalesce_requires_readable_fields() {
     .expect("merged state")
     .plan()
     .expect_err("missing coalesce field must fail");
+    assert_eq!(error.code(), ErrorCode::DependencyUnavailable);
+}
+
+fn ethtool_ring(ring: EthtoolRingConfig) -> EthtoolConfig {
+    EthtoolConfig {
+        ring: Some(ring),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn ethtool_ring_parses_documented_fields() {
+    let state: NetworkState = NetworkState::from_yaml(
+        br#"version: 1
+interfaces:
+- name: eth0
+  type: ethernet
+  state: up
+  ethtool:
+    ring:
+      rx: "200"
+      rx-max: "201"
+      rx-jumbo: "202"
+      rx-jumbo-max: "203"
+      rx-mini: "204"
+      rx-mini-max: "205"
+      tx: "206"
+      tx-max: "207"
+"#,
+    )
+    .expect("parse ring state");
+    let ring = state
+        .interface_by_name("eth0")
+        .expect("eth0")
+        .base()
+        .ethtool
+        .as_ref()
+        .and_then(|config| config.ring.as_ref())
+        .expect("ring config");
+    assert_eq!(ring.rx, Some(200));
+    assert_eq!(ring.rx_max, Some(201));
+    assert_eq!(ring.rx_jumbo, Some(202));
+    assert_eq!(ring.rx_jumbo_max, Some(203));
+    assert_eq!(ring.rx_mini, Some(204));
+    assert_eq!(ring.rx_mini_max, Some(205));
+    assert_eq!(ring.tx, Some(206));
+    assert_eq!(ring.tx_max, Some(207));
+}
+
+#[test]
+fn ethtool_ring_partial_merge_preserves_saved_fields() {
+    let base = desired_with_ethtool(ethtool_ring(EthtoolRingConfig {
+        rx: Some(128),
+        tx: Some(256),
+        ..Default::default()
+    }));
+    let fragment = desired_with_ethtool(ethtool_ring(EthtoolRingConfig {
+        rx: Some(512),
+        ..Default::default()
+    }));
+    let merged = crate::merge_network_states(base, fragment)
+        .expect("merge ring fragment");
+    let ring = merged
+        .interface_by_name("eth0")
+        .expect("eth0")
+        .base()
+        .ethtool
+        .as_ref()
+        .and_then(|config| config.ring.as_ref())
+        .expect("merged ring");
+    assert_eq!(ring.rx, Some(512));
+    assert_eq!(ring.tx, Some(256));
+}
+
+#[test]
+fn ethtool_ring_plans_only_settable_fields_and_verifies() {
+    let desired = desired_with_ethtool(ethtool_ring(EthtoolRingConfig {
+        rx: Some(512),
+        rx_max: Some(4096),
+        rx_jumbo: Some(64),
+        ..Default::default()
+    }));
+    let observed =
+        observed_with_ethtool(Some(ethtool_ring(EthtoolRingConfig {
+            rx: Some(128),
+            rx_max: Some(4096),
+            rx_jumbo: Some(64),
+            tx: Some(256),
+            tx_max: Some(4096),
+            ..Default::default()
+        })));
+    let merged =
+        MergedNetworkState::from_observed(desired, None, observed.clone())
+            .expect("merged state");
+    let plan = merged.plan().expect("plan");
+    let operation = plan
+        .resources
+        .iter()
+        .flat_map(|resource| resource.operations.iter())
+        .find(|planned| {
+            matches!(planned.operation, NetworkOperation::SetEthtoolRing { .. })
+        })
+        .expect("ring operation");
+    match &operation.operation {
+        NetworkOperation::SetEthtoolRing { config, .. } => {
+            assert_eq!(config.rx, Some(512));
+            assert_eq!(config.rx_jumbo, None);
+            assert_eq!(config.rx_max, None);
+            assert_eq!(config.tx, None);
+        }
+        _ => unreachable!(),
+    }
+    match operation.inverse() {
+        NetworkOperation::SetEthtoolRing { config, .. } => {
+            assert_eq!(config.rx, Some(128));
+            assert_eq!(config.rx_jumbo, None);
+        }
+        _ => unreachable!(),
+    }
+    assert_ne!(verify_plan_details(&plan, &observed), Vec::new());
+    let updated =
+        observed_with_ethtool(Some(ethtool_ring(EthtoolRingConfig {
+            rx: Some(512),
+            rx_max: Some(4096),
+            rx_jumbo: Some(64),
+            tx: Some(256),
+            tx_max: Some(4096),
+            ..Default::default()
+        })));
+    assert!(verify_plan_details(&plan, &updated).is_empty());
+}
+
+#[test]
+fn ethtool_ring_drops_query_only_max_fields_from_desired() {
+    let desired = desired_with_ethtool(ethtool_ring(EthtoolRingConfig {
+        rx_max: Some(4096),
+        ..Default::default()
+    }));
+    let observed =
+        observed_with_ethtool(Some(ethtool_ring(EthtoolRingConfig {
+            rx: Some(128),
+            rx_max: Some(4096),
+            ..Default::default()
+        })));
+    let merged = MergedNetworkState::from_observed(desired, None, observed)
+        .expect("merged state");
+    let saved = merged.gen_state_for_save();
+    let ring = saved
+        .interface_by_name("eth0")
+        .expect("eth0")
+        .base()
+        .ethtool
+        .as_ref()
+        .and_then(|config| config.ring.as_ref());
+    assert_eq!(ring, None);
+}
+
+#[test]
+fn ethtool_ring_requires_readable_fields() {
+    let desired = desired_with_ethtool(ethtool_ring(EthtoolRingConfig {
+        rx: Some(512),
+        ..Default::default()
+    }));
+    let error = MergedNetworkState::from_observed(
+        desired.clone(),
+        None,
+        observed_with_ethtool(None),
+    )
+    .expect("merged state")
+    .plan()
+    .expect_err("missing ring state must fail");
+    assert_eq!(error.code(), ErrorCode::DependencyUnavailable);
+
+    let error = MergedNetworkState::from_observed(
+        desired,
+        None,
+        observed_with_ethtool(Some(ethtool_ring(EthtoolRingConfig {
+            tx: Some(256),
+            ..Default::default()
+        }))),
+    )
+    .expect("merged state")
+    .plan()
+    .expect_err("missing ring field must fail");
     assert_eq!(error.code(), ErrorCode::DependencyUnavailable);
 }

@@ -5,9 +5,11 @@
 - [Common YAML configurations](#common-yaml-configurations)
   - [Feature toggles](#feature-toggles)
   - [Interrupt coalescing](#interrupt-coalescing)
+  - [Ring sizes](#ring-sizes)
 - [Properties](#properties)
   - [feature: Device features](#feature-device-features)
   - [coalesce: Interrupt coalescing](#coalesce-interrupt-coalescing)
+  - [ring: Ring sizes](#ring-ring-sizes)
 - [Behavior notes](#behavior-notes)
 
 Zyri configures NIC driver parameters through the Linux ethtool generic
@@ -49,6 +51,22 @@ interfaces:
       rx-frames: 32
       tx-usecs: 10
       tx-frames: 32
+```
+
+### Ring sizes
+
+```yaml
+version: 1
+interfaces:
+- name: eth1
+  type: ethernet
+  state: up
+  ethtool:
+    ring:
+      rx: 512
+      rx-mini: 0
+      rx-jumbo: 0
+      tx: 512
 ```
 
 ## Properties
@@ -100,11 +118,25 @@ Numeric values accept native integers or decimal strings. A field that the
 driver does not report cannot be changed safely and is rejected before any
 kernel change.
 
+### `ring`: Ring sizes
+
+The `ring` section sets receive and transmit ring sizes:
+
+- `rx`, `rx-mini`, `rx-jumbo`, and `tx`: configured ring sizes.
+- `rx-max`, `rx-mini-max`, `rx-jumbo-max`, and `tx-max`: query-only maximum
+  sizes reported by the driver.
+
+Query-only maximum fields are reported in running state but ignored on
+apply and omitted from saved configuration. Numeric values accept native
+integers or decimal strings.
+
 ## Behavior notes
 
 - Feature changes are applied as one masked bitset request for each
   interface.
 - Coalesce changes are sent as one request containing only the changed
+  fields.
+- Ring changes are sent as one request containing only the changed settable
   fields.
 - The previous feature values are captured so a failed transaction rolls
   back the changed features.

@@ -50,12 +50,15 @@ pub struct EthtoolConfig {
     /// Interrupt coalescing configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coalesce: Option<EthtoolCoalesceConfig>,
+    /// Receive and transmit ring configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ring: Option<EthtoolRingConfig>,
 }
 
 impl EthtoolConfig {
     /// Returns whether no ethtool setting is configured.
     pub fn is_empty(&self) -> bool {
-        self.feature.is_none() && self.coalesce.is_none()
+        self.feature.is_none() && self.coalesce.is_none() && self.ring.is_none()
     }
 
     /// Validates every configured ethtool subsection.
@@ -70,6 +73,13 @@ impl EthtoolConfig {
     pub(crate) fn canonicalize(&mut self) -> Result<(), Error> {
         if let Some(feature) = self.feature.take() {
             self.feature = Some(feature.canonicalized()?);
+        }
+        if let Some(ring) = self.ring.take() {
+            let mut ring = ring;
+            ring.canonicalize();
+            if !ring.is_empty() {
+                self.ring = Some(ring);
+            }
         }
         Ok(())
     }
@@ -217,6 +227,75 @@ impl EthtoolCoalesceConfig {
     /// Returns whether no coalescing field is configured.
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
+    }
+}
+
+/// Ethtool receive and transmit ring configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct EthtoolRingConfig {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_u32_or_string"
+    )]
+    pub rx: Option<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_u32_or_string"
+    )]
+    pub rx_max: Option<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_u32_or_string"
+    )]
+    pub rx_jumbo: Option<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_u32_or_string"
+    )]
+    pub rx_jumbo_max: Option<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_u32_or_string"
+    )]
+    pub rx_mini: Option<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_u32_or_string"
+    )]
+    pub rx_mini_max: Option<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_u32_or_string"
+    )]
+    pub tx: Option<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_u32_or_string"
+    )]
+    pub tx_max: Option<u32>,
+}
+
+impl EthtoolRingConfig {
+    /// Returns whether no ring field is configured.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Drops query-only maximum fields before apply or persistence.
+    pub(crate) fn canonicalize(&mut self) {
+        self.rx_max = None;
+        self.rx_jumbo_max = None;
+        self.rx_mini_max = None;
+        self.tx_max = None;
     }
 }
 
