@@ -2173,13 +2173,14 @@ fn live_manual_wifi_cfg_stays_disconnected_after_daemon_restart(
             assert_eq!(
                 connected_ssid(&client),
                 None,
-                "auto-connect: false Wi-Fi profile reconnected at daemon startup"
+                "auto-connect: false Wi-Fi profile reconnected at daemon \
+                 startup"
             );
             assert!(
                 session.status().wifi.links.iter().all(|link| {
-                    link.observed.as_ref().is_none_or(|observed| {
-                        observed.ssid != SSID
-                    })
+                    link.observed
+                        .as_ref()
+                        .is_none_or(|observed| observed.ssid != SSID)
                 }),
                 "auto-connect: false Wi-Fi profile entered the startup policy"
             );
@@ -3222,7 +3223,11 @@ fn wait_for_dhcp_bound(session: &Session, profile: &str) {
     );
 }
 
-fn manual_wifi_cfg_state(interface: &str, ssid: &str, password: &str) -> String {
+fn manual_wifi_cfg_state(
+    interface: &str,
+    ssid: &str,
+    password: &str,
+) -> String {
     format!(
         r#"---
 version: 1
