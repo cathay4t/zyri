@@ -79,6 +79,240 @@ fn macsec_apply_rotate_status_and_remove(
     });
 }
 
+#[rstest]
+fn macsec_properties_apply_update_and_remove(
+    netns: NetworkNamespace,
+    test_directory: TestDirectory,
+) {
+    netns.run("macsec_properties_apply_update_and_remove", || {
+        sh_ok("mount --make-rprivate /");
+        sh_ok("mount -t sysfs sysfs /sys");
+        let _veth_first = VethPair::setup("m14da", "m14db");
+        let _veth_second = VethPair::setup("m14ea", "m14eb");
+
+        let directory = test_directory.path();
+        let socket = directory.join("control.sock");
+        let state_directory = directory.join("state");
+        let (stop, thread) = start_daemon(&socket, &state_directory);
+        wait_for_socket(&socket);
+        let mut client = Client::connect(&socket).expect("connect");
+
+        let initial = NetworkState::from_yaml(
+            format!(
+                r#"
+version: 1
+interfaces:
+- name: m14da
+  type: veth
+  state: up
+  veth:
+    peer: m14da-peer
+- name: m14db
+  type: veth
+  state: up
+  veth:
+    peer: m14db-peer
+- name: m14ea
+  type: veth
+  state: up
+  veth:
+    peer: m14ea-peer
+- name: m14eb
+  type: veth
+  state: up
+  veth:
+    peer: m14eb-peer
+- name: m14mac0
+  type: macsec
+  state: up
+  macsec:
+    base-iface: m14da
+    cak: "{FIRST_CAK}"
+    ckn: "6c6162"
+    key-server-priority: 10
+    can-be-key-server: true
+    replay-window: 32
+    encrypt: true
+- name: m14mac1
+  type: macsec
+  state: up
+  macsec:
+    base-iface: m14db
+    cak: "{FIRST_CAK}"
+    ckn: "6c6162"
+    key-server-priority: 255
+    can-be-key-server: false
+    replay-window: 32
+    encrypt: true
+"#
+            )
+            .as_bytes(),
+        )
+        .expect("parse initial macsec properties");
+        apply_configuration(&mut client, &initial)
+            .expect("create macsec links");
+        wait_for_connected(&mut client, 2);
+        let link0 = ip_json("m14mac0");
+        assert_eq!(link0["link"], "m14da");
+        assert_eq!(link0["linkinfo"]["info_data"]["encrypt"], true);
+        assert_eq!(link0["linkinfo"]["info_data"]["window"], 32);
+        assert_eq!(link0["linkinfo"]["info_data"]["replay_protect"], true);
+        let link1 = ip_json("m14mac1");
+        assert_eq!(link1["link"], "m14db");
+        assert_eq!(link1["linkinfo"]["info_data"]["encrypt"], true);
+        assert_eq!(link1["linkinfo"]["info_data"]["window"], 32);
+
+        let updated = NetworkState::from_yaml(
+            format!(
+                r#"
+version: 1
+interfaces:
+- name: m14mac0
+  type: macsec
+  state: up
+  macsec:
+    base-iface: m14ea
+    macsec-iface: m14mx0
+    cak: "{ROTATED_CAK}"
+    ckn: "6c6163"
+    key-server-priority: 20
+    can-be-key-server: false
+    replay-window: 64
+    encrypt: false
+- name: m14mac1
+  type: macsec
+  state: up
+  macsec:
+    base-iface: m14eb
+    cak: "{ROTATED_CAK}"
+    ckn: "6c6163"
+    key-server-priority: 100
+    can-be-key-server: true
+    replay-window: 64
+    encrypt: false
+"#
+            )
+            .as_bytes(),
+        )
+        .expect("parse updated macsec properties");
+        apply_configuration(&mut client, &updated)
+            .expect("update macsec properties");
+        let saved = match client
+            .execute(
+                Command::ShowConfig {
+                    include_secrets: true,
+                },
+                30_000,
+            )
+            .expect("show config")
+        {
+            ReplyPayload::DesiredConfiguration {
+                configuration_yaml: Some(yaml),
+                ..
+            } => NetworkState::from_yaml(yaml.as_bytes()).expect("parse saved"),
+            _ => panic!("unexpected show config reply"),
+        };
+        let zyri::Interface::Macsec(macsec0) =
+            saved.profile("m14mac0").expect("saved m14mac0")
+        else {
+            panic!("m14mac0 is not MACsec");
+        };
+        let config = macsec0.macsec.as_ref().expect("saved macsec0 config");
+        assert_eq!(config.base_iface.as_deref(), Some("m14ea"));
+        assert_eq!(config.macsec_iface.as_deref(), Some("m14mx0"));
+        assert_eq!(config.cak, ROTATED_CAK);
+        assert_eq!(config.ckn, "6c6163");
+        assert_eq!(config.key_server_priority, Some(20));
+        assert!(!config.can_be_key_server);
+        assert_eq!(config.replay_window, 64);
+        assert!(!config.encrypt);
+        let zyri::Interface::Macsec(macsec1) =
+            saved.profile("m14mac1").expect("saved m14mac1")
+        else {
+            panic!("m14mac1 is not MACsec");
+        };
+        let config = macsec1.macsec.as_ref().expect("saved macsec1 config");
+        assert_eq!(config.base_iface.as_deref(), Some("m14eb"));
+        assert_eq!(config.cak, ROTATED_CAK);
+        assert_eq!(config.ckn, "6c6163");
+        assert_eq!(config.key_server_priority, Some(100));
+        assert!(config.can_be_key_server);
+        assert_eq!(config.replay_window, 64);
+        assert!(!config.encrypt);
+        wait_for_connected(&mut client, 2);
+        assert!(
+            !link_exists("m14mac0"),
+            "old macsec interface survived rename"
+        );
+        assert!(link_exists("m14mx0"), "renamed macsec interface is missing");
+        assert!(link_exists("m14mac1"), "peer macsec interface is missing");
+        let link0 = ip_json("m14mx0");
+        assert_eq!(link0["link"], "m14ea");
+        assert_eq!(link0["linkinfo"]["info_data"]["encrypt"], false);
+        assert_eq!(link0["linkinfo"]["info_data"]["window"], 64);
+        let link1 = ip_json("m14mac1");
+        assert_eq!(link1["link"], "m14eb");
+        assert_eq!(link1["linkinfo"]["info_data"]["encrypt"], false);
+        assert_eq!(link1["linkinfo"]["info_data"]["window"], 64);
+        let macsec_status = status(&mut client);
+        let link = macsec_status
+            .macsec
+            .links
+            .iter()
+            .find(|link| link.profile == "m14mac0")
+            .expect("m14mac0 status");
+        assert_eq!(link.interface, "m14mx0");
+        assert_eq!(link.state, "connected");
+
+        let cleanup = NetworkState::from_yaml(
+            br#"
+version: 1
+interfaces:
+- name: m14mac0
+  type: macsec
+  state: absent
+- name: m14mac1
+  type: macsec
+  state: absent
+"#,
+        )
+        .expect("parse macsec cleanup");
+        apply_configuration(&mut client, &cleanup)
+            .expect("remove macsec profiles");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let status = status(&mut client);
+            if status.macsec.links.is_empty()
+                && !link_exists("m14mac0")
+                && !link_exists("m14mx0")
+                && !link_exists("m14mac1")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "MACsec workers were not stopped: {:?}",
+                status.macsec
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        stop.store(true, Ordering::Release);
+        thread.join().expect("join daemon");
+    });
+}
+
+fn ip_json(name: &str) -> serde_json::Value {
+    let output = ProcessCommand::new("ip")
+        .args(["-d", "-j", "link", "show", "dev", name])
+        .output()
+        .expect("ip show JSON");
+    assert!(output.status.success(), "ip show JSON failed for {name}");
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("parse ip JSON");
+    value[0].clone()
+}
+
 fn parent_configuration() -> NetworkState {
     let yaml = r#"
 version: 1
