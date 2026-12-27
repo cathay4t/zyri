@@ -181,6 +181,7 @@ struct PortPlan {
     controller: Option<LinkId>,
     previous_controller: Option<LinkId>,
     controller_changed: bool,
+    bring_down_before_attach: bool,
     priority: Option<i32>,
     previous_priority: Option<i32>,
     queue_id: Option<u16>,
@@ -197,8 +198,6 @@ pub fn plan_controller_phase(
     let mut controllers = Vec::new();
     let mut desired_ports: BTreeMap<String, DesiredPort> = BTreeMap::new();
     for link in &virtual_links {
-        let controller =
-            resolve_observed(desired, link.profile_id(), observed)?;
         let is_controller = matches!(
             link.kind(),
             Ok(InterfaceKind::Bridge | InterfaceKind::Bond)
@@ -206,6 +205,8 @@ pub fn plan_controller_phase(
         if !is_controller {
             continue;
         }
+        let controller =
+            resolve_observed(desired, link.profile_id(), observed)?;
         let port_names: Vec<&str> = match link {
             Interface::Bond(iface) => iface
                 .bond
@@ -282,6 +283,7 @@ pub fn plan_controller_phase(
         ) {
             continue;
         }
+        let controller_is_bond = matches!(link, Interface::Bond(_));
         let controller =
             resolve_observed(desired, link.profile_id(), observed)?;
         let port_configs: Vec<(&str, Option<i32>, Option<u16>)> = match link {
@@ -334,6 +336,9 @@ pub fn plan_controller_phase(
                 if entry.previous_controller.is_none() {
                     entry.previous_controller = previous_controller;
                 }
+                if controller_is_bond && port_link.interface.up() {
+                    entry.bring_down_before_attach = true;
+                }
             }
             if let Some(value) = priority_change {
                 entry.priority = Some(value);
@@ -349,6 +354,22 @@ pub fn plan_controller_phase(
     let mut operations = Vec::new();
     let mut expectations = Vec::new();
     for (port, plan) in planned {
+        if plan.bring_down_before_attach {
+            operations.push(PlannedOperation::new(
+                NetworkOperation::SetAdminState {
+                    link: port,
+                    up: false,
+                },
+                NetworkOperation::SetAdminState {
+                    link: port,
+                    up: true,
+                },
+            ));
+            expectations.push(NetworkExpectation::LinkUp {
+                link: port,
+                up: false,
+            });
+        }
         if plan.controller_changed {
             operations.push(PlannedOperation::new(
                 NetworkOperation::SetController {

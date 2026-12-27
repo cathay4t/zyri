@@ -628,22 +628,38 @@ fn controller_phase_attaches_new_bond_port_then_sets_parameters() {
         .flat_map(|resource| &resource.operations)
         .map(|planned| &planned.operation)
         .collect::<Vec<_>>();
-    assert_eq!(operations.len(), 2);
+    assert_eq!(operations.len(), 3);
     assert!(matches!(
         operations[0],
+        NetworkOperation::SetAdminState {
+            link: port_link,
+            up: false,
+        } if *port_link == port.link_id()
+    ));
+    assert!(matches!(
+        operations[1],
         NetworkOperation::SetController {
             port: attached,
             controller: Some(_),
         } if *attached == port.link_id()
     ));
     assert!(matches!(
-        operations[1],
+        operations[2],
         NetworkOperation::SetBondPort {
             port: attached,
             priority: Some(3),
             queue_id: Some(2),
         } if *attached == port.link_id()
     ));
+    assert!(plan.resources[0].expectations().iter().any(|expectation| {
+        matches!(
+            expectation,
+            NetworkExpectation::LinkUp {
+                link,
+                up: false,
+            } if *link == port.link_id()
+        )
+    }));
 }
 
 #[test]
