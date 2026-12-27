@@ -25,6 +25,65 @@ const SERVER_NAMESPACE: &str = "zyri-ipsec-srv";
 const PROFILE: &str = "ipsec-cli-conn";
 const PSK: &str =
     "JjyNzrnHTnMqzloKaMuq2uCfJvSSUqTYdAXqD2U2OCFyVIJUUEHmXihBbPrUcmik";
+const UPDATED_PSK: &str = "UpdatedPreSharedSecret0123456789";
+const TEST_CERT: &str = r#"-----BEGIN CERTIFICATE-----
+MIIC6DCCAdCgAwIBAgIUYFaSpvyzGQJCW5EGKoknlZCZUEcwDQYJKoZIhvcNAQEL
+BQAwFDESMBAGA1UEAwwJenlyaS10ZXN0MB4XDTI2MTIyNzE0MDA1MVoXDTM2MTIy
+NDE0MDA1MVowFDESMBAGA1UEAwwJenlyaS10ZXN0MIIBIjANBgkqhkiG9w0BAQEF
+AAOCAQ8AMIIBCgKCAQEAwpjkG/4mZob2HvfuAkUVb48yK8yXfeDUu12oYxHGqHg7
+IL7WZyWu1khv+Llv4To+ohKpxWodQZQcrscqQTIFNNf79lKedpia/lWLUIsGRxyB
+oRVrdfAMvWm69tMM79tKUzL0QxIGfTMdDMRfaLySYiz2/CYTQc0oPvpCoad/OZk+
+LM6+BnSTylDISbb6tdQup1s0xU0APjNu0o+PU637Imho4T5uiVLTAlgUQy2FTNGd
+j0CY+m4tBgWP55kykR5r/80YM5bvcVYmSaMzwALlNsz/tYz3b37LiSAswKdoZ4xN
+Kmr7WiCE83rgxqqTZcchmwwPA4MX5BJy2b4TBhWbxQIDAQABozIwMDAdBgNVHQ4E
+FgQUULiih/wNt/6KEZArZUJ0Yyd1licwDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG
+9w0BAQsFAAOCAQEAipM/ZUPDb8v0nrKckalSJe9o92mpkykXBnsEiivGwkebvytl
+YWpUetMOYZwyWm221LPNCp9MHXE84kxiF/a0Ij/BRSaTJUSYnE83VoK8Mpe6aqbh
+UZG467JBuYzQk+UHT26iqxJotpKqlIj0LZ1zPRrq+4GNDfO4QX1M6Vv9QzTrMEJk
+G9+jdTDgIKCs4W3iBUklSqsK44LFsPthOBe3YhCdRtE3mqAaxYxjbw3uzZA8kE7D
+He78NIeGmfn2e7MctsH056BUoFn+kt3u2AXUpzjWxvvsXsM8sxQLJHgOhbJwXYQF
+NhmYemwVNJ5Z5jM6kVuQf+3CNm2zo3/PYRufNw==
+-----END CERTIFICATE-----
+"#;
+const TEST_KEY: &str = r#"-----BEGIN PRIVATE KEY-----
+MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDCmOQb/iZmhvYe
+9+4CRRVvjzIrzJd94NS7XahjEcaoeDsgvtZnJa7WSG/4uW/hOj6iEqnFah1BlByu
+xypBMgU01/v2Up52mJr+VYtQiwZHHIGhFWt18Ay9abr20wzv20pTMvRDEgZ9Mx0M
+xF9ovJJiLPb8JhNBzSg++kKhp385mT4szr4GdJPKUMhJtvq11C6nWzTFTQA+M27S
+j49TrfsiaGjhPm6JUtMCWBRDLYVM0Z2PQJj6bi0GBY/nmTKRHmv/zRgzlu9xViZJ
+ozPAAuU2zP+1jPdvfsuJICzAp2hnjE0qavtaIITzeuDGqpNlxyGbDA8DgxfkEnLZ
+vhMGFZvFAgMBAAECggEAIcpSsdmr6Vm+GxqKJbLBSiHfYGOiWqVTy0U0HB/WEyLt
+gX4h1L9iYKsrZlEs8Dsg7Ru4hyMp+V0yrda/q5p39PkcM2WdRpKxN0C7dDzv1iFJ
+ESObCVupmqplYL69HFlDyraqW4shvVPG05S1zIYSFSIhsR8bcO2i82yZbWCcYu+/
+jzQI1WR0cvIqqlFCaE/EVJft6Sm7WYo8DWqA4Y+ChKNU4BA7DJQSl43GZyn97Pg2
+RZSWYQ3z/lfGlbnBI+WikNoWnsf+/JRFOY8w2GpQwWMc5MRXrrVxMca8jwpsEPzf
+0L2EoCAz7whk79XYEf/YFF7EOY5+NPMYA/AYx9kWAQKBgQDrqeYcMuXXJq1nm/5E
+31lhWEXFd9v7gft/aimGvtKJlt6ioKxOl4sZqVlN/BRdGJyZlxzFfMyr7UgPrBGi
+C3CMMDYOtutLmOYoU6zRIw+BsSN30l+t2Sj41rhhlKBeDfuQ1ZKQjZ3ruO5S3Jci
+s+BgKBAADLM189D3nYtb1+QsZQKBgQDTY8iwAvMGnkU4Q/5uLSyAucwK8pE4fdM1
+gxDbxM8dOmwi25Xsi9mPJ38iqyZcJav9RTDI1fxz89pGQAVirxlCBAj3eI/5xAc2
+P6YRGQ4tXADaOVottsspjCoaaBGWpU813IJF9YYEPClN7oMzVJdvM02Rs4i2ODZk
+T7jF8FVL4QKBgQDhYvmgKJGnhuc7e3bgudgLANih9nNfBL7a6lbS9zf2vWMqmI6T
+D97KaSvvKNL1Aq/rORocSrKZD/PmgUPP/i7i9M0On6VEBPTCxtw2nNicyiTI2VwG
+sfW8n+dx9Cq4KZlauNhXBgpuQs00VKL7XpuOe2JqGbtgM1K9L2D0MvOX/QKBgQCy
+HmReGz4YF4iP7osW3y2eke/iUZ4YEb3EW1n7NIyoPjAb9xcPKI/7VfaEid5aystv
+L7v5noWIVrNXel6PVqdbvvanP4lhldHV3i/aPFh71AhL2QOpfVsW+SoI8iPP4h8q
+bVHADTANpXvQVOdsexzW8E2uNa8+i4MZZyt0bhwRQQKBgCWzuMM2pv1lfQ5GdbvX
+oegpZjg8imYloC/qt6Cpa9DDI3VfcYy0TkkyFNdMh5/MhRQO5XDPyOXpRBzp2KmN
+2JeAXzdA8B8opidhTyeQCYWF7l2ZVeCbnA/4+1rZOfIOgbWd1ZQ0JaJtz2bMCCjr
+LTIVuTmkIzAOHPmbroqG/Ry2
+-----END PRIVATE KEY-----
+"#;
+const TEST_PUBKEY: &str = r#"-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwpjkG/4mZob2HvfuAkUV
+b48yK8yXfeDUu12oYxHGqHg7IL7WZyWu1khv+Llv4To+ohKpxWodQZQcrscqQTIF
+NNf79lKedpia/lWLUIsGRxyBoRVrdfAMvWm69tMM79tKUzL0QxIGfTMdDMRfaLyS
+Yiz2/CYTQc0oPvpCoad/OZk+LM6+BnSTylDISbb6tdQup1s0xU0APjNu0o+PU637
+Imho4T5uiVLTAlgUQy2FTNGdj0CY+m4tBgWP55kykR5r/80YM5bvcVYmSaMzwALl
+Nsz/tYz3b37LiSAswKdoZ4xNKmr7WiCE83rgxqqTZcchmwwPA4MX5BJy2b4TBhWb
+xQIDAQAB
+-----END PUBLIC KEY-----
+"#;
 const CLEANUP_YAML: &str = r#"
 version: 1
 interfaces:
@@ -51,6 +110,65 @@ interfaces:
     - 10.10.0.2/32
     remote-ts:
     - 10.10.0.1/32
+"#
+    )
+}
+
+fn pem_certificate_to_der(pem: &str) -> Vec<u8> {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut output = Vec::new();
+    let mut buffer = 0_u32;
+    let mut bits = 0_u32;
+    for line in pem.lines().filter(|line| !line.starts_with("-----")) {
+        for byte in line.bytes() {
+            let Some(value) = ALPHABET.iter().position(|item| *item == byte)
+            else {
+                continue;
+            };
+            buffer = (buffer << 6) | value as u32;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                output.push((buffer >> bits) as u8);
+                buffer &= (1 << bits) - 1;
+            }
+        }
+    }
+    output
+}
+
+fn updated_config_yaml() -> String {
+    format!(
+        r#"
+version: 1
+interfaces:
+- name: {PROFILE}
+  type: ipsec
+  state: up
+  ipsec:
+    psk: {UPDATED_PSK}
+    local: 192.0.2.50
+    local-id: updated-client.example.org
+    local-pubkey: local-pub.pem
+    local-cert: local-cert.der
+    remote: 192.0.2.60
+    remote-id: updated-server.example.org
+    remote-pubkey: remote-pub.pem
+    remote-cert: remote-cert.der
+    remote-ca: test-ca.der
+    ike-rekey-time: 2h
+    child-life-time: 3h
+    proposals: aes256-sha256-modp2048
+    esp-proposals: aes256-sha256
+    dpd-delay: 30
+    dpd-timeout: 120
+    dpd-action: restart
+    local-ts:
+    - 10.20.0.2/32
+    remote-ts:
+    - 10.20.0.1/32
+    send-cert: always
 "#
     )
 }
@@ -223,6 +341,140 @@ interfaces:
             "redacted reapply changed the PSK"
         );
 
+        let ipsec_directory = state_directory.join("ipsec");
+        let certificate_der = pem_certificate_to_der(TEST_CERT);
+        for name in ["local-cert", "remote-cert"] {
+            fs::write(
+                ipsec_directory.join("x509").join(format!("{name}.der")),
+                &certificate_der,
+            )
+            .expect("write test certificate");
+            fs::write(
+                ipsec_directory.join("private").join(format!("{name}.pem")),
+                TEST_KEY,
+            )
+            .expect("write test private key");
+        }
+        fs::write(ipsec_directory.join("x509ca/test-ca.der"), &certificate_der)
+            .expect("write test CA certificate");
+        for name in ["local-pub.pem", "remote-pub.pem"] {
+            fs::write(ipsec_directory.join("pubkey").join(name), TEST_PUBKEY)
+                .expect("write test public key");
+        }
+        apply_yaml(&mut client, &updated_config_yaml())
+            .expect("update all IPsec properties");
+        let updated_configuration = match client
+            .execute(
+                IpcCommand::ShowConfig {
+                    include_secrets: true,
+                },
+                30_000,
+            )
+            .expect("show updated config")
+        {
+            ReplyPayload::DesiredConfiguration {
+                configuration_yaml: Some(yaml),
+                ..
+            } => NetworkState::from_yaml(yaml.as_bytes())
+                .expect("parse updated IPsec configuration"),
+            _ => panic!("unexpected show config reply"),
+        };
+        let Interface::Ipsec(ipsec) = updated_configuration
+            .interfaces
+            .iter()
+            .find(|interface| interface.name() == PROFILE)
+            .expect("updated IPsec profile")
+        else {
+            panic!("updated profile is not IPsec");
+        };
+        let config = ipsec.ipsec.as_ref().expect("updated IPsec config");
+        assert_eq!(config.psk.as_deref(), Some(UPDATED_PSK));
+        assert_eq!(config.local.as_deref(), Some("192.0.2.50"));
+        assert_eq!(
+            config.local_id.as_deref(),
+            Some("updated-client.example.org")
+        );
+        assert_eq!(config.local_pubkey.as_deref(), Some("local-pub.pem"));
+        assert_eq!(config.local_cert.as_deref(), Some("local-cert.der"));
+        assert_eq!(config.remote, "192.0.2.60");
+        assert_eq!(
+            config.remote_id.as_deref(),
+            Some("updated-server.example.org")
+        );
+        assert_eq!(config.remote_pubkey.as_deref(), Some("remote-pub.pem"));
+        assert_eq!(config.remote_cert.as_deref(), Some("remote-cert.der"));
+        assert_eq!(config.remote_ca.as_deref(), Some("test-ca.der"));
+        assert_eq!(config.ike_rekey_time.as_deref(), Some("2h"));
+        assert_eq!(config.child_life_time.as_deref(), Some("3h"));
+        assert_eq!(config.proposals.as_deref(), Some("aes256-sha256-modp2048"));
+        assert_eq!(config.esp_proposals.as_deref(), Some("aes256-sha256"));
+        assert_eq!(config.dpd_delay, Some(30));
+        assert_eq!(config.dpd_timeout, Some(120));
+        assert_eq!(config.dpd_action.as_deref(), Some("restart"));
+        assert_eq!(
+            config.local_ts.as_deref(),
+            Some(["10.20.0.2/32".to_owned()].as_slice())
+        );
+        assert_eq!(
+            config.remote_ts.as_deref(),
+            Some(["10.20.0.1/32".to_owned()].as_slice())
+        );
+        assert_eq!(config.send_cert.as_deref(), Some("always"));
+        let swanctl =
+            fs::read_to_string(state_directory.join("ipsec/swanctl.conf"))
+                .expect("read rendered swanctl config");
+        for expected in [
+            "local_addrs = 192.0.2.50",
+            "remote_addrs = 192.0.2.60",
+            "id = updated-client.example.org",
+            "id = updated-server.example.org",
+            "certs = local-cert.der",
+            "pubkeys = local-pub.pem",
+            "certs = remote-cert.der",
+            "pubkeys = remote-pub.pem",
+            "cacerts = test-ca.der",
+            "rekey_time = 2h",
+            "dpd_delay = 30s",
+            "dpd_timeout = 120s",
+            "proposals = aes256-sha256-modp2048",
+            "local_ts = 10.20.0.2/32",
+            "remote_ts = 10.20.0.1/32",
+            "esp_proposals = aes256-sha256",
+            "life_time = 3h",
+            "dpd_action = restart",
+            "close_action = restart",
+            "send_cert = always",
+            UPDATED_PSK,
+        ] {
+            assert!(
+                swanctl.contains(expected),
+                "missing {expected:?} in {swanctl}"
+            );
+        }
+        let hidden = match client
+            .execute(
+                IpcCommand::ShowConfig {
+                    include_secrets: false,
+                },
+                30_000,
+            )
+            .expect("show redacted updated config")
+        {
+            ReplyPayload::DesiredConfiguration {
+                configuration_yaml: Some(yaml),
+                ..
+            } => yaml,
+            _ => panic!("unexpected show config reply"),
+        };
+        assert!(
+            !hidden.contains(UPDATED_PSK),
+            "show config leaked PSK: {hidden}"
+        );
+        assert!(
+            !hidden.contains(PSK),
+            "show config leaked old PSK: {hidden}"
+        );
+
         apply_yaml(&mut client, CLEANUP_YAML).expect("remove IPsec profile");
         wait_for_xfrm_removed();
         let running = match client
@@ -318,13 +570,82 @@ interfaces:
                 "XFRM state is not attached to ipsec43: {state}"
             );
 
+            let updated_yaml = yaml.replace(
+                "ipsec-interface: ipsec43",
+                "ipsec-interface: ipsec44",
+            );
+            apply_yaml(&mut client, &updated_yaml)
+                .expect("update IPsec XFRM interface name");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !link_exists("ipsec44") || link_exists("ipsec43") {
+                assert!(
+                    Instant::now() < deadline,
+                    "IPsec XFRM interface was not renamed from ipsec43 to \
+                     ipsec44"
+                );
+                thread::sleep(Duration::from_millis(50));
+            }
+            let addresses =
+                command_output("ip", &["-4", "addr", "show", "dev", "ipsec44"]);
+            assert!(
+                addresses.contains("10.10.0.2/32"),
+                "missing renamed XFRM interface address: {addresses}"
+            );
+            run_ip(&["route", "add", "10.10.0.1/32", "dev", "ipsec44"]);
+            wait_for_ping("10.10.0.1");
+
+            let down_yaml =
+                updated_yaml.replacen("  state: up\n", "  state: down\n", 1);
+            apply_yaml(&mut client, &down_yaml)
+                .expect("deactivate IPsec profile");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while link_exists("ipsec44") {
+                assert!(
+                    Instant::now() < deadline,
+                    "ipsec44 survived IPsec down state"
+                );
+                thread::sleep(Duration::from_millis(50));
+            }
+            let status = match client
+                .execute(
+                    IpcCommand::Status {
+                        include_secrets: false,
+                    },
+                    30_000,
+                )
+                .expect("status")
+            {
+                ReplyPayload::Status { status } => *status,
+                _ => panic!("unexpected status reply"),
+            };
+            let link = status
+                .ipsec
+                .links
+                .iter()
+                .find(|link| link.profile == PROFILE)
+                .expect("IPsec down status");
+            assert_eq!(link.state, "down");
+
+            apply_yaml(&mut client, &updated_yaml)
+                .expect("reactivate IPsec profile");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !link_exists("ipsec44") {
+                assert!(
+                    Instant::now() < deadline,
+                    "ipsec44 was not recreated after IPsec up state"
+                );
+                thread::sleep(Duration::from_millis(50));
+            }
+            run_ip(&["route", "add", "10.10.0.1/32", "dev", "ipsec44"]);
+            wait_for_ping("10.10.0.1");
+
             apply_yaml(&mut client, CLEANUP_YAML)
                 .expect("remove IPsec XFRM profile");
             let deadline = Instant::now() + Duration::from_secs(5);
-            while link_exists("ipsec43") {
+            while link_exists("ipsec44") {
                 assert!(
                     Instant::now() < deadline,
-                    "ipsec43 survived IPsec removal"
+                    "ipsec44 survived IPsec removal"
                 );
                 thread::sleep(Duration::from_millis(50));
             }
