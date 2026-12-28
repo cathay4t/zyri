@@ -40,6 +40,70 @@ fn desired() -> NetworkState {
 }
 
 #[test]
+fn ipv4_forwarding_merges_partially_and_ignores_disabled_enable() {
+    let saved: NetworkState = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "interfaces": [{
+            "name": "eth0",
+            "profile-name": "lan",
+            "type": "ethernet",
+            "state": "up",
+            "ipv4": {
+                "enabled": true,
+                "dhcp": false,
+                "forwarding": true
+            }
+        }]
+    }))
+    .expect("saved forwarding state");
+    let fragment: NetworkState = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "interfaces": [{
+            "name": "eth0",
+            "profile-name": "lan",
+            "type": "ethernet",
+            "state": "up",
+            "mtu": 1400
+        }]
+    }))
+    .expect("partial forwarding fragment");
+    let merged = MergedNetworkState::new(fragment, snapshot(), Some(saved))
+        .expect("merged partial forwarding");
+    assert_eq!(
+        merged
+            .gen_state_for_save()
+            .profile("lan")
+            .and_then(|interface| interface.base().ipv4.as_ref())
+            .and_then(|ipv4| ipv4.forwarding),
+        Some(true)
+    );
+
+    let disabled: NetworkState = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "interfaces": [{
+            "name": "eth0",
+            "type": "ethernet",
+            "state": "up",
+            "ipv4": {
+                "enabled": false,
+                "forwarding": true
+            }
+        }]
+    }))
+    .expect("disabled IPv4 forwarding state");
+    let merged = MergedNetworkState::new(disabled, snapshot(), None)
+        .expect("merged disabled forwarding");
+    assert_eq!(
+        merged
+            .gen_state_for_save()
+            .profile("eth0")
+            .and_then(|interface| interface.base().ipv4.as_ref())
+            .and_then(|ipv4| ipv4.forwarding),
+        None
+    );
+}
+
+#[test]
 fn unchanged_state_has_no_for_apply_view() {
     let desired = desired();
     let merged =

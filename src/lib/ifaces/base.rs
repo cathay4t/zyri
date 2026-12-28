@@ -202,6 +202,15 @@ pub struct InterfaceIpv4 {
         skip_serializing_if = "Option::is_none"
     )]
     pub addresses: Option<Vec<InterfaceIpAddr>>,
+    /// Whether per-interface IPv4 sysctl forwarding is enabled.
+    ///
+    /// Serializes and deserializes from `forwarding`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::deserializer::option_bool_or_string"
+    )]
+    pub forwarding: Option<bool>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -238,6 +247,7 @@ impl Default for InterfaceIpv4 {
             enabled: Some(false),
             dhcp: None,
             addresses: None,
+            forwarding: None,
             auto_gateway: None,
             auto_dns: None,
             auto_dns_priority: None,

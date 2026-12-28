@@ -125,7 +125,8 @@ ipv6:
 
 `dhcp: true` requests DHCPv4 or DHCPv6 service. `autoconf: true` requests IPv6
 router advertisements and SLAAC. DHCPv6 does not install an IPv6 default
-route; use router advertisements for the default route.
+route; use router advertisements for the default route. `ipv4.forwarding`
+controls per-interface IPv4 forwarding and is not supported for IPv6.
 
 ## Route fields
 

@@ -327,6 +327,25 @@ fn apply_operation(snapshot: &mut NetworkState, operation: &NetworkOperation) {
                 interface.base_mut().name.clone_from(name);
             }
         }
+        NetworkOperation::SetIpv4Forwarding {
+            link, forwarding, ..
+        } => {
+            if let Some(interface) = snapshot
+                .interfaces
+                .as_mut_slice()
+                .iter_mut()
+                .find(|interface| interface.link_id() == *link)
+            {
+                interface
+                    .base_mut()
+                    .ipv4
+                    .get_or_insert_with(|| zyri::InterfaceIpv4 {
+                        enabled: Some(true),
+                        ..zyri::InterfaceIpv4::default()
+                    })
+                    .forwarding = Some(*forwarding);
+            }
+        }
         NetworkOperation::SetMtu { .. }
         | NetworkOperation::SetMacAddress { .. }
         | NetworkOperation::AddRule(_)

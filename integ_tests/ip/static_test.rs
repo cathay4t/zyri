@@ -11,8 +11,8 @@ use zyri::{
     AddressId, IpFamily, IpPrefix, LinkId, ManagedRoute, ManagedRule,
     NetworkOperation,
 };
-use zyri_integ_tests::support::{NetworkNamespace, netns};
-use zyri_netconf::NetworkExecutor;
+use zyri_integ_tests::support::{NetworkNamespace, TestRuntime, netns};
+use zyri_netconf::{NetworkExecutor, ObserverConfig, ObserverHandle};
 
 const LINK: &str = "m04d0";
 
@@ -305,6 +305,58 @@ fn adding_an_existing_static_route_is_idempotent(netns: NetworkNamespace) {
                 .expect("idempotent static route add");
         }
     });
+}
+
+#[rstest]
+fn ipv4_forwarding_round_trips_through_sysctl_and_observer(
+    netns: NetworkNamespace,
+) {
+    netns.run(
+        "ipv4_forwarding_round_trips_through_sysctl_and_observer",
+        || {
+            run_ip(&["link", "add", LINK, "type", "dummy"]);
+            run_ip(&["link", "set", LINK, "up"]);
+            let link = LinkId::new(ifindex(LINK));
+            let executor = NetworkExecutor::new();
+            let runtime = TestRuntime::new();
+            let observer = runtime
+                .run(ObserverHandle::start(ObserverConfig::default()))
+                .expect("start observer");
+
+            for forwarding in [true, false] {
+                executor
+                    .execute(
+                        &NetworkOperation::SetIpv4Forwarding {
+                            link,
+                            link_name: LINK.to_owned(),
+                            forwarding,
+                        },
+                        Instant::now() + Duration::from_secs(3),
+                    )
+                    .expect("set IPv4 forwarding");
+                let expected = if forwarding { "1\n" } else { "0\n" };
+                let observed_value = std::fs::read_to_string(format!(
+                    "/proc/sys/net/ipv4/conf/{LINK}/forwarding"
+                ))
+                .expect("read forwarding sysctl");
+                assert_eq!(observed_value, expected);
+                let state = observer
+                    .fresh(Duration::from_secs(3))
+                    .expect("fresh state");
+                let observed = state
+                    .interface_by_name(LINK)
+                    .expect("observed forwarding link");
+                assert_eq!(
+                    observed
+                        .base()
+                        .ipv4
+                        .as_ref()
+                        .and_then(|ipv4| ipv4.forwarding),
+                    Some(forwarding)
+                );
+            }
+        },
+    );
 }
 
 fn run_ip(arguments: &[&str]) {

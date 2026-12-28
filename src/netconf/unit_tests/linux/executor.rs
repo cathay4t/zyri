@@ -333,6 +333,32 @@ fn expired_deadline_fails_before_opening_netlink() {
 }
 
 #[test]
+fn ipv4_forwarding_writes_the_per_interface_sysctl() {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let root = std::env::temp_dir().join(format!(
+        "zyri-executor-forwarding-{}-{nonce}",
+        std::process::id()
+    ));
+    let link = root.join("eth0");
+    std::fs::create_dir_all(&link).expect("create fake forwarding sysctl");
+    let path = link.join("forwarding");
+
+    super::write_ipv4_forwarding_in(&root, "eth0", true)
+        .expect("enable forwarding");
+    assert_eq!(std::fs::read_to_string(&path).expect("read 1"), "1");
+    super::write_ipv4_forwarding_in(&root, "eth0", false)
+        .expect("disable forwarding");
+    assert_eq!(std::fs::read_to_string(&path).expect("read 0"), "0");
+
+    let error = super::write_ipv4_forwarding_in(&root, "missing", true)
+        .expect_err("missing interface sysctl");
+    assert_eq!(error.code(), ErrorCode::DependencyUnavailable);
+    std::fs::remove_dir_all(&root).expect("remove fake forwarding sysctl");
+}
+
+#[test]
 fn canonical_mac_bytes_are_six_octets() {
     assert_eq!(
         zyri::parse_mac_address("02:00:00:00:00:01").expect("MAC"),

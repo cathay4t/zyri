@@ -1781,3 +1781,104 @@ fn existing_ecmp_route_is_idempotent() {
         })
     }));
 }
+
+#[test]
+fn ipv4_forwarding_plans_reversible_sysctl_operation() {
+    let mut desired = desired();
+    desired
+        .interfaces
+        .get_mut("lan")
+        .expect("lan")
+        .base_mut()
+        .ipv4
+        .as_mut()
+        .expect("ipv4")
+        .forwarding = Some(true);
+    let mut observed = snapshot(true);
+    add_test_address(&mut observed, "eth0", address().address, 24);
+    add_test_route(&mut observed, "0.0.0.0/0", "192.0.2.1", 254, Some(100));
+    observed
+        .interfaces
+        .get_mut("eth0")
+        .expect("eth0")
+        .base_mut()
+        .ipv4
+        .as_mut()
+        .expect("ipv4")
+        .forwarding = Some(false);
+
+    let plan = plan_apply(&desired, None, &observed).expect("forwarding plan");
+    let planned = plan
+        .resources
+        .iter()
+        .flat_map(|resource| &resource.operations)
+        .find(|planned| {
+            matches!(
+                planned.operation,
+                NetworkOperation::SetIpv4Forwarding { .. }
+            )
+        })
+        .expect("forwarding operation");
+    assert!(matches!(
+        &planned.operation,
+        NetworkOperation::SetIpv4Forwarding {
+            link_name,
+            forwarding: true,
+            ..
+        } if link_name == "eth0"
+    ));
+    assert!(matches!(
+        &planned.inverse,
+        NetworkOperation::SetIpv4Forwarding {
+            forwarding: false,
+            ..
+        }
+    ));
+    assert!(!operation_is_satisfied(&planned.operation, &observed));
+
+    observed
+        .interfaces
+        .get_mut("eth0")
+        .expect("eth0")
+        .base_mut()
+        .ipv4
+        .as_mut()
+        .expect("ipv4")
+        .forwarding = Some(true);
+    assert!(operation_is_satisfied(&planned.operation, &observed));
+    verify_plan(&plan, &observed).expect("forwarding verification");
+    assert!(
+        plan_apply(&desired, None, &observed)
+            .expect("replan satisfied forwarding")
+            .is_empty()
+    );
+}
+
+#[test]
+fn carrier_activation_plans_ipv4_forwarding() {
+    let mut desired = desired();
+    desired
+        .interfaces
+        .get_mut("lan")
+        .expect("lan")
+        .base_mut()
+        .ipv4
+        .as_mut()
+        .expect("ipv4")
+        .forwarding = Some(true);
+    let plan =
+        plan_carrier_activation(&desired, None, &snapshot(true), link_id())
+            .expect("forwarding carrier plan")
+            .expect("matching carrier profile");
+    assert!(plan.resources.iter().any(|resource| {
+        resource.operations.iter().any(|planned| {
+            matches!(
+                planned.operation,
+                NetworkOperation::SetIpv4Forwarding {
+                    forwarding: true,
+                    ..
+                }
+            )
+        })
+    }));
+}

@@ -93,6 +93,7 @@ struct KernelLink {
     admin_up: bool,
     carrier: bool,
     oper_state: String,
+    ipv4_forwarding: Option<bool>,
     ra_managed: bool,
     ra_otherconf: bool,
     udev_ready: Option<bool>,
@@ -322,6 +323,7 @@ async fn read_links(
         let hsr = link_hsr_attributes(&message);
         let ip_tunnel = link_ip_tunnel_attributes(&message);
         let (ra_managed, ra_otherconf) = link_inet6_ra_flags(&message);
+        let ipv4_forwarding = read_ipv4_forwarding(&name);
         let udev_ready = (wifi_phy
             || matches!(kind.as_deref(), Some("ethernet")))
         .then_some(udev::is_net_device_initialized(index, udev_available));
@@ -339,6 +341,7 @@ async fn read_links(
             admin_up: message.header.flags.contains(LinkFlags::Up),
             carrier: link_carrier(&message),
             oper_state: link_oper_state(&message),
+            ipv4_forwarding,
             ra_managed,
             ra_otherconf,
             udev_ready,
@@ -478,7 +481,7 @@ fn interface_from_link(
         mac_address: link.hardware_address.as_deref().map(uppercase_mac),
         permanent_mac_address: link.permanent_mac.as_deref().map(uppercase_mac),
         ethtool: link.ethtool.clone(),
-        ipv4: Some(ipv4_from_kernel(&link_addresses)),
+        ipv4: Some(ipv4_from_kernel(&link_addresses, link.ipv4_forwarding)),
         ipv6: Some(ipv6_from_kernel(&link_addresses)),
         ipv6_ra_managed: link.ra_managed,
         ipv6_ra_otherconf: link.ra_otherconf,
@@ -699,7 +702,10 @@ fn interface_from_link(
     }
 }
 
-fn ipv4_from_kernel(addresses: &[&KernelAddress]) -> InterfaceIpv4 {
+fn ipv4_from_kernel(
+    addresses: &[&KernelAddress],
+    forwarding: Option<bool>,
+) -> InterfaceIpv4 {
     let addresses = addresses
         .iter()
         .filter(|address| address.family == IpFamily::Ipv4)
@@ -708,6 +714,7 @@ fn ipv4_from_kernel(addresses: &[&KernelAddress]) -> InterfaceIpv4 {
     if addresses.is_empty() {
         return InterfaceIpv4 {
             enabled: Some(false),
+            forwarding,
             ..InterfaceIpv4::default()
         };
     }
@@ -718,6 +725,7 @@ fn ipv4_from_kernel(addresses: &[&KernelAddress]) -> InterfaceIpv4 {
             .any(|address| address.valid_life_time.is_some())
             .then_some(true),
         addresses: Some(addresses),
+        forwarding,
         ..InterfaceIpv4::default()
     }
 }
@@ -2615,6 +2623,18 @@ fn read_trimmed(path: &Path) -> Option<String> {
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
+}
+
+fn read_ipv4_forwarding(link_name: &str) -> Option<bool> {
+    read_ipv4_forwarding_in(Path::new("/proc/sys/net/ipv4/conf"), link_name)
+}
+
+fn read_ipv4_forwarding_in(root: &Path, link_name: &str) -> Option<bool> {
+    match read_trimmed(&root.join(link_name).join("forwarding"))?.as_str() {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    }
 }
 
 fn format_mac(bytes: &[u8]) -> Option<String> {

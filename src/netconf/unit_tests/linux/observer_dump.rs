@@ -120,6 +120,27 @@ fn wireguard_observation_reports_runtime_state_and_hides_keys() {
 }
 
 #[test]
+fn ipv4_forwarding_sysctl_is_read_from_the_interface_directory() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let root = std::env::temp_dir().join(format!(
+        "zyri-observer-forwarding-{}-{nonce}",
+        std::process::id()
+    ));
+    let link = root.join("eth0");
+    fs::create_dir_all(&link).expect("create fake forwarding sysctl");
+    fs::write(link.join("forwarding"), "1\n").expect("write forwarding 1");
+    assert_eq!(super::read_ipv4_forwarding_in(&root, "eth0"), Some(true));
+    fs::write(link.join("forwarding"), "0\n").expect("write forwarding 0");
+    assert_eq!(super::read_ipv4_forwarding_in(&root, "eth0"), Some(false));
+    fs::write(link.join("forwarding"), "2\n").expect("write invalid value");
+    assert_eq!(super::read_ipv4_forwarding_in(&root, "eth0"), None);
+    assert_eq!(super::read_ipv4_forwarding_in(&root, "missing"), None);
+    fs::remove_dir_all(&root).expect("remove fake forwarding sysctl");
+}
+
+#[test]
 fn sysfs_link_lookup_follows_the_ifindex_across_a_rename() {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)

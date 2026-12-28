@@ -95,6 +95,21 @@ fn link_by_id(observed: &NetworkState, id: LinkId) -> Option<LiveLink<'_>> {
     live_links(observed).find(|link| link.id == id)
 }
 
+fn observed_ipv4_forwarding(
+    observed: &NetworkState,
+    link: LinkId,
+) -> Option<bool> {
+    let link = link_by_id(observed, link)?;
+    Some(
+        link.interface
+            .base()
+            .ipv4
+            .as_ref()
+            .and_then(|ipv4| ipv4.forwarding)
+            .unwrap_or(false),
+    )
+}
+
 fn link_by_name<'a>(
     observed: &'a NetworkState,
     name: &str,
@@ -970,6 +985,11 @@ pub enum NetworkOperation {
         link: LinkId,
         mtu: u32,
     },
+    SetIpv4Forwarding {
+        link: LinkId,
+        link_name: String,
+        forwarding: bool,
+    },
     SetMacAddress {
         link: LinkId,
         address: String,
@@ -1037,6 +1057,7 @@ impl NetworkOperation {
         match self {
             Self::SetAdminState { link, .. }
             | Self::SetMtu { link, .. }
+            | Self::SetIpv4Forwarding { link, .. }
             | Self::SetMacAddress { link, .. }
             | Self::SetLinkName { link, .. } => Some(*link),
             Self::AddAddress(id)
@@ -1067,6 +1088,9 @@ impl NetworkOperation {
             | Self::SetMtu { link, .. }
             | Self::SetMacAddress { link, .. }
             | Self::SetLinkName { link, .. } => link.to_string(),
+            Self::SetIpv4Forwarding {
+                link, link_name, ..
+            } => format!("IPv4 forwarding on {link_name} ({link})"),
             Self::AddAddress(id)
             | Self::AddAddressWithLifetime(ManagedAddress { id, .. })
             | Self::RemoveAddress(id) => {
@@ -1153,6 +1177,10 @@ pub enum NetworkExpectation {
     LinkMtu {
         link: LinkId,
         mtu: u32,
+    },
+    Ipv4Forwarding {
+        link: LinkId,
+        forwarding: bool,
     },
     LinkMac {
         link: LinkId,
@@ -2062,6 +2090,9 @@ fn plan_profile(
     if include_link {
         plan_link(profile, link, group)?;
     }
+    if include_l3 {
+        plan_ipv4_forwarding(profile, link, group);
+    }
     let previous_profile =
         previous.and_then(|state| state.profile(profile.profile_id()));
     let previous_routes = previous
@@ -2200,6 +2231,49 @@ fn plan_link(
     }
     plan_ethtool(profile, link, group)?;
     Ok(())
+}
+
+fn plan_ipv4_forwarding(
+    profile: &Interface,
+    link: LiveLink<'_>,
+    group: &mut ResourcePlan,
+) {
+    let Some(ipv4) = profile.base().ipv4.as_ref() else {
+        return;
+    };
+    let Some(forwarding) = ipv4.forwarding else {
+        return;
+    };
+    if ipv4.enabled == Some(false) && forwarding {
+        // Match nmstate: enabling forwarding on a disabled IPv4 stack is
+        // ignored instead of failing.
+        return;
+    }
+    let current = link
+        .interface
+        .base()
+        .ipv4
+        .as_ref()
+        .and_then(|ipv4| ipv4.forwarding)
+        .unwrap_or(false);
+    if current != forwarding {
+        group.operations.push(PlannedOperation::new(
+            NetworkOperation::SetIpv4Forwarding {
+                link: link.id,
+                link_name: link.name.to_owned(),
+                forwarding,
+            },
+            NetworkOperation::SetIpv4Forwarding {
+                link: link.id,
+                link_name: link.name.to_owned(),
+                forwarding: current,
+            },
+        ));
+    }
+    group.expectations.push(NetworkExpectation::Ipv4Forwarding {
+        link: link.id,
+        forwarding,
+    });
 }
 
 fn plan_ethtool(
@@ -3431,6 +3505,9 @@ fn expectation_matches(
         NetworkExpectation::LinkMtu { link: id, mtu } => {
             link_by_id(observed, *id).is_some_and(|link| link.mtu == Some(*mtu))
         }
+        NetworkExpectation::Ipv4Forwarding { link, forwarding } => {
+            observed_ipv4_forwarding(observed, *link) == Some(*forwarding)
+        }
         NetworkExpectation::LinkMac { link: id, address } => {
             link_by_id(observed, *id).is_some_and(|link| {
                 link.interface
@@ -3544,6 +3621,9 @@ pub fn operation_is_satisfied(
         }
         NetworkOperation::SetMtu { link, mtu } => link_by_id(observed, *link)
             .is_some_and(|item| item.mtu == Some(*mtu)),
+        NetworkOperation::SetIpv4Forwarding {
+            link, forwarding, ..
+        } => observed_ipv4_forwarding(observed, *link) == Some(*forwarding),
         NetworkOperation::SetMacAddress { link, address } => {
             link_by_id(observed, *link)
                 .and_then(|item| item.interface.base().mac_address.clone())

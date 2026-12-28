@@ -641,6 +641,15 @@ fn sanitize_merged_interface(interface: &mut Interface) -> Result<(), Error> {
     if let Some(ethtool) = interface.base_mut().ethtool.as_mut() {
         ethtool.canonicalize()?;
     }
+    if let Some(ipv4) = interface.base_mut().ipv4.as_mut()
+        && ipv4.enabled == Some(false)
+        && ipv4.forwarding == Some(true)
+    {
+        // Match nmstate: enabling IPv4 forwarding on a disabled IPv4 stack
+        // is ignored. Observed query-only state does not pass through this
+        // desired-state sanitizer.
+        ipv4.forwarding = None;
+    }
     Ok(())
 }
 

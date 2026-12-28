@@ -5,11 +5,13 @@
 - [Common YAML configurations](#common-yaml-configurations)
   - [Static IPv4 and IPv6 addresses](#static-ipv4-and-ipv6-addresses)
   - [DHCPv4](#dhcpv4)
+  - [IPv4 forwarding](#ipv4-forwarding)
   - [IPv6 router advertisements and DHCPv6](#ipv6-router-advertisements-and-dhcpv6)
 - [Properties](#properties)
   - [enabled: Enable IP stack](#enabled-enable-ip-stack)
   - [dhcp: Enable DHCP](#dhcp-enable-dhcp)
   - [address: IP address configuration](#address-ip-address-configuration)
+  - [forwarding: Enable IPv4 forwarding](#forwarding-enable-ipv4-forwarding)
   - [autoconf: Enable IPv6 autoconfiguration](#autoconf-enable-ipv6-autoconfiguration)
   - [auto-gateway: Install the automatic default route](#auto-gateway-install-the-automatic-default-route)
   - [auto-dns: Use automatically learned DNS](#auto-dns-use-automatically-learned-dns)
@@ -65,6 +67,23 @@ interfaces:
     auto-route-metric: 100
 ```
 
+### IPv4 forwarding
+
+```yaml
+version: 1
+interfaces:
+- name: eth1
+  type: ethernet
+  state: up
+  ipv4:
+    enabled: true
+    dhcp: false
+    address:
+    - ip: 192.0.2.10
+      prefix-length: 24
+    forwarding: true
+```
+
 ### IPv6 router advertisements and DHCPv6
 
 ```yaml
@@ -112,6 +131,13 @@ Each entry in the list should contain the following fields:
 - `preferred-life-time`: (Optional) The preferred lifetime of the IP address in
   seconds. If not specified, the IP address will be considered as static IP and
   preferred indefinitely.
+
+### `forwarding`: Enable IPv4 forwarding
+
+IPv4-only. Controls per-interface IPv4 forwarding through the
+`net.ipv4.conf.<interface>.forwarding` sysctl. Accepts a boolean or a
+boolean-like string such as `"true"` or `"false"`. When IPv4 is disabled,
+`forwarding: true` is ignored. The field is not supported under `ipv6`.
 
 ### `autoconf`: Enable IPv6 autoconfiguration
 

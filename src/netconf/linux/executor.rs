@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
+    fs, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    path::{Path, PathBuf},
     time::Instant,
 };
 
@@ -46,6 +48,17 @@ impl NetworkExecutor {
     ) -> Result<(), Error> {
         if super::ethtool::is_ethtool_operation(operation) {
             return super::ethtool::execute(operation, deadline);
+        }
+        if let NetworkOperation::SetIpv4Forwarding {
+            link_name,
+            forwarding,
+            ..
+        } = operation
+        {
+            if deadline.saturating_duration_since(Instant::now()).is_zero() {
+                return Err(timeout_error());
+            }
+            return write_ipv4_forwarding(link_name, *forwarding);
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -308,7 +321,66 @@ async fn execute_with_handle(
             "ethtool operation reached rtnetlink executor",
             Retryability::Never,
         )),
+        NetworkOperation::SetIpv4Forwarding { .. } => Err(Error::new(
+            ErrorCode::Internal,
+            "IPv4 forwarding operation reached rtnetlink executor",
+            Retryability::Never,
+        )),
     }
+}
+
+fn write_ipv4_forwarding(
+    link_name: &str,
+    forwarding: bool,
+) -> Result<(), Error> {
+    write_ipv4_forwarding_in(
+        Path::new("/proc/sys/net/ipv4/conf"),
+        link_name,
+        forwarding,
+    )
+}
+
+fn write_ipv4_forwarding_in(
+    root: &Path,
+    link_name: &str,
+    forwarding: bool,
+) -> Result<(), Error> {
+    let path = ipv4_forwarding_path(root, link_name);
+    let value = if forwarding { "1" } else { "0" };
+    match fs::write(&path, value.as_bytes()) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Err(Error::new(
+                ErrorCode::DependencyUnavailable,
+                format!(
+                    "IPv4 forwarding is unavailable on link {link_name:?}: {} \
+                     is missing",
+                    path.display()
+                ),
+                Retryability::Never,
+            )
+            .with_cause(ErrorCause::new(error.to_string())))
+        }
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            Err(Error::new(
+                ErrorCode::PermissionDenied,
+                format!(
+                    "writing {} requires root or CAP_NET_ADMIN",
+                    path.display()
+                ),
+                Retryability::Never,
+            )
+            .with_cause(ErrorCause::new(error.to_string())))
+        }
+        Err(error) => Err(Error::from_io(
+            format!("configure kernel IPv4 forwarding {}", path.display()),
+            &error,
+        )),
+    }
+}
+
+fn ipv4_forwarding_path(root: &Path, link_name: &str) -> PathBuf {
+    root.join(link_name).join("forwarding")
 }
 
 async fn virtual_link_message(

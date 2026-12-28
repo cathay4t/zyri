@@ -6,6 +6,61 @@ use crate::{
 };
 
 #[test]
+fn ipv4_forwarding_accepts_bool_and_string_and_round_trips() {
+    let state: NetworkState = NetworkState::from_yaml(
+        br#"version: 1
+interfaces:
+- name: eth0
+  type: ethernet
+  state: up
+  ipv4:
+    enabled: "true"
+    dhcp: "false"
+    forwarding: "true"
+- name: eth1
+  type: ethernet
+  state: up
+  ipv4:
+    enabled: true
+    forwarding: false
+"#,
+    )
+    .expect("parse IPv4 forwarding");
+    let eth0 = state.interfaces.get("eth0").expect("eth0");
+    assert_eq!(
+        eth0.base().ipv4.as_ref().and_then(|ipv4| ipv4.forwarding),
+        Some(true)
+    );
+    let eth1 = state.interfaces.get("eth1").expect("eth1");
+    assert_eq!(
+        eth1.base().ipv4.as_ref().and_then(|ipv4| ipv4.forwarding),
+        Some(false)
+    );
+    let encoded = state.to_yaml().expect("serialize IPv4 forwarding");
+    assert!(encoded.contains("forwarding: true\n"), "{encoded}");
+    assert!(encoded.contains("forwarding: false\n"), "{encoded}");
+    let reparsed: NetworkState =
+        NetworkState::from_yaml(encoded.as_bytes()).expect("reparse");
+    assert_eq!(reparsed, state);
+}
+
+#[test]
+fn ipv6_forwarding_is_rejected() {
+    let result = NetworkState::from_yaml(
+        br#"version: 1
+interfaces:
+- name: eth0
+  type: ethernet
+  state: up
+  ipv6:
+    enabled: true
+    forwarding: true
+"#,
+    );
+    assert!(result.is_err(), "IPv6 forwarding must not be accepted");
+}
+
+#[test]
 fn wait_online_uses_nipart_defaults_and_round_trips() {
     let defaults: NetworkState =
         NetworkState::from_yaml(b"version: 1\nwait-online: {}\n")
