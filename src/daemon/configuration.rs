@@ -1353,6 +1353,81 @@ impl ConfigurationService {
         })
     }
 
+    /// Reconciles only the administrative up/down state of managed links.
+    ///
+    /// Runtime reconciliation intentionally does not enforce the rest of the
+    /// saved configuration. External tools may add or change addresses,
+    /// routes, rules, MTU, MAC addresses, or other properties after Zyri's
+    /// apply; those changes are left alone. Only the requested administrative
+    /// up/down state is checked and repaired.
+    fn reconcile_admin_state(
+        self: &Arc<Self>,
+        snapshot: &NetworkState,
+        revision: u64,
+    ) {
+        let service = Arc::clone(self);
+        let snapshot = snapshot.clone();
+        let run = move || {
+            service.reconcile_admin_state_blocking(&snapshot, revision);
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn_blocking(run);
+        } else {
+            run();
+        }
+    }
+
+    fn reconcile_admin_state_blocking(
+        &self,
+        snapshot: &NetworkState,
+        revision: u64,
+    ) {
+        let Ok(_apply_gate) = self.apply_gate.try_lock() else {
+            return;
+        };
+        if self.show().0 != revision {
+            return;
+        }
+        let (_, desired) = self.reconciler_desired(snapshot);
+        let Some(desired) = desired else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for profile in desired.profiles() {
+            if !profile.auto_connect() {
+                continue;
+            }
+            if profile.iface_type() == InterfaceType::Ipsec {
+                // IPsec owns its XFRM link state through the IPsec endpoint.
+                continue;
+            }
+            let want_up = match profile.base().state {
+                InterfaceState::Up => true,
+                InterfaceState::Down => false,
+                _ => continue,
+            };
+            let Ok(link) = resolve_profile(profile, snapshot) else {
+                continue;
+            };
+            let current_up = link.interface.base().state == InterfaceState::Up;
+            if current_up == want_up {
+                continue;
+            }
+            let operation = NetworkOperation::SetAdminState {
+                link: link.id,
+                up: want_up,
+            };
+            if let Err(error) = self.executor.execute(&operation, deadline) {
+                log::warn!(
+                    target: "zyrid",
+                    "administrative state reconciliation for profile {:?} \
+                     failed: {error}",
+                    profile.profile_id()
+                );
+            }
+        }
+    }
+
     fn reconcile_snapshot(
         self: &Arc<Self>,
         mut snapshot: Option<NetworkState>,
@@ -3848,6 +3923,7 @@ impl ConfigurationService {
                 None
             }
         };
+        self.reconcile_admin_state(snapshot, revision);
         let explicitly_applied = self
             .boot
             .lock()
@@ -4060,11 +4136,15 @@ impl ConfigurationService {
                 .remove(profile.profile_id());
             return;
         }
+        let Some(lease) = link_key else {
+            return;
+        };
+        if !self.boot_attempt_needed(lease, revision, 0) {
+            return;
+        }
         match plan_link_restore(desired, snapshot, profile.profile_id()) {
             Ok(plan) if plan.is_empty() => {
-                if let Some(key) = link_key {
-                    self.clear_boot_retries(key, revision);
-                }
+                self.mark_boot_resource_handled(lease, revision, 0);
                 self.boot
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -4182,7 +4262,15 @@ impl ConfigurationService {
                 // the later layer-3 phase so a completed link-only attempt
                 // cannot suppress the address and route restore.
                 let generation = u64::from(!waiting_wifi);
+                let attempt_needed = readiness.link.is_some_and(|link| {
+                    self.boot_attempt_needed(
+                        ResourceLeaseKey::Link(link),
+                        revision,
+                        generation,
+                    )
+                });
                 if !explicitly_applied
+                    && attempt_needed
                     && boot_desired.profile(profile.profile_id()).is_some()
                     && profile.up()
                     && profile.auto_connect()
@@ -4196,10 +4284,23 @@ impl ConfigurationService {
                         Ok(plan) => {
                             if plan.resources.is_empty() {
                                 if let Some(link) = readiness.link {
-                                    self.clear_boot_retries(
-                                        ResourceLeaseKey::Link(link),
-                                        revision,
+                                    let lease = ResourceLeaseKey::Link(link);
+                                    self.mark_boot_resource_handled(
+                                        lease, revision, generation,
                                     );
+                                    if generation == 1 {
+                                        self.mark_boot_resource_handled(
+                                            lease, revision, 0,
+                                        );
+                                    }
+                                    if carrier && l3_authorized {
+                                        self.activation
+                                            .lock()
+                                            .unwrap_or_else(
+                                                std::sync::PoisonError::into_inner,
+                                            )
+                                            .mark_attempted(link, revision);
+                                    }
                                 }
                                 self.boot
                                     .lock()
@@ -4211,7 +4312,7 @@ impl ConfigurationService {
                             }
                             for resource in plan.resources {
                                 let lease = resource.lease;
-                                if let Err(error) = self.start_boot_resource(
+                                let result = self.start_boot_resource(
                                     revision,
                                     Plan {
                                         resources: vec![resource],
@@ -4226,11 +4327,26 @@ impl ConfigurationService {
                                         carrier_ready: carrier && l3_authorized,
                                     },
                                     to_switch,
-                                ) {
-                                    self.record_boot_error(
-                                        profile.profile_id().to_owned(),
-                                        error,
-                                    );
+                                );
+                                match result {
+                                    Ok(()) if generation == 1 => {
+                                        if let Some(link) = readiness.link {
+                                            // Generation 1 supersedes the
+                                            // link-only generation 0 phase.
+                                            self.mark_boot_resource_handled(
+                                                ResourceLeaseKey::Link(link),
+                                                revision,
+                                                0,
+                                            );
+                                        }
+                                    }
+                                    Ok(()) => {}
+                                    Err(error) => {
+                                        self.record_boot_error(
+                                            profile.profile_id().to_owned(),
+                                            error,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -4258,7 +4374,13 @@ impl ConfigurationService {
         }
         let rules_generation = boot_rules_generation(&active_rule_profiles);
 
-        if !explicitly_applied && let Some(selection) = selection {
+        if !explicitly_applied
+            && let Some(selection) = selection
+            && self.boot_lease_activation_needed(
+                ResourceLeaseKey::GlobalRules,
+                revision,
+            )
+        {
             match plan_boot_rules(
                 &selection.state,
                 snapshot,
@@ -4266,9 +4388,10 @@ impl ConfigurationService {
             ) {
                 Ok(plan) => {
                     if plan.resources.is_empty() {
-                        self.clear_boot_retries(
+                        self.mark_boot_resource_handled(
                             ResourceLeaseKey::GlobalRules,
                             revision,
+                            rules_generation,
                         );
                         self.boot
                             .lock()
@@ -4309,13 +4432,19 @@ impl ConfigurationService {
             }
         }
 
-        if !explicitly_applied {
+        if !explicitly_applied
+            && self.boot_lease_activation_needed(
+                ResourceLeaseKey::GlobalRoutes,
+                revision,
+            )
+        {
             match plan_boot_routes(boot_desired, snapshot) {
                 Ok(plan) => {
                     if plan.resources.is_empty() {
-                        self.clear_boot_retries(
+                        self.mark_boot_resource_handled(
                             ResourceLeaseKey::GlobalRoutes,
                             revision,
+                            rules_generation,
                         );
                         self.boot
                             .lock()
@@ -4375,6 +4504,11 @@ impl ConfigurationService {
                         ResourceLeaseKey::Link(link),
                         revision,
                         0,
+                    ));
+                    boot.attempted.insert((
+                        ResourceLeaseKey::Link(link),
+                        revision,
+                        1,
                     ));
                     let l3_ready =
                         snapshot.interface_by_id(link).is_some_and(|link| {
@@ -4923,6 +5057,74 @@ impl ConfigurationService {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .errors
             .insert(resource_name, error);
+    }
+
+    /// Returns whether a boot resource still needs its one-time activation.
+    fn boot_attempt_needed(
+        &self,
+        lease: ResourceLeaseKey,
+        revision: u64,
+        generation: u64,
+    ) -> bool {
+        let boot = self
+            .boot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        boot_attempt_allowed(
+            &boot,
+            lease,
+            &(lease, revision, generation),
+            Instant::now(),
+        )
+    }
+
+    /// Returns whether a lease-wide boot resource still needs activation.
+    ///
+    /// Generation changes on active profile sets must not re-run global rule
+    /// or route restoration after the one-time activation.
+    fn boot_lease_activation_needed(
+        &self,
+        lease: ResourceLeaseKey,
+        revision: u64,
+    ) -> bool {
+        let boot = self
+            .boot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if boot.active.contains(&lease) {
+            return false;
+        }
+        let Some(attempt) = boot.attempted.iter().find(
+            |(attempt_lease, attempt_revision, _)| {
+                *attempt_lease == lease && *attempt_revision == revision
+            },
+        ) else {
+            return true;
+        };
+        boot_attempt_allowed(&boot, lease, attempt, Instant::now())
+    }
+
+    /// Records that a boot resource is already satisfied for this revision
+    /// and generation.
+    ///
+    /// Reconcile must not keep re-planning full saved state after activation.
+    /// The per-pass administrative up/down check is handled separately by
+    /// `reconcile_admin_state()`.
+    fn mark_boot_resource_handled(
+        &self,
+        lease: ResourceLeaseKey,
+        revision: u64,
+        generation: u64,
+    ) {
+        let mut boot = self
+            .boot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        boot.retries
+            .retain(|(attempt_lease, attempt_revision, _), _| {
+                *attempt_lease != lease || *attempt_revision != revision
+            });
+        boot.attempted.insert((lease, revision, generation));
     }
 
     /// Clears retry state for one boot resource after it becomes

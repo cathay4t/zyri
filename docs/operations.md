@@ -158,7 +158,12 @@ At daemon startup, Zyri derives one boot desired state from the saved
 configuration, registers link-up waits for eligible physical profiles,
 admin-ups those links with L2-only requests, and then applies saved non-NIC
 state: virtual interfaces whose parents and ports already exist, plus routes
-and route rules whose target interfaces are available. Profiles carry an
+and route rules whose target interfaces are available.
+
+After activation, event-driven reconciliation only checks the administrative
+up/down state of managed links. It does not enforce the rest of the saved
+configuration, so extra addresses, routes, rules, or other changes made by
+external applications after Zyri's apply are left untouched. Profiles carry an
 internal `up_priority` so dependencies activate in order; standalone WireGuard
 profiles are placed after non-VPN profiles. Virtual activation starts after the
 physical admin-up requests are acknowledged; it does not wait for physical

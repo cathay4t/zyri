@@ -7,17 +7,6 @@
 
 ## Reconciliation
 
-- [ ] Propagate the observer's netlink facet classification to the commander.
-      `netconf/linux/observer/monitor.rs::classify()` already computes
-      `(ObservationFacet, Option<ifindex>)` for each `RTM_*` message, but
-      `process_message()` discards it. Forward that raw metadata through
-      `ChangeNotify`, `LinkEvent::Observation` and the reconcile event so the
-      commander can skip clearly unrelated steps (for example a rules-only
-      change does not need MACsec/Wi-Fi/DHCP session sync). Do not filter
-      events by desired/saved state in the observer; that remains commander
-      policy. This cannot avoid the fresh snapshot, and link facets still
-      touch most steps.
-
 - [ ] Derive the reconciliation desired view once per pass.
       `reconcile_snapshot()` calls `reconciler_desired()` from six steps and
       re-reads `show()`/`show_saved()` elsewhere, cloning the full
@@ -40,11 +29,9 @@
       field in `netconf/dns/server.rs` is only used inside `reconcile()`;
       pass `&NetworkState` to `reconcile_paths()` instead. Reuse one
       rtnetlink connection for a path-reconciliation batch instead of
-      opening one per upstream in `lookup_route_path()`. Keep the per-pass
-      boot restore planning (`clear_boot_retries()` is the drift check),
-      MACsec sync (`MacsecService::configure()` reaps and restarts dead
-      workers), and resolver-file read (foreign-edit check). Gating DNS path
-      lookups on event facets depends on the facet propagation task above.
+      opening one per upstream in `lookup_route_path()`. Keep MACsec sync
+      (`MacsecService::configure()` reaps and restarts dead workers) and the
+      resolver-file read (foreign-edit check).
 
 ## Background Work
 

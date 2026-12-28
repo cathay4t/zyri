@@ -12,23 +12,14 @@ use rtnetlink::{
     packet_route::RouteNetlinkMessage,
     proto::{Connection, NetlinkUnsolicitedStream},
 };
-use zyri::{
-    Error, ErrorCause, ErrorCode, ObservationFacet, ObservationSource,
-    Retryability,
-};
+use zyri::{Error, ErrorCause, ErrorCode, ObservationSource, Retryability};
 
 use super::{Shared, lifecycle::ObserverConfig};
 
-const MONITOR_GROUPS: &[MulticastGroup] = &[
-    MulticastGroup::Link,
-    MulticastGroup::Ipv4Ifaddr,
-    MulticastGroup::Ipv4Route,
-    MulticastGroup::Ipv4Rule,
-    MulticastGroup::Ipv6Ifaddr,
-    MulticastGroup::Ipv6Route,
-    MulticastGroup::Ipv6Rule,
-    MulticastGroup::Ipv6Prefix,
-];
+// Reconciliation only tracks administrative link up/down state. Address,
+// route, and rule changes are still visible to fresh snapshot queries, but
+// must not wake the reconciler.
+const MONITOR_GROUPS: &[MulticastGroup] = &[MulticastGroup::Link];
 
 pub(crate) struct MonitorSession {
     connection: Connection<RouteNetlinkMessage>,
@@ -209,7 +200,7 @@ fn process_message(
 ) {
     match payload {
         NetlinkPayload::InnerMessage(message) => {
-            if classify(&message).is_some() {
+            if classify(&message) {
                 shared.observation(ObservationSource::Rtnetlink);
             }
         }
@@ -233,37 +224,13 @@ fn process_message(
     }
 }
 
-fn classify(
-    message: &RouteNetlinkMessage,
-) -> Option<(Vec<ObservationFacet>, Option<u32>)> {
-    match message {
-        RouteNetlinkMessage::NewLink(_) | RouteNetlinkMessage::SetLink(_) => {
-            Some((vec![ObservationFacet::Links], None))
-        }
-        RouteNetlinkMessage::DelLink(link) => Some((
-            vec![
-                ObservationFacet::Links,
-                ObservationFacet::Addresses,
-                ObservationFacet::Routes,
-            ],
-            Some(link.header.index),
-        )),
-        RouteNetlinkMessage::NewAddress(_)
-        | RouteNetlinkMessage::DelAddress(_) => {
-            Some((vec![ObservationFacet::Addresses], None))
-        }
-        RouteNetlinkMessage::NewRoute(_) | RouteNetlinkMessage::DelRoute(_) => {
-            Some((vec![ObservationFacet::Routes], None))
-        }
-        RouteNetlinkMessage::NewRule(_) | RouteNetlinkMessage::DelRule(_) => {
-            Some((vec![ObservationFacet::Rules], None))
-        }
-        RouteNetlinkMessage::NewPrefix(_) => Some((
-            vec![ObservationFacet::Addresses, ObservationFacet::Routes],
-            None,
-        )),
-        _ => None,
-    }
+fn classify(message: &RouteNetlinkMessage) -> bool {
+    matches!(
+        message,
+        RouteNetlinkMessage::NewLink(_)
+            | RouteNetlinkMessage::SetLink(_)
+            | RouteNetlinkMessage::DelLink(_)
+    )
 }
 
 fn next_reconnect_delay(current: Duration, maximum: Duration) -> Duration {
