@@ -1,4 +1,4 @@
-# Wi-Fi Hotspot API
+# Wi-Fi Hotspot
 
 ## Contents
 
