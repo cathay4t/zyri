@@ -47,6 +47,20 @@ async fn burst_events_leave_one_coalesced_refresh_signal() {
 }
 
 #[test]
+fn link_and_udev_monitors_pause_independently() {
+    let shared = Arc::new(Shared::new(ObserverConfig::default()));
+    shared.set_udev_monitor_active(false);
+    assert!(shared.link_monitor_active());
+    assert!(!shared.udev_monitor_active());
+    shared.set_link_monitor_active(false);
+    assert!(!shared.link_monitor_active());
+    assert!(!shared.udev_monitor_active());
+    shared.set_udev_monitor_active(true);
+    assert!(!shared.link_monitor_active());
+    assert!(shared.udev_monitor_active());
+}
+
+#[test]
 fn observation_phase_tracks_the_active_facet() {
     let shared = Arc::new(Shared::new(ObserverConfig::default()));
     assert_eq!(shared.observation_phase(), ObservationPhase::Idle);

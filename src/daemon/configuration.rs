@@ -8581,8 +8581,11 @@ async fn dispatch_observe_event(
         ObserveEvent::SetLinkInterest { selectors } => {
             observation.set_link_interest_selectors(selectors);
         }
-        ObserveEvent::SetMonitorActive { active } => {
-            observation.set_monitor_active(active);
+        ObserveEvent::SetLinkMonitorActive { active } => {
+            observation.set_link_monitor_active(active);
+        }
+        ObserveEvent::SetUdevMonitorActive { active } => {
+            observation.set_udev_monitor_active(active);
         }
     }
 }

@@ -21,14 +21,15 @@ pub(super) async fn watch(shared: Arc<Shared>, monitor: UdevMonitor) {
         if shared.stop_requested() {
             return;
         }
-        if !shared.monitor_active() {
-            // Release the udev netlink socket while idle. Readiness probes
-            // read the udev database directly and do not need the event stream.
+        if !shared.udev_monitor_active() {
+            // Release the udev netlink socket while no link-up wait can be
+            // waiting for a new device. Readiness probes read the udev
+            // database directly and do not need the event stream.
             monitor = None;
-            while !shared.monitor_active() {
+            while !shared.udev_monitor_active() {
                 tokio::select! {
                     _ = shared.wait_for_shutdown() => return,
-                    _ = shared.monitor_wake.notified() => {}
+                    _ = shared.udev_monitor_wake.notified() => {}
                 }
             }
             match open_monitor() {
@@ -56,8 +57,8 @@ pub(super) async fn watch(shared: Arc<Shared>, monitor: UdevMonitor) {
         };
         let event = tokio::select! {
             _ = shared.wait_for_shutdown() => return,
-            _ = shared.monitor_wake.notified() => {
-                if !shared.monitor_active() {
+            _ = shared.udev_monitor_wake.notified() => {
+                if !shared.udev_monitor_active() {
                     continue;
                 }
                 continue;

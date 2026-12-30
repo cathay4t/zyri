@@ -23,6 +23,8 @@ use crate::{
     switch::{Endpoint, Event, EventId, EventPayload, LinkEvent, TaskId},
 };
 
+const UDEV_INITIALIZATION_RETRY: Duration = Duration::from_secs(5);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WaitKind {
     Up { hold_for: Option<Duration> },
@@ -129,12 +131,26 @@ struct Satisfied {
     up: bool,
 }
 
+fn waits_waiting_for_udev(
+    snapshot: &NetworkState,
+    waits: &BTreeMap<TaskId, WaitEntry>,
+) -> bool {
+    waits.values().any(|wait| {
+        snapshot
+            .interfaces
+            .iter()
+            .find(|interface| wait.selector.matches(interface))
+            .is_some_and(|interface| interface.base().udev_ready == Some(false))
+    })
+}
+
 struct MonitorEndpoint {
     events: EventReceiver,
     to_switch: EventSender,
     observation: ObservationClient,
     waits: BTreeMap<TaskId, WaitEntry>,
     active: bool,
+    udev_retry_deadline: Option<Instant>,
 }
 
 impl MonitorEndpoint {
@@ -149,17 +165,28 @@ impl MonitorEndpoint {
             observation,
             waits: BTreeMap::new(),
             active: false,
+            udev_retry_deadline: None,
+        }
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        let wait_deadline = self
+            .waits
+            .values()
+            .filter_map(WaitEntry::next_deadline)
+            .min();
+        match (wait_deadline, self.udev_retry_deadline) {
+            (Some(wait), Some(retry)) => Some(wait.min(retry)),
+            (Some(wait), None) => Some(wait),
+            (None, Some(retry)) => Some(retry),
+            (None, None) => None,
         }
     }
 
     async fn run(mut self) {
-        self.observation.set_monitor_active(false);
+        self.observation.set_link_monitor_active(false);
         loop {
-            let deadline = self
-                .waits
-                .values()
-                .filter_map(WaitEntry::next_deadline)
-                .min();
+            let deadline = self.next_deadline();
             tokio::select! {
                 event = self.events.recv_event() => {
                     let Some(event) = event else { return };
@@ -204,7 +231,7 @@ impl MonitorEndpoint {
                         WaitKind::Up { hold_for },
                     ),
                 );
-                self.wake();
+                self.sync_link_monitor_activity();
                 self.refresh_and_check_waits().await;
             }
             EventPayload::Link(LinkEvent::WaitDown { selector, hold_for }) => {
@@ -219,7 +246,7 @@ impl MonitorEndpoint {
                         WaitKind::Down { hold_for },
                     ),
                 );
-                self.wake();
+                self.sync_link_monitor_activity();
                 self.refresh_and_check_waits().await;
             }
             EventPayload::Link(LinkEvent::Satisfied { .. })
@@ -242,20 +269,19 @@ impl MonitorEndpoint {
         true
     }
 
-    /// Activates the long-lived kernel monitors while a wait is registered.
-    fn wake(&mut self) {
-        if !self.active {
-            self.active = true;
-            self.observation.set_monitor_active(true);
+    /// Matches the rtnetlink monitor to the registered waits.
+    fn sync_link_monitor_activity(&mut self) {
+        let active = !self.waits.is_empty();
+        if active != self.active {
+            self.active = active;
+            self.observation.set_link_monitor_active(active);
         }
     }
 
     async fn refresh_and_check_waits(&mut self) {
         if self.waits.is_empty() {
-            if self.active {
-                self.active = false;
-                self.observation.set_monitor_active(false);
-            }
+            self.udev_retry_deadline = None;
+            self.sync_link_monitor_activity();
             return;
         }
         match self
@@ -265,6 +291,10 @@ impl MonitorEndpoint {
         {
             Ok((snapshot, _)) => self.check_waits_in(&snapshot, Instant::now()),
             Err(error) => {
+                if self.udev_retry_deadline.is_some() {
+                    self.udev_retry_deadline =
+                        Some(Instant::now() + UDEV_INITIALIZATION_RETRY);
+                }
                 log::warn!(
                     target: "zyrid",
                     "monitor observation failed: {error}"
@@ -308,10 +338,10 @@ impl MonitorEndpoint {
                 result.up,
             );
         }
-        if self.waits.is_empty() && self.active {
-            self.active = false;
-            self.observation.set_monitor_active(false);
-        }
+        self.udev_retry_deadline =
+            waits_waiting_for_udev(snapshot, &self.waits)
+                .then(|| now + UDEV_INITIALIZATION_RETRY);
+        self.sync_link_monitor_activity();
     }
 }
 
@@ -334,13 +364,18 @@ pub(crate) fn start_monitor(
 }
 
 /// The link-up predicate shared by waits and activation.
+///
+/// A Wi-Fi PHY is associated and brought to carrier by shuli, which publishes
+/// its own link events. Waiting for kernel carrier here would keep the boot
+/// wait pending whenever no Wi-Fi network is associated, so a Wi-Fi PHY is
+/// considered ready once it exists and udev has initialized it.
 pub(crate) fn link_is_up(interface: &Interface) -> bool {
     if interface.base().udev_ready == Some(false) {
         return false;
     }
-    if interface.iface_type().is_physical()
-        || interface.iface_type() == InterfaceType::WifiPhy
-    {
+    if interface.iface_type() == InterfaceType::WifiPhy {
+        true
+    } else if interface.iface_type().is_physical() {
         interface.base().carrier
     } else {
         interface.base().state == InterfaceState::Up

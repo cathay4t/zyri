@@ -63,14 +63,14 @@ pub(crate) async fn supervise(
             shared.set_monitor_connected(false, false);
             return;
         }
-        if !shared.monitor_active() {
-            // Drop the multicast socket while the monitor is idle. A new wait
-            // or the idle scanner wakes this task and reopens it.
+        if !shared.link_monitor_active() {
+            // Drop the multicast socket while no wait is pending. A new wait
+            // wakes this task and reopens it.
             session = None;
             shared.set_monitor_connected(false, false);
             tokio::select! {
                 _ = shared.wait_for_shutdown() => return,
-                _ = shared.monitor_wake.notified() => {}
+                _ = shared.link_monitor_wake.notified() => {}
             }
             continue;
         }
@@ -116,8 +116,8 @@ pub(crate) async fn supervise(
                 _ = shared.force_disconnect.notified() => {
                     break;
                 }
-                _ = shared.monitor_wake.notified() => {
-                    if !shared.monitor_active() {
+                _ = shared.link_monitor_wake.notified() => {
+                    if !shared.link_monitor_active() {
                         paused = true;
                         driver.abort();
                         break;

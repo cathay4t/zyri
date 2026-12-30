@@ -209,16 +209,27 @@ The link-up predicate is:
 (IFF_LOWER_UP || IFF_RUNNING) and udev initialized
 ```
 
+A Wi-Fi PHY is associated by shuli, not by kernel carrier alone. Its wait is
+therefore satisfied once the PHY exists and udev has initialized it; shuli
+association notifications drive the later carrier and layer-3 transitions.
+
 The monitor requests a fresh kernel observation from the commander
 immediately when a wait is registered and whenever an observation event
 arrives. A satisfied wait produces a reply addressed to the original requester.
 Hold deadlines schedule one more fresh observation; there is no periodic audit
 while the link is idle.
 
-When every registered wait is satisfied, the monitor pauses the long-lived
-rtnetlink multicast session and the udev event monitor. One-shot observations
-still work while paused. A new wait request resumes the long-lived monitors
-immediately and performs the first fresh observation synchronously.
+The rtnetlink multicast monitor stays active while any wait is pending and is
+released when every registered wait is satisfied. One-shot observations still
+work while paused. A new wait request resumes the rtnetlink monitor immediately
+and performs the first fresh observation synchronously.
+
+The udev event monitor is only kept during startup boot activation. After boot
+activation completes it is released permanently, even if waits remain pending.
+Runtime device discovery relies on rtnetlink link multicast events. If a wait
+matches a link whose `/run/udev/data/n<ifindex>` entry is not initialized yet,
+the monitor retries the fresh observation after 5 seconds until udev finishes
+initialization; an idle network with no such pending wait does not poll.
 
 ## Boot Activation
 

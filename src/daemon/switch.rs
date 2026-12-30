@@ -261,8 +261,10 @@ pub(crate) enum ObserveEvent {
     SetLinkInterest {
         selectors: Option<Vec<LinkSelector>>,
     },
-    /// Pause or resume the long-lived kernel change monitors.
-    SetMonitorActive { active: bool },
+    /// Pause or resume the long-lived rtnetlink link monitor.
+    SetLinkMonitorActive { active: bool },
+    /// Pause or resume the long-lived udev event monitor.
+    SetUdevMonitorActive { active: bool },
 }
 
 /// Desired long-lived DHCPv4 session.

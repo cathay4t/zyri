@@ -53,9 +53,14 @@ impl ObservationService {
         self.inner.set_link_interest(selectors);
     }
 
-    /// Pauses or resumes the long-lived link-change monitors.
-    pub(crate) fn set_monitor_active(&self, active: bool) {
-        self.inner.set_monitor_active(active);
+    /// Pauses or resumes the long-lived rtnetlink monitor.
+    pub(crate) fn set_link_monitor_active(&self, active: bool) {
+        self.inner.set_link_monitor_active(active);
+    }
+
+    /// Pauses or resumes the long-lived udev event monitor.
+    pub(crate) fn set_udev_monitor_active(&self, active: bool) {
+        self.inner.set_udev_monitor_active(active);
     }
 
     #[cfg(test)]
@@ -179,14 +184,26 @@ impl ObservationClient {
         }
     }
 
-    pub(crate) fn set_monitor_active(&self, active: bool) {
+    pub(crate) fn set_link_monitor_active(&self, active: bool) {
         match self.inner.as_ref() {
             ObservationClientInner::Event { to_switch, .. } => {
-                to_switch.set_observation_monitor_active(active);
+                to_switch.set_observation_link_monitor_active(active);
             }
             #[cfg(test)]
             ObservationClientInner::Direct(observation) => {
-                observation.set_monitor_active(active);
+                observation.set_link_monitor_active(active);
+            }
+        }
+    }
+
+    pub(crate) fn set_udev_monitor_active(&self, active: bool) {
+        match self.inner.as_ref() {
+            ObservationClientInner::Event { to_switch, .. } => {
+                to_switch.set_observation_udev_monitor_active(active);
+            }
+            #[cfg(test)]
+            ObservationClientInner::Direct(observation) => {
+                observation.set_udev_monitor_active(active);
             }
         }
     }

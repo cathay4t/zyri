@@ -128,11 +128,18 @@ impl ObserverHandle {
         self.shared.set_link_interest(selectors);
     }
 
-    /// Pauses or resumes the long-lived rtnetlink and udev monitors.
+    /// Pauses or resumes the long-lived rtnetlink monitor.
     ///
-    /// One-shot snapshot queries keep working while the monitors are paused.
-    pub fn set_monitor_active(&self, active: bool) {
-        self.shared.set_monitor_active(active);
+    /// One-shot snapshot queries keep working while the monitor is paused.
+    pub fn set_link_monitor_active(&self, active: bool) {
+        self.shared.set_link_monitor_active(active);
+    }
+
+    /// Pauses or resumes the long-lived udev monitor.
+    ///
+    /// One-shot snapshot queries keep working while the monitor is paused.
+    pub fn set_udev_monitor_active(&self, active: bool) {
+        self.shared.set_udev_monitor_active(active);
     }
 
     /// Starts udev and rtnetlink observation and validates one initial query.
@@ -410,8 +417,10 @@ pub(crate) struct Shared {
     pub(super) change: Notify,
     pub(super) shutdown: watch::Sender<bool>,
     pub(super) force_disconnect: Notify,
-    pub(super) monitor_wake: Notify,
-    monitor_active: AtomicBool,
+    pub(super) link_monitor_wake: Notify,
+    pub(super) udev_monitor_wake: Notify,
+    link_monitor_active: AtomicBool,
+    udev_monitor_active: AtomicBool,
 }
 
 impl Shared {
@@ -430,8 +439,10 @@ impl Shared {
             change: Notify::new(),
             shutdown: watch::channel(false).0,
             force_disconnect: Notify::new(),
-            monitor_wake: Notify::new(),
-            monitor_active: AtomicBool::new(true),
+            link_monitor_wake: Notify::new(),
+            udev_monitor_wake: Notify::new(),
+            link_monitor_active: AtomicBool::new(true),
+            udev_monitor_active: AtomicBool::new(true),
         }
     }
 
@@ -592,14 +603,25 @@ impl Shared {
         self.stop.load(Ordering::Acquire)
     }
 
-    pub(super) fn monitor_active(&self) -> bool {
-        self.monitor_active.load(Ordering::Acquire)
+    pub(super) fn link_monitor_active(&self) -> bool {
+        self.link_monitor_active.load(Ordering::Acquire)
     }
 
-    pub(super) fn set_monitor_active(&self, active: bool) {
-        let previous = self.monitor_active.swap(active, Ordering::AcqRel);
+    pub(super) fn set_link_monitor_active(&self, active: bool) {
+        let previous = self.link_monitor_active.swap(active, Ordering::AcqRel);
         if previous != active {
-            self.monitor_wake.notify_one();
+            self.link_monitor_wake.notify_one();
+        }
+    }
+
+    pub(super) fn udev_monitor_active(&self) -> bool {
+        self.udev_monitor_active.load(Ordering::Acquire)
+    }
+
+    pub(super) fn set_udev_monitor_active(&self, active: bool) {
+        let previous = self.udev_monitor_active.swap(active, Ordering::AcqRel);
+        if previous != active {
+            self.udev_monitor_wake.notify_one();
         }
     }
 }

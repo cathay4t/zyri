@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 use zyri::{InterfaceKind, LinkSelector};
 
-use super::{WaitEntry, WaitKind, link_is_up};
+use super::{
+    UDEV_INITIALIZATION_RETRY, WaitEntry, WaitKind, link_is_up,
+    waits_waiting_for_udev,
+};
 use crate::{
     switch::{Endpoint, EventId, TaskId},
-    test_support::live_interface,
+    test_support::{live_interface, running_state},
 };
 
 fn wait_up() -> WaitEntry {
@@ -41,6 +47,34 @@ fn virtual_link_up_uses_admin_state() {
     assert!(link_is_up(&interface));
     interface.base_mut().state = zyri::InterfaceState::Down;
     assert!(!link_is_up(&interface));
+}
+
+#[test]
+fn wifi_phy_wait_uses_presence_and_udev_readiness() {
+    let mut interface = live_interface(6, "wlan0", InterfaceKind::Wifi, false);
+    assert!(link_is_up(&interface));
+    interface.base_mut().udev_ready = Some(false);
+    assert!(!link_is_up(&interface));
+}
+
+#[test]
+fn waits_retry_while_matched_interface_awaits_udev_initialization() {
+    assert_eq!(UDEV_INITIALIZATION_RETRY, Duration::from_secs(5));
+    let mut waits = BTreeMap::new();
+    let up = wait_up();
+    let task_id = up.task_id;
+    waits.insert(task_id, up);
+
+    let mut interface =
+        live_interface(4, "eth0", InterfaceKind::Ethernet, true);
+    interface.base_mut().udev_ready = Some(false);
+    let snapshot = running_state(vec![interface.clone()]);
+    assert!(waits_waiting_for_udev(&snapshot, &waits));
+
+    interface.base_mut().udev_ready = Some(true);
+    let snapshot = running_state(vec![interface]);
+    assert!(!waits_waiting_for_udev(&snapshot, &waits));
+    assert!(!waits_waiting_for_udev(&running_state(Vec::new()), &waits));
 }
 
 #[test]

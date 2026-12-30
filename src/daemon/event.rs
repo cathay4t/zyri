@@ -293,8 +293,8 @@ impl EventSender {
         ));
     }
 
-    /// Pauses or resumes the observer's long-lived kernel monitors.
-    pub(crate) fn set_observation_monitor_active(&self, active: bool) {
+    /// Pauses or resumes the observer's long-lived rtnetlink monitor.
+    pub(crate) fn set_observation_link_monitor_active(&self, active: bool) {
         self.send_event(Event::new(
             EventId::new(),
             TaskId::new(),
@@ -303,7 +303,25 @@ impl EventSender {
             None,
             0,
             EventClass::Control,
-            EventPayload::Observe(ObserveEvent::SetMonitorActive { active }),
+            EventPayload::Observe(ObserveEvent::SetLinkMonitorActive {
+                active,
+            }),
+        ));
+    }
+
+    /// Pauses or resumes the observer's long-lived udev event monitor.
+    pub(crate) fn set_observation_udev_monitor_active(&self, active: bool) {
+        self.send_event(Event::new(
+            EventId::new(),
+            TaskId::new(),
+            self.endpoint,
+            Endpoint::Commander,
+            None,
+            0,
+            EventClass::Control,
+            EventPayload::Observe(ObserveEvent::SetUdevMonitorActive {
+                active,
+            }),
         ));
     }
 

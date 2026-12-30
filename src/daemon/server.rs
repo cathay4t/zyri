@@ -568,51 +568,62 @@ impl Daemon {
             let boot_observation = observation_client.clone();
             let boot_switch = self.event_bus.sender(Endpoint::Commander);
             Some(tokio::task::spawn_blocking(move || {
-                let mut snapshot = match boot_observation
-                    .fresh_for_reconcile(Duration::from_secs(2))
-                {
-                    Ok((snapshot, _)) => snapshot,
-                    Err(error) => {
+                let run_boot = || {
+                    let mut snapshot = match boot_observation
+                        .fresh_for_reconcile(Duration::from_secs(2))
+                    {
+                        Ok((snapshot, _)) => snapshot,
+                        Err(error) => {
+                            log::warn!(
+                                target: "zyrid",
+                                "initial observation failed: {error}"
+                            );
+                            return;
+                        }
+                    };
+                    let (revision, _) = boot_configuration.show();
+                    boot_configuration.register_link_waits(
+                        &snapshot,
+                        revision,
+                        &boot_switch,
+                    );
+                    if let Err(error) =
+                        boot_configuration.apply_saved_radio_policy()
+                    {
                         log::warn!(
                             target: "zyrid",
-                            "initial observation failed: {error}"
+                            "initial radio policy apply failed: {error}"
                         );
-                        return;
+                    }
+                    if let Err(error) =
+                        boot_configuration.reconcile_wifi(&snapshot, false)
+                    {
+                        log::warn!(
+                            target: "zyrid",
+                            "initial Wi-Fi reconciliation failed: {error}"
+                        );
+                    }
+                    boot_configuration.overlay_wifi(&mut snapshot);
+                    if let Err(error) = boot_configuration
+                        .reconcile_initial_boot_activation(
+                            &snapshot,
+                            &boot_switch,
+                        )
+                    {
+                        log::warn!(
+                            target: "zyrid",
+                            "initial boot activation failed: {error}"
+                        );
                     }
                 };
-                let (revision, _) = boot_configuration.show();
-                boot_configuration.register_link_waits(
-                    &snapshot,
-                    revision,
-                    &boot_switch,
-                );
-                if let Err(error) =
-                    boot_configuration.apply_saved_radio_policy()
-                {
-                    log::warn!(
-                        target: "zyrid",
-                        "initial radio policy apply failed: {error}"
-                    );
-                }
-                if let Err(error) =
-                    boot_configuration.reconcile_wifi(&snapshot, false)
-                {
-                    log::warn!(
-                        target: "zyrid",
-                        "initial Wi-Fi reconciliation failed: {error}"
-                    );
-                }
-                boot_configuration.overlay_wifi(&mut snapshot);
-                if let Err(error) = boot_configuration
-                    .reconcile_initial_boot_activation(&snapshot, &boot_switch)
-                {
-                    log::warn!(
-                        target: "zyrid",
-                        "initial boot activation failed: {error}"
-                    );
-                }
+                run_boot();
+                // Boot activation is the only phase where udev events are
+                // useful. Later udev initialization is observed directly from
+                // /run/udev/data and retried while a wait is pending.
+                boot_observation.set_udev_monitor_active(false);
             }))
         } else {
+            observation_client.set_udev_monitor_active(false);
             None
         };
         let api_result = tokio::select! {
